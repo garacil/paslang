@@ -1202,6 +1202,8 @@ type
     function OrdOperand(E: PExpr; D: LongInt): string;
     procedure EmitOrdTo(E: PExpr; D: LongInt);
     procedure EmitOrdTo0(E: PExpr; D: LongInt);
+    function EmitClearLowestBit(E: PExpr; const Dst: string): Boolean;
+    function EmitHeldTrailingZeros(E: PExpr; const Dst: string): Boolean;
     procedure EmitOrdBinAmd(E: PExpr; D: LongInt);
     procedure EmitOrdBinArm(E: PExpr; D: LongInt);
     function OrdAssign(S: PStmt): Boolean;
@@ -37221,6 +37223,74 @@ begin
   FOpLine := was;
 end;
 
+{ x and (x - 1) resets its lowest set bit, including x = 0.
+  Go uses BLSR(Q|L) for this pattern in AMD64.rules on v3.
+  Require a held local so sharing the value never skips an address
+  evaluation or a read from shared memory. Intel SDM, BLSR. }
+function TEmitter.EmitClearLowestBit(E: PExpr; const Dst: string): Boolean;
+var
+  value, minusOne: PExpr;
+  src: string;
+  k: Int64;
+begin
+  Result := False;
+  if FArm or (E^.Kind <> ekBin) or (E^.Bin <> boAnd) or
+    ((E^.Typ <> TyInteger) and (E^.Typ <> TyUInt32) and (E^.Typ <> TyInt32)) then
+    Exit;
+  if not HasFeat(CpuFeatBit('bmi1', False)) then
+    Exit;
+  value := E^.L;
+  minusOne := E^.R;
+  if value^.Kind <> ekVar then
+  begin
+    value := E^.R;
+    minusOne := E^.L;
+  end;
+  if (minusOne^.Kind <> ekBin) or (minusOne^.Bin <> boSub) or
+    (minusOne^.Typ <> E^.Typ) or not SameExpr(value, minusOne^.L) or
+    not ConstOf(minusOne^.R, k) or (k <> 1) then
+    Exit;
+  src := WordReg(value);
+  if src = '' then
+    Exit;
+  if E^.Typ = TyInteger then
+    Line('  blsrq %' + src + ', %' + dst)
+  else
+  begin
+    Line('  blsrl ' + UInt32Reg(src) + ', ' + UInt32Reg(dst));
+    if (E^.Typ = TyInt32) and not FSkipCanon then
+      CanonReg(dst, E^.Typ);
+  end;
+  FSkipCanon := False;
+  Result := True;
+end;
+
+{ TZCNT reads and writes separate registers, including a zero source.
+  Use the held source directly. For 8 and 16 bits keep EmitBitUn's
+  sentinel and canonicalization. Go AMD64.rules Ctz64 and Ctz32. }
+function TEmitter.EmitHeldTrailingZeros(E: PExpr; const Dst: string): Boolean;
+var
+  src: string;
+  width: LongInt;
+begin
+  Result := False;
+  if FArm or (E^.Kind <> ekUn) or (E^.Un <> uoCtz) or
+    not HasFeat(CpuFeatBit('bmi1', False)) then
+    Exit;
+  width := IntBits(E^.L^.Typ);
+  if (width <> 32) and (width <> 64) then
+    Exit;
+  src := WordReg(E^.L);
+  if src = '' then
+    Exit;
+  if width = 64 then
+    Line('  tzcntq %' + src + ', %' + Dst)
+  else
+    Line('  tzcntl ' + UInt32Reg(src) + ', ' + UInt32Reg(Dst));
+  FSkipCanon := False;
+  Result := True;
+end;
+
 procedure TEmitter.EmitOrdTo0(E: PExpr; D: LongInt);
 var
   r, m: string;
@@ -37230,6 +37300,15 @@ var
   t: PExpr;
   zt, fz, oz, was: LongInt;
 begin
+  r := OrdPool(D);
+  if E = FDivTop then
+    r := FDivDest;
+  if EmitClearLowestBit(E, r) or EmitHeldTrailingZeros(E, r) then
+  begin
+    if E = FDivTop then
+      FDivLanded := True;
+    Exit;
+  end;
   if EmitBitExtractArm(E, D) then
     Exit;
   { Intercept before the old64-bit constant recipes and early exits.
@@ -41236,6 +41315,8 @@ begin
   if not OrdSimple(e, 0) then
     Exit;
   Result := True;
+  if (dst.Reg <> '') and (e^.Typ = dst.Typ) and EmitClearLowestBit(e, dst.Reg) then
+    Exit;
   inplace := False;
   if (e^.Kind = ekBin) and (e^.L^.Kind = ekVar) and PlainOrd(e^.L, ls) and
     SamePlace(dst, ls) then

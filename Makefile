@@ -1422,7 +1422,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-bmi1 $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6243,6 +6243,35 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for percent in 50 off; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY PASLANG_MAXPROCS=4 PASLANG_GC=$$percent timeout 60 $$runner $$p $$percent; \
 	  done; \
+	done
+
+# P699 verifies CPU feature selection and the results on both targets.
+.PHONY: check-bmi1
+check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for profile in amd64/base amd64/v3 arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; \
+	  p=$(BUILDDIR)/lowestbit-$$target-$$cpu; \
+	  runner=; units=$(BUILDDIR); \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    runner="$(QEMU_A64) -cpu $$model"; units=$(A64DIR); \
+	  fi; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/lowestbit.paslang; \
+	  timeout 30 $$runner $$p > $$p.got; \
+	  diff -u testdata/lowestbit.out $$p.got; \
+	  test -s $$p.s; \
+	  if [ "$$profile" = amd64/v3 ]; then \
+	    sed -n '/^p_f[.]0_7_clear64:/,/cfi_endproc/p' $$p.s | grep -q 'blsrq %rdi, %rax'; \
+	    sed -n '/^p_f[.]0_7_clear32:/,/cfi_endproc/p' $$p.s | grep -q 'blsrl %edi, '; \
+	    sed -n '/^p_f[.]0_13_clearsigned32:/,/cfi_endproc/p' $$p.s | grep -q 'blsrl %edi, '; \
+	    sed -n '/^p_f[.]0_7_count64:/,/cfi_endproc/p' $$p.s | grep -q 'tzcntq %rdi, %rax'; \
+	    sed -n '/^p_f[.]0_7_count32:/,/cfi_endproc/p' $$p.s | grep -q 'tzcntl %edi, %eax'; \
+	    sed -n '/^p_f[.]0_4_walk:/,/cfi_endproc/p' $$p.s | grep -q 'blsrq %rdi, %rdi'; \
+	  elif grep -qE '^  (blsr|tzcnt)' $$p.s; then \
+	    echo "$$profile unexpectedly uses BMI1"; exit 1; \
+	  fi; \
+	  echo "ok lowestbit $$profile"; \
 	done
 
 check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64
