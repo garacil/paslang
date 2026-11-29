@@ -15356,7 +15356,8 @@ WriteLn(Stats.Cycles, ' cycles, longest pause ', Stats.PauseMaxNs, ' ns');
 the last cycle's live bytes. A percentage of `-1` disables automatic
 collection and `GcCollect` still works. The function returns `False`
 for a percentage below `-1` or a negative minimum. A collection
-already requested can complete after a policy change.
+already requested can complete after a policy change. With zero growth and a
+zero floor, each cycle allows fresh allocation before the next automatic cycle.
 
 `GcReadStats` fills a `TGcStats` without allocating. `Percent`,
 `MinHeapBytes` and `GoalBytes` describe the current policy and goal.
