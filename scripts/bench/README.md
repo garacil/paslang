@@ -11,6 +11,12 @@ b26slice, b31map and b44fma. The other 34 programs and 192 sections still
 need audited Rust twins. An explicitly requested unsupported Rust section is
 refused before building. It is never counted as a win.
 
+## Collector comparison (P698)
+
+The [collector benchmarks](gc/README.md) measure object replacement in Paslang,
+Go and Rust and full-collection pauses with 100,000 parked routines in Paslang
+and Go.
+
 ## TLS server comparison (P628)
 
 `tls_server.py` compares Paslang's HTTPS server and Go's `net/http` with
