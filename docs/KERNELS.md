@@ -111,6 +111,15 @@ after current Go's `atomic_arm64.s`; there is no runtime feature branch.
 The debugger gate decodes all five sites, and concurrency/GC gates run
 both CPU paths. AMD64 already uses locked `CMPXCHG`.
 
+The scheduler allocates a routine ID in `pasemit`'s `EmitPasEntry` and
+`EmitPasEntryArm`. Both ordinary and background starts reserve one ID.
+On amd64, `LOCK XADD` returns the old counter in a register. On arm64,
+`-cpu` with `atomics` selects `LDADDAL` (Arm DDI 0487, C6.2.180).
+Both add one to the returned value. ARMv8.0 uses the new value from
+the successful `LDAXR`/`STLXR` retry, as in Go's `Xadd64`.
+`make check-routine-ids` starts children concurrently and checks each
+new ID against all the preceding IDs on both machines.
+
 
 On arm64, `rt_dit_enter`, `rt_dit_leave` and `rt_execute` use the DIT
 system register (Arm DDI 0487, B1.5.6 and MSR). The final program's

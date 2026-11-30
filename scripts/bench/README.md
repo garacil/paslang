@@ -11,6 +11,31 @@ b26slice, b31map and b44fma. The other 34 programs and 192 sections still
 need audited Rust twins. An explicitly requested unsupported Rust section is
 refused before building. It is never counted as a win.
 
+## Routine ID reservation (P702)
+
+On Linux amd64, this comparison uses the instructions that reserve one 64-bit
+ID in the linked Paslang scheduler, Go's `atomic.Uint64.Add(1)` and Rust's
+`AtomicU64::fetch_add(1, SeqCst) + 1`. Each sequence runs in the same loop
+with a fresh aligned counter. The driver sums the 24 million returned IDs
+and checks the result. The runner rotates the three executables over nine
+rounds and reports the samples and median for one and eight threads.
+Thread creation and process startup are included. Go's per-P ID batching
+and the rest of each scheduler are outside the measured operation.
+
+Build the comparison with GNU objdump, a C compiler, Go, Rust and a Paslang
+SDK. Run from the repository root on an x86-64-v3 machine. Select logical
+CPUs available on that host. The arguments below are those used on the
+Ryzen 7 4800H.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/routineids
+paslangc -cpu native -o "$out/paslang" testdata/routineids.paslang
+GOAMD64=v3 go build -o "$out/go" "$src/ticket.go"
+rustc --edition=2021 -O -C target-cpu=native -o "$out/rust" "$src/ticket.rs"
+python3 -I "$src/compare.py" "$out" --one-cpu 10 --eight-cpus 0 1 2 3 4 5 6 7
+```
+
 ## Collector comparison (P698)
 
 The [collector benchmarks](gc/README.md) measure object replacement in Paslang,

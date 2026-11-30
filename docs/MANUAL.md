@@ -5240,10 +5240,11 @@ still holds, then the zero value at once. `select` tries its arms, `Recv(c, x):`
 or `Send(c, v):`, runs the first one that is ready, and takes the `else`
 when none is; without `else` it parks until one is. `Sleep(ms)` parks
 the routine for that many milliseconds. `Yield` (also `Gosched`) lets
-other routines run. `Goid` (also `GId`) is the number of the current
-routine, 1 for the main one, and `NumGoroutine` (also `GCount`) counts
-the live ones. When the main routine reaches its `end.`, the program
-waits for every other routine to end and then exits with status 0, so
+other routines run. `Goid` (also `GId`) is 1 for the main routine. Each
+routine started with `pas` or `pas background` gets its own number, even
+when several routines start children at the same time. `NumGoroutine`
+(also `GCount`) counts the live routines. When the main routine reaches
+its `end.`, the program waits for every other routine to end and then exits with status 0, so
 no routine is cut in the middle of what it does (Go and Rust cut every
 other one when main returns). A routine started with `pas background
 F(a)` is left out of that wait (1.3.17, P639): a loop that serves, ticks
