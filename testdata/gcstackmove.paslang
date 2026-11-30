@@ -1,0 +1,287 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: a store the collector tracks lands where it was aimed when the
+  routine's stack moves while the store's barrier runs.
+
+  A routine's stack grows at a prologue: the stack is copied and the
+  words its maps name are moved with it. The destination of a tracked
+  store is very often in the storing routine's own stack (a var
+  parameter, a local record, a block of bytes), and the barrier of the
+  store is itself a chain of calls. When one of those calls grew the
+  stack, a barrier that had kept the destination as a number wrote to
+  the old stack: the store was lost. An HTTP/2 client over TLS lost half
+  an AES block that way, in the routine that reads the connection.
+
+  Every worker here is a new routine, so a small stack. It sinks to a
+  chosen depth, in steps of 16 bytes, and at the bottom does one kind of
+  store into a record that lies in its first frame. Sweeping the depth
+  puts the growth in each prologue of each barrier in turn. The record
+  must hold what was stored, and nothing else may change. Kinds 1, 2 and
+  10 write bytes and a number, which need no barrier; they are here so
+  the plain stores are held to the same test. Kind 13 clears a record
+  with Default and kind 14 stores the record a routine value gives:
+  both go through the collector since it was told of the pointers they
+  erase. }
+program gcstackmove;
+
+uses paslinux, pasheap;
+
+const
+  Kinds = 15;
+  Levels = 96;
+  Offsets = 8;
+  Guard = $5A5A5A5A5A5A5A5A;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Value: Integer;
+  end;
+  TPair = record
+    Title: string;
+    Node: PNode;
+    Count: Integer;
+  end;
+  TBlock = array[0..31] of Byte;
+  TCallback = function(X: Integer): Integer;
+  TPairMaker = function(Count: Integer): TPair;
+  PIntegerView = ^Integer;
+  TTargets = record
+    G0: Integer;
+    Seen: PNode;
+    G1: Integer;
+    Bytes: TBlock;
+    G2: Integer;
+    Wipe: TBlock;
+    G3: Integer;
+    Link: PNode;
+    G4: Integer;
+    Line: string;
+    G5: Integer;
+    Items: array of Integer;
+    G6: Integer;
+    Pair: TPair;
+    G7: Integer;
+    Call: TCallback;
+    G8: Integer;
+    Grown: array of Integer;
+    G9: Integer;
+    Input: TBlock;
+    G10: Integer;
+    Plain: Integer;
+    G11: Integer;
+    Twin: TPair;
+    G12: Integer;
+    Wiped: TPair;
+    G13: Integer;
+    Cleared: TPair;
+    G14: Integer;
+    Given: TPair;
+    G15: Integer;
+  end;
+
+var
+  Workers: waitgroup;
+  Failures: Integer;
+  FromBytes: TBlock;
+  FromNode: PNode;
+  FromLine: string;
+  FromItems: array of Integer;
+  FromPair: TPair;
+  Maker: TPairMaker;
+  Pipe: array[0..1] of Int32;
+
+function Twice(X: Integer): Integer;
+begin
+  Result := 2 * X;
+end;
+
+function MakePair(Count: Integer): TPair;
+begin
+  Result.Title := FromLine;
+  Result.Node := FromNode;
+  Result.Count := Count;
+end;
+
+procedure Fail(Kind, N, M: Integer; const What: string);
+begin
+  AtomicAdd(@Failures, 1);
+  WriteLn('gcstackmove: kind ', Kind, ' depth ', N, '+', M, ': ', What);
+end;
+
+{ One tracked store into T, which lies in the frame of the worker. }
+procedure Tracked(Kind: Integer; var T: TTargets);
+begin
+  case Kind of
+    0: PIntegerView(@T.Seen)^ := Integer(FromNode);
+    1: Move(FromBytes, T.Bytes, SizeOf(TBlock));
+    2: FillChar(T.Wipe, SizeOf(TBlock), 7);
+    3: T.Link := FromNode;
+    4: T.Line := FromLine;
+    5: T.Items := FromItems;
+    6: T.Pair := FromPair;
+    7: T.Call := @Twice;
+    8: SetLength(T.Grown, 5);
+    9: if OsRead(Pipe[0], Integer(@T.Input[0]), SizeOf(TBlock)) <> SizeOf(TBlock) then
+         T.Input[0] := 255;
+    10: PIntegerView(@T.Plain)^ := 123456789;
+    11: Move(FromPair, T.Twin, SizeOf(TPair));
+    12: FillChar(T.Wiped, SizeOf(TPair), 0);
+    13: T.Cleared := Default(TPair);
+    14: T.Given := Maker(11);
+  end;
+end;
+
+{ Two frames that differ by 16 bytes: N of the first and M of the second
+  reach every 16-byte position. }
+procedure SinkWide(M, Kind: Integer; var T: TTargets);
+var
+  pad: array[0..23] of Byte;
+begin
+  pad[0] := Byte(M);
+  if M > 0 then
+    SinkWide(M - 1, Kind, T)
+  else
+    Tracked(Kind, T);
+  if pad[0] <> Byte(M) then
+    AtomicAdd(@Failures, 1);
+end;
+
+procedure Sink(N, M, Kind: Integer; var T: TTargets);
+var
+  pad: array[0..7] of Byte;
+begin
+  pad[0] := Byte(N);
+  if N > 0 then
+    Sink(N - 1, M, Kind, T)
+  else
+    SinkWide(M, Kind, T);
+  if pad[0] <> Byte(N) then
+    AtomicAdd(@Failures, 1);
+end;
+
+function BlockIs(const B: TBlock; First, Step: Integer): Boolean;
+var
+  i: Integer;
+begin
+  Result := True;
+  for i := 0 to High(B) do
+    if B[i] <> Byte(First + Step * i) then
+      Result := False;
+end;
+
+procedure Worker(Kind, N, M: Integer);
+var
+  t: TTargets;
+  i: Integer;
+begin
+  t.G0 := Guard; t.G1 := Guard; t.G2 := Guard; t.G3 := Guard;
+  t.G4 := Guard; t.G5 := Guard; t.G6 := Guard; t.G7 := Guard;
+  t.G8 := Guard; t.G9 := Guard; t.G10 := Guard; t.G11 := Guard;
+  t.G12 := Guard; t.G13 := Guard; t.G14 := Guard; t.G15 := Guard;
+  t.Twin.Title := '';
+  t.Twin.Node := nil;
+  t.Twin.Count := 0;
+  t.Wiped.Title := '';
+  t.Wiped.Node := FromNode;
+  t.Wiped.Count := 77;
+  t.Cleared.Title := FromLine;
+  t.Cleared.Node := FromNode;
+  t.Cleared.Count := 55;
+  t.Given.Title := '';
+  t.Given.Node := nil;
+  t.Given.Count := 0;
+  t.Seen := nil;
+  t.Link := nil;
+  t.Line := '';
+  t.Items := nil;
+  t.Pair.Title := '';
+  t.Pair.Node := nil;
+  t.Pair.Count := 0;
+  t.Call := nil;
+  t.Grown := nil;
+  t.Plain := 0;
+  for i := 0 to High(TBlock) do
+  begin
+    t.Bytes[i] := 0;
+    t.Wipe[i] := 0;
+    t.Input[i] := 0;
+  end;
+  Sink(N, M, Kind, t);
+  if (t.G0 <> Guard) or (t.G1 <> Guard) or (t.G2 <> Guard) or (t.G3 <> Guard) or
+     (t.G4 <> Guard) or (t.G5 <> Guard) or (t.G6 <> Guard) or (t.G7 <> Guard) or
+     (t.G8 <> Guard) or (t.G9 <> Guard) or (t.G10 <> Guard) or (t.G11 <> Guard) or
+     (t.G12 <> Guard) or (t.G13 <> Guard) or (t.G14 <> Guard) or (t.G15 <> Guard) then
+    Fail(Kind, N, M, 'a word beside the destination changed');
+  case Kind of
+    0: if t.Seen <> FromNode then Fail(Kind, N, M, 'the word through an integer view was lost');
+    1: if not BlockIs(t.Bytes, 3, 5) then Fail(Kind, N, M, 'Move lost bytes');
+    2: if not BlockIs(t.Wipe, 7, 0) then Fail(Kind, N, M, 'FillChar lost bytes');
+    3: if t.Link <> FromNode then Fail(Kind, N, M, 'the pointer was lost');
+    4: if t.Line <> FromLine then Fail(Kind, N, M, 'the string was lost');
+    5: if (Length(t.Items) <> 3) or (t.Items[2] <> 33) then Fail(Kind, N, M, 'the slice was lost');
+    6: if (t.Pair.Title <> 'pair') or (t.Pair.Node <> FromNode) or (t.Pair.Count <> 9) then
+         Fail(Kind, N, M, 'the record was lost');
+    7: if (t.Call = nil) or (t.Call(21) <> 42) then Fail(Kind, N, M, 'the routine value was lost');
+    8: if Length(t.Grown) <> 5 then Fail(Kind, N, M, 'SetLength lost its block');
+    9: if not BlockIs(t.Input, 3, 5) then Fail(Kind, N, M, 'the bytes read were lost');
+    10: if t.Plain <> 123456789 then Fail(Kind, N, M, 'the integer was lost');
+    11: if (t.Twin.Title <> 'pair') or (t.Twin.Node <> FromNode) or (t.Twin.Count <> 9) then
+          Fail(Kind, N, M, 'Move lost a record with pointers');
+    12: if (t.Wiped.Node <> nil) or (t.Wiped.Count <> 0) then
+          Fail(Kind, N, M, 'FillChar lost a record with pointers');
+    13: if (t.Cleared.Title <> '') or (t.Cleared.Node <> nil) or (t.Cleared.Count <> 0) then
+          Fail(Kind, N, M, 'Default did not clear the record');
+    14: if (t.Given.Title <> FromLine) or (t.Given.Node <> FromNode) or (t.Given.Count <> 11) then
+          Fail(Kind, N, M, 'the record a routine value gave was lost');
+  end;
+  Workers.Done;
+end;
+
+var
+  kind, n, m, i: Integer;
+
+begin
+  for i := 0 to High(TBlock) do
+    FromBytes[i] := Byte(3 + 5 * i);
+  New(FromNode);
+  FromNode^.Next := nil;
+  FromNode^.Value := 113;
+  FromLine := 'a line of ' + 'text';
+  SetLength(FromItems, 3);
+  FromItems[2] := 33;
+  FromPair.Title := 'pa' + 'ir';
+  FromPair.Node := FromNode;
+  FromPair.Count := 9;
+  Maker := @MakePair;
+  if OsPipe(Integer(@Pipe[0])) <> 0 then
+  begin
+    WriteLn('gcstackmove: no pipe');
+    Halt(1);
+  end;
+  for kind := 0 to Kinds - 1 do
+    for n := 0 to Levels - 1 do
+    begin
+      for m := 0 to Offsets - 1 do
+      begin
+        if kind = 9 then
+          if OsWrite(Pipe[1], Integer(@FromBytes[0]), SizeOf(TBlock)) <> SizeOf(TBlock) then
+          begin
+            WriteLn('gcstackmove: the pipe took no bytes');
+            Halt(1);
+          end;
+        Workers.Add(1);
+        pas Worker(kind, n, m);
+        { one at a time: a read takes the bytes written for it }
+        Workers.Wait;
+      end;
+    end;
+  if Failures <> 0 then
+  begin
+    WriteLn('gcstackmove: ', Failures, ' stores went astray');
+    Halt(1);
+  end;
+  WriteLn('ok gcstackmove ', Kinds * Levels * Offsets);
+end.

@@ -1,0 +1,510 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: a store into the routine's own frame tells the collector nothing.
+
+  A field of a local record and an element of a local array are in the
+  storing routine's stack, which every collection reads whole: such a
+  store is the machine store it was before the generations, as Go
+  compiles its own (cmd/compile's write barrier pass asks IsStackAddr
+  before anything else). Frame stores pointers, strings, slices and
+  routine values into records and arrays of its frame, and whole records
+  over each other; FrameResult takes a function's result into a record
+  of its frame and clears it with Default; and scripts/check_framestore.py
+  finds no call of the collector in either.
+
+  The same statements must stay tracked where the place may be in the
+  heap, and the script counts the collector's calls there: a var
+  parameter, a pointer's target, an object's field (in its method, from
+  a variable of the frame that holds the object, and inside a with), a
+  record method's Self, a slice's element (the slice a parameter or a
+  variable of the frame), a global, a variable a closure took to its box
+  and an outer routine's variable. A function's result assigned to a
+  global and Default assigned to a global or to an element go through
+  the collector as well: its copy and its clear, which hand a mark that
+  runs beside the program the pointers they erase (testdata/gcsnapshot
+  proves that side).
+
+  The run proves them too. Each of those places is larger than the
+  largest size class (32 KiB), so it is a span of its own and no store
+  into a neighbour remembers its page for it (a young collection reads
+  whole every small object that touches a remembered page, and of a
+  large one that page alone); a full collection ages it, and then it
+  takes young values while minor collections run, every one checked
+  against a full trace (GcProbeAuditMinors): a store that told the
+  collector nothing stops the program at the young object it left
+  unreported. }
+program gcframestore;
+
+uses sysutils, pasheap;
+
+const
+  Rounds = 20000;
+  Slots = 8;
+  Wide = 512;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Value: Integer;
+  end;
+  TFn = function(K: Integer): Integer;
+  TInts = array of Integer;
+  TCell = record
+    Node: PNode;
+    Title: string;
+    Items: TInts;
+    Fn: TFn;
+    Stamp: Integer;
+  end;
+  PCell = ^TCell;
+  TRow = record
+    Cell: array[0..3] of TCell;
+    Tail: string;
+  end;
+  TCells = array of TCell;
+  TPad = array[0..65535] of Byte;
+  TPut = procedure(Stamp: Integer);
+  TBox = class
+    Cell: TCell;
+    Pad: TPad;
+    procedure Put(Stamp: Integer);
+  end;
+  PKeeper = ^TKeeper;
+  TKeeper = record
+    Cell: TCell;
+    Pad: TPad;
+    procedure Put(Stamp: Integer);
+  end;
+  PWide = ^TWide;
+  TWide = record
+    Cell: TCell;
+    Pad: TPad;
+  end;
+
+var
+  Shared, Filled: TCell;
+  Failures: Integer;
+
+function Twice(K: Integer): Integer;
+begin
+  Result := K * 2;
+end;
+
+function Thrice(K: Integer): Integer;
+begin
+  Result := K * 3;
+end;
+
+procedure Fail(const What: string; Stamp: Integer);
+begin
+  Inc(Failures);
+  if Failures = 1 then
+    WriteLn('gcframestore: ', What, ', stamp ', Stamp);
+end;
+
+function NewNode(Stamp: Integer): PNode;
+begin
+  New(Result);
+  Result^.Next := nil;
+  Result^.Value := Stamp;
+end;
+
+function NewItems(Stamp: Integer): TInts;
+begin
+  SetLength(Result, 2);
+  Result[0] := Stamp;
+  Result[1] := Stamp + 1;
+end;
+
+function TitleOf(Stamp: Integer): string;
+begin
+  Result := IntToStr(Stamp) + 'x';
+end;
+
+function FnOf(Stamp: Integer): TFn;
+begin
+  if (Stamp and 1) = 0 then
+    Result := @Twice
+  else
+    Result := @Thrice;
+end;
+
+{ what a cell holds for its stamp }
+procedure Check(const C: TCell; const Where: string);
+begin
+  if C.Stamp = 0 then
+    Exit;
+  if (C.Node = nil) or (C.Node^.Value <> C.Stamp) then
+    Fail(Where + ': the node is not the one stored', C.Stamp)
+  else if C.Title <> TitleOf(C.Stamp) then
+    Fail(Where + ': the string is not the one stored', C.Stamp)
+  else if (Length(C.Items) <> 2) or (C.Items[0] <> C.Stamp) or (C.Items[1] <> C.Stamp + 1) then
+    Fail(Where + ': the slice is not the one stored', C.Stamp)
+  else if (not Assigned(C.Fn)) or (C.Fn(1) <> 2 + (C.Stamp and 1)) then
+    Fail(Where + ': the routine is not the one stored', C.Stamp);
+end;
+
+{ a cell made in the function's own Result }
+function MakeCell(Stamp: Integer): TCell;
+begin
+  Result.Node := NewNode(Stamp);
+  Result.Title := TitleOf(Stamp);
+  Result.Items := NewItems(Stamp);
+  Result.Fn := FnOf(Stamp);
+  Result.Stamp := Stamp;
+end;
+
+{ a function's result into a record of this frame, the record its
+  buffer, and the record cleared: no collector hears of either }
+procedure FrameResult(First: Integer);
+var
+  mine: TCell;
+  r: Integer;
+begin
+  for r := 1 to Rounds div 4 do
+  begin
+    mine := MakeCell(First + r);
+    if (r and 63) = 0 then
+      Check(mine, 'a function''s result in the frame');
+    if (r and 7) = 0 then
+    begin
+      mine := Default(TCell);
+      if (mine.Node <> nil) or (mine.Title <> '') or (mine.Items <> nil) or (mine.Stamp <> 0) then
+        Fail('a record of the frame cleared', First + r);
+    end;
+  end;
+end;
+
+{ every store here is into this frame }
+procedure Frame(First: Integer);
+var
+  one, other: TCell;
+  row: TRow;
+  titles: array[0..Slots - 1] of string;
+  nodes: array[0..Slots - 1] of PNode;
+  fns: array[0..Slots - 1] of TFn;
+  stamps: array[0..Slots - 1] of Integer;
+  r, k, j, stamp: Integer;
+begin
+  one.Stamp := 0;
+  other.Stamp := 0;
+  for k := 0 to 3 do
+    row.Cell[k].Stamp := 0;
+  for k := 0 to Slots - 1 do
+    stamps[k] := 0;
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    k := r and (Slots - 1);
+    j := r and 3;
+    one.Node := NewNode(stamp);
+    one.Title := TitleOf(stamp);
+    one.Items := NewItems(stamp);
+    one.Fn := FnOf(stamp);
+    one.Stamp := stamp;
+    row.Cell[j].Node := one.Node;
+    row.Cell[j].Title := one.Title;
+    row.Cell[j].Items := one.Items;
+    row.Cell[j].Fn := one.Fn;
+    row.Cell[j].Stamp := stamp;
+    row.Tail := one.Title;
+    titles[k] := one.Title;
+    nodes[k] := one.Node;
+    fns[k] := one.Fn;
+    stamps[k] := stamp;
+    if (r and 7) = 0 then
+      other := row.Cell[j];
+    if (r and 15) = 0 then
+      row.Cell[(j + 1) and 3] := other;
+    if (r and 255) = 0 then
+    begin
+      Check(one, 'a record of the frame');
+      Check(other, 'a record copied in the frame');
+      for j := 0 to 3 do
+        Check(row.Cell[j], 'a record in an array of the frame');
+      if row.Tail <> TitleOf(stamp) then
+        Fail('a string of a record of the frame', stamp);
+      for j := 0 to Slots - 1 do
+        if stamps[j] <> 0 then
+          if (titles[j] <> TitleOf(stamps[j])) or (nodes[j] = nil) or (nodes[j]^.Value <> stamps[j]) or
+            (fns[j](1) <> 2 + (stamps[j] and 1)) then
+            Fail('an array of the frame', stamps[j]);
+    end;
+  end;
+end;
+
+{ a var parameter: the caller says where it is }
+procedure ByRef(var C: TCell; Stamp: Integer);
+begin
+  C.Node := NewNode(Stamp);
+  C.Title := TitleOf(Stamp);
+  C.Items := NewItems(Stamp);
+  C.Fn := FnOf(Stamp);
+  C.Stamp := Stamp;
+end;
+
+{ what a pointer points to }
+procedure ByPointer(P: PCell; Stamp: Integer);
+begin
+  P^.Node := NewNode(Stamp);
+  P^.Title := TitleOf(Stamp);
+  P^.Items := NewItems(Stamp);
+  P^.Fn := FnOf(Stamp);
+  P^.Stamp := Stamp;
+end;
+
+{ an object's field }
+procedure TBox.Put(Stamp: Integer);
+begin
+  Cell.Node := NewNode(Stamp);
+  Cell.Title := TitleOf(Stamp);
+  Cell.Items := NewItems(Stamp);
+  Cell.Fn := FnOf(Stamp);
+  Cell.Stamp := Stamp;
+end;
+
+{ a record method's Self, which is where its caller's record is }
+procedure TKeeper.Put(Stamp: Integer);
+begin
+  Cell.Node := NewNode(Stamp);
+  Cell.Title := TitleOf(Stamp);
+  Cell.Items := NewItems(Stamp);
+  Cell.Fn := FnOf(Stamp);
+  Cell.Stamp := Stamp;
+end;
+
+{ a slice's element: the variable is in the frame, the element is not }
+procedure InSlice(Cells: TCells; K, Stamp: Integer);
+begin
+  Cells[K].Node := NewNode(Stamp);
+  Cells[K].Title := TitleOf(Stamp);
+  Cells[K].Items := NewItems(Stamp);
+  Cells[K].Fn := FnOf(Stamp);
+  Cells[K].Stamp := Stamp;
+end;
+
+{ an object's field again: the variable that holds the object is in the
+  frame, the object is not }
+procedure InObject(Box: TBox; Stamp: Integer);
+var
+  mine: TBox;
+begin
+  mine := Box;
+  mine.Cell.Node := NewNode(Stamp);
+  mine.Cell.Title := TitleOf(Stamp);
+  mine.Cell.Items := NewItems(Stamp);
+  mine.Cell.Fn := FnOf(Stamp);
+  mine.Cell.Stamp := Stamp;
+end;
+
+{ and inside a with, where Stamp is the record's }
+procedure InWith(Box: TBox; Mark: Integer);
+begin
+  with Box.Cell do
+  begin
+    Node := NewNode(Mark);
+    Title := TitleOf(Mark);
+    Items := NewItems(Mark);
+    Fn := FnOf(Mark);
+    Stamp := Mark;
+  end;
+end;
+
+{ a slice's element again, the slice a variable of the frame }
+procedure InOwnSlice(Cells: TCells; K, Stamp: Integer);
+var
+  mine: TCells;
+begin
+  mine := Cells;
+  mine[K].Node := NewNode(Stamp);
+  mine[K].Title := TitleOf(Stamp);
+  mine[K].Items := NewItems(Stamp);
+  mine[K].Fn := FnOf(Stamp);
+  mine[K].Stamp := Stamp;
+end;
+
+{ a global }
+procedure InGlobal(Stamp: Integer);
+begin
+  Shared.Node := NewNode(Stamp);
+  Shared.Title := TitleOf(Stamp);
+  Shared.Items := NewItems(Stamp);
+  Shared.Fn := FnOf(Stamp);
+  Shared.Stamp := Stamp;
+end;
+
+{ a function's result into a global: the collector's copy, not the
+  function's own moves }
+procedure GlobalResult(Stamp: Integer);
+begin
+  Filled := MakeCell(Stamp);
+end;
+
+{ Default into a global and into an element: the collector's clear }
+procedure GlobalClear;
+begin
+  Filled := Default(TCell);
+end;
+
+procedure ElementClear(Cells: TCells; K: Integer);
+begin
+  Cells[K] := Default(TCell);
+end;
+
+{ a variable a closure took: it is in the routine's box, in the heap,
+  for the routine as for the closure. The routine stores alone in the
+  first half of its rounds and the closure alone in the second, so that
+  neither remembers the box's card for the other. }
+procedure Taken(First: Integer);
+var
+  kept: TCell;
+  pad: TPad;
+  look, put: TPut;
+  r, stamp: Integer;
+begin
+  kept.Stamp := 0;
+  pad[0] := 0;
+  look := procedure(Stamp: Integer)
+  begin
+    if kept.Stamp <> Stamp + pad[0] then
+      Fail('a variable a closure took holds another stamp', kept.Stamp);
+    Check(kept, 'a variable a closure took');
+  end;
+  put := procedure(Stamp: Integer)
+  begin
+    kept.Node := NewNode(Stamp);
+    kept.Title := TitleOf(Stamp);
+    kept.Items := NewItems(Stamp);
+    kept.Fn := FnOf(Stamp);
+    kept.Stamp := Stamp;
+  end;
+  { a full collection ages the box }
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    if r <= Rounds div 2 then
+    begin
+      kept.Node := NewNode(stamp);
+      kept.Title := TitleOf(stamp);
+      kept.Items := NewItems(stamp);
+      kept.Fn := FnOf(stamp);
+      kept.Stamp := stamp;
+    end
+    else
+      put(stamp);
+    if (r and 127) = 0 then
+      look(stamp);
+  end;
+end;
+
+{ an outer routine's variable, written by the routine inside it }
+procedure Outer(First: Integer);
+var
+  mine: TCell;
+  r: Integer;
+
+  procedure Inner(Stamp: Integer);
+  begin
+    mine.Node := NewNode(Stamp);
+    mine.Title := TitleOf(Stamp);
+    mine.Items := NewItems(Stamp);
+    mine.Fn := FnOf(Stamp);
+    mine.Stamp := Stamp;
+  end;
+
+begin
+  mine.Stamp := 0;
+  for r := 1 to Rounds div 8 do
+  begin
+    Inner(First + r);
+    if (r and 63) = 0 then
+      Check(mine, 'an outer routine''s variable');
+  end;
+end;
+
+var
+  box, box2, box3: TBox;
+  keeper: PKeeper;
+  target: PWide;
+  cells, cells2, cells3, byRefCell: TCells;
+  minors, majors, r, k, stamp: Integer;
+
+begin
+  if not GcConfigure(-1, 1048576) then
+    Halt(1);
+  GcProbeAuditMinors;
+  box := TBox.Create;
+  box2 := TBox.Create;
+  box3 := TBox.Create;
+  New(keeper);
+  keeper^.Cell.Stamp := 0;
+  New(target);
+  target^.Cell.Stamp := 0;
+  SetLength(cells, Wide);
+  SetLength(cells2, Wide);
+  SetLength(cells3, Wide);
+  SetLength(byRefCell, Wide);
+  { a full collection ages the objects, the records and the slices }
+  if GcCollect <> 1 then
+    Halt(1);
+  if not GcConfigure(50, 1048576) then
+    Halt(1);
+  Frame(1000000);
+  FrameResult(5000000);
+  Outer(2000000);
+  Taken(4000000);
+  for r := 1 to Rounds do
+  begin
+    stamp := 3000000 + r;
+    k := r and (Slots - 1);
+    ByRef(byRefCell[k], stamp);
+    ByPointer(@target^.Cell, stamp);
+    box.Put(stamp);
+    keeper^.Put(stamp);
+    InSlice(cells, k, stamp);
+    InObject(box2, stamp);
+    InWith(box3, stamp);
+    InOwnSlice(cells2, k, stamp);
+    InGlobal(stamp);
+    GlobalResult(stamp);
+    InSlice(cells3, k, stamp);
+    if (r and 15) = 0 then
+    begin
+      Check(Filled, 'a global a function''s result filled');
+      Check(cells3[k], 'an element before it is cleared');
+      GlobalClear;
+      ElementClear(cells3, k);
+      if (Filled.Node <> nil) or (Filled.Title <> '') or (Filled.Stamp <> 0) or
+        (cells3[k].Node <> nil) or (cells3[k].Title <> '') or (cells3[k].Stamp <> 0) then
+        Fail('a global or an element cleared', stamp);
+    end;
+    if (r and 127) = 0 then
+    begin
+      Check(byRefCell[k], 'a var parameter');
+      Check(target^.Cell, 'a pointer''s target');
+      Check(box.Cell, 'an object''s field');
+      Check(keeper^.Cell, 'a record method''s Self');
+      Check(cells[k], 'a slice''s element');
+      Check(box2.Cell, 'an object a variable of the frame holds');
+      Check(box3.Cell, 'an object''s field inside a with');
+      Check(cells2[k], 'an element of a slice a variable of the frame holds');
+      Check(Shared, 'a global');
+    end;
+  end;
+  GcProbeGenerationStages(minors, majors);
+  if minors = 0 then
+  begin
+    WriteLn('gcframestore: no minor collection ran');
+    Halt(1);
+  end;
+  if Failures <> 0 then
+  begin
+    WriteLn('gcframestore: ', Failures, ' stores read back wrong');
+    Halt(1);
+  end;
+  WriteLn('ok gcframestore');
+end.

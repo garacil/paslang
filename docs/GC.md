@@ -6,7 +6,9 @@ design, decided on 2026-09-26: conservative stacks first and precise
 maps as the second step (D1 B), typed pointer bitmaps with `GetMem`
 conservative (D2), stop the world (D3), `PASLANG_GC=100` (D4), and the
 steps P95a to P95d (D5). The goal is to be better than Go in
-everything, memory included, not only equal.
+everything, memory included, not only equal. Part 3 is what 1.3.107
+added (P698, 2026-11-29): generations, and a full mark that runs with
+the program.
 
 ## 1. Why a paslang program held more memory than Go's (1.0.52)
 
@@ -663,6 +665,217 @@ rehash, Go's 52, and below Go only with the table split; p1alloccap from
 death at 256 MiB to a few MB. The runs replaced them (the table under
 "Where it stands"): b2str 11–12 MB against Go's 12–14, b5map 48 MB with
 the table split against Go's 52–54, p1alloccap to the end in 12 MB.
+
+## 3. Generations and a mark that runs with the program (P698)
+
+A node that holds 100,000 idle TLS sessions asked for it: every cycle of
+the collector of section 2 marked the whole heap and every parked stack
+with the world stopped, 161 ms with 40,000 sessions, whatever the
+program had changed since the cycle before. From 1.3.107 a collection
+reads what changed, and a full one marks while the program runs.
+
+### 3.1 What the compiler writes at a store
+
+The collector must hear of a pointer written into an object it will not
+read again in a young collection, and of every pointer written while a
+full mark runs. The compiler writes that into each store whose value
+can hold a pointer:
+
+- a pointer, a class or another reference of one word (a channel, a
+  map, a tree, a JSON document): `rt_gcstorep`, an assembly routine of
+  the runtime;
+- a string or a slice: a routine of `pasheap` that stores its words;
+- a value of several words that holds one of those (a record, a static
+  array, an interface or a routine value), `Move` and `FillChar` on a
+  destination whose type holds one: the block routine, which reads the
+  words it copies.
+
+An integer store through a pointer (`p^ := n`, `StoreLE64`), `Move` and
+`FillChar` on bytes, and every store of a type without pointers are the
+machine's store and `memmove`, as before: Go's `typedmemmove` asks
+`typ.Pointers()` the same question. A pointer written as a number is
+tracked only where the compiler sees it, the place of a pointer under an
+integer type or a pointer made a number in the value; the manual states
+the contract. `pasmap` and `pastree` keep pointers in untyped words and
+track every word they store.
+
+A store into the storing routine's own frame, a field of a local record
+or an element of a local array, is the machine's store as well. Every
+collection reads the stacks whole, so such a store owes the collector
+nothing, and Go's compiler leaves its barrier out of a store into the
+stack for the same reason (`needwb` asks `IsStackAddr` first, in
+`cmd/compile/internal/ssacompile/writebarrier.go`). The emitter decides
+it (`OwnFramePlace`), because only it knows which locals a closure took
+to the heap: a var parameter, `Self`, an outer routine's variable, a
+variable in the routine's box, a slice's element and a pointer's target
+stay tracked. `testdata/gcframestore` and `scripts/check_framestore.py`
+hold both sides in the assembly of the two machines, and the test runs
+with every young collection checked against a full trace.
+
+Two stores write no young pointer and still go through the collector,
+for the pointers they erase. `x := Default(T)` of a type that holds a
+pointer, where `x` is not in the frame, calls `GcProbeClear`; the
+emitter zeroed such a place itself. And a function's record result
+assigned to a global is copied by the collector from the statement's
+buffer; the function's epilogue wrote the global with the machine's
+moves. A mark that runs beside the program has read the stacks by then,
+and a routine that took a pointer out of a place to its frame and then
+cleared the place holds what nothing else names: the store must hand
+the pointer over (3.2). Both were found by reading the emitter, and the
+audit of 3.3 was written to find the next one by running.
+
+Two more stores went past the collector and are tracked now; the young
+collection's audit shows each on every run. A variable that a closure
+or a nested routine uses lives in its routine's box, a block of the
+heap, and a pointer, a string or a slice assigned to it was a plain
+store: the parser names the collector's routine for a field, an element,
+a dereference, a global and a var parameter, and cannot know which
+variables go to a box, so the emitter adds it (`BoxVarTrack`;
+`testdata/gcboxstore`). And a record that comes from neither a place
+nor a routine's own result, but from an interface's method, a property,
+a routine or method value, a receive or a map, was copied into its
+place with the runtime's `memcpy`; it goes through the collector's
+copy now (`testdata/gcblockstore`, `scripts/check_blockstore.py`).
+
+The parser leaves the statement an assignment and names the collector's
+routine in it (`TStmt.Track`); the emitter writes the call. The
+analyses between them (which local needs the heap, which string is
+fresh, `s := s + c` appended in place) read the assignment they always
+read. The destination is read before the call, so a store through nil
+faults at the statement, as Go checks nil before its barrier.
+
+An object file whose stores are tracked adds a byte to a section,
+`pasgcunits`, and the link compares the section's size with the number
+of object files: generations are on when every one of the program's has
+it (`PasGcStart`). Under `PASLANG_GCVERIFY`, `PASLANG_GCPOISON` or
+`PASLANG_GCSTRESS` the collector of section 2 runs alone.
+
+### 3.2 A store when nothing is marking
+
+Nearly every store finds no cycle marking or sweeping and a place the
+collector need not hear of: the storing routine's own stack, a young
+object, or an old object on a page already remembered. `RangeIsQuiet`
+answers that with no lock and no call, and `rt_gcstorep` is the same
+test in assembly for the store of one pointer. It is sound because the
+collector starts to mark and to sweep with every other routine stopped,
+a routine stops for it only at a prologue's stack check, and no signal
+stops the runtime's own code: from the test to the store there is no
+place to stop. `scripts/check_quietstore.py` holds both to that in the
+assembly of the two machines.
+
+Otherwise the store takes the heap's lock. A place in an old object
+remembers its page: one bit for each 8 KiB page of the heap, under two
+levels of summary words, so a collection finds the written pages without
+reading the table. While a full mark runs, the store also gives the
+collector the pointer it overwrites and the pointer it writes, both
+ends, as Go's hybrid barrier does (`runtime/mbarrier.go`).
+
+An address that may be in a stack is a `Pointer` in every one of these
+routines, never a number: a call may grow the stack and move it, and
+the stack's map moves pointers alone. `testdata/gcstackmove` makes 15
+kinds of store at every depth of a stack that grows under them.
+
+### 3.3 Young collections and full ones
+
+The age belongs to the span. A span whose objects survive a sweep
+becomes old and leaves the allocator's lists; a new span is young. A
+young collection marks from the stacks, the global roots and the
+remembered pages of the old spans, and sweeps the young spans alone. A
+full collection is due when the bytes that survived have grown past the
+goal since the last full one, or after two minutes, as Go bounds the
+wait with `forcegcperiod`; `GcCollect` always runs a full one.
+
+The first full collection is the one of section 2. After it, on a
+machine with more than one processor, a full collection stops the
+world to start, then marks with the program running: the roots in
+batches of 8,192 records under a budget of half a millisecond a stop,
+the stacks of parked routines claimed one by one while their routines
+sleep, and the heap by this collection's M and by the Ms that have
+nothing to run. Those join the marking as they do when the world is
+stopped (2.5, P95d and P219: a worker gives half of what it holds to
+the shared stack and asks for one more worker as the work grows) and
+leave it when a routine wants them, giving every block they hold to
+the others; the M that polls helps for 64 looks of its drain between
+two looks at the network and the timers. Go's concurrent mark is
+helped the same way by the Ps that are idle: `gcDrain` with
+`gcDrainIdle` returns when `pollWork` finds something to run
+(`runtime/mgcmark.go`, `runtime/proc.go`). The collection stops the
+world once more to finish, and sweeps with the program running.
+`HeapStat(14)` gives the most workers the mark had at once.
+
+Until the heap asks for a second full collection, the routine that
+allocates runs them. Then the runtime makes a routine of its own for
+the full collections that are due, which waits on an eventfd made at
+the program's start beside the poller's. It has no number and is not
+counted among the program's routines, the debugger does not list it,
+it does not keep the program alive, and a deadlock is still reported
+with it asleep. A program that never needs it has the two threads it
+always began with.
+
+`PASLANG_GCAUDIT=1` checks both kinds of collection. It follows every
+young collection with a full trace from the same stacks and all the
+globals, through old objects whole and not by their remembered pages,
+and stops the program at the first young object that trace reaches and
+the young collection did not, with the slot that names it: a store the
+collector did not hear of. The stacks are the ones the young collection
+read, those of the routines that ran since the last collection; a
+routine that has not run names nothing young, but a word it no longer
+uses may hold the address of memory since freed and given to a young
+object, and an oracle that read it marked what the collection rightly
+did not.
+
+A full collection that marks beside the program is audited from its
+other end. Before it marks, with the world stopped, the collector
+traces everything the globals reach through the heap, keeps those marks
+aside and clears them; when its own mark ends, every object of that
+trace must be marked. One that is not lost its last pointer to a store
+that did not hand it over, whether or not the program still holds it,
+so the fault shows on every run and not only when the freed memory is
+used again. The stacks are left out of that trace: what a stack alone
+holds its routine may drop before the mark reads it. The audited mark
+reads every global in its first stop, as the trace did.
+`testdata/gcsnapshot` runs four routines that take cells of aged
+shelves to their frames and erase them six ways while full collections
+run one after another; with the erased pointer withheld from the
+collector in the store of one value, in a block copy or in the
+compiler's `Default`, the audit stops all ten runs of ten.
+
+### 3.4 What it gave, and what is open
+
+Medians on an AMD Ryzen 7 4800H, the programs of `scripts/bench/gc`:
+
+| | Rust 1.100.0 | Go 1.27.4 | paslang 1.3.106 | paslang 1.3.107 |
+|---|---:|---:|---:|---:|
+| global pause of a full collection, 100,000 parked routines, ms | none | 0.051 | 13.289 | 0.201 |
+| 2,097,152 objects replaced, ms | 21.48 | 49.85 | 26.65 | 38.19 |
+| 64-bit stores through a pointer, ms | 243.2 | 244.3 | 241.9 | 243.1 |
+| byte stores through a pointer, ms | 371.9 | 385.1 | 385.1 | 386.6 |
+| `Move` of 64 bytes, ms | 9.7 | 13.3 | 8.0 | 10.3 |
+| `FillChar` of 64 bytes, ms | 9.2 | 39.9 | 7.0 | 9.5 |
+| pointers and strings stored into the routine's frame, ms | 77.0 | 85.6 | 169.1 | 169.7 |
+| pointers stored into a slice, ms | 86.7 | 119.3 | 115.3 | 503.3 |
+| strings stored into a slice, ms | 30.0 | 66.9 | 146.2 | 631.4 |
+
+The pause no longer grows with the routines that sleep, and replacing
+objects is faster than in Go and slower than it was. The last two
+rows are the price of the generations today, and they are open work: a pointer store calls `rt_gcstorep` where Go's compiler
+writes one compare and a branch into the store itself
+(`cmd/compile/internal/ssacompile/writebarrier.go`), and a string store
+calls a routine of `pasheap`, as does the store of an interface, a
+routine value or a slice into a tracked place, which had gone there
+from the registers (P330; `scripts/check_twostore.py` counts the call
+now). The test belongs in the compiled store, with the instructions
+between the test and the store marked as a place where a signal must
+not stop the routine, as Go marks its own.
+
+Also open: the stress, poison and verify modes turn the generations
+off, so the tests that run under them prove the collector of section 2;
+`PASLANG_GCAUDIT` and `make check-gc-stores` are what proves the
+barriers, and `testdata/gchelp` the helpers of the mark: a helper that
+drops what it holds when it leaves is caught on every run. The audit of
+a full collection starts from the globals: a pointer that only a stack
+held when the mark began, stored into the heap and erased there, is
+outside what it can show.
 
 ---
 

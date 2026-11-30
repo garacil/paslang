@@ -58,3 +58,84 @@ allocations that triggered a full collection, including 0.25 ms of global
 pauses. Attributing node request latency to that delay requires a trace of
 the node's writer. P698's acceptance target is a request p99 below 10 ms
 with 100,000 TLS sessions.
+
+### The collector of 1.3.107
+
+The same two workloads, measured again in one session on 2026-11-29 on
+the same host and the same four cores. Paslang 1.3.107 has the
+generations, a full mark that runs with the program and is helped by
+the threads that have nothing to run, and a pointer store that tests
+the age of its destination in a short assembly routine.
+
+| Implementation | 2,097,152 object replacements (ms) | Global pause per full cycle (ms) |
+|---|---:|---:|
+| Paslang 1.3.106 | 26.65 | 13.289 |
+| Paslang 1.3.107 | 38.19 | 0.201 |
+| Go 1.27.4 | 49.85 | 0.051 |
+| Rust 1.100.0 | 21.48 | N/A |
+
+The pause no longer grows with the parked routines: 66 times shorter
+than in 1.3.106, and four times Go's. Replacing objects costs 43% more
+than in 1.3.106, the price of the store's test, and 23% less than in
+Go; Rust, which frees each object as it is replaced, takes 56% of the
+time. The store's test is the open work described below.
+
+## Stores a collector may track
+
+`stores` writes 64-bit words (`word`, 163,840,000 stores) or single bytes
+(`byte`, 262,144,000 stores) through a pointer into a 64 KiB buffer. A
+collector has nothing to follow in them. `tracked` makes the stores a
+generational or concurrent collector must see, and two block operations on
+memory that holds no pointer: `ptr` stores 131,072,000 pointers into a slice,
+`str` stores 65,536,000 strings into a slice, `move` copies 64 bytes
+2,048,000 times and `fill` clears 64 bytes 2,048,000 times. `frame` stores
+65,536,000 pointers and as many strings into an array of records of a
+routine's own frame, which a collector need not hear of. Every program
+prints a checksum of the memory it wrote, and the three languages print the
+same one for a mode.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/gc
+for name in stores tracked frame; do
+    paslangc -cpu v3 -o "$out/$name-paslang" "$src/$name.paslang"
+    GOAMD64=v3 go build -o "$out/$name-go" "$src/$name.go"
+    rustc --edition 2021 -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/$name-rust" "$src/$name.rs"
+done
+for mode in word byte; do
+    taskset -c 2 python3 "$src/storetime.py" 7 $mode "$out"/stores-rust "$out"/stores-go "$out"/stores-paslang
+done
+for mode in ptr str move fill; do
+    taskset -c 2 python3 "$src/storetime.py" 7 $mode "$out"/tracked-rust "$out"/tracked-go "$out"/tracked-paslang
+done
+taskset -c 2 python3 "$src/storetime.py" 7 frame "$out"/frame-rust "$out"/frame-go "$out"/frame-paslang
+```
+
+The runner interleaves the binaries, reports each one's median wall time for
+the whole process and fails when the checksums differ.
+
+### Measurements of 2026-11-30
+
+AMD Ryzen 7 4800H, one logical CPU, medians of seven runs in milliseconds.
+Paslang 1.3.106 is the release before the generational collector.
+
+| Mode | Rust 1.100.0 | Go 1.27.4 | Paslang 1.3.106 | Paslang 1.3.107 |
+|---|---:|---:|---:|---:|
+| `word` | 243.2 | 244.3 | 241.9 | 243.1 |
+| `byte` | 371.9 | 385.1 | 385.1 | 386.6 |
+| `ptr` | 86.7 | 119.3 | 115.3 | 503.3 |
+| `str` | 30.0 | 66.9 | 146.2 | 631.4 |
+| `move` | 9.7 | 13.3 | 8.0 | 10.3 |
+| `fill` | 9.2 | 39.9 | 7.0 | 9.5 |
+| `frame` | 77.0 | 85.6 | 169.1 | 169.7 |
+
+Integer stores, the block operations and the stores into a routine's own
+frame cost what they cost in 1.3.106; a candidate that tracked the frame's
+stores took 712.7 ms in `frame`. The frame's stores take twice Go's time in
+both releases, the same in 1.3.106: that gap is older than the collector.
+A pointer store now calls a short assembly routine that tests the
+destination's generation before it writes, and a string store calls a
+routine of the collector: 4.2 and 9.4 times Go's time. Go compiles the test
+of its write barrier into the store itself, one compare and a branch not
+taken outside a marking phase (`cmd/compile/internal/ssacompile/writebarrier.go`).
+Compiling paslang's test into the store the same way is the open work.

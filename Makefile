@@ -1422,7 +1422,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-bmi1 $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-bmi1 $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -1635,8 +1635,9 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	grep -q 'call rt_strappend$$' $(BUILDDIR)/strappend.s || { echo "strappend.s does not append a string through rt_strappend"; exit 1; }; \
 	echo ok inline; \
 	echo "==== dead code ===="; \
+	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 160000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
+	[ "$$sz" -lt 220000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
 	grep -q '^\.section pasgcmaps\.p_f[.]7_pastree10_pastreeget,"awo"' $(BUILDDIR)/pastree.s || { echo "pastree.s has no map section per routine"; exit 1; }; \
 	echo ok deadcode; \
@@ -4592,10 +4593,11 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	python3 -I scripts/check_retreg.py $(BUILDDIR)/retreg0.s --routines=p_f.0_4_sum2,p_f.0_5_scale,p_f.0_4_half,p_f.0_4_addg,p_f.0_5_early,p_a.15_p_f.0_7_makeadd1_1 --short=p_a.15_p_f.0_7_makeadd1_1:2,p_f.0_4_sum2:1,p_f.0_4_addg:2; \
 	echo ok retreg-asm; \
 	: a routine whose result is a block writes it into the buffer its caller gives in rax, P153; \
+	: a global that holds a pointer is no such buffer since P698, the collector copies the result into it; \
 	$(OUTDIR)/paslangc -inline 0 -o $(BUILDDIR)/recres0 testdata/recres.paslang; \
 	$(BUILDDIR)/recres0 > $(BUILDDIR)/recres0.got; \
 	diff -u testdata/recres.out $(BUILDDIR)/recres0.got; \
-	python3 -I scripts/check_resbuf.py $(BUILDDIR)/recres0.s --routines=p_f.0_5_mkmid,p_f.0_5_mkbig,p_f.0_5_mkset,p_f.0_5_mkodd,p_m.14_t_u.0_6_tshape5_twice,p_m.14_t_u.0_6_tboxer5_boxed,p_f.0_5_climb,p_f.0_4_wrap,p_a.8_p_f.0_0_1_1 --dest=7; \
+	python3 -I scripts/check_resbuf.py $(BUILDDIR)/recres0.s --routines=p_f.0_5_mkmid,p_f.0_5_mkbig,p_f.0_5_mkset,p_f.0_5_mkodd,p_m.14_t_u.0_6_tshape5_twice,p_m.14_t_u.0_6_tboxer5_boxed,p_f.0_5_climb,p_f.0_4_wrap,p_a.8_p_f.0_0_1_1 --dest=4; \
 	python3 -I scripts/check_resbuf.py $(BUILDDIR)/recres0.s --regs=p_f.0_6_mkpair,p_f.0_4_swap,p_o.0_0_3_add5_tpair5_tpair,p_m.14_t_u.0_6_tshape3_box,p_m.14_t_u.0_6_tshape5_unit1,p_m.14_t_u.0_6_tshape9_getcorner,p_m.15_t_u.0_7_tsquare3_box,p_f.0_6_climb2,p_f.0_5_outer,p_f.0_5_risky,p_f.0_4_grow,p_n.13_p_f.0_5_outer5_inner --short=p_f.0_6_mkpair:2; \
 	echo ok recres-asm; \
 	: a block of one to three words comes back in rax, rdx and r8, a Result of whole-word fields kept word by word, P366; \
@@ -4888,11 +4890,11 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	python3 -I scripts/check_twostore.py $(BUILDDIR)/twostore0.s; \
 	echo ok twostore-asm; \
 	: a value of two words loaded and stored at the element itself, P329: elemop with and without inlining; \
-	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop.s --pairs=21; \
+	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop.s --pairs=21 --direct=13; \
 	$(OUTDIR)/paslangc -inline 0 -o $(BUILDDIR)/elemop0 testdata/elemop.paslang; \
 	$(BUILDDIR)/elemop0 > $(BUILDDIR)/elemop0.got; \
 	diff -u testdata/elemop.out $(BUILDDIR)/elemop0.got; \
-	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop0.s --pairs=21; \
+	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop0.s --pairs=21 --direct=13; \
 	echo ok elemop-asm; \
 	: the exec lock around a new thread and an execve, clone again on EAGAIN, P333: the runtime in execrace; \
 	python3 -I scripts/check_execlock.py $(BUILDDIR)/execrace.s; \
@@ -6245,6 +6247,81 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  done; \
 	done
 
+# P698: a tracked store lands where it was aimed when the stack moves
+# inside its barrier; an integer store through a pointer is one machine
+# store, Move and FillChar of memory without pointers one copy, and a
+# managed pointer the compiler sees in either is followed; the quick
+# path of a tracked store calls no Pascal routine; a store into the
+# routine's own frame is not tracked at all; a full collection that
+# marks beside the program is given every pointer a store erases; and a
+# store into a closure's box or of a record from any source is tracked.
+.PHONY: check-gc-stores
+check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; \
+	  runner=; units=$(BUILDDIR); arm=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    runner="$(QEMU_A64) -cpu $$model"; units=$(A64DIR); arm=--arm; \
+	  fi; \
+	  p=$(BUILDDIR)/gcstackmove-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackmove.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcstackmove.out $$p.got; \
+	  p=$(BUILDDIR)/gcrawstore-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcrawstore.paslang; \
+	  python3 -I scripts/check_rawstore.py $$p.s $$arm; \
+	  for mode in view number; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 60 $$runner $$p $$mode > $$p.$$mode.got; \
+	    diff -u testdata/gcrawstore-$$mode.out $$p.$$mode.got; \
+	  done; \
+	  p=$(BUILDDIR)/gcquietstore-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcquietstore.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcquietstore.out $$p.got; \
+	  : the Ms with nothing to run help a full mark beside the program and leave it when a routine wants them P698; \
+	  p=$(BUILDDIR)/gchelp-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gchelp.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS PASLANG_MAXPROCS=4 timeout 600 $$runner $$p > $$p.got; \
+	  diff -u testdata/gchelp.out $$p.got; \
+	  : a store into the own frame of a routine calls no collector and the same statement keeps its call where the place may be in the heap P698; \
+	  p=$(BUILDDIR)/gcframestore-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p-0 testdata/gcframestore.paslang; \
+	  python3 -I scripts/check_framestore.py $$p-0.s $$arm; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcframestore.paslang; \
+	  for q in $$p-0 $$p; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$q > $$q.got; \
+	    diff -u testdata/gcframestore.out $$q.got; \
+	  done; \
+	  : a full collection that marks beside the program is given every pointer a store erases P698 with each one audited; \
+	  p=$(BUILDDIR)/gcsnapshot-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcsnapshot.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS PASLANG_MAXPROCS=4 timeout 600 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcsnapshot.out $$p.got; \
+	  : a pointer a string and a slice stored into a variable a closure took go through the collector P698; \
+	  p=$(BUILDDIR)/gcboxstore-$$target-$$cpu; \
+	  for inl in 0 40; do \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline $$inl -Fu $$units -o $$p-$$inl testdata/gcboxstore.paslang; \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p-$$inl > $$p-$$inl.got; \
+	    diff -u testdata/gcboxstore.out $$p-$$inl.got; \
+	  done; \
+	  : a record stored into the heap whatever gives it goes through the collector P698; \
+	  p=$(BUILDDIR)/gcblockstore-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p-0 testdata/gcblockstore.paslang; \
+	  python3 -I scripts/check_blockstore.py $$p-0.s $$arm; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcblockstore.paslang; \
+	  for q in $$p-0 $$p; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$q > $$q.got; \
+	    diff -u testdata/gcblockstore.out $$q.got; \
+	  done; \
+	  echo "ok gcstores $$profile"; \
+	done
+	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/pasheap.s
+	@python3 -I scripts/check_quietstore.py $(A64DIR)/pasheap.s --arm
+	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/gcquietstore-amd64-base.s --runtime
+	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/gcquietstore-arm64-base.s --runtime --arm
+
 # P699 verifies CPU feature selection and the results on both targets.
 .PHONY: check-bmi1
 check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
@@ -6565,7 +6642,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	$(OUTDIR)/paslangc -target arm64 -cpu max -inline 0 -Fu $(A64DIR) -o $(BUILDDIR)/recres0-arm testdata/recres.paslang; \
 	timeout 300 $(QEMU_A64) $(BUILDDIR)/recres0-arm > $(BUILDDIR)/recres0-arm.got; \
 	diff -u testdata/recres.out $(BUILDDIR)/recres0-arm.got; \
-	python3 -I scripts/check_resbuf.py $(BUILDDIR)/recres0-arm.s --arm --routines=p_f.0_5_mkmid,p_f.0_5_mkbig,p_f.0_5_mkset,p_f.0_5_mkodd,p_m.14_t_u.0_6_tshape5_twice,p_m.14_t_u.0_6_tboxer5_boxed,p_f.0_5_climb,p_f.0_4_wrap,p_a.8_p_f.0_0_1_1 --dest=8; \
+	python3 -I scripts/check_resbuf.py $(BUILDDIR)/recres0-arm.s --arm --routines=p_f.0_5_mkmid,p_f.0_5_mkbig,p_f.0_5_mkset,p_f.0_5_mkodd,p_m.14_t_u.0_6_tshape5_twice,p_m.14_t_u.0_6_tboxer5_boxed,p_f.0_5_climb,p_f.0_4_wrap,p_a.8_p_f.0_0_1_1 --dest=4; \
 	python3 -I scripts/check_resbuf.py $(BUILDDIR)/recres0-arm.s --arm --regs=p_f.0_6_mkpair,p_f.0_4_swap,p_o.0_0_3_add5_tpair5_tpair,p_m.14_t_u.0_6_tshape3_box,p_m.14_t_u.0_6_tshape5_unit1,p_m.14_t_u.0_6_tshape9_getcorner,p_m.15_t_u.0_7_tsquare3_box,p_f.0_6_climb2,p_f.0_5_outer,p_f.0_5_risky,p_f.0_4_grow,p_n.13_p_f.0_5_outer5_inner --short=p_f.0_6_mkpair:1; \
 	echo ok recres-arm-asm; \
 	: P366 on arm64: in x0, x2 and x3; \
@@ -6834,11 +6911,11 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	python3 -I scripts/check_twostore.py $(BUILDDIR)/twostore0-arm.s --arm; \
 	echo ok twostore-arm-asm; \
 	: P329 on arm64: elemop with and without inlining, one ldp or stp a pair, the add before it in its offset; \
-	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop-arm.s --arm --pairs=12; \
+	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop-arm.s --arm --pairs=12 --direct=7; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -inline 0 -Fu $(A64DIR) -o $(BUILDDIR)/elemop0-arm testdata/elemop.paslang; \
 	timeout 300 $(QEMU_A64) $(BUILDDIR)/elemop0-arm > $(BUILDDIR)/elemop0-arm.got; \
 	diff -u testdata/elemop.out $(BUILDDIR)/elemop0-arm.got; \
-	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop0-arm.s --arm --pairs=12; \
+	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop0-arm.s --arm --pairs=12 --direct=7; \
 	echo ok elemop-arm-asm; \
 	: P331 on arm64: globfold with and without inlining, a global by adrp and the low twelve bits, two reads fewer since gp goes to nil after its last use and they come from a register, P345; \
 	python3 -I scripts/check_adrpfold.py $(BUILDDIR)/globfold-arm.s --folds=30; \

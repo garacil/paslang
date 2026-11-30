@@ -238,6 +238,7 @@ type
     Reg: string;      { the register a loop keeps the variable in (P93), '' in memory }
     Boxed: Boolean;   { in its routine's heap box at BoxOff; its slot holds the field's address (1.0.134) }
     BoxOff: LongInt;
+    InBox: Boolean;   { an outer routine's variable reached in a heap box (its routine's or a scope box), P698 }
   end;
 
   { A variable a loop keeps in a register (P93): its home in memory, the
@@ -572,6 +573,7 @@ type
     FIsUnit: Boolean;
     FExtVars: TStrArray;    { the globals of other units, lowered (1.0.136) }
     FCurProc: string;
+    FBoxNames: TStrArray;   { the variables the routine being written keeps in its heap box (BoxSetup), nil none }
     FOwnSec: string;        { the routine whose own text section is open (1.1.1: a section per routine, so the linker drops the ones no program uses) }
     FDebug: Boolean;        { -debug (P118): a call of the debugger at every statement, the tables of section pasdbg }
     FDbgFn: string;         { the routine the statements belong to, for the hook: its start label }
@@ -584,6 +586,8 @@ type
     FAsyncOK: Boolean;      { the routine being emitted is in the pasasync table: a signal may stop it anywhere (P293) }
     FAsyncFrom: string;     { the label after the prologue's stack check, where the routine's pasasync entry starts (P293) }
     FInMain: Boolean;       { the main block's body is being emitted (P293) }
+    FStoreBarriers: Boolean;
+    FProbing: Boolean;      { Line is writing the probe and the call of a tracked store (P698) }
     FRtUnit: Boolean;       { the unit compiled is one of the runtime's: none of its code goes in the pasasync table (P293) }
     FNestNames: TStrArray;  { the names the routines nested in the one emitted use (P293) }
     FRoutTab: TStrArray;    { a hash set of the names every routine of the program uses (P293) }
@@ -681,6 +685,9 @@ type
     procedure CpuNote(const Sym: string; ASet: Int64; ATune: LongInt);
     procedure BsrQ(const Src, Dst: string);
     procedure ArmGStatusCas(const RetryLabel, MissLabel: string);
+    procedure EmitParkTransfer(const ValueReg: string);
+    procedure EmitParkReceive;
+    procedure EmitResizePointer;
     function NoUnwind(MinDep: LongInt): Boolean;
     procedure GcMark(Id, W0: LongInt; var W: TGcBits; Depth: LongInt);
     function GcAny(const W: TGcBits): Boolean;
@@ -1304,6 +1311,17 @@ type
     procedure EmitMoveStmt(S: PStmt);
     procedure EmitFillStmt(S: PStmt);
     function BlockPlace(E: PExpr): Boolean;
+    function StorePlaceReg(const S: string): string;
+    function FreshStrSrc(E: PExpr): Boolean;
+    function StrAppendForm(S: PStmt): Boolean;
+    procedure StrPlaceStore;
+    function TrackedCall(S: PStmt): PStmt;
+    function OwnFramePlace(E: PExpr): Boolean;
+    function TrackedStore(S: PStmt): Boolean;
+    function BoxVarTrack(S: PStmt): string;
+    function StoreTrack(S: PStmt): string;
+    function NeedsPairBarrier(Dest: PExpr): Boolean;
+    function NeedsBulkBarrier(S: PStmt): Boolean;
     function PromoBlockOK(S: PStmt): Boolean;
     procedure FixedZero(const Dsy: TSym; Dk: Int64; N: LongInt);
     procedure DefaultBlock(T: LongInt);
@@ -1613,6 +1631,35 @@ var
   drop: Boolean;
 begin
   n := Length(S);
+  { The call of a tracked store, whichever path of the emitter wrote it.
+    First the place is read here, in the routine that stores: a nil or a
+    wild pointer then faults at the statement, with its line and as the
+    exception of P568, and not inside the collector. Go writes the same
+    nil check before its write barrier. Then the store of a pointer
+    enters through the runtime's stub (rt_gcstorep), which takes the
+    arguments of pasheap's GcProbeAssign, stores at once when the
+    collector need not hear of the store and goes on to that routine
+    when it must; the stub's own jump there is not a call and passes. }
+  if FStoreBarriers and not FProbing and (n >= 28) and (n <= 42) then
+  begin
+    t := StorePlaceReg(S);
+    if t <> '' then
+    begin
+      FProbing := True;
+      if FArm then
+        Line('  ldrb w16, [' + t + ']')
+      else
+        Line('  cmpb $0, (%' + t + ')');
+      if S = '  call p_f.7_pasheap13_gcprobeassign' then
+        Line('  call rt_gcstorep')
+      else if S = '  bl p_f.7_pasheap13_gcprobeassign' then
+        Line('  bl rt_gcstorep')
+      else
+        Line(S);
+      FProbing := False;
+      Exit;
+    end;
+  end;
   { no line names a register an argument waits in (P355), but those of a
     failure, out of line or in place, which never comes back to them }
   if (Length(FArgGuard) > 0) and (FColdAt < 0) and not FFailHere then
@@ -2558,6 +2605,119 @@ end;
   w4 exclusive status. Current Go atomic_arm64.s Cas and ARM ARM CASAL/
   LDAXR/STLXR. CPU choice is static; failed CAS also acquires an early
   wake. Every ready/park/park-unlock/IO transition uses this body. }
+{ SetLength changes the descriptor after allocating or when dropping
+  the last reference. Keep the existing descriptor ABI, and use the
+  runtime bridge that preserves registers and moving-stack addresses. }
+procedure TEmitter.EmitResizePointer;
+begin
+  if FArm then
+  begin
+    if FStoreBarriers then
+    begin
+      Line('  mov x0, x19');
+      Line('  mov x1, x9');
+      LeaS('p_f.7_pasheap12_gcprobestore', 'x17');
+      Line('  bl rt_gocall');
+    end
+    else
+      Line('  str x9, [x19]');
+  end
+  else
+  begin
+    if FStoreBarriers then
+    begin
+      Line('  movq %r12, %rdi');
+      Line('  movq %rax, %rsi');
+      Line('  leaq p_f.7_pasheap12_gcprobestore(%rip), %rax');
+      Line('  call rt_gocall');
+      Line('  movq %rsi, %rax');
+    end
+    else
+      Line('  movq %rax, (%r12)');
+  end;
+end;
+
+{ A channel waiter stores its payload in the receiving G's stack.
+  A ready retry protects stack lifetime, but the receiver's scan can
+  already have read the old slot. As in Go runtime/chan.go sendDirect,
+  shade both words before transferring and before publishing the wake.
+  The channel log helper does not preempt or grow either G's stack. }
+procedure TEmitter.EmitParkTransfer(const ValueReg: string);
+begin
+  if FStoreBarriers then
+  begin
+    if FArm then
+    begin
+      Line('  stp x0, x1, [sp, #-16]!');
+      Line('  stp x2, x3, [sp, #-16]!');
+      Line('  stp x9, x10, [sp, #-16]!');
+      Line('  ldr x0, [x0, #16]');
+      Line('  bl rt_gcchshade');
+      if ValueReg = 'x9' then
+        Line('  ldr x0, [sp]')
+      else
+        Line('  mov x0, ' + ValueReg);
+      Line('  bl rt_gcchshade');
+      Line('  ldp x9, x10, [sp], #16');
+      Line('  ldp x2, x3, [sp], #16');
+      Line('  ldp x0, x1, [sp], #16');
+    end
+    else
+    begin
+      Line('  pushq %rax');
+      Line('  pushq %rcx');
+      Line('  pushq %rdi');
+      Line('  pushq %rsi');
+      Line('  movq 16(%rax), %rdi');
+      Line('  call rt_gcchshade');
+      Line('  movq ' + ValueReg + ', %rdi');
+      Line('  call rt_gcchshade');
+      Line('  popq %rsi');
+      Line('  popq %rdi');
+      Line('  popq %rcx');
+      Line('  popq %rax');
+    end;
+  end;
+  if FArm then
+    Line('  str ' + ValueReg + ', [x0, #16]')
+  else
+    Line('  movq ' + ValueReg + ', 16(%rax)');
+end;
+
+{ Like Go's recvDirect, shade the waiting sender's payload before
+  making it runnable. The receiver's stack may already have been
+  scanned, and the sender can retire before its later root scan. }
+procedure TEmitter.EmitParkReceive;
+begin
+  if FStoreBarriers then
+  begin
+    if FArm then
+    begin
+      Line('  stp x0, x1, [sp, #-16]!');
+      Line('  stp x2, x3, [sp, #-16]!');
+      Line('  stp x9, x10, [sp, #-16]!');
+      Line('  ldr x0, [x0, #16]');
+      Line('  bl rt_gcchshade');
+      Line('  ldp x9, x10, [sp], #16');
+      Line('  ldp x2, x3, [sp], #16');
+      Line('  ldp x0, x1, [sp], #16');
+    end
+    else
+    begin
+      Line('  pushq %rax');
+      Line('  pushq %rcx');
+      Line('  pushq %rdi');
+      Line('  pushq %rsi');
+      Line('  movq 16(%rax), %rdi');
+      Line('  call rt_gcchshade');
+      Line('  popq %rsi');
+      Line('  popq %rdi');
+      Line('  popq %rcx');
+      Line('  popq %rax');
+    end;
+  end;
+end;
+
 procedure TEmitter.ArmGStatusCas(const RetryLabel, MissLabel: string);
 begin
   Line(RetryLabel + ':');
@@ -5319,6 +5479,17 @@ begin
   if (not TryFindSym(S^.Dest^.Name, sy)) or sy.ByRef or (sy.Up <> 0) or sy.Boxed or
     (sy.Reg <> '') then
     Exit;
+  { A global that holds a pointer is no buffer of F's (P698): F's
+    epilogue stores its Result with the machine's moves, which tell the
+    collector nothing, and a store into a global must give a mark that
+    runs beside the program the pointer it erases and the one it writes
+    (pasheap's GcProbeGlobalAssign says why). BlockAssign copies the
+    result from the statement's buffer through the collector, as it
+    does into a field or an element. scripts/check_framestore.py holds
+    it in testdata/gcframestore. }
+  if FStoreBarriers and sy.Global and
+    ((GcWord(S^.Dest^.Typ) <> '0') or (StrMap(S^.Dest^.Typ) <> '')) then
+    Exit;
   sv := FResDest;
   svs := FResDestSym;
   svu := FResDestUsed;
@@ -5607,9 +5778,7 @@ var
   e: PExpr;
 begin
   e := FStoreSrc;
-  if (e <> nil) and ((e^.Kind = ekStr) or ((e^.Kind = ekBin) and (e^.Bin = boConcat)) or
-    ((e^.Kind = ekCall) and ((e^.Name = 'rt_copy') or (e^.Name = 'rt_chstr') or
-    (e^.Name = 'rt_strcopy') or (Copy(e^.Name, 1, 2) = 'p_'))) or (e^.Kind = ekMethod)) then
+  if FreshStrSrc(e) then
     Exit;
   l := '.shm' + IntToStr(FLab);
   Inc(FLab);
@@ -5803,6 +5972,96 @@ begin
   Line(d + ':');
 end;
 
+{ A string just made has no other holder: a literal, a concatenation,
+  Copy, Chr, what a Pascal routine or a method returns (ShareStr says
+  why each is so). }
+function TEmitter.FreshStrSrc(E: PExpr): Boolean;
+begin
+  Result := (E <> nil) and ((E^.Kind = ekStr) or ((E^.Kind = ekBin) and (E^.Bin = boConcat)) or
+    ((E^.Kind = ekCall) and ((E^.Name = 'rt_copy') or (E^.Name = 'rt_chstr') or
+    (E^.Name = 'rt_strcopy') or (Copy(E^.Name, 1, 2) = 'p_'))) or (E^.Kind = ekMethod));
+end;
+
+{ The call of pasheap that makes the tracked store S names (P698): for an
+  assignment the value and the address of the place, with the width for
+  an integer through a pointer; for Move and FillChar the arguments they
+  have, their addresses as pointers. The parser leaves the statement as
+  the source wrote it and only names the routine (Track), so that every
+  reader of the tree between it and here sees an assignment; the call
+  exists from here on. A string nobody else holds goes to the routine
+  that copies its two words and leaves its characters unmarked, which
+  is what ShareStr decides for a store no collector is told of. }
+function TEmitter.TrackedCall(S: PStmt): PStmt;
+var
+  a: PExpr;
+  i: SizeInt;
+  track: string;
+begin
+  track := StoreTrack(S);
+  Result := NewStmt(skCall);
+  Result^.Line := S^.Line;
+  Result^.Col := S^.Col;
+  Result^.Da := S^.Da;
+  Result^.Da2 := S^.Da2;
+  Result^.DaGen := S^.DaGen;
+  Result^.Name := track;
+  if S^.Kind = skAssign then
+  begin
+    a := NewAddr(S^.Dest);
+    { the parser's typed pointer to the place, or a pointer for the
+      variable of a box (BoxVarTrack), as BlockAssign passes its own }
+    if S^.Track <> '' then
+      a^.Typ := S^.TrackTyp
+    else
+      a^.Typ := TyPointer;
+    if track = 'p_f.7_pasheap12_pasgcinteger' then
+    begin
+      SetLength(Result^.Args, 3);
+      Result^.Args[2] := NewInt(TSize(S^.Dest^.Typ));
+    end
+    else
+      SetLength(Result^.Args, 2);
+    Result^.Args[0] := S^.E;
+    Result^.Args[1] := a;
+    if FreshStrSrc(S^.E) then
+    begin
+      { A literal goes by its descriptor, the program's constant. Any
+        other fresh string is computed into a scratch slot of this
+        frame (EmitArgVal says which argument goes how), and the
+        routine that moves it out clears the slot's pointer. }
+      if track = 'p_f.7_pasheap19_gcprobestringassign' then
+      begin
+        if S^.E^.Kind = ekStr then
+          Result^.Name := 'p_f.7_pasheap17_gcprobestringmove'
+        else
+          Result^.Name := 'p_f.7_pasheap17_gcprobestringtake';
+      end
+      else if track = 'p_f.7_pasheap19_gcprobeglobalstring' then
+      begin
+        if S^.E^.Kind = ekStr then
+          Result^.Name := 'p_f.7_pasheap23_gcprobeglobalstringmove'
+        else
+          Result^.Name := 'p_f.7_pasheap23_gcprobeglobalstringtake';
+      end;
+    end;
+  end
+  else
+  begin
+    SetLength(Result^.Args, Length(S^.Args));
+    for i := 0 to High(S^.Args) do
+    begin
+      Result^.Args[i] := S^.Args[i];
+      if (S^.Args[i] <> nil) and (S^.Args[i]^.Kind = ekAddr) then
+      begin
+        New(a);
+        a^ := S^.Args[i]^;
+        a^.Typ := TyPointer;
+        Result^.Args[i] := a;
+      end;
+    end;
+  end;
+end;
+
 procedure TEmitter.ShareStrOf(E: PExpr);
 var
   keep: PExpr;
@@ -5924,14 +6183,15 @@ end;
   SHL/SHR; TBNZ and LSR on arm64, ARM ARM C6.2.478 and C6.2.273), and
   the class's bytes (rt_class2size, rt_strbig after it) hold one more;
   then the byte and the length are stored, and nothing is called. }
-function TEmitter.EmitStrAppend(S: PStmt): Boolean;
+{ s := s + x for a string place s whose address calls no routine: the
+  statement EmitStrAppend writes. }
+function TEmitter.StrAppendForm(S: PStmt): Boolean;
 var
-  d, e, l, x: PExpr;
-  ch: Boolean;
-  slow, done: string;
-  sv: TSym;
+  d, e, l: PExpr;
 begin
   Result := False;
+  if (S = nil) or (S^.Kind <> skAssign) then
+    Exit;
   d := S^.Dest;
   e := S^.E;
   if (d = nil) or (e = nil) or (not IsStr(d^.Typ)) or (e^.Kind <> ekBin) or
@@ -5940,8 +6200,63 @@ begin
   l := e;
   while (l^.Kind = ekBin) and (l^.Bin = boConcat) do
     l := l^.L;
-  if not SameExpr(d, l) then
+  Result := SameExpr(d, l);
+end;
+
+{ The end of rt_strappend and rt_strappendc: the string, its characters
+  in rax and its length in rdx (x0 and x2), stored in the place at rdi
+  (x9). The place may be a field, an element or a global, so its pointer
+  is a store the collector hears of (P698): pasheap's GcProbeStore
+  through rt_gocall, which keeps every register but the first, as
+  rt_setlength stores a slice's (EmitResizePointer). The length is a
+  number and goes first. The string stays in rax and rdx (x0 and x2). }
+procedure TEmitter.StrPlaceStore;
+begin
+  if FArm then
+  begin
+    if FStoreBarriers then
+    begin
+      Line('  str x2, [x9, #8]');
+      Line('  stp x0, x30, [sp, #-16]!');
+      Line('  mov x1, x0');
+      Line('  mov x0, x9');
+      LeaS('p_f.7_pasheap12_gcprobestore', 'x17');
+      Line('  bl rt_gocall');
+      Line('  ldp x0, x30, [sp], #16');
+    end
+    else
+      Line('  stp x0, x2, [x9]');
+  end
+  else
+  begin
+    if FStoreBarriers then
+    begin
+      Line('  movq %rdx, 8(%rdi)');
+      Line('  movq %rax, %rsi');
+      Line('  leaq p_f.7_pasheap12_gcprobestore(%rip), %rax');
+      Line('  call rt_gocall');
+      Line('  movq %rsi, %rax');
+    end
+    else
+    begin
+      Line('  movq %rax, (%rdi)');
+      Line('  movq %rdx, 8(%rdi)');
+    end;
+  end;
+end;
+
+function TEmitter.EmitStrAppend(S: PStmt): Boolean;
+var
+  d, e, x: PExpr;
+  ch: Boolean;
+  slow, done: string;
+  sv: TSym;
+begin
+  Result := False;
+  if not StrAppendForm(S) then
     Exit;
+  d := S^.Dest;
+  e := S^.E;
   Result := True;
   x := StrTail(e);
   ch := (x^.Kind = ekStr) and (Length(x^.Txt) = 1);
@@ -7169,6 +7484,7 @@ begin
       Result.Reg := FResReg;
       Result.Boxed := False;
       Result.BoxOff := 0;
+      Result.InBox := False;
       Exit;
     end;
   end;
@@ -7184,6 +7500,7 @@ begin
   Result.Reg := '';
   Result.Boxed := False;
   Result.BoxOff := 0;
+  Result.InBox := False;
 end;
 
 procedure TEmitter.LoadGlobals(const Prog: TProgram);
@@ -9386,6 +9703,192 @@ end;
   of which a region gives a variable (r8 to r11, rbx, r12, r13 and r15;
   x19 on), so a loop that copies a record keeps its variables in
   registers, as Go's keeps them across a Move. }
+{ The register that holds the place of the store when the line S calls
+  one of pasheap's tracked stores of a single value, '' for any other
+  line: the second argument of a pointer, a string, a slice or a number
+  stored, the first of a compare and swap and of a clear. }
+function TEmitter.StorePlaceReg(const S: string): string;
+var
+  sym: string;
+begin
+  Result := '';
+  if FArm then
+  begin
+    if Copy(S, 1, 17) <> '  bl p_f.7_pashea' then
+      Exit;
+    sym := Copy(S, 6, Length(S) - 5);
+  end
+  else
+  begin
+    if Copy(S, 1, 19) <> '  call p_f.7_pashea' then
+      Exit;
+    sym := Copy(S, 8, Length(S) - 7);
+  end;
+  if (sym = 'p_f.7_pasheap13_gcprobeassign') or (sym = 'p_f.7_pasheap19_gcprobestringassign') or
+    (sym = 'p_f.7_pasheap17_gcprobestringmove') or (sym = 'p_f.7_pasheap17_gcprobestringtake') or
+    (sym = 'p_f.7_pasheap18_gcprobesliceassign') or (sym = 'p_f.7_pasheap12_pasgcinteger') then
+  begin
+    if FArm then Result := 'x1' else Result := 'rsi';
+  end
+  else if (sym = 'p_f.7_pasheap8_pasgccas') or (sym = 'p_f.7_pasheap12_gcprobeclear') then
+  begin
+    if FArm then Result := 'x0' else Result := 'rdi';
+  end;
+end;
+
+{ E is a place in this routine's own frame: a variable of it, or a field
+  of a record or an element of a static array that is such a place. Not
+  a var parameter nor a record or a fat value passed by its address
+  (ByRef), not Self, not an outer routine's variable (Up), not one a
+  closure took to the routine's heap box (FBoxNames, known before the
+  prologue marks each Boxed and ByRef; Up in the closure), not a global.
+  An object's field, a slice's element and what a pointer points to are
+  reached through a pointer and end the walk.
+
+  A store into such a place tells the collector nothing (P698). Every
+  collection, young or full, reads the stacks whole, so the store owes
+  no card; and a full collection that marks beside the program needs
+  the two values of a store shaded where the place is in the heap or a
+  global, not in a stack it reads with its routine stopped. It is the
+  assignment of a local pointer variable, which no collector was ever
+  told of, at another offset of the same frame. Go's compiler asks this
+  first: needwb returns false for IsStackAddr(dst), "writes into the
+  stack don't need write barrier"
+  (golang/src/cmd/compile/internal/ssacompile/writebarrier.go).
+  testdata/gcframestore and scripts/check_framestore.py hold both
+  sides: no call in a routine that stores into its frame, and the call
+  kept in each place that may be in the heap. }
+function TEmitter.OwnFramePlace(E: PExpr): Boolean;
+var
+  sy: TSym;
+  depth: LongInt;
+  i: SizeInt;
+begin
+  Result := False;
+  depth := 0;
+  while (E <> nil) and (depth < 64) do
+  begin
+    case E^.Kind of
+      ekVar:
+        begin
+          if (not TryFindSym(E^.Name, sy)) or sy.Global or sy.ByRef or (sy.Up <> 0) or
+            sy.Boxed or SameSym(sy.Name, 'self') then
+            Exit;
+          for i := 0 to High(FBoxNames) do
+            if SameSym(FBoxNames[i], sy.Name) then
+              Exit;
+          Result := True;
+          Exit;
+        end;
+      ekField:
+        if (E^.L = nil) or (TKind(E^.L^.Typ) <> tykRecord) then
+          Exit;
+      ekIndex:
+        if (E^.L = nil) or (TKind(E^.L^.Typ) <> tykArray) or IsDyn(E^.L^.Typ) or
+          IsStr(E^.L^.Typ) then
+          Exit;
+    else
+      Exit;
+    end;
+    E := E^.L;
+    Inc(depth);
+  end;
+end;
+
+{ S is a store the emitter writes as its call of pasheap (TrackedCall):
+  the parser named the routine (Track), the statement is not the append
+  of s := s + x, which EmitStrAppend writes, and the place assigned is
+  not in this routine's own frame (OwnFramePlace), where the assignment
+  is the machine store it always was. The parser cannot say the last:
+  which variables a closure takes to the heap is known after it. }
+function TEmitter.TrackedStore(S: PStmt): Boolean;
+begin
+  Result := FStoreBarriers and (StoreTrack(S) <> '') and (not StrAppendForm(S)) and
+    not ((S^.Kind = skAssign) and OwnFramePlace(S^.Dest));
+end;
+
+{ v := x, v a variable that a closure took to a heap box and x a pointer,
+  a string or a slice: the collector's routine for the store (P698).
+  The variable is in its routine's box (BoxSetup), which the routine
+  reaches as a var parameter (Boxed, or FBoxNames before the prologue)
+  and a closure or a nested routine at the box's field (InBox), a
+  scope box's cell too. The parser names the routine for a field, an
+  element, a dereference, a global and a var parameter, and cannot name
+  this one: which variables go to a box is known after the routine is
+  read. A record, an interface and a routine value go there through
+  BlockAssign and NeedsPairBarrier already. A variable of an outer
+  routine that is not in a box is in that routine's frame, of the same
+  stack, which every collection reads whole: no call. '' for any other
+  statement. testdata/gcboxstore. }
+function TEmitter.BoxVarTrack(S: PStmt): string;
+var
+  sy: TSym;
+  inbox: Boolean;
+  i: SizeInt;
+  k: TTypeKind;
+begin
+  Result := '';
+  if (not FStoreBarriers) or (S^.Kind <> skAssign) or (S^.Dest = nil) or (S^.E = nil) or
+    (S^.Dest^.Kind <> ekVar) then
+    Exit;
+  if (not TryFindSym(S^.Dest^.Name, sy)) or sy.Global then
+    Exit;
+  inbox := sy.Boxed or ((sy.Up > 0) and sy.InBox);
+  if (not inbox) and (sy.Up = 0) then
+    for i := 0 to High(FBoxNames) do
+      if SameSym(FBoxNames[i], sy.Name) then
+        inbox := True;
+  if not inbox then
+    Exit;
+  k := TKind(S^.Dest^.Typ);
+  if k = tykString then
+    Result := 'p_f.7_pasheap19_gcprobestringassign'
+  else if IsDyn(S^.Dest^.Typ) then
+    Result := 'p_f.7_pasheap18_gcprobesliceassign'
+  else if k in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
+    Result := 'p_f.7_pasheap13_gcprobeassign';
+end;
+
+{ The collector's routine that makes the store S: the one the parser
+  named (Track), else BoxVarTrack's. }
+function TEmitter.StoreTrack(S: PStmt): string;
+begin
+  Result := S^.Track;
+  if Result = '' then
+    Result := BoxVarTrack(S);
+end;
+
+{ A bulk write barrier issues an ordinary ABI call. No caller may
+  keep volatile values live across that copy, even while GC is off. }
+function TEmitter.NeedsPairBarrier(Dest: PExpr): Boolean;
+var sy: TSym;
+begin
+  Result := False;
+  if not FStoreBarriers or (Dest = nil) then Exit;
+  if not (TKind(Dest^.Typ) in [tykProc, tykMethod, tykInterface]) then Exit;
+  case Dest^.Kind of
+    ekVar:
+      Result := not TryFindSym(Dest^.Name, sy) or sy.Global or sy.ByRef or (sy.Up > 0);
+    ekDeref: Result := True;
+    ekIndex, ekField: Result := not OwnFramePlace(Dest);
+    ekProp: Result := Dest^.Txt = '';
+    ekCall: Result := (Dest^.Name = 'rt_mapput') or (Dest^.Name = 'rt_treeput');
+  end;
+end;
+
+function TEmitter.NeedsBulkBarrier(S: PStmt): Boolean;
+begin
+  { a store the emitter writes as a call of pasheap (TrackedCall); the
+    append of s := s + x calls nothing but on its slow path, after the
+    routine's ret (EmitStrAppend), as it always did }
+  if TrackedStore(S) then Exit(True);
+  if (S^.Kind = skAssign) and NeedsPairBarrier(S^.Dest) then Exit(True);
+  Result := FStoreBarriers and (S^.Kind = skAssign) and (S^.Dest <> nil) and
+    (S^.E <> nil) and IsBlob(S^.Dest^.Typ) and (S^.E^.Typ = S^.Dest^.Typ) and
+    ((GcWord(S^.Dest^.Typ) <> '0') or (StrMap(S^.Dest^.Typ) <> '')) and
+    (not OwnFramePlace(S^.Dest));
+end;
+
 function TEmitter.PromoBlockOK(S: PStmt): Boolean;
 begin
   Result := False;
@@ -9425,6 +9928,23 @@ begin
     mv^.Args[1] := NewInt(n);
     mv^.Args[2] := NewInt(0);
     Result := True;
+    { A place that may be in the heap, or a global, loses the pointers
+      it held, and a mark that runs beside the program must be given
+      them (P698): it has read the stacks, and a routine that took one
+      of those pointers to its frame and then cleared the place holds
+      what nothing else names. It is the half of Go's hybrid barrier
+      that shades the pointer a store erases (runtime/mbarrier.go).
+      pasheap's GcProbeClear zeroes at once when nothing marks; the
+      place is read first, at the call's line (StorePlaceReg). A place
+      of this routine's frame is zeroed here as it always was. }
+    if FStoreBarriers and ((GcWord(S^.Dest^.Typ) <> '0') or (StrMap(S^.Dest^.Typ) <> '')) and
+      (not OwnFramePlace(S^.Dest)) then
+    begin
+      SetLength(mv^.Args, 2);
+      mv^.Args[0]^.Typ := TyPointer;
+      EmitCall('p_f.7_pasheap12_gcprobeclear', mv^.Args);
+      Exit;
+    end;
     if (n > SmallMax) and (n <= 256) and FixedAddr(mv^.Args[0], dsy, dk) then
     begin
       FixedZero(dsy, dk, n);
@@ -9476,6 +9996,34 @@ begin
   mv^.Args[1] := NewAddr(S^.Dest);
   mv^.Args[2] := NewInt(n);
   smap := StrMap(S^.Dest^.Typ);
+  if (FStoreBarriers) and (smap = '') and
+    (GcWord(S^.Dest^.Typ) <> '0') and (not OwnFramePlace(S^.Dest)) then
+  begin
+    { Keep ordinary address evaluation and stack maps for both places.
+      Go's typedmemmove follows the same barrier-before-copy contract. }
+    mv^.Args[0]^.Typ := TyPointer;
+    mv^.Args[1]^.Typ := TyPointer;
+    EmitCall('p_f.7_pasheap11_gcprobemove', mv^.Args);
+    Exit;
+  end;
+  if (FStoreBarriers) and (smap <> '') and (not OwnFramePlace(S^.Dest)) then
+  begin
+    mv^.Args[0]^.Typ := TyPointer;
+    mv^.Args[1]^.Typ := TyPointer;
+    EmitCall('p_f.7_pasheap16_gcprobemovevalue', mv^.Args);
+    if FArm then
+    begin
+      LeaS(smap, 'x1');
+      Line('  bl rt_strshare');
+    end
+    else
+    begin
+      Line('  movq %rax, %rdi');
+      Line('  leaq ' + smap + '(%rip), %rsi');
+      Line('  call rt_strshare');
+    end;
+    Exit;
+  end;
   if (n <= 128) or ((n <= SmallMax) and (FVecTop = 0)) then
   begin
     EmitSmallMove(mv);
@@ -15711,9 +16259,17 @@ procedure TEmitter.EmitMapStore(Dest: PExpr);
 var
   off: LongInt;
   smap, desc, f: string;
+  probeCopy: Boolean;
 begin
+  probeCopy := False;
   if IsBlob(Dest^.Typ) then
+  begin
     FreezeCollectionBlob(Dest^.Typ);
+    smap := StrMap(Dest^.Typ);
+    probeCopy := ((FStoreBarriers) and
+      (GcWord(Dest^.Typ) <> '0') and (smap = '')) or
+      ((FStoreBarriers) and (smap <> ''));
+  end;
   if FArm then
   begin
     if IsBlob(Dest^.Typ) then
@@ -15779,15 +16335,23 @@ begin
     end;
     if IsBlob(Dest^.Typ) then
     begin
-      Ppop('x1');
-      Imm('x2', TSize(Dest^.Typ));
-      smap := StrMap(Dest^.Typ);
-      if smap <> '' then
-        PshK('x0', 0);
-      Line('  bl rt_memcpy');
+      if probeCopy then
+      begin
+        Line('  mov x1, x0');
+        Ppop('x0');
+        Imm('x2', TSize(Dest^.Typ));
+        Line('  bl p_f.7_pasheap16_gcprobemovevalue');
+      end
+      else
+      begin
+        Ppop('x1');
+        Imm('x2', TSize(Dest^.Typ));
+        if smap <> '' then PshK('x0', 0);
+        Line('  bl rt_memcpy');
+      end;
       if smap <> '' then
       begin
-        Ppop('x0');
+        if not probeCopy then Ppop('x0');
         LeaS(smap, 'x1');
         Line('  bl rt_strshare');
       end;
@@ -15918,16 +16482,25 @@ begin
     end;
     if IsBlob(Dest^.Typ) then
     begin
-      Line('  popq %rsi');
-      Line('  movq %rax, %rdi');
-      Line('  movq $' + IntToStr(TSize(Dest^.Typ)) + ', %rcx');
-      smap := StrMap(Dest^.Typ);
-      if smap <> '' then
-        PushK('rdi', 0);
-      Line('  call rt_memcpy');
+      if probeCopy then
+      begin
+        Line('  movq %rax, %rsi');
+        Line('  popq %rdi');
+        Line('  movq $' + IntToStr(TSize(Dest^.Typ)) + ', %rdx');
+        Line('  call p_f.7_pasheap16_gcprobemovevalue');
+      end
+      else
+      begin
+        Line('  popq %rsi');
+        Line('  movq %rax, %rdi');
+        Line('  movq $' + IntToStr(TSize(Dest^.Typ)) + ', %rcx');
+        if smap <> '' then PushK('rdi', 0);
+        Line('  call rt_memcpy');
+      end;
       if smap <> '' then
       begin
-        Line('  popq %rdi');
+        if probeCopy then Line('  movq %rax, %rdi')
+        else Line('  popq %rdi');
         Line('  leaq ' + smap + '(%rip), %rsi');
         Line('  call rt_strshare');
       end;
@@ -16132,6 +16705,42 @@ var
   av: Int64;
   slot, foff, i, nu, k: LongInt;
 begin
+  { Procedure values carry an environment, methods carry Self, and
+    interfaces carry their object. Snapshot both words before evaluating
+    the destination. ScratchT preserves the managed word if the address
+    calculation calls a routine or grows its stack. }
+  if NeedsPairBarrier(Dest) then
+  begin
+    if Dest^.Kind = ekProp then
+    begin
+      foff := Dest^.Num;
+      if foff < 0 then foff := Dest^.Off;
+      if foff < 0 then Refuse('read only property');
+      Dest := NewField(Dest^.L, '', Dest^.Typ, foff);
+    end;
+    slot := ScratchT(16, Dest^.Typ);
+    if FArm then
+    begin
+      StFP('x0', slot);
+      StFP('x2', slot + 8);
+      EmitAddr(Dest);
+      Line('  mov x1, x0');
+      AddFP('x0', slot);
+      Imm('x2', 16);
+      Line('  bl p_f.7_pasheap16_gcprobemovevalue');
+    end
+    else
+    begin
+      Line('  movq %rax, ' + IntToStr(slot) + '(%rbp)');
+      Line('  movq %rdx, ' + IntToStr(slot + 8) + '(%rbp)');
+      EmitAddr(Dest);
+      Line('  movq %rax, %rsi');
+      Line('  leaq ' + IntToStr(slot) + '(%rbp), %rdi');
+      Line('  movl $16, %edx');
+      Line('  call p_f.7_pasheap16_gcprobemovevalue');
+    end;
+    Exit;
+  end;
   if DirectStore(Dest) then
     Exit;
   if (Dest <> nil) and (Dest^.Kind = ekCall) and
@@ -16321,7 +16930,43 @@ begin
   end;
   if FArm then
   begin
-    if IsBlob(Dest^.Typ) then
+    if IsBlob(Dest^.Typ) and FStoreBarriers and
+      ((GcWord(Dest^.Typ) <> '0') or (StrMap(Dest^.Typ) <> '')) and (not OwnFramePlace(Dest)) then
+    begin
+      { A block that holds a pointer, into a place that may be in the
+        heap or is a global, is the collector's copy (P698), as
+        BlockAssign writes it for a place or a routine's result: this
+        is the way of every other source (what an interface's method,
+        a property, a routine or method value, a receive or a map
+        gives), and rt_memcpy told the collector nothing. A value of 0
+        is the type's zero and clears the place (GcProbeClear).
+        testdata/gcblockstore. }
+      smap := StrMap(Dest^.Typ);
+      PshK('x0', VCls(Dest^.Typ, 0));
+      EmitAddr(Dest);
+      Line('  mov x1, x0');
+      Ppop('x0');
+      Line('  cbnz x0, .ablob' + IntToStr(FLab));
+      Line('  mov x0, x1');
+      Imm('x1', TSize(Dest^.Typ));
+      Line('  bl p_f.7_pasheap12_gcprobeclear');
+      Line('  b .adone' + IntToStr(FLab));
+      Line('.ablob' + IntToStr(FLab) + ':');
+      Imm('x2', TSize(Dest^.Typ));
+      if smap <> '' then
+      begin
+        Line('  bl p_f.7_pasheap16_gcprobemovevalue');
+        { The copy's strings are the source's too (1.0.82); the
+          routine gives the place back. }
+        LeaS(smap, 'x1');
+        Line('  bl rt_strshare');
+      end
+      else
+        Line('  bl p_f.7_pasheap11_gcprobemove');
+      Line('.adone' + IntToStr(FLab) + ':');
+      Inc(FLab);
+    end
+    else if IsBlob(Dest^.Typ) then
     begin
       PshK('x0', VCls(Dest^.Typ, 0));
       EmitAddr(Dest);
@@ -16473,6 +17118,44 @@ begin
       Line('  popq %rcx');
       Line('  movq %rcx, ' + OpPlus(op, 16));
     end;
+  end
+  else if IsBlob(Dest^.Typ) and FStoreBarriers and
+    ((GcWord(Dest^.Typ) <> '0') or (StrMap(Dest^.Typ) <> '')) and (not OwnFramePlace(Dest)) then
+  begin
+    { A block that holds a pointer, into a place that may be in the
+      heap or is a global, is the collector's copy (P698), as
+      BlockAssign writes it for a place or a routine's result: this
+      is the way of every other source (what an interface's method,
+      a property, a routine or method value, a receive or a map
+      gives), and rt_memcpy told the collector nothing. A value of 0
+      is the type's zero and clears the place (GcProbeClear).
+      testdata/gcblockstore. }
+    smap := StrMap(Dest^.Typ);
+    PushK('rax', VCls(Dest^.Typ, 0));
+    EmitAddr(Dest);
+    Line('  movq %rax, %rsi');
+    Line('  popq %rdi');
+    Line('  testq %rdi, %rdi');
+    Line('  jnz .stblob' + IntToStr(FLab));
+    Line('  movq %rsi, %rdi');
+    Line('  movl $' + IntToStr(TSize(Dest^.Typ)) + ', %esi');
+    Line('  call p_f.7_pasheap12_gcprobeclear');
+    Line('  jmp .stdone' + IntToStr(FLab));
+    Line('.stblob' + IntToStr(FLab) + ':');
+    Line('  movl $' + IntToStr(TSize(Dest^.Typ)) + ', %edx');
+    if smap <> '' then
+    begin
+      Line('  call p_f.7_pasheap16_gcprobemovevalue');
+      { The copy's strings are the source's too (1.0.82); the routine
+        gives the place back. }
+      Line('  movq %rax, %rdi');
+      Line('  leaq ' + smap + '(%rip), %rsi');
+      Line('  call rt_strshare');
+    end
+    else
+      Line('  call p_f.7_pasheap11_gcprobemove');
+    Line('.stdone' + IntToStr(FLab) + ':');
+    Inc(FLab);
   end
   else if IsBlob(Dest^.Typ) then
   begin
@@ -31375,6 +32058,18 @@ var
 begin
   if S = nil then
     Exit;
+  { A tracked store is written as its call of pasheap, but for
+    s := s + x: that one keeps the statement EmitStrAppend writes, which
+    adds to the string where it is and stores a pointer only when the
+    block moves, through rt_strappend's own tracked store. As a call it
+    built a new string of the whole length for every piece added
+    (testdata/mailscale did not end). A store into this routine's own
+    frame is no call either (TrackedStore). }
+  if TrackedStore(S) then
+  begin
+    EmitStmtNow(TrackedCall(S));
+    Exit;
+  end;
   FScratchCur := 0;
   SetLength(FScrOff, 0);
   SetLength(FScrK, 0);
@@ -31670,8 +32365,18 @@ begin
           Line('  bl rt_alloc');
           PshK('x0', 1);
           EmitAddr(S^.Dest);
-          Ppop('x1');
-          Line('  str x1, [x0]');
+          if (S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
+            (S^.Name = 'p_f.7_pasheap13_gcprobeassign') then
+          begin
+            Line('  mov x1, x0');
+            Ppop('x0');
+            Line('  bl ' + S^.Name);
+          end
+          else
+          begin
+            Ppop('x1');
+            Line('  str x1, [x0]');
+          end;
         end;
       skWrite, skWriteLn:
         begin
@@ -32453,8 +33158,18 @@ begin
         Line('  call rt_alloc');
         PushK('rax', 1);
         EmitAddr(S^.Dest);
-        Line('  popq %rcx');
-        Line('  movq %rcx, (%rax)');
+        if (S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
+          (S^.Name = 'p_f.7_pasheap13_gcprobeassign') then
+        begin
+          Line('  movq %rax, %rsi');
+          Line('  popq %rdi');
+          Line('  call ' + S^.Name);
+        end
+        else
+        begin
+          Line('  popq %rcx');
+          Line('  movq %rcx, (%rax)');
+        end;
       end;
     skWrite, skWriteLn:
       begin
@@ -33498,6 +34213,11 @@ begin
   if S = nil then
     Exit;
   Result := False;
+  { a tracked store is a call of pasheap, whatever statement it is;
+    but s := s + x, which EmitStrAppend writes with its call after the
+    routine's ret (testdata/coldloop: no loop of it writes its frame) }
+  if TrackedStore(S) then
+    Exit;
   case S^.Kind of
     skBlock:
       begin
@@ -33508,6 +34228,7 @@ begin
       end;
     skAssign:
       begin
+        if NeedsBulkBarrier(S) then Exit;
         { s := s + c, its call after the ret with the registers kept
           around it (P301) }
         if PromoAppendOK(S) then
@@ -34837,6 +35558,7 @@ begin
   if S = nil then
     Exit;
   Result := True;
+  if NeedsBulkBarrier(S) then Exit;
   if not ((S^.Kind = skAssign) or (S^.Kind = skInc) or (S^.Kind = skDec) or
     (S^.Kind = skIf) or (S^.Kind = skWhile) or (S^.Kind = skRepeat) or
     (S^.Kind = skFor) or (S^.Kind = skCase) or (S^.Kind = skBlock) or
@@ -44206,6 +44928,7 @@ begin
             FSym[n].Off := FSym[n].BoxOff;
             FSym[n].ByRef := False;
             FSym[n].Boxed := False;
+            FSym[n].InBox := True;
           end;
           Inc(n);
         end;
@@ -44225,6 +44948,7 @@ begin
     FSym[n].Up := 1;
     FSym[n].ByRef := False;
     FSym[n].Reg := '';
+    FSym[n].InBox := True;
     Inc(n);
   end;
   slot := 0;
@@ -44328,6 +45052,9 @@ begin
   FStubMaps := nil;
   FResReg := '';
   FCurProc := Pr.Sym;
+  FBoxNames := nil;
+  if Pr.Boxing then
+    FBoxNames := Pr.Shared;
   IndexSymbols;
   FShProc := '';
   FPaProc := '';
@@ -45640,6 +46367,7 @@ begin
   Line('  ret');
   Line('');
   Line('rt_execute:');
+  if FStoreBarriers then Line('  call rt_gcrootnote');
   Line('  movq %rdi, 16(%r13)');
   Line('  movq %r13, 32(%rdi)');
   Line('  movl $0, 152(%rdi)');
@@ -45706,6 +46434,20 @@ begin
   Line('  xorq %rdi, %rdi');
   Line('  jmp rt_exit');
   Line('.gsb_run:');
+  Line('  movq 136(%r14), %rdi');
+  Line('  movq 144(%r14), %rsi');
+  Line('  movq $0, 136(%r14)');
+  Line('  movq $0, 144(%r14)');
+  Line('  xorl %eax, %eax');
+  Line('  callq *128(%r14)');
+  Line('  lock incq rt_nlive(%rip)');
+  Line('  jmp rt_goexit');
+  { A routine of the runtime's own (rt_passys, P698): never in the
+    count of live routines, so it takes nothing out as it starts, and
+    counts itself as its routine returns only for rt_goexit to take
+    away. Go keeps its system goroutines out of NumGoroutine the same
+    way (runtime's gcount subtracts sched.ngsys). }
+  Line('rt_gstartsys:');
   Line('  movq 136(%r14), %rdi');
   Line('  movq 144(%r14), %rsi');
   Line('  movq $0, 136(%r14)');
@@ -45869,6 +46611,12 @@ begin
   Line('  movq %r13, %rcx');
   Line('  lock cmpxchgq %rcx, rt_pollerm(%rip)');
   Line('  jne .ml_sleep');
+  { The M that polls helps a marking that runs beside the program in
+    turns between its looks (P698, pasheap's HelperWanted): it joins
+    here when it was picked or left with work to come back to. With
+    the world stopped rt_gcidle takes it there after the look; with
+    no marking open this is two loads and a compare. }
+  Line('  call rt_gcwork');
   Line('  call rt_idlepoll');
   Line('  pushq %rax');
   Line('  call rt_gcidle');
@@ -45969,7 +46717,19 @@ begin
   Line('  testq %rax, %rax');
   Line('  popq %rax');
   Line('  jnz .msi_ret');
-  Line('  cmpq $0, rt_npollwait(%rip)');
+  { The collector's background routine waits on the poller for the next
+    request of a full collection, for as long as the program runs, and
+    says so in pasheap's GcpCoordinatorWaits: its wait is nobody's hope
+    of a wake, as Go's checkdead leaves the system goroutines out
+    (P698). With every M asleep that routine is parked, so the two
+    words agree: 1 and 1 with it, 0 and 0 without. }
+  if FStoreBarriers then
+  begin
+    Line('  movq rt_npollwait(%rip), %rcx');
+    Line('  cmpq v_pasheap.gcpcoordinatorwaits(%rip), %rcx');
+  end
+  else
+    Line('  cmpq $0, rt_npollwait(%rip)');
   Line('  jne .msi_ret');
   Line('  cmpq $0, rt_maindone(%rip)');
   Line('  je .msi_live');
@@ -46269,6 +47029,7 @@ begin
   { pas background F (P639): the same, the routine starting at
     rt_gstartbg }
   EmitPasEntry('rt_pasbg', 'rt_gstartbg', '.pasbg_glob');
+  EmitPasEntry('rt_passys', 'rt_gstartsys', '.passys_glob');
   Line('');
   Line('rt_initsched:');
   Line('  pushq %rbx');
@@ -47296,7 +48057,14 @@ begin
     nobody here: a look that does not wait, and rt_gcidle takes the M to
     the marking (P337) }
   Line('  cmpq $5, 120(%r13)');
-  Line('  jne .ip_wait');
+  Line('  je .ip_look');
+  { nor does a helper of a marking that runs beside the program wait
+    between two turns of its help (P698): its epoch word (M+112) is
+    negative while it is picked for a marking it has not gone back to
+    (pasheap's WakeIdle and HelperLeaves) }
+  Line('  cmpq $0, 112(%r13)');
+  Line('  jge .ip_wait');
+  Line('.ip_look:');
   Line('  xorq %rbx, %rbx');
   Line('.ip_wait:');
   Line('  subq $192, %rsp');
@@ -47429,8 +48197,15 @@ begin
   Line('  je .sm_arm');
   { The sole G can block in a syscall with its P still attached
     (rt_retake skips it). The syscall return wakes note 2. The
-    generation and state checks exclude a call that already ended. }
-  Line('  cmpq $1, rt_mstarted(%rip)');
+    generation and state checks exclude a call that already ended.
+    Every other M must be asleep, not absent (P698): the collector's
+    background routine, parked on the poller, has an M of its own
+    asleep there, and a program whose only routine waits in a syscall
+    must cost as little with it as without. An M that leaves its sleep
+    wakes this note whatever its kind (rt_msleepout). }
+  Line('  movl rt_mstarted(%rip), %eax');
+  Line('  decl %eax');
+  Line('  cmpl %eax, %ebx');
   Line('  jne .sm_tick');
   Line('  cmpq $1, rt_nlive(%rip)');
   Line('  jne .sm_tick');
@@ -47453,7 +48228,9 @@ begin
   Line('  jne .sm_disarm');
   Line('  cmpq rt_allm+88(%rip), %r12');
   Line('  jne .sm_disarm');
-  Line('  cmpq $1, rt_mstarted(%rip)');
+  Line('  movl rt_mstarted(%rip), %eax');
+  Line('  decl %eax');
+  Line('  cmpl %eax, %ebx');
   Line('  jne .sm_disarm');
   Line('  cmpq $1, rt_nlive(%rip)');
   Line('  jne .sm_disarm');
@@ -48251,6 +49028,25 @@ begin
   Line('  call rt_alloc');
   Line('  ret');
   Line('.mc_buf:');
+  if FStoreBarriers then
+  begin
+    { The collector scans both parts with GC word 1, including the
+      inline buffer. A collection between separate allocations could
+      otherwise promote the header before it references the buffer. }
+    Line('  pushq %rdi');
+    Line('  leaq 80(,%rdi,8), %rdi');
+    Line('  movq $1, %rsi');
+    Line('  call rt_alloc');
+    Line('  popq %rcx');
+    Line('  leaq 80(%rax), %rdx');
+    Line('  movq %rdx, 48(%rax)');
+    Line('  movq %rcx, 56(%rax)');
+    Line('  movq $0, 64(%rax)');
+    Line('  movq $0, 72(%rax)');
+    Line('  ret');
+  end
+  else
+  begin
   Line('  pushq %rdi');
   Line('  movq $80, %rdi');
   Line('  movq $1, %rsi');
@@ -48269,6 +49065,7 @@ begin
   Line('  movq $0, 72(%rdx)');
   Line('  movq %rdx, %rax');
   Line('  ret');
+  end;
   Line('');
   { rt_chbput: rdi a locked channel, rsi a word. rax 1 when its buffer
     took the word, 0 when it has none or it is full. rcx, rdx, r8
@@ -48286,7 +49083,16 @@ begin
   Line('  jb .cbp_in');
   Line('  subq 56(%rdi), %rdx');
   Line('.cbp_in:');
-  Line('  movq %rsi, (%r8,%rdx,8)');
+  if FStoreBarriers then
+  begin
+    Line('  pushq %rdi');
+    Line('  leaq (%r8,%rdx,8), %rdi');
+    Line('  leaq p_f.7_pasheap12_gcprobestore(%rip), %rax');
+    Line('  call rt_gocall');
+    Line('  popq %rdi');
+  end
+  else
+    Line('  movq %rsi, (%r8,%rdx,8)');
   Line('  incq %rcx');
   Line('  movq %rcx, 64(%rdi)');
   Line('  movq $1, %rax');
@@ -48312,6 +49118,17 @@ begin
   Line('  jz .cbg_none');
   Line('  movq 72(%rdi), %rsi');
   Line('  movq (%r8,%rsi,8), %rax');
+  if FStoreBarriers then
+  begin
+    Line('  pushq %rdi');
+    Line('  pushq %rsi');
+    Line('  pushq %rax');
+    Line('  movq %rax, %rdi');
+    Line('  call rt_gcchshade');
+    Line('  popq %rax');
+    Line('  popq %rsi');
+    Line('  popq %rdi');
+  end;
   Line('  movq $0, (%r8,%rsi,8)');
   Line('  incq %rsi');
   Line('  cmpq 56(%rdi), %rsi');
@@ -48337,7 +49154,18 @@ begin
   Line('  jb .cbg_t');
   Line('  subq 56(%rdi), %rdx');
   Line('.cbg_t:');
-  Line('  movq %rsi, (%r8,%rdx,8)');
+  if FStoreBarriers then
+  begin
+    Line('  pushq %rdi');
+    Line('  pushq %rdi');
+    Line('  leaq (%r8,%rdx,8), %rdi');
+    Line('  leaq p_f.7_pasheap12_gcprobestore(%rip), %rax');
+    Line('  call rt_gocall');
+    Line('  popq %rdi');
+    Line('  popq %rdi');
+  end
+  else
+    Line('  movq %rsi, (%r8,%rdx,8)');
   Line('  incq 64(%rdi)');
   Line('.cbg_done:');
   Line('  popq %rax');
@@ -48439,6 +49267,8 @@ begin
     Go's ready(next=true) does; an M without a P (inside a system call)
     uses the global queue (P90). }
   Line('rt_ready:');
+  if FStoreBarriers then Line('  call rt_gcrootnote');
+  if FStoreBarriers then Line('.rd_scan_retry:');
   Line('  movl $1, %eax');
   Line('  movl $3, %ecx');
   Line('  lock cmpxchgl %ecx, 152(%rdi)');
@@ -48446,7 +49276,19 @@ begin
   Line('  movl $2, %eax');
   Line('  movl $3, %ecx');
   Line('  lock cmpxchgl %ecx, 152(%rdi)');
-  Line('  jne .rd_done');
+  if FStoreBarriers then
+  begin
+    { Like Go's casgstatus, retry a wake that observed scan ownership.
+      CMPXCHG returned the rejected state even if the owner let go. }
+    Line('  je .rd_queue');
+    Line('  cmpl $32770, %eax');
+    Line('  jne .rd_done');
+    Line('  pause');
+    Line('  jmp .rd_scan_retry');
+    Line('.rd_queue:');
+  end
+  else
+    Line('  jne .rd_done');
   Line('  pushq %rdi');
   Line('  call rt_curm');
   Line('  movq 8(%rax), %rax');
@@ -48521,6 +49363,117 @@ begin
   Line('  movq %r14, (%rdi)');
   Line('  ret');
   { AtomicAdd, AtomicCas and Pause (P98): lock xadd, lock cmpxchg, pause. }
+  if FStoreBarriers then
+  begin
+    Line('rt_gcrootnote:');
+    if FStoreBarriers then
+    begin
+      { A racing note may duplicate an entry or evict a different key.
+        The mutator publishes its log before acknowledging the stop,
+        so neither race can omit the first entry. Compared to Go's
+        runtime/proc.go acquirem, this stub cannot be preempted. }
+      Line('  movq %rdi, %rax');
+      Line('  movq %rdi, %rcx');
+      Line('  shrq $4, %rax');
+      Line('  shrq $17, %rcx');
+      Line('  xorq %rcx, %rax');
+      Line('  andl $65535, %eax');
+      Line('  leaq v_pasheap.gcrootnoted(%rip), %rcx');
+      Line('  cmpq %rdi, (%rcx,%rax,8)');
+      Line('  je .gcrootret');
+      Line('  movq %rdi, (%rcx,%rax,8)');
+    end;
+    Line('  pushq %rdi');
+    Line('  leaq v_pasheap.gcrootn(%rip), %rdi');
+    Line('  movl $1, %esi');
+    Line('  call rt_xadd');
+    Line('  popq %rdi');
+    Line('  cmpq $65536, %rax');
+    Line('  ja .gcrootret');
+    Line('  leaq v_pasheap.gcrootlog(%rip), %rcx');
+    Line('  movq %rdi, -8(%rcx,%rax,8)');
+    Line('.gcrootret:');
+    Line('  ret');
+  end;
+  if FStoreBarriers then
+  begin
+    Line('rt_gcchshade:');
+    Line('  cmpq $0, v_pasheap.gcpchannelmark(%rip)');
+    Line('  je .gcchret');
+    Line('  pushq %rdi');
+    Line('  leaq v_pasheap.gcpchanneln(%rip), %rdi');
+    Line('  movl $1, %esi');
+    Line('  call rt_xadd');
+    Line('  popq %rdi');
+    Line('  cmpq $65536, %rax');
+    Line('  ja .gcchret');
+    Line('  leaq v_pasheap.gcpchannellog(%rip), %rcx');
+    Line('  movq %rdi, -8(%rcx,%rax,8)');
+    Line('.gcchret:');
+    Line('  ret');
+  end;
+  if FStoreBarriers then
+  begin
+    { rt_gcstorep: the store of the managed pointer rdi at rsi, with the
+      arguments of pasheap's GcProbeAssign, which it goes on to when the
+      collector must hear of the store. It is pasheap's RangeIsQuiet for
+      eight bytes in assembly: the generations off, or no cycle marking
+      or sweeping and the place in this routine's stack, in a young
+      object or in an old one whose card is remembered already; then the
+      store, with no call between the test and it, so no place to stop
+      for a cycle. Go's store is CMPL runtime.writeBarrier(SB), $0 and a
+      branch (cmd/compile, writebarrier); the age of the place is what a
+      collector with generations adds. Heap state: +8 its base, +32 its
+      cursor, +48 the table of spans by page of 8 KiB; a span's
+      generation at +160, bit 0 old; a routine's stack from (r14) to
+      8(r14). SHR by cl takes the count modulo 64 (Intel SDM vol. 2B,
+      SAL/SAR/SHL/SHR). rax, rcx and rdx change. }
+    Line('rt_gcstorep:');
+    Line('  cmpq $0, v_pasheap.genenabled(%rip)');
+    Line('  je .gsp_store');
+    Line('  movq v_pasheap.probemarking(%rip), %rax');
+    Line('  orq v_pasheap.sweepbusy(%rip), %rax');
+    Line('  jnz .gsp_slow');
+    Line('  cmpq $0, v_pasheap.probeknowownstack(%rip)');
+    Line('  je .gsp_heap');
+    Line('  cmpq 0(%r14), %rsi');
+    Line('  jb .gsp_heap');
+    Line('  leaq 8(%rsi), %rax');
+    Line('  cmpq 8(%r14), %rax');
+    Line('  jbe .gsp_store');
+    Line('.gsp_heap:');
+    Line('  movq v_pasheap.gcheapstate(%rip), %rax');
+    Line('  testq %rax, %rax');
+    Line('  jz .gsp_slow');
+    Line('  movq %rsi, %rcx');
+    Line('  subq 8(%rax), %rcx');
+    Line('  jb .gsp_slow');
+    Line('  cmpq 32(%rax), %rsi');
+    Line('  jae .gsp_slow');
+    Line('  leaq 7(%rcx), %rdx');
+    Line('  shrq $13, %rcx');
+    Line('  shrq $13, %rdx');
+    Line('  cmpq %rcx, %rdx');
+    Line('  jne .gsp_slow');
+    Line('  movq 48(%rax), %rdx');
+    Line('  movq (%rdx,%rcx,8), %rdx');
+    Line('  testq %rdx, %rdx');
+    Line('  jz .gsp_store');
+    Line('  testb $1, 160(%rdx)');
+    Line('  jz .gsp_store');
+    Line('  movq %rcx, %rdx');
+    Line('  shrq $6, %rdx');
+    Line('  movq v_pasheap.gcleafbase(%rip), %rax');
+    Line('  movq (%rax,%rdx,8), %rax');
+    Line('  shrq %cl, %rax');
+    Line('  testb $1, %al');
+    Line('  jz .gsp_slow');
+    Line('.gsp_store:');
+    Line('  movq %rdi, (%rsi)');
+    Line('  ret');
+    Line('.gsp_slow:');
+    Line('  jmp p_f.7_pasheap13_gcprobeassign');
+  end;
   Line('rt_xadd:');
   Line('  movq %rsi, %rax');
   Line('  lock xaddq %rax, (%rdi)');
@@ -49201,7 +50154,7 @@ begin
   Line('  call rt_cqtake');
   Line('  testq %rax, %rax');
   Line('  jz .cs_buf');
-  Line('  movq %r12, 16(%rax)');
+  EmitParkTransfer('%r12');
   Line('  movq 8(%rax), %rdi');
   Line('  movl $0, (%rbx)');
   Line('  popq %r12');
@@ -49278,6 +50231,7 @@ begin
   Line('  call rt_cqtake');
   Line('  testq %rax, %rax');
   Line('  jz .cr_empty');
+  EmitParkReceive;
   Line('  movq 16(%rax), %rcx');
   Line('  movq 8(%rax), %rdi');
   Line('  movl $0, (%rbx)');
@@ -49400,7 +50354,7 @@ begin
   Line('  call rt_cqtake');
   Line('  testq %rax, %rax');
   Line('  jz .ts_buf');
-  Line('  movq %r12, 16(%rax)');
+  EmitParkTransfer('%r12');
   Line('  movq 8(%rax), %rdi');
   Line('  movl $0, (%rbx)');
   Line('  call rt_ready');
@@ -49466,6 +50420,7 @@ begin
   Line('  call rt_cqtake');
   Line('  testq %rax, %rax');
   Line('  jz .tr_cl');
+  EmitParkReceive;
   Line('  movq 16(%rax), %rcx');
   Line('  movq %rcx, (%r12)');
   Line('  movq 8(%rax), %rdi');
@@ -49620,7 +50575,7 @@ begin
   Line('  shlq $5, %rcx');
   Line('  addq %rbx, %rcx');
   Line('  movq 16(%rcx), %rdx');
-  Line('  movq %rdx, 16(%rax)');
+  EmitParkTransfer('%rdx');
   Line('  movq 8(%rax), %rdx');
   Line('  movq %rdx, (%r13)');
   Line('  jmp .sx_won');
@@ -49656,6 +50611,7 @@ begin
   Line('  call rt_cqtake');
   Line('  testq %rax, %rax');
   Line('  jz .sx_pc');
+  EmitParkReceive;
   Line('  movq 16(%rax), %rdx');
   Line('  movq 16(%r13, %r12, 8), %rcx');
   Line('  shlq $5, %rcx');
@@ -52386,6 +53342,14 @@ begin
   Line('  xorq %rbp, %rbp');
   Line('  call rt_heapinit');
   Line('  movq %r14, rt_maing(%rip)');
+  { The collector's generations, when every unit tells it of its
+    stores (PasGcStart reads the linker's count). Nothing else starts
+    here: the routine of the background collections is made when the
+    heap first asks for one (rt_gccollect), so a program begins as
+    it always did, with two threads; PasGcStart makes the descriptor
+    that routine will wait on, beside the poller's. }
+  Line('  leaq __pasgc_compatible(%rip), %rdi');
+  Line('  call p_f.7_pasheap10_pasgcstart');
   Line('  call pas_main');
   Line('  call rt_waitall');
   Line('  xorq %rdi, %rdi');
@@ -53658,6 +54622,27 @@ begin
   Line('  pushq %r12');
   Line('  leaq rt_heapstate(%rip), %rdi');
   Line('  call p_f.7_pasheap10_pasgccycle');
+  { The routine of the background collections, once: when a routine
+    that allocates has had to run a full collection that was due, in
+    a program with generations and more than one P,
+    PasGcCoordinatorDue gives the descriptor for it to wait on, and
+    rt_passys makes it a routine of the runtime's own (the code, its
+    argument, no second one and no link), as Go's gcenable starts
+    bgsweep and bgscavenge (runtime/mgc.go). Here: the cycle's claim
+    (heap state +224) is still held, so one M does it; this is the
+    collector's own stack, which has the room rt_passys takes without
+    a check; and no runtime lock is held, since a routine that holds
+    one collects nothing (G+184 above). pasheap cannot write a
+    statement for it: the seed's compiler builds that unit. }
+  Line('  call p_f.7_pasheap19_pasgccoordinatordue');
+  Line('  testq %rax, %rax');
+  Line('  jz .gcc_nocoord');
+  Line('  leaq -1(%rax), %rsi');
+  Line('  leaq p_f.7_pasheap16_pasgccoordinator(%rip), %rdi');
+  Line('  xorl %edx, %edx');
+  Line('  xorl %ecx, %ecx');
+  Line('  call rt_passys');
+  Line('.gcc_nocoord:');
   Line('  popq %r12');
   Line('  popq %r12');
   Line('  movq %r12, %r14');
@@ -54889,8 +55874,7 @@ begin
   { x empty: the string read first, as s + x gives it. }
   Line('.sp_same:');
   Line('  movq %rsi, %rax');
-  Line('  movq %rsi, (%rdi)');
-  Line('  movq %rdx, 8(%rdi)');
+  StrPlaceStore;
   Line('  ret');
   { r9 the block's bytes, so the capacity is r9 - 1. A block past 32
     KiB grows where it is when the pages after it are free
@@ -54915,8 +55899,7 @@ begin
   Line('  pushq %rdi');
   Line('  call rt_strgrow');
   Line('  popq %rdi');
-  Line('  movq %rax, (%rdi)');
-  Line('  movq %rdx, 8(%rdi)');
+  StrPlaceStore;
   Line('  ret');
   { rt_strappendc: s := s + c, c a character in cl; the rest as
     rt_strappend. The character waits on the stack for rt_strgrow,
@@ -54967,8 +55950,7 @@ begin
   Line('  call rt_strgrow');
   Line('  popq %rcx');
   Line('  popq %rdi');
-  Line('  movq %rax, (%rdi)');
-  Line('  movq %rdx, 8(%rdi)');
+  StrPlaceStore;
   Line('  ret');
   { rt_strnextcap: r9 a capacity, r10 the length wanted past it; the
     capacity to grow to in r9, Go's nextslicecap: the length when it is
@@ -55169,7 +56151,15 @@ begin
   Line('  movq (%rbx), %rsi');
   Line('  movq %r12, %rcx');
   Line('  call rt_memcpy');
-  Line('  movq %r13, (%rbx)');
+  if FStoreBarriers then
+  begin
+    Line('  movq %rbx, %rdi');
+    Line('  movq %r13, %rsi');
+    Line('  leaq p_f.7_pasheap12_gcprobestore(%rip), %rax');
+    Line('  call rt_gocall');
+  end
+  else
+    Line('  movq %r13, (%rbx)');
   Line('  popq %r15');
   Line('  popq %r13');
   Line('  popq %r12');
@@ -55290,8 +56280,21 @@ begin
   Line('  testq %rcx, %rcx');
   Line('  jz .ap_done');
   Line('  pushq %rdi');
-  Line('  movq %r13, %rsi');
-  Line('  call rt_memcpy');
+  if FStoreBarriers then
+  begin
+    { Go's typed slice copy shades the source and overwritten words.
+      This is also needed when SetLength left the old data pointer. }
+    Line('  movq %rdi, %rsi');
+    Line('  movq %r13, %rdi');
+    Line('  movq %rcx, %rdx');
+    Line('  leaq p_f.7_pasheap11_gcprobemove(%rip), %rax');
+    Line('  call rt_gocall');
+  end
+  else
+  begin
+    Line('  movq %r13, %rsi');
+    Line('  call rt_memcpy');
+  end;
   Line('  popq %rdi');
   Line('  movq 8(%rsp), %r10');
   Line('  testq %r10, %r10');
@@ -55420,7 +56423,7 @@ begin
   Line('  jmp .sl_ret');
   Line('.sl_nil:');
   Line('  xorl %eax, %eax');
-  Line('  movq %rax, (%r12)');
+  EmitResizePointer;
   Line('  movq %rax, 8(%r12)');
   Line('  movq %rax, 16(%r12)');
   Line('  jmp .sl_ret');
@@ -55521,7 +56524,7 @@ begin
   Line('  popq %r11');
   Line('  popq %rax');
   Line('.sl_nodata:');
-  Line('  movq %rax, (%r12)');
+  EmitResizePointer;
   Line('  movq %r13, 8(%r12)');
   Line('  movq %r11, 16(%r12)');
   { the frontier only where the capacity passes the length }
@@ -55591,7 +56594,7 @@ begin
   Line('  call rt_memcpy');
   Line('  popq %rax');
   Line('.sl_snodata:');
-  Line('  movq %rax, (%r12)');
+  EmitResizePointer;
   Line('  movq %r13, 8(%r12)');
   Line('.sl_ret:');
   Line('  popq %r9');
@@ -56456,10 +57459,12 @@ begin
   FStubMaps := nil;
   FResReg := '';
   FCurProc := 'pas_main';
+  FBoxNames := nil;
   FShProc := '';
   FPaProc := '';
   FKeepAs := -1;
   FIsUnit := Prog.IsUnit;
+  FStoreBarriers := not (Prog.IsUnit and (ToLower(Prog.Name) = 'pasheap'));
   { the units that are the runtime's (P293): the collector, the
     scheduler's primitives and the debugger keep their state across
     instructions no signal may stop between, as Go never stops its
@@ -57240,7 +58245,10 @@ begin
       end
       else
       begin
-        Line('  .quad 0');
+        if FTypes[FTypes[i].Elem].Kind in [tykPointer, tykClass] then
+          Line('  .quad 0')
+        else
+          Line('  .quad 2');
         Line('  .quad 8');
       end;
       Line('  .quad ' + IntToStr(TSize(FTypes[i].Elem2)));
@@ -57808,13 +58816,29 @@ begin
   for i := 0 to High(Prog.Vars) do
     if (Prog.Vars[i].Init = '') and (not Prog.Vars[i].Ext) then
     begin
-      Line('.section .data.' + VarLabel(GlobName(Prog.Vars[i])) + ',"aw"');
+      { The collector's zero-initialized queues, bitmaps and counters
+        occupy memory only. GNU ld still places their NOBITS sections
+        inside the Pascal global address range before _edata. }
+      if Prog.IsUnit and (ToLower(Prog.Name) = 'pasheap') then
+      begin
+        if FArm then
+          Line('.section pasgcwork.' + VarLabel(GlobName(Prog.Vars[i])) + ',"aw",%nobits')
+        else
+          Line('.section pasgcwork.' + VarLabel(GlobName(Prog.Vars[i])) + ',"aw",@nobits');
+      end
+      else
+        Line('.section .data.' + VarLabel(GlobName(Prog.Vars[i])) + ',"aw"');
       Line('.balign ' + IntToStr(GlobAlign(Prog.Vars[i].Typ)));
       if Prog.Vars[i].Pub then
         Line('.globl ' + VarLabel(GlobName(Prog.Vars[i])));
       Line(VarLabel(GlobName(Prog.Vars[i])) + ':');
       Line('  .space ' + IntToStr(Align8(SlotSize(Prog.Vars[i].Typ))));
     end;
+  if Prog.IsUnit then
+  begin
+    Line('.section pasgcunits,"a"');
+    Line('  .byte 1');
+  end;
   { The globals that hold a pointer, for the collector (P95b): address,
     size and GC word, in a section the linker gathers from every object
     file; the runtime reads it between __start_pasgcroots and
@@ -63887,6 +64911,7 @@ begin
   Line('  ldr x30, [sp], #16');
   Line('  ret');
   Line('rt_execute:');
+  if FStoreBarriers then Line('  bl rt_gcrootnote');
   Line('  str x0, [x21, #16]');
   Line('  str x21, [x0, #32]');
   Line('  str wzr, [x0, #152]');
@@ -64000,6 +65025,22 @@ begin
   Line('  add x10, x10, #1');
   Line('  stlxr w11, x10, [x9]');
   Line('  cbnz w11, .gsb_inc');
+  Line('  b rt_goexit');
+  { a routine of the runtime's own, as on amd64 (P698): never counted,
+    back in the count as its routine returns for rt_goexit }
+  Line('rt_gstartsys:');
+  Line('  ldr x0, [x28, #136]');
+  Line('  ldr x1, [x28, #144]');
+  Line('  stp xzr, xzr, [x28, #136]');
+  Line('  mov x9, x8');
+  Line('  mov x8, xzr');
+  Line('  blr x9');
+  LeaS('rt_nlive', 'x9');
+  Line('.gss_inc:');
+  Line('  ldaxr x10, [x9]');
+  Line('  add x10, x10, #1');
+  Line('  stlxr w11, x10, [x9]');
+  Line('  cbnz w11, .gss_inc');
   Line('  b rt_goexit');
   Line('rt_goexit:');
   Line('  mov w9, #4');
@@ -64153,6 +65194,9 @@ begin
   Line('  cbnz x10, .ml_pclr');
   Line('  stlxr w11, x21, [x9]');
   Line('  cbnz w11, .ml_pcas');
+  { the M that polls joins a marking beside the program in turns, as
+    on amd64 (P698) }
+  Line('  bl rt_gcwork');
   Line('  bl rt_idlepoll');
   Line('  mov x19, x0');
   Line('  bl rt_gcidle');
@@ -64262,7 +65306,15 @@ begin
   Line('  b .msi_tp');
   Line('.msi_tn:');
   LdS('rt_npollwait', 'x12');
-  Line('  cbnz x12, .msi_ret');
+  { the collector's background routine apart, as on amd64 (P698) }
+  if FStoreBarriers then
+  begin
+    LdS('v_pasheap.gcpcoordinatorwaits', 'x13');
+    Line('  cmp x12, x13');
+    Line('  b.ne .msi_ret');
+  end
+  else
+    Line('  cbnz x12, .msi_ret');
   LdS('rt_maindone', 'x12');
   Line('  cbz x12, .msi_live');
   LdS('rt_nlive', 'x12');
@@ -64600,6 +65652,7 @@ begin
   Line('  ret');
   EmitPasEntryArm('rt_pas', 'rt_gstart', '');
   EmitPasEntryArm('rt_pasbg', 'rt_gstartbg', 'bg');
+  EmitPasEntryArm('rt_passys', 'rt_gstartsys', 'sys');
   Line('rt_initsched:');
   Line('  stp x29, x30, [sp, #-16]!');
   Psh('x19');
@@ -65566,7 +66619,14 @@ begin
   Line('  add x9, x21, #120');
   Line('  ldar x9, [x9]');
   Line('  cmp x9, #5');
-  Line('  b.ne .aip_wait');
+  Line('  b.eq .aip_look');
+  { nor between two turns of its help beside the program, as on amd64
+    (P698): the epoch word (M+112) negative, its bit 63 set (ARM DDI
+    0487 M.c C6.2.479 TBZ, which leaves the flags) }
+  Line('  add x9, x21, #112');
+  Line('  ldar x9, [x9]');
+  Line('  tbz x9, #63, .aip_wait');
+  Line('.aip_look:');
   Line('  mov x23, xzr');
   Line('.aip_wait:');
   LdS('rt_epfd', 'x0');
@@ -65703,11 +66763,13 @@ begin
   Line('  ret');
   Line('rt_ready:');
   Line('  str x30, [sp, #-16]!');
+  if FStoreBarriers then Line('  bl rt_gcrootnote');
   { P195: current Go atomic_arm64.s Cas uses LDAXRW/STLXRW in the
     base path. Ready publishes transferred channel/sync data; the
     parking CAS must acquire a wake that won its race and release
     the saved stack context when it actually parks. Relaxed exclusive
     pairs do not establish either edge on real arm64 hardware. }
+  if FStoreBarriers then Line('.rd_scan_retry:');
   Line('  add x9, x0, #152');
   Line('  mov w1, #1');
   Line('  mov w2, #3');
@@ -65736,6 +66798,15 @@ begin
   Line('  ret');
   Line('.rd_clr:');
   Line('  clrex');
+  if FStoreBarriers then
+  begin
+    { ArmGStatusCas leaves the rejected state in w3 on both paths. }
+    Line('  mov w4, #32770');
+    Line('  cmp w3, w4');
+    Line('  b.ne .rd_done');
+    Line('  yield');
+    Line('  b .rd_scan_retry');
+  end;
   Line('.rd_done:');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
@@ -65962,6 +67033,112 @@ begin
   Line('  ret');
   { AtomicAdd, AtomicCas and Pause (P98), the shape of Go's Xadd64 and
     Cas64 on arm64: ldaxr/stlxr pairs, clrex on the failed compare. }
+  if FStoreBarriers then
+  begin
+    Line('rt_gcrootnote:');
+    if FStoreBarriers then
+    begin
+      { The aligned lookup is a hint; Go's atomic.Load64 and Store64
+        use LDAR and STLR on this target. }
+      Line('  lsr x9, x0, #4');
+      Line('  eor x9, x9, x0, lsr #17');
+      Line('  and x9, x9, #0xffff');
+      LeaS('v_pasheap.gcrootnoted', 'x10');
+      Line('  add x10, x10, x9, lsl #3');
+      Line('  ldar x9, [x10]');
+      Line('  cmp x9, x0');
+      Line('  b.eq .gcrootret');
+      Line('  stlr x0, [x10]');
+    end;
+    Line('  stp x0, x30, [sp, #-16]!');
+    LeaS('v_pasheap.gcrootn', 'x0');
+    Line('  mov x1, #1');
+    Line('  bl rt_xadd');
+    Line('  mov x9, x0');
+    Line('  ldp x0, x30, [sp], #16');
+    Line('  cmp x9, #16, lsl #12');
+    Line('  b.hi .gcrootret');
+    Line('  sub x9, x9, #1');
+    LeaS('v_pasheap.gcrootlog', 'x10');
+    Line('  str x0, [x10, x9, lsl #3]');
+    Line('.gcrootret:');
+    Line('  ret');
+  end;
+  if FStoreBarriers then
+  begin
+    Line('rt_gcchshade:');
+    LdS('v_pasheap.gcpchannelmark', 'x9');
+    Line('  cbz x9, .gcchret');
+    Line('  stp x0, x30, [sp, #-16]!');
+    LeaS('v_pasheap.gcpchanneln', 'x0');
+    Line('  mov x1, #1');
+    Line('  bl rt_xadd');
+    Line('  mov x9, x0');
+    Line('  ldp x0, x30, [sp], #16');
+    Line('  cmp x9, #16, lsl #12');
+    Line('  b.hi .gcchret');
+    Line('  sub x9, x9, #1');
+    LeaS('v_pasheap.gcpchannellog', 'x10');
+    Line('  str x0, [x10, x9, lsl #3]');
+    Line('.gcchret:');
+    Line('  ret');
+  end;
+  if FStoreBarriers then
+  begin
+    { rt_gcstorep as on amd64: the pointer x0 stored at x1, or on to
+      pasheap's GcProbeAssign with the same arguments. The three words a
+      cycle changes are read with LDAR, as AtomicLoad reads them; LSR by
+      a register takes the count modulo 64 (Arm ARM C6.2, LSRV). x9 to
+      x12 and x16 change. }
+    Line('rt_gcstorep:');
+    LdS('v_pasheap.genenabled', 'x9');
+    Line('  cbz x9, .agsp_store');
+    LeaS('v_pasheap.probemarking', 'x9');
+    Line('  ldar x9, [x9]');
+    Line('  cbnz x9, .agsp_slow');
+    LeaS('v_pasheap.sweepbusy', 'x9');
+    Line('  ldar x9, [x9]');
+    Line('  cbnz x9, .agsp_slow');
+    LdS('v_pasheap.probeknowownstack', 'x9');
+    Line('  cbz x9, .agsp_heap');
+    Line('  ldr x9, [x28]');
+    Line('  cmp x1, x9');
+    Line('  b.lo .agsp_heap');
+    Line('  ldr x9, [x28, #8]');
+    Line('  add x10, x1, #8');
+    Line('  cmp x10, x9');
+    Line('  b.ls .agsp_store');
+    Line('.agsp_heap:');
+    LdS('v_pasheap.gcheapstate', 'x9');
+    Line('  cbz x9, .agsp_slow');
+    Line('  ldr x10, [x9, #8]');
+    Line('  subs x10, x1, x10');
+    Line('  b.lo .agsp_slow');
+    Line('  add x11, x9, #32');
+    Line('  ldar x11, [x11]');
+    Line('  cmp x1, x11');
+    Line('  b.hs .agsp_slow');
+    Line('  add x11, x10, #7');
+    Line('  lsr x10, x10, #13');
+    Line('  lsr x11, x11, #13');
+    Line('  cmp x10, x11');
+    Line('  b.ne .agsp_slow');
+    Line('  ldr x11, [x9, #48]');
+    Line('  ldr x11, [x11, x10, lsl #3]');
+    Line('  cbz x11, .agsp_store');
+    Line('  ldr x12, [x11, #160]');
+    Line('  tbz x12, #0, .agsp_store');
+    Line('  lsr x11, x10, #6');
+    LdS('v_pasheap.gcleafbase', 'x12');
+    Line('  ldr x12, [x12, x11, lsl #3]');
+    Line('  lsr x12, x12, x10');
+    Line('  tbz x12, #0, .agsp_slow');
+    Line('.agsp_store:');
+    Line('  str x0, [x1]');
+    Line('  ret');
+    Line('.agsp_slow:');
+    Line('  b p_f.7_pasheap13_gcprobeassign');
+  end;
   Line('rt_xadd:');
   Line('.xadd_l:');
   Line('  ldaxr x2, [x0]');
@@ -66548,7 +67725,9 @@ begin
   Line('  mov w23, #1');
   Line('  cmp w19, w9');
   Line('  b.eq .sm_arm');
-  Line('  cmp x9, #1');
+  { every other M asleep, as on amd64 (P698) }
+  Line('  sub w9, w9, #1');
+  Line('  cmp w19, w9');
   Line('  b.ne .sm_tick');
   LdS('rt_nlive', 'x9');
   Line('  cmp x9, #1');
@@ -66579,7 +67758,8 @@ begin
   Line('  cmp x22, x9');
   Line('  b.ne .sm_disarm');
   LdS('rt_mstarted', 'x9');
-  Line('  cmp x9, #1');
+  Line('  sub w9, w9, #1');
+  Line('  cmp w19, w9');
   Line('  b.ne .sm_disarm');
   LdS('rt_nlive', 'x9');
   Line('  cmp x9, #1');
@@ -67034,6 +68214,9 @@ begin
   Line('  bl rt_heapinit');
   LeaS('rt_maing', 'x9');
   Line('  str x28, [x9]');
+  { the collector's generations, as on amd64 }
+  LeaS('__pasgc_compatible', 'x0');
+  Line('  bl p_f.7_pasheap10_pasgcstart');
   Line('  bl pas_main');
   Line('  bl rt_waitall');
   Line('  mov x0, xzr');
@@ -68416,6 +69599,15 @@ begin
   Line('  str x19, [sp, #-16]!');
   LeaS('rt_heapstate', 'x0');
   Line('  bl p_f.7_pasheap10_pasgccycle');
+  { the routine of the background collections, once, as on amd64 }
+  Line('  bl p_f.7_pasheap19_pasgccoordinatordue');
+  Line('  cbz x0, .agc_nocoord');
+  Line('  sub x1, x0, #1');
+  LeaS('p_f.7_pasheap16_pasgccoordinator', 'x0');
+  Line('  mov x2, xzr');
+  Line('  mov x3, xzr');
+  Line('  bl rt_passys');
+  Line('.agc_nocoord:');
   Line('  ldr x19, [sp], #16');
   Line('  mov x28, x19');
   Line('  ldr x16, [x28, #40]');
@@ -69549,7 +70741,15 @@ begin
   Line('  ldr x1, [x19]');
   Line('  mov x2, x20');
   Line('  bl rt_memcpy');
-  Line('  str x22, [x19]');
+  if FStoreBarriers then
+  begin
+    Line('  mov x0, x19');
+    Line('  mov x1, x22');
+    LeaS('p_f.7_pasheap12_gcprobestore', 'x17');
+    Line('  bl rt_gocall');
+  end
+  else
+    Line('  str x22, [x19]');
   Line('  ldp x22, x23, [sp], #16');
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
@@ -69693,8 +70893,17 @@ begin
   Line('  str x2, [x12, #8]');
   Line('  ret');
   Line('.asp_same:');
-  Line('  stp x1, x2, [x0]');
-  Line('  mov x0, x1');
+  if FStoreBarriers then
+  begin
+    Line('  mov x9, x0');
+    Line('  mov x0, x1');
+    StrPlaceStore;
+  end
+  else
+  begin
+    Line('  stp x1, x2, [x0]');
+    Line('  mov x0, x1');
+  end;
   Line('  ret');
   { A block past 32 KiB grows where it is when the pages after it are
     free (rt_strextend), else it is copied; rt_strnextcap keeps x10. }
@@ -69718,7 +70927,7 @@ begin
   Line('  stp x0, x30, [sp, #-16]!');
   Line('  bl rt_strgrow');
   Line('  ldp x9, x30, [sp], #16');
-  Line('  stp x0, x2, [x9]');
+  StrPlaceStore;
   Line('  ret');
   { rt_strappendc: x3 a character, the rest as rt_strappend; the
     character waits on the stack for rt_strgrow. The emitter writes the
@@ -69769,7 +70978,7 @@ begin
   Line('  bl rt_strgrow');
   Line('  add sp, sp, #16');
   Line('  ldp x9, x30, [sp], #16');
-  Line('  stp x0, x2, [x9]');
+  StrPlaceStore;
   Line('  ret');
   { rt_strnextcap as on amd64: x5 a capacity, x6 the length wanted; the
     capacity to grow to in x5. x7 and x8 change; ADD (shifted register)
@@ -69908,6 +71117,24 @@ begin
   Line('  b rt_alloc');
   { A buffered channel as on amd64 (1.0.85). }
   Line('.amc_buf:');
+  if FStoreBarriers then
+  begin
+    Line('  stp x19, x30, [sp, #-16]!');
+    Line('  mov x19, x0');
+    Line('  mov x0, #80');
+    Line('  add x0, x0, x19, lsl #3');
+    Line('  mov x1, #1');
+    Line('  bl rt_alloc');
+    Line('  add x9, x0, #80');
+    Line('  str x9, [x0, #48]');
+    Line('  str x19, [x0, #56]');
+    Line('  str xzr, [x0, #64]');
+    Line('  str xzr, [x0, #72]');
+    Line('  ldp x19, x30, [sp], #16');
+    Line('  ret');
+  end
+  else
+  begin
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
   Line('  mov x19, x0');
@@ -69926,6 +71153,7 @@ begin
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
+  end;
   { rt_chbput: x0 a locked channel, x1 a word; x0 1 when its buffer took
     it, 0 when none or full. x9-x12 change. }
   Line('rt_chbput:');
@@ -69941,7 +71169,16 @@ begin
   Line('  b.lo .acbp_in');
   Line('  sub x12, x12, x11');
   Line('.acbp_in:');
-  Line('  str x1, [x9, x12, lsl #3]');
+  if FStoreBarriers then
+  begin
+    Line('  stp x0, x30, [sp, #-16]!');
+    Line('  add x0, x9, x12, lsl #3');
+    LeaS('p_f.7_pasheap12_gcprobestore', 'x17');
+    Line('  bl rt_gocall');
+    Line('  ldp x0, x30, [sp], #16');
+  end
+  else
+    Line('  str x1, [x9, x12, lsl #3]');
   Line('  add x10, x10, #1');
   Line('  str x10, [x0, #64]');
   Line('  mov x0, #1');
@@ -69964,6 +71201,15 @@ begin
   Line('  ldr x9, [x19, #48]');
   Line('  ldr x11, [x19, #72]');
   Line('  ldr x20, [x9, x11, lsl #3]');
+  if FStoreBarriers then
+  begin
+    Line('  stp x9, x10, [sp, #-16]!');
+    Psh('x11');
+    Line('  mov x0, x20');
+    Line('  bl rt_gcchshade');
+    Ppop('x11');
+    Line('  ldp x9, x10, [sp], #16');
+  end;
   Line('  str xzr, [x9, x11, lsl #3]');
   Line('  add x11, x11, #1');
   Line('  ldr x12, [x19, #56]');
@@ -69989,7 +71235,15 @@ begin
   Line('  b.lo .acbg_t');
   Line('  sub x11, x11, x12');
   Line('.acbg_t:');
-  Line('  str x13, [x9, x11, lsl #3]');
+  if FStoreBarriers then
+  begin
+    Line('  add x0, x9, x11, lsl #3');
+    Line('  mov x1, x13');
+    LeaS('p_f.7_pasheap12_gcprobestore', 'x17');
+    Line('  bl rt_gocall');
+  end
+  else
+    Line('  str x13, [x9, x11, lsl #3]');
   Line('  add x10, x10, #1');
   Line('  str x10, [x19, #64]');
   Line('.acbg_done:');
@@ -70093,7 +71347,7 @@ begin
   Line('  add x0, x19, #16');
   Line('  bl rt_cqtake');
   Line('  cbz x0, .acs_buf');
-  Line('  str x20, [x0, #16]');
+  EmitParkTransfer('x20');
   Line('  ldr x0, [x0, #8]');
   Line('  stlr wzr, [x19]');
   Line('  bl rt_ready');
@@ -70179,6 +71433,7 @@ begin
   Line('  add x0, x19, #32');
   Line('  bl rt_cqtake');
   Line('  cbz x0, .acr_empty');
+  EmitParkReceive;
   Line('  ldr x20, [x0, #16]');
   Line('  ldr x0, [x0, #8]');
   Line('  stlr wzr, [x19]');
@@ -70275,7 +71530,7 @@ begin
   Line('  add x0, x19, #16');
   Line('  bl rt_cqtake');
   Line('  cbz x0, .axs_buf');
-  Line('  str x20, [x0, #16]');
+  EmitParkTransfer('x20');
   Line('  ldr x0, [x0, #8]');
   Line('  stlr wzr, [x19]');
   Line('  bl rt_ready');
@@ -70333,6 +71588,7 @@ begin
   Line('  add x0, x19, #32');
   Line('  bl rt_cqtake');
   Line('  cbz x0, .axr_cl');
+  EmitParkReceive;
   Line('  ldr x9, [x0, #16]');
   Line('  str x9, [x20]');
   Line('  ldr x0, [x0, #8]');
@@ -70468,7 +71724,7 @@ begin
   Line('  bl rt_cqtake');
   Line('  cbz x0, .asx_pb');
   Line('  ldr x9, [x24, #16]');
-  Line('  str x9, [x0, #16]');
+  EmitParkTransfer('x9');
   Line('  ldr x9, [x0, #8]');
   Line('  str x9, [x22]');
   Line('  b .asx_won');
@@ -70491,6 +71747,7 @@ begin
   Line('  add x0, x0, #32');
   Line('  bl rt_cqtake');
   Line('  cbz x0, .asx_pc');
+  EmitParkReceive;
   Line('  ldr x9, [x0, #16]');
   Line('  ldr x10, [x24, #16]');
   Line('  str x9, [x10]');
@@ -71543,8 +72800,18 @@ begin
   Line('  mul x2, x21, x22');
   Line('  cbz x2, .aap_done');
   Line('  mov x24, x0');
-  Line('  mov x1, x20');
-  Line('  bl rt_memcpy');
+  if FStoreBarriers then
+  begin
+    Line('  mov x1, x0');
+    Line('  mov x0, x20');
+    LeaS('p_f.7_pasheap11_gcprobemove', 'x17');
+    Line('  bl rt_gocall');
+  end
+  else
+  begin
+    Line('  mov x1, x20');
+    Line('  bl rt_memcpy');
+  end;
   Line('  mov x0, x24');
   Line('  cbz x23, .aap_done');
   Line('.aap_sl:');
@@ -71645,7 +72912,14 @@ begin
   Line('  str x20, [x19, #16]');
   Line('  b .asl_ret');
   Line('.asl_nil:');
-  Line('  stp xzr, xzr, [x19]');
+  if FStoreBarriers then
+  begin
+    Line('  mov x9, xzr');
+    EmitResizePointer;
+    Line('  str xzr, [x19, #8]');
+  end
+  else
+    Line('  stp xzr, xzr, [x19]');
   Line('  str xzr, [x19, #16]');
   Line('  b .asl_ret');
   Line('.asl_grow:');
@@ -71718,7 +72992,7 @@ begin
   Line('.asl_sd:');
   Line('  ldr x9, [sp], #16');
   Line('.asl_nodata:');
-  Line('  str x9, [x19]');
+  EmitResizePointer;
   Line('  str x20, [x19, #8]');
   Line('  str x24, [x19, #16]');
   Line('  cmp x24, x20');
@@ -71773,7 +73047,7 @@ begin
   Line('  bl rt_memcpy');
   Line('  ldr x9, [sp], #16');
   Line('.asl_snodata:');
-  Line('  str x9, [x19]');
+  EmitResizePointer;
   Line('  str x20, [x19, #8]');
   Line('.asl_ret:');
   Line('  ldp x25, x26, [sp], #16');
@@ -71829,9 +73103,14 @@ end;
   way to the global queue. }
 procedure TEmitter.EmitPasEntry(const Entry, Start, Glob: string);
 var
-  bg: Boolean;
+  bg, sys: Boolean;
 begin
-  bg := Start = 'rt_gstartbg';
+  { sys: a routine of the runtime's own, the collector's (P698). It is
+    not counted, it has no number (id 0: the numbers a program and its
+    debugger see are those of the routines the program made), and it
+    is a background routine for what it starts. }
+  sys := Start = 'rt_gstartsys';
+  bg := (Start = 'rt_gstartbg') or sys;
   Line(Entry + ':');
   Line('  pushq %rdi');
   Line('  pushq %rsi');
@@ -71856,10 +73135,15 @@ begin
   Line('  movq $0, 56(%rax)');
   Line('  movq 32(%r14), %r11');
   Line('  movq %r11, 32(%rax)');
-  Line('  lock incq rt_nlive(%rip)');
-  Line('  lock incq rt_goidseq(%rip)');
-  Line('  movq rt_goidseq(%rip), %rcx');
-  Line('  movq %rcx, 176(%rax)');
+  if sys then
+    Line('  movq $0, 176(%rax)')
+  else
+  begin
+    Line('  lock incq rt_nlive(%rip)');
+    Line('  lock incq rt_goidseq(%rip)');
+    Line('  movq rt_goidseq(%rip), %rcx');
+    Line('  movq %rcx, 176(%rax)');
+  end;
   Line('  movq $0, 232(%rax)');
   Line('  movq $0, 184(%rax)');
   { a routine starts with Carry 0 (P108): the record may be a reused one }
@@ -71892,6 +73176,12 @@ begin
     walks every record that is not dead, and this one's arguments are
     what keeps them alive until it runs (P95b). }
   Line('  movl $3, 152(%rax)');
+  if FStoreBarriers then
+  begin
+    Line('  movq %rax, %rdi');
+    Line('  call rt_gcrootnote');
+    Line('  movq %rdi, %rax');
+  end;
   { A new routine goes to this P's runnext, as Go's newproc does; the
     spawner keeps running and the M that parks next takes it (P90). }
   Line('  movq %rax, %rsi');
@@ -71913,9 +73203,10 @@ end;
   the second one's labels apart. }
 procedure TEmitter.EmitPasEntryArm(const Entry, Start, Sfx: string);
 var
-  bg: Boolean;
+  bg, sys: Boolean;
 begin
-  bg := Start = 'rt_gstartbg';
+  sys := Start = 'rt_gstartsys';
+  bg := (Start = 'rt_gstartbg') or sys;
   Line('.globl ' + Entry);
   Line(Entry + ':');
   Line('  str x30, [sp, #-16]!');
@@ -71942,19 +73233,24 @@ begin
   Line('  str xzr, [x0, #56]');
   Line('  ldr x9, [x28, #32]');
   Line('  str x9, [x0, #32]');
-  LeaS('rt_nlive', 'x9');
-  Line('.pas_inc' + Sfx + ':');
-  Line('  ldxr x10, [x9]');
-  Line('  add x10, x10, #1');
-  Line('  stxr w11, x10, [x9]');
-  Line('  cbnz w11, .pas_inc' + Sfx);
-  LeaS('rt_goidseq', 'x9');
-  Line('.gid_inc' + Sfx + ':');
-  Line('  ldxr x10, [x9]');
-  Line('  add x10, x10, #1');
-  Line('  stxr w11, x10, [x9]');
-  Line('  cbnz w11, .gid_inc' + Sfx);
-  Line('  str x10, [x0, #176]');
+  if sys then
+    Line('  str xzr, [x0, #176]')
+  else
+  begin
+    LeaS('rt_nlive', 'x9');
+    Line('.pas_inc' + Sfx + ':');
+    Line('  ldxr x10, [x9]');
+    Line('  add x10, x10, #1');
+    Line('  stxr w11, x10, [x9]');
+    Line('  cbnz w11, .pas_inc' + Sfx);
+    LeaS('rt_goidseq', 'x9');
+    Line('.gid_inc' + Sfx + ':');
+    Line('  ldxr x10, [x9]');
+    Line('  add x10, x10, #1');
+    Line('  stxr w11, x10, [x9]');
+    Line('  cbnz w11, .gid_inc' + Sfx);
+    Line('  str x10, [x0, #176]');
+  end;
   Line('  str xzr, [x0, #232]');
   Line('  str xzr, [x0, #184]');
   { New and reused routines start with Carry 0 and DIT disabled
@@ -71984,6 +73280,7 @@ begin
   { Runnable (3), not dead: see amd64 (P95b). }
   Line('  mov w9, #3');
   Line('  str w9, [x0, #152]');
+  if FStoreBarriers then Line('  bl rt_gcrootnote');
   { A new routine goes to this P's runnext (P90). }
   Line('  mov x1, x0');
   Line('  ldr x9, [x28, #32]');

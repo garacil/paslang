@@ -1,0 +1,171 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: the quick path of a tracked store loses no object.
+
+  A tracked store asks pasheap's RangeIsQuiet whether the collector must
+  hear of it and, when it need not, stores at once, with no lock. The
+  answer is yes for a young place and for an old one whose card is
+  already remembered; an old place with a clean card must go the locked
+  way and be remembered, or the next minor collection frees the young
+  object it now owns.
+
+  Four routines each hold a shelf that a full collection has aged. They
+  store young nodes, strings and slices into its cells, copy whole cells
+  over each other and relink a ring of old nodes, while what they
+  allocate keeps minor collections coming. A second array takes pointer
+  stores and nothing else, so no other store remembers its cards for
+  them: a pointer store that told the collector nothing is seen there. Every minor is checked against
+  a full trace (GcProbeAuditMinors), which stops the program at a young
+  object no store reported, and the routines read back what they stored. }
+program gcquietstore;
+
+uses sysutils, pasheap;
+
+const
+  Routines = 4;
+  Cells = 512;
+  Ring = 64;
+  Rounds = 20000;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Value: Integer;
+  end;
+  TCell = record
+    Node: PNode;
+    Title: string;
+    Items: array of Integer;
+    Stamp: Integer;
+  end;
+  TShelf = record
+    Cell: array of TCell;
+    Old: array of PNode;
+    Solo: array of PNode;
+    SoloStamp: array of Integer;
+  end;
+
+var
+  Shelves: array[0..Routines - 1] of TShelf;
+  Workers: waitgroup;
+  Failures, Minors, Majors, w, i: Integer;
+
+procedure Fail(const What: string; Who, Slot: Integer);
+begin
+  if AtomicAdd(@Failures, 1) = 1 then
+    WriteLn('gcquietstore: routine ', Who, ' cell ', Slot, ': ', What);
+end;
+
+procedure Verify(Who, Slot: Integer);
+var
+  stamp: Integer;
+begin
+  stamp := Shelves[Who].Cell[Slot].Stamp;
+  if stamp <> 0 then
+  begin
+    if (Shelves[Who].Cell[Slot].Node = nil) or (Shelves[Who].Cell[Slot].Node^.Value <> stamp) then
+      Fail('the node is not the one stored', Who, Slot)
+    else if Shelves[Who].Cell[Slot].Title <> IntToStr(stamp) + 'x' then
+      Fail('the string is not the one stored', Who, Slot)
+    else if (Length(Shelves[Who].Cell[Slot].Items) <> 2) or (Shelves[Who].Cell[Slot].Items[0] <> stamp) or
+      (Shelves[Who].Cell[Slot].Items[1] <> stamp + 1) then
+      Fail('the slice is not the one stored', Who, Slot);
+  end;
+  stamp := Shelves[Who].SoloStamp[Slot];
+  if stamp <> 0 then
+    if (Shelves[Who].Solo[Slot] = nil) or (Shelves[Who].Solo[Slot]^.Value <> stamp) then
+      Fail('the node stored alone is not the one stored', Who, Slot);
+end;
+
+procedure Work(Who: Integer);
+var
+  r, k, k2, seed, stamp: Integer;
+  n, m: PNode;
+  s: string;
+  a: array of Integer;
+begin
+  seed := 12345 + 7919 * Who;
+  for r := 1 to Rounds do
+  begin
+    seed := (seed * 6364136223846793005 + 1442695040888963407) and $7FFFFFFFFFFFFFFF;
+    k := (seed shr 20) and (Cells - 1);
+    k2 := (seed shr 40) and (Cells - 1);
+    stamp := Who * 10000000 + r;
+    New(n);
+    n^.Next := nil;
+    n^.Value := stamp;
+    s := IntToStr(stamp) + 'x';
+    SetLength(a, 2);
+    a[0] := stamp;
+    a[1] := stamp + 1;
+    { a pointer, a string and a slice into an aged cell }
+    Shelves[Who].Cell[k].Node := n;
+    Shelves[Who].Cell[k].Title := s;
+    Shelves[Who].Cell[k].Items := a;
+    Shelves[Who].Cell[k].Stamp := stamp;
+    a := nil;
+    { a whole cell over another, and a young node hung from an old one }
+    if (r and 7) = 0 then
+      Shelves[Who].Cell[k2] := Shelves[Who].Cell[k];
+    Shelves[Who].Old[r and (Ring - 1)]^.Next := n;
+    { a young node that an aged array alone owns }
+    New(m);
+    m^.Next := nil;
+    m^.Value := stamp + 5;
+    Shelves[Who].Solo[k2] := m;
+    Shelves[Who].SoloStamp[k2] := stamp + 5;
+    if (r and 63) = 0 then
+    begin
+      Verify(Who, k);
+      Verify(Who, k2);
+      Verify(Who, (k + r) and (Cells - 1));
+      if Shelves[Who].Old[r and (Ring - 1)]^.Next^.Value <> stamp then
+        Fail('the node hung from an old one is not the one stored', Who, r and (Ring - 1));
+    end;
+  end;
+  for k := 0 to Cells - 1 do
+    Verify(Who, k);
+  Workers.Done;
+end;
+
+begin
+  if not GcConfigure(-1, 1048576) then
+    Halt(1);
+  GcProbeAuditMinors;
+  for w := 0 to Routines - 1 do
+  begin
+    SetLength(Shelves[w].Cell, Cells);
+    SetLength(Shelves[w].Old, Ring);
+    SetLength(Shelves[w].Solo, Cells);
+    SetLength(Shelves[w].SoloStamp, Cells);
+    for i := 0 to Ring - 1 do
+    begin
+      New(Shelves[w].Old[i]);
+      Shelves[w].Old[i]^.Next := nil;
+      Shelves[w].Old[i]^.Value := -1;
+    end;
+  end;
+  { a full collection ages the shelves and the rings }
+  if GcCollect <> 1 then
+    Halt(1);
+  if not GcConfigure(50, 1048576) then
+    Halt(1);
+  Workers.Add(Routines);
+  for w := 0 to Routines - 1 do
+    pas Work(w);
+  Workers.Wait;
+  GcProbeGenerationStages(Minors, Majors);
+  if Minors = 0 then
+  begin
+    WriteLn('gcquietstore: no minor collection ran');
+    Halt(1);
+  end;
+  if Failures <> 0 then
+  begin
+    WriteLn('gcquietstore: ', Failures, ' stores read back wrong');
+    Halt(1);
+  end;
+  WriteLn('ok gcquietstore');
+end.

@@ -15339,6 +15339,17 @@ can scan soon asks for another, and one with nothing sleeps until there
 is some. By default at most 16 workers mark. `PASLANG_GCWORKERS=n`
 sets another limit, never
 above the number of Ps, 0 one for each P, 1 the cycle's thread alone.
+From 1.3.107 the heap has two generations (`docs/GC.md`, part 3). A
+young collection reads the stacks, the globals and the old objects
+the program wrote in since the last one, and sweeps what is young. A
+full collection, after the first, marks beside the program: it stops
+it for the roots in short pieces and once more to finish, and the
+threads with nothing to run help it mark and leave when a routine
+wants them; `HeapStat(14)` is then the most workers that marked at
+once. A program linked with a unit that an older compiler built, and
+one run under `PASLANG_GCSTRESS`, `PASLANG_GCPOISON` or
+`PASLANG_GCVERIFY`, collects as before, the whole heap with the world
+stopped.
 `FreeMem` does nothing: a block goes
 when nothing points to it any more. An `Integer` holding an address
 does not keep a block alive, as in Go; keep the pointer too.
@@ -15366,6 +15377,29 @@ handed out to allocation caches since then. `Cycles` and `LiveBytes`
 report the completed cycle count and surviving bytes. `PauseTotalNs`,
 `PauseLastNs`, `PauseMaxNs`, `MarkLastNs` and `MarkMaxNs` report
 nanoseconds. Both maxima cover all completed cycles since startup.
+A mark made with the world stopped is part of its cycle's pause; the
+mark of a full collection that runs beside the program is not, and
+`MarkLastNs` is then longer than `PauseLastNs`.
+
+An integer store through a pointer, `p^ := n` or `StoreLE64(p, n)`, is
+one machine store, as Go and Rust compile theirs. The collector follows
+a pointer that is stored as a pointer: a field, an element or a variable
+of a pointer, class, string, slice, interface or routine type, a record
+or an array that holds one, `Move`, `FillChar`. An `Integer` holding an
+address keeps nothing alive, and a pointer written into a pointer's
+place as a number is followed only where the compiler sees it: the
+place of a pointer under an integer type, `PInt(@node^.Next)^ := n`, or
+a pointer made a number in the value, `PInt(a)^ := Integer(p)`. Code
+that carries a pointer through an `Integer` variable or an untyped
+`Pointer` and then stores it through an integer type hides it from the
+collector, as `*(*uintptr)(unsafe.Pointer(&x))` does in Go; it stores
+the pointer through a pointer type instead (`PPointer(a)^ := p`).
+`PASLANG_GCAUDIT=1` finds such code: it checks every minor collection
+against a full trace and stops the program at the first young object
+that a store did not report, with the slot that names it. It also
+checks every full collection that marks beside the program: what the
+globals reached when the collection began must be marked when it ends,
+or a store erased a pointer without handing it to the collector.
 
 Three switches test the runtime itself. `PASLANG_GCSTRESS=n` runs a
 cycle every n-th time an allocation takes a new run of slots;

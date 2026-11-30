@@ -226,6 +226,9 @@ type
     FWith: array of PExpr;
     FMethodSyms, FMethodNames, FMethodAt: TStrArray; { concrete own declarations, not imported/inherited (P167) }
     FUnitName: string;
+    FProbeStores: Boolean;
+    FRawWords: Boolean;     { the unit keeps managed pointers in integer words: each of its integer stores through a pointer is tracked (P698) }
+    FProbeRefs: TStrArray;
     FIsUnit: Boolean;
     FInImpl: Boolean;
     FNameCheck: Boolean;  { declarations of the source refuse the reserved names (1.0.131) }
@@ -339,6 +342,13 @@ type
     procedure CheckClassAssign(A, B: LongInt; const At: string);
     procedure CheckVis(Cls, Kind: LongInt; Idx: SizeInt; ALine, ACol: LongInt);
     function IsLocalName(const AName: string): Boolean;
+    function ProbeGlobal(const N: string): Boolean;
+    procedure NoteFromPointer(const Src: TTypeDef; R: PExpr);
+    procedure NoteView(E: PExpr; T: LongInt);
+    function ManagedView(E: PExpr; Depth: LongInt): Boolean;
+    function FlaggedView(E: PExpr; Depth: LongInt): Boolean;
+    function PlaceTracked(E: PExpr; Depth: LongInt): Boolean;
+    function FromPointer(E: PExpr; Depth: LongInt): Boolean;
     function NameVar(const AName: string; ALine, ACol: LongInt): PExpr;
     function DestroyOf(Cls: LongInt): SizeInt;
     function FreeStmt(X: PExpr; ALine: LongInt): PStmt;
@@ -870,6 +880,8 @@ begin
   FClassTyp := 0;
   FWith := nil;
   FUnitName := '';
+  FProbeStores := True;
+  FRawWords := False;
   FIsUnit := False;
   FInImpl := False;
   FLoaded := nil;
@@ -7380,6 +7392,162 @@ begin
   Result := -1;
 end;
 
+{ An integer store through a pointer, p^ := n or StoreLE64(p, n), is one
+  machine store, as Go and Rust compile theirs: the collector follows
+  pointers stored as pointers, and Go draws the same line (a uintptr is
+  a number, unsafe.Pointer rule 1 in golang/src/unsafe/unsafe.go; its
+  compiler puts a write barrier on pointer-shaped stores alone,
+  cmd/compile/internal/ssa/writebarrier.go). Tracking every such store
+  cost ten times the store in a loop of them.
+
+  Two things the compiler can see keep the tracked store, so a managed
+  pointer written that way is still followed. ManagedView: the address
+  is the place of a managed pointer under an integer type,
+  PInt(@Node^.Next)^ := n, or was a pointer to such a place before a
+  cast relabelled it. FromPointer: the value was a pointer made a
+  number, PInt(a)^ := Integer(p). A cast relabels its node, so each
+  conversion leaves the fact in the node's Flags (256: a number that
+  was a pointer; 512: a pointer or a number that names a managed place)
+  where the store reads it. A pointer that reaches an integer word by a
+  road the compiler cannot see, through an Integer variable or an
+  untyped Pointer, is not followed: such code stores it as a pointer. }
+procedure TParser.NoteFromPointer(const Src: TTypeDef; R: PExpr);
+begin
+  if R = nil then
+    Exit;
+  if not (Src.Kind in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
+    Exit;
+  R^.Flags := R^.Flags or 256;
+  if (Src.Kind = tykClass) or ((Src.Kind = tykPointer) and TypHasPtr(Src.Elem, 0)) then
+    R^.Flags := R^.Flags or 512;
+end;
+
+{ E, a pointer or an object, is about to be seen as the pointer type T. }
+procedure TParser.NoteView(E: PExpr; T: LongInt);
+var
+  st: TTypeDef;
+begin
+  if (E = nil) or (TypeOf(T).Kind <> tykPointer) then
+    Exit;
+  st := TypeOf(E^.Typ);
+  if (st.Kind = tykClass) or ((st.Kind = tykPointer) and TypHasPtr(st.Elem, 0)) then
+    E^.Flags := E^.Flags or 512;
+end;
+
+function TParser.ManagedView(E: PExpr; Depth: LongInt): Boolean;
+var
+  st: TTypeDef;
+begin
+  Result := False;
+  if (E = nil) or (Depth > 64) then
+    Exit;
+  if (E^.Flags and 512) <> 0 then
+    Exit(True);
+  st := TypeOf(E^.Typ);
+  if (st.Kind = tykClass) or ((st.Kind = tykPointer) and TypHasPtr(st.Elem, 0)) then
+    Exit(True);
+  case E^.Kind of
+    ekAddr:
+      Result := (E^.L <> nil) and TypHasPtr(E^.L^.Typ, 0);
+    ekUn:
+      Result := ManagedView(E^.L, Depth + 1);
+    ekBin:
+      Result := ManagedView(E^.L, Depth + 1) or ManagedView(E^.R, Depth + 1);
+  end;
+end;
+
+{ Move and FillChar write bytes from a place on, and the collector
+  must hear of them when the place can hold a managed pointer. Go draws
+  this line by the type, at compile time: typedmemmove asks
+  typ.Pointers() before any barrier, and a copy of pointer-free memory
+  is memmove alone (golang/src/runtime/mbarrier.go). Here the place's
+  own type decides the same way: bytes, numbers and records or arrays
+  of them need no barrier, which also keeps a cipher's or a bignum's
+  copies free of any branch on their contents. The tracked copy stays
+  for a place that holds a pointer, for a place of no type (p^ of an
+  untyped Pointer), and for a view the compiler saw taken of managed
+  memory (FlaggedView: PByte(@rec)^ where rec holds a pointer). A typed
+  pointer is believed: p^.Data[i] of a pointer to a record is the byte
+  array its type says. }
+function TParser.FlaggedView(E: PExpr; Depth: LongInt): Boolean;
+begin
+  Result := True;
+  if (E = nil) or (Depth > 64) then
+    Exit;
+  if (E^.Flags and 512) <> 0 then
+    Exit;
+  case E^.Kind of
+    ekAddr:
+      Result := (E^.L = nil) or (E^.L^.Typ = TyNone) or TypHasPtr(E^.L^.Typ, 0);
+    ekUn:
+      Result := FlaggedView(E^.L, Depth + 1);
+    ekBin:
+      Result := FlaggedView(E^.L, Depth + 1) or FlaggedView(E^.R, Depth + 1);
+  else
+    Result := False;
+  end;
+end;
+
+function TParser.PlaceTracked(E: PExpr; Depth: LongInt): Boolean;
+begin
+  Result := True;
+  if (E = nil) or (Depth > 64) then
+    Exit;
+  { the place written first: its type must be known and hold no pointer }
+  if (Depth = 0) and ((E^.Typ = TyNone) or TypHasPtr(E^.Typ, 0)) then
+    Exit;
+  { then the way to it: a variable, its fields and elements are what
+    their types say; a dereference is, unless its pointer is a view the
+    compiler saw taken of managed memory; a place a call gives is not
+    read here and stays tracked }
+  case E^.Kind of
+    ekVar:
+      Result := False;
+    ekField:
+      Result := PlaceTracked(E^.L, Depth + 1);
+    ekIndex:
+      if (E^.L <> nil) and (E^.L^.Kind in [ekAddr, ekUn, ekBin]) then
+        Result := FlaggedView(E^.L, 0)
+      else
+        Result := PlaceTracked(E^.L, Depth + 1);
+    ekDeref:
+      Result := FlaggedView(E^.L, 0);
+  end;
+end;
+
+function TParser.FromPointer(E: PExpr; Depth: LongInt): Boolean;
+begin
+  Result := False;
+  if (E = nil) or (Depth > 64) then
+    Exit;
+  if (E^.Flags and 256) <> 0 then
+    Exit(True);
+  case E^.Kind of
+    ekUn:
+      Result := FromPointer(E^.L, Depth + 1);
+    ekBin:
+      Result := FromPointer(E^.L, Depth + 1) or FromPointer(E^.R, Depth + 1);
+  end;
+end;
+
+{ Recognize a resolved data symbol, excluding aliases of locals and
+  names owned by the current or a lexically enclosing frame. }
+function TParser.ProbeGlobal(const N: string): Boolean;
+var i, k: SizeInt;
+begin
+  Result := False;
+  if FIsFunc and (SameId(N, 'result') or SameId(N, FFuncName)) then Exit;
+  for i := 0 to High(FLocals) do
+    if SameId(N, FLocals[i].Name) or ((FLocals[i].Sym <> '') and SameId(N, FLocals[i].Sym)) then Exit;
+  for k := 0 to High(FScopes) do
+    for i := 0 to High(FScopes[k]) do
+      if SameId(N, FScopes[k][i].Name) or
+        ((FScopes[k][i].Sym <> '') and SameId(N, FScopes[k][i].Sym)) then Exit;
+  for i := 0 to High(FVars) do
+    if SameId(N, FVars[i].Name) or ((FVars[i].Sym <> '') and SameId(N, FVars[i].Sym)) then
+      Exit(True);
+end;
+
 function TParser.IsLocalName(const AName: string): Boolean;
 var
   i, k: SizeInt;
@@ -12466,6 +12634,7 @@ begin
           Result := ConvertInt(e, TyInteger)
         else
           Result := AsInt(e, TyInteger);
+        NoteFromPointer(st, Result);
       end;
     tkBoolean:
       begin
@@ -13050,7 +13219,10 @@ begin
             Eat(tkRParen);
           end;
           { the scratch registers, dead at the call, cleared first (P423) }
-          Result := NewCall('rt_gccollectcall', nil, TyInteger);
+          if FProbeStores then
+            Result := NewCall('p_f.7_pasheap18_gcprobefullcollect', nil, TyInteger)
+          else
+            Result := NewCall('rt_gccollectcall', nil, TyInteger);
         end
         else if SameId(name, 'HeapStat') and (FTok.Kind = tkLParen) then
         begin
@@ -14466,7 +14638,11 @@ begin
           if Length(args) <> 3 then
             Refuse('AtomicCas takes 3 arguments' + MethAt(nline, ncol));
           CheckAtomicTarget(args[0], 'AtomicCas');
-          Result := NewCall('rt_cas', args, TyBoolean);
+          if FProbeStores and (TypeOf(TypeOf(args[0]^.Typ).Elem).Kind in
+            [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
+            Result := NewCall('p_f.7_pasheap8_pasgccas', args, TyBoolean)
+          else
+            Result := NewCall('rt_cas', args, TyBoolean);
         end
         else if SameId(name, 'Pause') then
         begin
@@ -14695,7 +14871,11 @@ begin
               (TypeOf(args[0]^.Typ).Kind = tykReal) then
               Result := ConvertReal(args[0], id)
             else if IsIntId(id) then
-              Result := ConvertInt(args[0], id)
+            begin
+              st := TypeOf(args[0]^.Typ);
+              Result := ConvertInt(args[0], id);
+              NoteFromPointer(st, Result);
+            end
             else
             begin
               { A pointer seen as another pointer, a number as an address, a
@@ -14728,6 +14908,7 @@ begin
                 Result := AsInt(args[0], id)
               else
               begin
+                NoteView(args[0], id);
                 Result := args[0];
                 Result^.Typ := id;
               end;
@@ -18488,6 +18669,10 @@ function TParser.ParseStmtIn: PStmt;
 var
   was: string;
   c: LongInt;
+  target: PExpr;
+  args: TExprArray;
+  saved: PStmt;
+  globalStore: Boolean;
 begin
   was := FBuiltinAt;
   FBuiltinAt := HerePos;
@@ -18496,6 +18681,100 @@ begin
   FBuiltinAt := was;
   if (Result <> nil) and (Result^.Col = 0) then
     Result^.Col := c;
+  if FProbeStores and
+    (Result <> nil) and (Result^.Kind = skNew) and (Result^.Dest <> nil) then
+  begin
+    if (Result^.Dest^.Kind = ekVar) and ProbeGlobal(Result^.Dest^.Name) then
+      Result^.Name := 'p_f.7_pasheap19_gcprobeglobalassign'
+    else if (Result^.Dest^.Kind in [ekDeref, ekIndex, ekField]) or
+      ((Result^.Dest^.Kind = ekVar) and HasStr(FProbeRefs, Result^.Dest^.Name)) then
+      Result^.Name := 'p_f.7_pasheap13_gcprobeassign';
+  end;
+  if FProbeStores and
+    (Result <> nil) and (Result^.Kind = skAssign) and (Result^.Dest <> nil) and
+    (Result^.Dest^.Kind = ekCall) and ((Result^.Dest^.Name = 'rt_mapget') or
+      (Result^.Dest^.Name = 'rt_treeget')) and
+    ((TypeOf(Result^.Dest^.Typ).Kind in [tykPointer, tykClass, tykString,
+      tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson, tykProc, tykMethod, tykInterface]) or IsDynTyp(Result^.Dest^.Typ)) then
+    Result^.Dest := MapPutPlace(Result^.Dest);
+  { An integer store through a pointer is one machine store, unless the
+    compiler sees a managed pointer in it or the unit keeps managed
+    pointers in integer words (NoteFromPointer says where the line is
+    and why). The tracked store keeps the order of evaluation and the
+    width. }
+  if FProbeStores and (Result <> nil) and (Result^.Kind = skAssign) and
+    (Result^.Dest <> nil) and (Result^.Dest^.Kind = ekDeref) and
+    (TypeOf(Result^.Dest^.Typ).Kind = tykInteger) and (ValSize(Result^.Dest^.Typ) <= 8) and
+    (FRawWords or ManagedView(Result^.Dest^.L, 0) or FromPointer(Result^.E, 0)) then
+  begin
+    Result^.Track := 'p_f.7_pasheap12_pasgcinteger';
+    Result^.TrackTyp := InternPtr(Result^.Dest^.Typ);
+    Exit;
+  end;
+  globalStore := FProbeStores and
+    (Result <> nil) and (Result^.Kind = skAssign) and (Result^.Dest <> nil) and
+    (Result^.Dest^.Kind = ekVar) and
+    ((TypeOf(Result^.Dest^.Typ).Kind in [tykPointer, tykClass, tykString,
+      tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) or IsDynTyp(Result^.Dest^.Typ)) and
+    ProbeGlobal(Result^.Dest^.Name);
+  { The store of a managed pointer the collector must hear of. The
+    statement stays the assignment it is and names the routine of
+    pasheap that makes the store (Track); the emitter writes the call,
+    value first and the place once. Rewriting it here into a call hid
+    the assignment from every reader of the tree after this one: the
+    analysis that moves a local whose address outlives its frame to the
+    heap no longer saw R.Data := @N and left N on the stack
+    (testdata/withcapture), and a string a routine had just returned
+    was marked shared like any other (testdata/constref, resultmark).
+    A map's or a tree's element keeps the call written here: its place
+    is itself a call of the runtime. }
+  if FProbeStores and (Result <> nil) and (Result^.Kind = skAssign) and (Result^.Dest <> nil) and
+    (Result^.E <> nil) and ((Result^.Dest^.Kind in [ekDeref, ekIndex, ekField]) or
+    globalStore or ((Result^.Dest^.Kind = ekVar) and HasStr(FProbeRefs, Result^.Dest^.Name)) or
+    ((FProbeStores) and (Result^.Dest^.Kind = ekCall) and
+      ((Result^.Dest^.Name = 'rt_mapput') or (Result^.Dest^.Name = 'rt_treeput')))) and
+    ((TypeOf(Result^.Dest^.Typ).Kind in [tykPointer, tykClass, tykString,
+      tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) or
+    IsDynTyp(Result^.Dest^.Typ)) then
+  begin
+    saved := Result;
+    if TypeOf(saved^.Dest^.Typ).Kind = tykString then
+    begin
+      if globalStore then
+        was := 'p_f.7_pasheap19_gcprobeglobalstring'
+      else
+        was := 'p_f.7_pasheap19_gcprobestringassign';
+    end
+    else if IsDynTyp(saved^.Dest^.Typ) then
+    begin
+      if globalStore then
+        was := 'p_f.7_pasheap18_gcprobeglobalslice'
+      else
+        was := 'p_f.7_pasheap18_gcprobesliceassign';
+    end
+    else if globalStore then
+      was := 'p_f.7_pasheap19_gcprobeglobalassign'
+    else
+      was := 'p_f.7_pasheap13_gcprobeassign';
+    if saved^.Dest^.Kind = ekCall then
+    begin
+      target := NewAddr(saved^.Dest);
+      target^.Typ := InternPtr(saved^.Dest^.Typ);
+      SetLength(args, 2);
+      args[0] := saved^.E;
+      args[1] := target;
+      Result := NewStmt(skCall);
+      Result^.Name := was;
+      Result^.Args := args;
+      Result^.Line := saved^.Line;
+      Result^.Col := saved^.Col;
+    end
+    else
+    begin
+      Result^.Track := was;
+      Result^.TrackTyp := InternPtr(Result^.Dest^.Typ);
+    end;
+  end;
 end;
 
 { Where a builtin's helper refuses (P340): the call being read. }
@@ -19281,6 +19560,12 @@ begin
           st^.Args[1] := NewAddr(MapPutPlace(ParseExpr));
           Eat(tkComma);
           st^.Args[2] := ParseExpr;
+          { tracked when the destination can hold a managed pointer
+            (PlaceTracked), and always in the runtime's containers; the
+            statement stays rt_move for every reader of the tree and
+            the emitter writes the tracked call (Track) }
+          if FProbeStores and (FRawWords or PlaceTracked(st^.Args[1]^.L, 0)) then
+            st^.Track := 'p_f.7_pasheap11_gcprobemove';
           { A constant count past a variable the code names (P104). }
           if st^.Args[2]^.Kind = ekInt then
           begin
@@ -19303,6 +19588,8 @@ begin
           st^.Name := 'rt_fillchar';
           SetLength(st^.Args, 3);
           st^.Args[0] := NewAddr(MapPutPlace(ParseExpr));
+          if FProbeStores and (FRawWords or PlaceTracked(st^.Args[0]^.L, 0)) then
+            st^.Track := 'p_f.7_pasheap9_pasgcfill';
           Eat(tkComma);
           st^.Args[1] := ParseExpr;
           Eat(tkComma);
@@ -25202,7 +25489,7 @@ var
   savedCScope, savedTScope, savedPScope, savedFScope, j: SizeInt;
   savedInits: array of PStmt;
   initb: PStmt;
-  savedSTypes: TStrArray;
+  savedSTypes, savedProbeRefs: TStrArray;
   keep: Boolean;
   cpuGen: LongInt;
 begin
@@ -25372,7 +25659,13 @@ begin
   end;
   CheckFwdTypes;
   FInBody := True;
+  savedProbeRefs := FProbeRefs;
+  FProbeRefs := nil;
+  if FProbeStores then
+    for i := 0 to High(Pr.Params) do
+      if Pr.Params[i].ByRef then AppendStr(FProbeRefs, Pr.Params[i].Name);
   Pr.Body := Self.ParseBlock;
+  FProbeRefs := savedProbeRefs;
   CpuHeld(cpuGen, 'the body of ' + Pr.Name);
   { the variables with a value take it first (P144) }
   if Length(FVarInits) > 0 then
@@ -28670,6 +28963,11 @@ begin
   FProg.IsUnit := True;
   FProg.Name := FTok.Lexeme;
   FUnitName := FTok.Lexeme;
+  FProbeStores := not SameId(FUnitName, 'pasheap');
+  { The map and the trees are the runtime's containers: their slots are
+    words that hold a key or a value of any type, a managed pointer
+    among them, and they move them as integers. }
+  FRawWords := SameId(FUnitName, 'pasmap') or SameId(FUnitName, 'pastree');
   FIsUnit := True;
   FTok := FLex.Next;
   Eat(tkSemi);

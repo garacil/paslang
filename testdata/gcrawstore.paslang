@@ -1,0 +1,167 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: an integer store through a pointer is one machine store, and a
+  managed pointer the compiler can see in such a store is still
+  followed by the collector.
+
+  PlainWords holds the stores a cipher, a hash or a parser is made of:
+  StoreLE64, StoreBE32, a byte and a word through a typed pointer.
+  scripts/check_rawstore.py reads its assembly and finds no call into
+  the collector, which is what Go and Rust write for the same loop; a
+  call there took ten times the store (bench of 2026-11-29). PlainBlocks
+  copies and fills bytes with Move and FillChar: memory whose type holds
+  no pointer, so none there either, as Go's typedmemmove decides by the
+  type. ManagedBlocks does the same to a record that holds a pointer,
+  once through a view of its bytes, and each of the three is tracked.
+
+  ViewWord writes a young object's address over the place of a pointer
+  in an old object, through an integer view of that place. NumberWord
+  does it with the address held in a number, so only the value says a
+  pointer is stored. The old object is the young one's sole owner, and
+  a minor collection that did not hear of the store would free it: the
+  full-trace audit of each minor stops the program if one does. A run
+  does one of the two (its argument says which), so the card one store
+  marks cannot hide the other. }
+program gcrawstore;
+
+uses pasheap;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Child: PNode;
+    Value: Integer;
+  end;
+  PIntegerView = ^Integer;
+  TOwner = record
+    Node: PNode;
+    Count: Integer;
+  end;
+
+var
+  Parent, Other: PNode;
+  OwnerA, OwnerB: TOwner;
+  Block: array[0..63] of Byte;
+  Sum, Minors, Majors, I, Expected: Integer;
+
+procedure Must(Ok: Boolean; const What: string);
+begin
+  if not Ok then
+  begin
+    WriteLn('gcrawstore: ', What);
+    Halt(1);
+  end;
+end;
+
+procedure PlainWords(P: Pointer; N: Integer);
+var
+  k: Integer;
+  q: PIntegerView;
+begin
+  k := 0;
+  while k + 8 <= N do
+  begin
+    StoreLE64(P + k, 3 * k + 1);
+    k := k + 8;
+  end;
+  PByte(P + 1)^ := 7;
+  StoreBE32(P + 4, 9);
+  q := PIntegerView(P + 8);
+  q^ := 11;
+end;
+
+procedure PlainBlocks;
+begin
+  Move(Block[0], Block[32], 16);
+  FillChar(Block[48], 8, 0);
+end;
+
+procedure ManagedBlocks;
+begin
+  Move(OwnerA, OwnerB, SizeOf(TOwner));
+  FillChar(OwnerA, SizeOf(TOwner), 0);
+  Move(OwnerB, PByte(@OwnerA)^, SizeOf(TOwner));
+end;
+
+procedure ViewWord;
+var
+  child: PNode;
+begin
+  New(child);
+  child^.Child := nil;
+  child^.Value := 113;
+  PIntegerView(@Parent^.Child)^ := Integer(child);
+end;
+
+procedure NumberWord;
+var
+  child: PNode;
+  a: Integer;
+begin
+  New(child);
+  child^.Child := nil;
+  child^.Value := 227;
+  a := Integer(@Other^.Child);
+  PIntegerView(a)^ := Integer(child);
+end;
+
+procedure Churn;
+var
+  x: array of Byte;
+begin
+  SetLength(x, 65536);
+  x[0] := 3;
+  Inc(Sum, x[0]);
+end;
+
+begin
+  PlainWords(@Block[0], SizeOf(Block));
+  Must(LoadLE64(@Block[0]) = 1 + 7 * 256 + (9 shl 56), 'the first word');
+  Must(LoadLE64(@Block[8]) = 11, 'the word through a typed pointer');
+  Must(LoadLE64(@Block[16]) = 49, 'the third word');
+  PlainBlocks;
+  Must(LoadLE64(@Block[32]) = 1 + 7 * 256 + (9 shl 56), 'the bytes Move copied');
+  Must(LoadLE64(@Block[40]) = 11, 'the second word Move copied');
+  Must(LoadLE64(@Block[48]) = 0, 'the bytes FillChar cleared');
+  Must(LoadLE64(@Block[56]) = 169, 'the last word');
+
+  Must(GcConfigure(-1, 1048576), 'configure');
+  GcProbeAuditMinors;
+  New(Parent);
+  Parent^.Child := nil;
+  Parent^.Value := 1;
+  New(Other);
+  Other^.Child := nil;
+  Other^.Value := 2;
+  OwnerA.Node := Parent;
+  OwnerA.Count := 5;
+  ManagedBlocks;
+  Must((OwnerA.Node = Parent) and (OwnerA.Count = 5), 'the record copied back through a view');
+  Must((OwnerB.Node = Parent) and (OwnerB.Count = 5), 'the record Move copied');
+  Must(GcCollect = 1, 'a full collection ages the two owners');
+  if ParamStr(1) = 'number' then
+  begin
+    NumberWord;
+    Expected := 227;
+  end
+  else
+  begin
+    ViewWord;
+    Expected := 113;
+  end;
+  Must(GcConfigure(50, 1048576), 'collect again');
+  for I := 1 to 500 do
+  begin
+    Churn;
+    GcProbeGenerationStages(Minors, Majors);
+    if Minors > 0 then
+      Break;
+  end;
+  Must(Minors > 0, 'no minor collection ran');
+  if Expected = 113 then
+    Must(Parent^.Child^.Value = 113, 'the pointer under an integer view was lost')
+  else
+    Must(Other^.Child^.Value = 227, 'the pointer stored as a number was lost');
+  WriteLn('ok gcrawstore ', Expected);
+end.

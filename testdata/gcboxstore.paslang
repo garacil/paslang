@@ -1,0 +1,295 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: a store into a variable a closure took goes through the
+  collector.
+
+  A variable that a closure or a nested routine uses lives in its
+  routine's box, a block of the heap (the emitter's BoxSetup), and the
+  routine, its closures and its nested routines all write it there. A
+  pointer, a string or a slice assigned to it must be told to the
+  collector like a store into any object; the box is aged by a full
+  collection, and the next young collection otherwise frees what it now
+  names.
+
+  Each routine below keeps a pointer, a string and a slice in its box,
+  with 64 KiB beside them so that the box is a span of its own and no
+  other store remembers its page. A full collection ages the box; then
+  the routine itself, a closure, a nested routine, New, SetLength and an
+  append each store young values into it while garbage keeps young
+  collections coming, every one checked against a full trace
+  (GcProbeAuditMinors), and the values are read back. A nested routine
+  of a routine that has no closure writes the routine's frame, in the
+  same stack, with no call, and is read back too. A nested routine
+  started with pas writes its routine's box from another routine's
+  stack while the routine waits for it, the shape a server takes. }
+program gcboxstore;
+
+uses sysutils, pasheap;
+
+const
+  Rounds = 200;
+  Garbage = 4000;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Value: Integer;
+  end;
+  TPad = array[0..65535] of Byte;
+  TInts = array of Integer;
+  TPut = procedure(Stamp: Integer);
+  TGet = function: Integer;
+
+var
+  Junk: array of PNode;
+  Failures: Integer;
+
+function NewNode(Stamp: Integer): PNode;
+begin
+  New(Result);
+  Result^.Next := nil;
+  Result^.Value := Stamp;
+end;
+
+{ young collections come while this runs }
+procedure Churn(Seed: Integer);
+var
+  i: Integer;
+begin
+  for i := 1 to Garbage do
+    Junk[i and 63] := NewNode(-Seed - i);
+end;
+
+procedure Fail(const Where: string; Want, Got: Integer);
+begin
+  Inc(Failures);
+  if Failures = 1 then
+    WriteLn('gcboxstore: ', Where, ': ', Got, ' read back for ', Want);
+end;
+
+{ what the three variables say: the node's value, -1 when the string or
+  the slice does not agree with it }
+function Said(Node: PNode; const Title: string; const Items: TInts): Integer;
+begin
+  Result := 0;
+  if Node <> nil then
+    Result := Node^.Value;
+  if (Node <> nil) and ((Title <> IntToStr(Node^.Value) + 'x') or (Length(Items) <> 2) or
+    (Items[0] <> Node^.Value) or (Items[1] <> Node^.Value + 1)) then
+    Result := -1;
+end;
+
+{ the routine and its closures store into the box by turns }
+procedure Closures(First: Integer);
+var
+  node: PNode;
+  title: string;
+  items: TInts;
+  pad: TPad;
+  put: TPut;
+  get: TGet;
+  r, stamp: Integer;
+begin
+  node := nil;
+  title := '';
+  items := nil;
+  pad[0] := 0;
+  put := procedure(Stamp: Integer)
+  begin
+    node := NewNode(Stamp + pad[0]);
+    title := IntToStr(Stamp) + 'x';
+    items := [Stamp, Stamp + 1];
+  end;
+  get := function: Integer
+  begin
+    Result := Said(node, title, items);
+  end;
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    if (r and 1) = 0 then
+      put(stamp)
+    else
+    begin
+      node := NewNode(stamp);
+      title := IntToStr(stamp) + 'x';
+      items := [stamp, stamp + 1];
+    end;
+    Churn(stamp);
+    if get() <> stamp then
+      Fail('a variable a closure took', stamp, get());
+  end;
+end;
+
+{ New, SetLength and an append on the variables of the box }
+procedure Builtins(First: Integer);
+var
+  node: PNode;
+  title: string;
+  items: TInts;
+  pad: TPad;
+  get: TGet;
+  r, stamp: Integer;
+begin
+  node := nil;
+  title := '';
+  items := nil;
+  pad[0] := 0;
+  get := function: Integer
+  begin
+    Result := Said(node, title, items) + pad[0];
+  end;
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    New(node);
+    node^.Next := nil;
+    node^.Value := stamp;
+    title := IntToStr(stamp);
+    title := title + 'x';
+    SetLength(items, 0);
+    SetLength(items, 2);
+    items[0] := stamp;
+    items[1] := stamp + 1;
+    Churn(stamp);
+    if get() <> stamp then
+      Fail('New, SetLength and an append into a box', stamp, get());
+  end;
+end;
+
+{ a nested routine writes its routine's box: the routine has a closure }
+procedure Nested(First: Integer);
+var
+  node: PNode;
+  title: string;
+  items: TInts;
+  pad: TPad;
+  get: TGet;
+  r: Integer;
+
+  procedure Put(Stamp: Integer);
+  begin
+    node := NewNode(Stamp);
+    title := IntToStr(Stamp) + 'x';
+    items := [Stamp, Stamp + 1];
+  end;
+
+begin
+  node := nil;
+  title := '';
+  items := nil;
+  pad[0] := 0;
+  get := function: Integer
+  begin
+    Result := Said(node, title, items) + pad[0];
+  end;
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    Put(First + r);
+    Churn(First + r);
+    if get() <> First + r then
+      Fail('a nested routine into its routine''s box', First + r, get());
+  end;
+end;
+
+{ a nested routine writes its routine's frame: no closure, no box }
+procedure Plain(First: Integer);
+var
+  node: PNode;
+  title: string;
+  items: TInts;
+  r: Integer;
+
+  procedure Put(Stamp: Integer);
+  begin
+    node := NewNode(Stamp);
+    title := IntToStr(Stamp) + 'x';
+    items := [Stamp, Stamp + 1];
+  end;
+
+begin
+  node := nil;
+  title := '';
+  items := nil;
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    Put(First + r);
+    Churn(First + r);
+    if Said(node, title, items) <> First + r then
+      Fail('a nested routine into its routine''s frame', First + r, Said(node, title, items));
+  end;
+end;
+
+{ a nested routine started with pas writes the box while its routine
+  waits }
+procedure Spawned(First: Integer);
+var
+  node: PNode;
+  title: string;
+  items: TInts;
+  wg: waitgroup;
+  r: Integer;
+
+  procedure Child(Stamp: Integer);
+  begin
+    node := NewNode(Stamp);
+    title := IntToStr(Stamp) + 'x';
+    items := [Stamp, Stamp + 1];
+    Churn(Stamp);
+    wg.Done;
+  end;
+
+begin
+  node := nil;
+  title := '';
+  items := nil;
+  for r := 1 to Rounds do
+  begin
+    wg.Add(1);
+    pas Child(First + r);
+    wg.Wait;
+    if Said(node, title, items) <> First + r then
+      Fail('a routine started with pas into its routine''s box', First + r, Said(node, title, items));
+  end;
+end;
+
+var
+  minors, majors: Integer;
+
+begin
+  if not GcConfigure(-1, 1048576) then
+    Halt(1);
+  GcProbeAuditMinors;
+  SetLength(Junk, 64);
+  if GcCollect <> 1 then
+    Halt(1);
+  if not GcConfigure(50, 1048576) then
+    Halt(1);
+  Closures(1000000);
+  Builtins(2000000);
+  Nested(3000000);
+  Plain(4000000);
+  Spawned(5000000);
+  GcProbeGenerationStages(minors, majors);
+  if minors = 0 then
+  begin
+    WriteLn('gcboxstore: no minor collection ran');
+    Halt(1);
+  end;
+  if Failures <> 0 then
+  begin
+    WriteLn('gcboxstore: ', Failures, ' values read back wrong');
+    Halt(1);
+  end;
+  WriteLn('ok gcboxstore');
+end.

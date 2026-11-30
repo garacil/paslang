@@ -58,6 +58,62 @@ type
 function GcConfigure(Percent, MinHeapBytes: Integer): Boolean;
 procedure GcReadStats(out Stats: TGcStats);
 
+{ Explicit barrier and controls for the private generational experiment. }
+procedure PasGcStart(Capability: Pointer);
+function PasGcCoordinatorDue: Integer;
+procedure PasGcCoordinator(Fd: Integer);
+procedure GcProbeMode(Minor: Boolean);
+procedure GcProbeAutomatic(MinorsBetweenMajors: Integer);
+procedure GcProbeGenerationStages(out Minors, Majors: Integer);
+procedure GcProbeStore(Destination, Value: Pointer);
+function PasGcRead(Nr, Fd: Integer; Dest: Pointer; Bytes: Integer): Integer;
+procedure PasGcInteger(Value: Integer; Dest: Pointer; Width: Integer);
+procedure PasGcFill(Dest: Pointer; Bytes, Value: Integer);
+procedure GcProbeClear(Dest: Pointer; Bytes: Integer);
+function PasGcCas(Destination, Expected, Value: Pointer): Boolean;
+procedure GcProbeAssign(Value, Destination: Pointer);
+procedure GcProbeGlobalAssign(Value, Destination: Pointer);
+procedure GcProbeGateFirstStop;
+procedure GcProbeTrackGlobals;
+procedure GcProbeAuditMinors;
+procedure GcProbeAuditMajors;
+function GcProbeAudited: Integer;
+function GcProbeFullCollect: Integer;
+procedure GcProbeStringAssign(const Value: string; var Destination: string);
+procedure GcProbeStringMove(const Value: string; var Destination: string);
+procedure GcProbeSliceAssign(Value, Destination: Pointer);
+procedure GcProbeGlobalString(const Value: string; var Destination: string);
+procedure GcProbeGlobalStringMove(const Value: string; var Destination: string);
+procedure GcProbeStringTake(const Value: string; var Destination: string);
+procedure GcProbeGlobalStringTake(const Value: string; var Destination: string);
+procedure GcProbeGlobalSlice(Value, Destination: Pointer);
+procedure GcProbeMove(Source, Destination: Pointer; Bytes: Integer);
+function GcProbeMoveValue(Source, Destination: Pointer; Bytes: Integer): Pointer;
+function GcProbeReadBegin(Address, Bytes: Integer): Boolean;
+procedure GcProbeReadEnd(Address, Bytes: Integer);
+procedure GcProbeReadStats(out InFlight, Deferred: Integer);
+procedure GcProbeTrackRoots;
+procedure GcProbeConcurrent;
+procedure GcProbeSweep;
+procedure GcProbeConcurrentSweep;
+function GcProbeIsSweeping: Boolean;
+procedure GcProbeSweepContinue;
+procedure GcProbeBatch(RecordsPerStop: Integer);
+procedure GcProbePauseBudget(Ns: Integer);
+procedure GcProbeParkedStacks;
+procedure GcProbeParkWork(out Claimed, Remaining: Integer);
+procedure GcProbeHoldParked(G: Integer);
+procedure GcProbeAfterParkGate;
+function GcProbeParkHeld: Boolean;
+procedure GcProbeStops(out StopCount, LongestNs: Integer);
+function GcProbeTraceBytes: Integer;
+function GcProbeGlobalBytes: Integer;
+function GcProbeMarkActive: Boolean;
+procedure GcProbeReleaseMarker;
+procedure GcProbeRootWork(out Scanned, Skipped: Integer);
+procedure GcProbeWork(out ScanBytes, DirtyPages, SweptSpans, OldBytes: Integer);
+function GcProbeCheck: Integer;
+
 function PasJournalIdentity(Env: Pointer; out Device, Inode: QWord): Boolean;
 function PasCpuLimit(NProc: Integer; CgroupFile, MountFile: PChar): Integer;
 function PasHeapInit(H: Pointer; NProc: Integer): Integer;
@@ -75,6 +131,26 @@ function PasHeapStat(H: Pointer; K: Integer): Integer;
 function PasStackAdjust(G: Pointer; OldLo, OldHi: Integer): Integer;
 function PasGcWorker(H: Pointer; Idx: Integer): Integer;
 function PasRotMem(Dst, Src, Src2, Bytes, KindC, N: Integer): Integer;
+
+var
+  { The scheduler uses rt_xadd to reserve log positions. Every writer
+    must publish the record before it acknowledges a global stop. }
+  GcRootN: Integer;
+  GcRootLog: array [0..65535] of Integer;
+  GcRootNoted: array [0..65535] of Integer;
+  GcpChannelMark, GcpChannelN: Integer;
+  GcpChannelLog: array [0..65535] of Integer;
+  { What the runtime's stub of a pointer store reads (rt_gcstorep, the
+    words of RangeIsQuiet in assembly): whether the generations are on,
+    whether a cycle marks or sweeps, the heap state and the first word
+    of the remembered cards. This unit alone writes them. }
+  GenEnabled, ProbeKnowOwnStack: Boolean;
+  ProbeMarking, SweepBusy, GcHeapState, GcLeafBase: Integer;
+  { 1 while the routine that runs the full collections asked for in the
+    background waits on the poller for the next request. The runtime's
+    deadlock check reads it (rt_msleepin): that wait is no reason to
+    think anything can still wake. }
+  GcpCoordinatorWaits: Integer;
 
 implementation
 
@@ -260,6 +336,7 @@ const
   WPops = 288;
   { the bytes it scanned this cycle: words of blocks, frames, ranges }
   WScan = 296;
+  WRoots = 304;
 
   { The tables block: the spans with free slots of each span class
     (the central lists), the free page runs by length (bucket 0 for 128
@@ -291,7 +368,15 @@ const
   SDivMul = 136;
   SNeedZero = 144;
   SReleased = 152;
-  SpanRecSize = 160;
+  SGen = 160;
+  SSweepStamp = 168;
+  SpanRecSize = 176;
+  GenOld = 1;
+  GenNew = 2;
+  GenCardCount = HeapReserve div PageSize;
+  GenLeafWords = GenCardCount div 64;
+  GenSummaryWords = GenLeafWords div 64;
+  GenTopWords = GenSummaryWords div 64;
   StFree = 0;
   StSmall = 1;
   StLarge = 2;
@@ -314,6 +399,8 @@ const
     1.1.3: G+272 the object being raised, G+280 where (P122) }
   GRecSize = 288;
   GDead = 4;
+  GParked = 2;
+  GScanParked = 32770;
   { An M record, and what the collector knows of it in MState: running,
     idle, in a system call, stopped by itself, and idle or in a system
     call when a cycle counted it as stopped. }
@@ -332,6 +419,10 @@ const
   MsSyscall = 2;
   MsStopped = 4;
   MsIdleTaken = 5;
+  { The M that polls helps a mark that runs beside the program for this
+    many looks of Drain, 16 blocks' weight each, between two looks at
+    the network and the timers. }
+  PollerTurns = 64;
   MsSyscallTaken = 6;
   MsRetaking = 7;
   MsSyscallNoP = 8;
@@ -402,8 +493,84 @@ var
   { The last cycle's parts in nanoseconds: stopping the world and
     taking the mcaches back, marking, sweeping (HeapStat 16 to 18). }
   MStopNs, MMarkNs, MSweepNs: Integer;
-  GcHeapState, GcMinHeapBytes: Integer;
+  GcMinHeapBytes: Integer;
   MPauseMaxNs, MMarkMaxNs: Integer;
+  GenWantMinor, GenMinor: Boolean;
+  GenAutoInterval, GenAutoRemaining, GenAutoMinors, GenAutoMajors, GenAutoForce: Integer;
+  OldHead, OldTail, OldCount, OldLive: Integer;
+  DirtyScans, SweepVisits: Integer;
+  GcProbeReads, GcProbeDeferred: Integer;
+  ConcurrentProbe, ProbeContinue: Integer;
+  ProbeAllocYield, ProbeSteady, BackgroundPolicy: Boolean;
+  CoordinatorFdPlusOne, CoordinatorPending, CoordinatorMade, CoordinatorWanted: Integer;
+  CoordinatorEventFd: Integer;
+  { 1 while a full mark traces the heap beside the program with the
+    Ms that have nothing to run (TraceProbeShared). }
+  HelpOpen: Integer;
+  { The most workers such a mark had at once, this cycle's M among
+    them: what the cycle says of its workers (HeapStat 14). The Ms
+    that helped take turns, so those that marked are more than were
+    ever marking together, and the cap is on the latter. }
+  HelpPeak: Integer;
+  AdaptiveMajors: Boolean;
+  MajorBaseline, MajorCompletedAt, DebtWaits: Integer;
+  ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
+  ProbeBatchLimit, ProbeStopCount, ProbeLongest: Integer;
+  ProbeBudgetNs: Integer = 500000;
+  { One leaf per 64 MiB of heap address space. Only allocated spans
+    are visible through this index. It is immutable during a major
+    mark while the allocator reuses free runs through the normal table. }
+  SpanIndex: array[0..1023] of Integer;
+  { Each mutator shard can enqueue a newly marked object without taking
+    the marker's work lock. Mark bits elect a single owner per object. }
+  ShadeWorkers: array [0..15, 0..WorkerSize div 8 - 1] of Integer;
+  NextShadeBuffer: Integer;
+  SnapshotActive: Boolean;
+  ShadeBuffer: array [0..15] of record
+    Lock, Count: Integer;
+    Values: array [0..511] of Integer;
+    GlobalCount: Integer;
+    Globals: array [0..255] of Integer;
+  end;
+  ProbeParkedStacks, ParkAfterGate: Boolean;
+  ParkOwned, ParkRemaining, ParkHoldG, ParkHeld: Integer;
+  ProbeWorker: Integer;
+  ProbeFirstStopGate: Boolean;
+  WantDeferredSweep, ProbeSweepGate: Integer;
+  SweepPending, SweepSurvivors, SweepStamp: Integer;
+  TrackRoots, SubsetRoots: Boolean;
+  RootList: array [0..75535] of Integer;
+  RootSeen: array [0..65535] of Integer;
+  RootListN, RootsScanned, RootsSkipped: Integer;
+  ExternalRootWrite, ProbeSeenRootEvents: Integer;
+  ProbeValueRoots: Boolean;
+  ProbeForceRoots, ProbeForceCards, ProbeForceSweepStop: Boolean;
+  ProbeFindEdge: Boolean;
+  ProbeLossCount, ProbeDiagN, ProbeEdgeReports: Integer;
+  ProbeLossLo, ProbeLossHi: array [0..127] of Integer;
+  ProbeDiagCards: array [0..32767] of Integer;
+  ProbeStackIndex, StackIndexReady: Boolean;
+  ProbeIndexEntries, ProbeIndexMisses, ProbeSeenIndexMisses: Integer;
+  StackPageIndex: array [0..524287] of Integer;
+  ValuesWritten, CapturedValues, ProbeSeenMissingWidth: Integer;
+  ProbeMissingWidth: Integer;
+  ExternalValues: array [0..65535] of Integer;
+  ProbeKnowStatic: Boolean;
+  ProbeStaticWrites, ProbeSeenStatic: Integer;
+  ProbeWriteOrigins, ProbeSeenOrigins: array [0..4] of Integer;
+  ProbeWriteSample, ProbeSeenSample: array [0..4, 0..1] of Integer;
+  ProbeOwnStackWrites, ProbeOtherWrites, ProbeSeenOwn, ProbeSeenOther, ProbeRootOverflow, ProbeRootUnknown: Integer;
+  TrackGlobals, SubsetGlobals, UnknownGlobalWrite, AuditMinors: Boolean;
+  { The audit of a full collection that marks beside the program
+    (ProbeSnapshotOracle): on, the marks of its oracle and their bytes,
+    and the oracle's trace running, which reads the globals alone. }
+  AuditMajors, OracleGlobals: Boolean;
+  AuditSaved, AuditBytes, AuditChecked: Integer;
+  GlobalWrites, CapturedGlobals: Integer;
+  DirtyGlobals: array [0..4095] of Integer;
+  GenLeaf: array [0..GenLeafWords - 1] of Integer;
+  GenSummary: array [0..GenSummaryWords - 1] of Integer;
+  GenTop: array [0..GenTopWords - 1] of Integer;
   { Mask for the PMD page size discovered when the heap is initialized. }
   MHugePageMask: Integer;
 
@@ -1139,6 +1306,37 @@ begin
   while RdW(p) <> 0 do
   begin
     e := RdW(p);
+    v := EnvIs(e, 'PASLANG_GC_PROBE_STEADY=');
+    if v <> 0 then ProbeSteady := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_ADAPTIVE=');
+    if v <> 0 then AdaptiveMajors := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_BACKGROUND=');
+    if v <> 0 then BackgroundPolicy := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_ALLOC_YIELD=');
+    if v <> 0 then
+      ProbeAllocYield := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_OWN_STACK=');
+    if v <> 0 then ProbeKnowOwnStack := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_FORCE_ROOTS=');
+    if v <> 0 then ProbeForceRoots := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_FORCE_CARDS=');
+    if v <> 0 then ProbeForceCards := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_FORCE_SWEEP_STOP=');
+    if v <> 0 then ProbeForceSweepStop := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_STACK_INDEX=');
+    if v <> 0 then ProbeStackIndex := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_VALUE_ROOTS=');
+    if v <> 0 then ProbeValueRoots := EnvNum(v) = 1;
+    v := EnvIs(e, 'PASLANG_GC_PROBE_STATIC_STACK=');
+    if v <> 0 then ProbeKnowStatic := EnvNum(v) = 1;
+    { Each minor collection is checked against a full trace (P698): a
+      young object a store's barrier did not report stops the program
+      with the slot that names it. }
+    v := EnvIs(e, 'PASLANG_GCAUDIT=');
+    if v <> 0 then AuditMinors := EnvNum(v) = 1;
+    { and each full collection that marks beside the program against
+      what the globals reached when it began (ProbeSnapshotOracle) }
+    if v <> 0 then AuditMajors := EnvNum(v) = 1;
     v := EnvIs(e, 'PASLANG_GC=');
     if v <> 0 then
       WrW(H0 + HGcPercent, EnvNum(v));
@@ -1311,6 +1509,34 @@ begin
   end;
 end;
 
+procedure ProbeLogHex(const Msg: string; V: Integer);
+var
+  buf: array[0..19] of Char;
+  i, d, r, nl: Integer;
+begin
+  for i := 0 to 15 do
+  begin
+    d := (V shr ((15 - i) * 4)) and 15;
+    if d < 10 then
+      buf[i] := Chr(48 + d)
+    else
+      buf[i] := Chr(87 + d);
+  end;
+  nl := 10;
+  if Amd64 = 1 then
+  begin
+    r := Syscall(1, 2, Int64(@Msg[1]), Length(Msg));
+    r := Syscall(1, 2, Int64(@buf[0]), 16);
+    r := Syscall(1, 2, Int64(@nl), 1);
+  end
+  else
+  begin
+    r := Syscall(64, 2, Int64(@Msg[1]), Length(Msg));
+    r := Syscall(64, 2, Int64(@buf[0]), 16);
+    r := Syscall(64, 2, Int64(@nl), 1);
+  end;
+end;
+
 { ---- start ---- }
 
 { The collector's own state: the tables block, and the routine record
@@ -1357,6 +1583,7 @@ begin
     s := MMaxWorkers;
   WrW(H0 + HGcWant, s);
   GcHeapState := H0;
+  GcLeafBase := Integer(@GenLeaf[0]);
   Result := True;
 end;
 
@@ -1730,6 +1957,41 @@ end;
   its record, its entries in the table, its pointer bits when it keeps
   them, and with the collector its alloc and mark bitmaps. The caller
   holds the heap lock. }
+procedure IndexPages(H0, Base, Count, Span: Integer);
+var page, group, slot, leaf, part, i: Integer;
+begin
+  if not BackgroundPolicy then Exit;
+  page := (Base - RdW(H0 + HBase)) shr PageShift;
+  while Count > 0 do
+  begin
+    group := page shr 13;
+    slot := page and 8191;
+    leaf := SpanIndex[group];
+    if (leaf = 0) and (Span <> 0) then
+    begin
+      leaf := SysMmap(0, 65536, 3, 34);
+      if MapFailed(leaf) then Die('paslang: no memory for collector span index');
+      SpanIndex[group] := leaf;
+    end;
+    part := 8192 - slot;
+    if Count < part then part := Count;
+    if leaf <> 0 then
+      for i := 0 to part - 1 do WrW(leaf + (slot + i) * 8, Span);
+    page := page + part;
+    Count := Count - part;
+  end;
+end;
+
+function TraceSpan(P: Integer): Integer;
+var page, leaf: Integer;
+begin
+  page := (P - MBase) shr PageShift;
+  if not SnapshotActive then Exit(RdW(MTable + page * 8));
+  leaf := SpanIndex[page shr 13];
+  if leaf = 0 then Exit(0);
+  Result := RdW(leaf + (page and 8191) * 8);
+end;
+
 function NewSpan(H0, NPages, ElemSize, SC: Integer): Integer;
 var
   base, sp, i, bytes, bm, t, dirty, nw, gc: Integer;
@@ -1751,6 +2013,9 @@ begin
   WrW(sp + SNPages, NPages);
   WrW(sp + SElemSize, ElemSize);
   WrW(sp + SClass, SC);
+  WrW(sp + SSweepStamp, SweepStamp);
+  if AtomicLoad(ProbeMarking) <> 0 then
+    WrW(sp + SGen, GenNew);
   if (SC shr 1) = 0 then
     WrW(sp + SState, StLarge)
   else
@@ -1778,6 +2043,7 @@ begin
       Exit;
     WrW(H0 + HInUse, RdW(H0 + HInUse) + bytes);
   end;
+  if not SnapshotActive then IndexPages(H0, base, NPages, sp);
   t := PageSlot(H0, base);
   for i := 0 to NPages - 1 do
     WrW(t + i * 8, sp);
@@ -1887,16 +2153,90 @@ begin
   Result := PInt(Sp + SNeedZero)^ <> 0;
 end;
 
+procedure SweepMore(H0, Limit: Integer); forward;
+
+{ Take a span after its allocation bits have been swept, under HLock. }
+function TakeReadySpan(List: Integer): Integer;
+begin
+  Result := RdW(List);
+  if Result <> 0 then
+  begin
+    WrW(List, RdW(Result + SNext));
+    WrW(Result + SNext, 0);
+    WrW(Result + SReleased, 0);
+  end;
+end;
+
 { Is a cycle due? Every n-th time under PASLANG_GCSTRESS, else when
   the bytes handed out reach the goal (never with PASLANG_GC=off). The
   refill that asked for a cycle asks again after it, and counts as the
   first of the next n: with n = 1 the count started at n, so the retry
   found another cycle due and the program never got past it (1.0.60). }
+{ A single outstanding event covers every allocating P until the worker
+  has finished the collection. Like Go runtime/netpoll_epoll.go netpollBreak,
+  no scheduler lock is needed to wake the existing poller from an allocator. }
+function RequestMajor(Fd: Integer): Boolean;
+var nr, n, one: Integer;
+begin
+  Result := True;
+  if not AtomicCas(@CoordinatorPending, 0, 1) then Exit;
+  one := 1;
+  if Amd64 = 1 then nr := 1 else nr := 64;
+  repeat
+    n := Syscall(nr, Fd, @one, 8);
+  until n <> -4;
+  if (n = 8) or (n = -11) then Exit;
+  AtomicStore(CoordinatorPending, 0);
+  Result := False;
+end;
+
+function GcGoal(Live, Percent, MinHeapBytes: Integer): Integer; forward;
+
+{ Young reclamation is paced by newly allocated bytes. A full trace is
+  paced separately by retained bytes since the last completed full trace.
+  Periodically trace even a stable old generation to discover old objects
+  that lost their roots, as Go bounds postponement with forcegcperiod. }
+function MajorDue(H0: Integer): Boolean;
+var last, live, headroom, target: Integer;
+begin
+  if not AdaptiveMajors then Exit(AtomicLoad(GenAutoRemaining) <= 0);
+  last := AtomicLoad(MajorCompletedAt);
+  if (last = 0) or (Nanotime - last >= 120000000000) then Exit(True);
+  live := AtomicLoad(MajorBaseline);
+  headroom := AtomicLoad(GcMinHeapBytes);
+  target := GcGoal(live, AtomicLoad(PInt(H0 + HGcPercent)^), 0);
+  if live < High(Integer) - headroom then
+  begin
+    if target < live + headroom then target := live + headroom;
+  end
+  else target := High(Integer);
+  Result := AtomicLoad(PInt(H0 + HLive)^) > target;
+end;
+
 function GcDue(H0: Integer): Boolean;
 var
-  left, allocated: Integer;
+  left, allocated, goal, allowance: Integer;
 begin
   Result := False;
+  if AtomicLoad(GcProbeReads) <> 0 then Exit;
+  if AtomicLoad(PInt(H0 + HGcBusy)^) <> 0 then
+  begin
+    if not BackgroundPolicy or (AtomicLoad(PInt(H0 + HGcPercent)^) < 0) or
+       ((AtomicLoad(ProbeMarking) = 0) and (AtomicLoad(SweepBusy) = 0)) then Exit;
+    goal := AtomicLoad(PInt(H0 + HGoal)^);
+    allocated := AtomicLoad(PInt(H0 + HAllocated)^);
+    allowance := goal - AtomicLoad(PInt(H0 + HLive)^);
+    if allowance < PasDefaultGcMinHeapBytes then allowance := PasDefaultGcMinHeapBytes;
+    { An allocation already in flight can cross the ceiling. Subsequent
+      safe refills join the active cycle; a runtime lock holder retains
+      rt_alloc's ordinary one-refill exemption. Subtract to avoid overflow. }
+    if (allocated > goal) and (allocated - goal >= allowance) then
+    begin
+      AtomicAdd(@DebtWaits, 1);
+      Result := True;
+    end;
+    Exit;
+  end;
   if RdW(H0 + HStressN) > 0 then
   begin
     left := RdW(H0 + HStressLeft) - 1;
@@ -1910,11 +2250,19 @@ begin
   end;
   if AtomicLoad(PInt(H0 + HGcPercent)^) < 0 then
     Exit;
-  { With zero growth the goal can equal the live bytes. After a cycle
-    the retry must be able to allocate before another cycle is due. }
   allocated := AtomicLoad(PInt(H0 + HAllocated)^);
-  Result := (allocated >= AtomicLoad(PInt(H0 + HGoal)^)) and
-    (allocated > RdW(H0 + HLive));
+  Result := (allocated >= AtomicLoad(PInt(H0 + HGoal)^)) and (allocated > RdW(H0 + HLive));
+  { A full collection that is due goes to the routine of the background
+    collections when there is one. When there is none yet this routine
+    runs it, and says that one was wanted: rt_gccollect makes it after
+    that cycle (PasGcCoordinatorDue). }
+  if Result and (AtomicLoad(GenAutoMajors) > 0) and MajorDue(H0) then
+  begin
+    if AtomicLoad(CoordinatorFdPlusOne) > 0 then
+      Result := not RequestMajor(AtomicLoad(CoordinatorFdPlusOne) - 1)
+    else
+      AtomicStore(CoordinatorWanted, 1);
+  end;
 end;
 
 { The mcache entry of span class SC (and 255) ran out: the next run of
@@ -1922,6 +2270,42 @@ end;
   class, else a new one. 1 done, 3 done and the run must be cleared, 0
   out of memory, 2 collect first; with 256 in SC a cycle was asked for
   and could not run, so none is due. }
+procedure ProbeAllocLock(H0: Integer);
+var
+  start, elapsed: Integer;
+begin
+  if (AtomicLoad(ProbeMarking) = 0) and (AtomicLoad(SweepBusy) = 0) then
+  begin
+    SpinLock(PInt(H0 + HLock));
+    Exit;
+  end;
+  start := Nanotime;
+  AtomicAdd(@ProbeAllocWaiting, 1);
+  SpinLock(PInt(H0 + HLock));
+  AtomicAdd(@ProbeAllocWaiting, -1);
+  if AtomicLoad(ProbeAllocWaitKey) = 1 then
+    if AtomicCas(@ProbeAllocWaitKey, 1, 0) then FutexWakeN(Integer(@ProbeAllocWaitKey), 1);
+  elapsed := Nanotime - start;
+  Inc(ProbeAllocCount);
+  Inc(ProbeAllocSum, elapsed);
+  if elapsed > ProbeAllocMax then ProbeAllocMax := elapsed;
+  if elapsed >= 1000000 then Inc(ProbeAllocSlow);
+end;
+
+{ Let an allocator reach the already released heap lock before the
+  tracing thread competes with it for another batch. }
+procedure ProbeOfferHeapLock;
+begin
+  if ProbeAllocYield and (AtomicLoad(ProbeAllocWaiting) > 0) then
+  begin
+    AtomicStore(ProbeAllocWaitKey, 1);
+    if AtomicLoad(ProbeAllocWaiting) > 0 then
+      FutexWait(Integer(@ProbeAllocWaitKey), 1, 25000);
+    AtomicStore(ProbeAllocWaitKey, 0);
+  end;
+end;
+
+
 function PasHeapRefill(H, MC: Pointer; SC: Integer): Integer;
 var
   h0, k, cls, size, npages, sp, e, t: Integer;
@@ -1958,22 +2342,22 @@ begin
   cls := k shr 1;
   size := RdW(RdW(h0 + HClass2Size) + cls * 8);
   npages := RdW(RdW(h0 + HClass2Pages) + cls * 8);
-  SpinLock(PInt(h0 + HLock));
+  ProbeAllocLock(h0);
   sp := 0;
   if gc then
   begin
+    if SweepPending <> 0 then SweepMore(h0, 4);
     t := RdW(h0 + HTables) + TCentral + k * 8;
-    sp := RdW(t);
-    if sp <> 0 then
-    begin
-      WrW(t, RdW(sp + SNext));
-      WrW(sp + SNext, 0);
-      { Taken: an empty span that is used again is kept (Sweep). }
-      WrW(sp + SReleased, 0);
-    end;
+    sp := TakeReadySpan(t);
   end;
   if sp = 0 then
     sp := NewSpan(h0, npages, size, k);
+  if (sp = 0) and (SweepPending <> 0) then
+  begin
+    SweepMore(h0, High(Integer));
+    sp := TakeReadySpan(t);
+    if sp = 0 then sp := NewSpan(h0, npages, size, k);
+  end;
   SpinUnlock(PInt(h0 + HLock));
   if sp = 0 then
     Exit;
@@ -2019,8 +2403,14 @@ begin
   sc := 0;
   if ty = 0 then
     sc := 1;
-  SpinLock(PInt(h0 + HLock));
+  ProbeAllocLock(h0);
+  if SweepPending <> 0 then SweepMore(h0, 4);
   sp := NewSpan(h0, npages, npages * PageSize, sc);
+  if (sp = 0) and (SweepPending <> 0) then
+  begin
+    SweepMore(h0, High(Integer));
+    sp := NewSpan(h0, npages, npages * PageSize, sc);
+  end;
   if sp <> 0 then
   begin
     if pieces and (RdW(sp + SNeedZero) <> 0) then
@@ -2079,12 +2469,14 @@ begin
   gc := RdW(h0 + HGcOn) <> 0;
   np := (Bytes + PageSize - 1) div PageSize;
   add := 0;
-  SpinLock(PInt(h0 + HLock));
+  ProbeAllocLock(h0);
   sp := 0;
   if (Base >= RdW(h0 + HBase)) and (Base < RdW(h0 + HCursor)) then
     sp := RdW(PageSlot(h0, Base));
   if (sp <> 0) and (RdW(sp + SState) = StLarge) and (RdW(sp + SBase) = Base) and
-    (np > RdW(sp + SNPages)) then
+    (np > RdW(sp + SNPages)) and
+    ((AtomicLoad(ProbeMarking) = 0) or (RdW(sp + SGen) = GenNew)) and
+    ((SweepBusy = 0) or ((RdW(sp + SSweepStamp) = SweepStamp) and (RdW(sp + SGen) <> GenOld))) then
   begin
     k := np - RdW(sp + SNPages);
     add := k * PageSize;
@@ -2121,6 +2513,7 @@ begin
     end;
     if Result = 1 then
     begin
+      if not SnapshotActive then IndexPages(h0, e, k, sp);
       t := PageSlot(h0, e);
       for i := 0 to k - 1 do
         WrW(t + i * 8, sp);
@@ -2130,6 +2523,8 @@ begin
       WrW(sp + SDivMul, 4294967295 div (np * PageSize) + 1);
       if gc then
         WrW(h0 + HInUse, RdW(h0 + HInUse) + add);
+      if (RdW(sp + SGen) and GenOld) <> 0 then
+        OldLive := OldLive + add;
     end;
   end;
   SpinUnlock(PInt(h0 + HLock));
@@ -2385,8 +2780,11 @@ procedure MarkPtr(W, P: Integer);
 var
   sp, st, idx, off, mb, bit, v: Integer;
 begin
-  sp := PInt(MTable + ((P - MBase) shr PageShift) * 8)^;
+  sp := TraceSpan(P);
   if sp = 0 then
+    Exit;
+  if ((RdW(sp + SGen) and GenNew) <> 0) or
+    (GenMinor and ((RdW(sp + SGen) and GenOld) <> 0)) then
     Exit;
   st := PInt(sp + SState)^;
   if st = StSmall then
@@ -2406,7 +2804,7 @@ begin
     if (v and bit) <> 0 then
       Exit;
     { Several Ms mark at once: the bit is theirs who swaps it in. }
-    if MParallel = 0 then
+    if (MParallel = 0) and not SnapshotActive then
       PInt(mb)^ := v or bit
     else
       while not AtomicCas(PInt(mb), v, v or bit) do
@@ -2429,7 +2827,7 @@ begin
     mb := PInt(sp + SMarkBits)^;
     if (PInt(mb)^ and 1) <> 0 then
       Exit;
-    if MParallel = 0 then
+    if (MParallel = 0) and not SnapshotActive then
       PInt(mb)^ := 1
     else if not AtomicCas(PInt(mb), 0, 1) then
       Exit;
@@ -2439,6 +2837,41 @@ begin
       Exit;
     GreyPush(W, PInt(sp + SBase)^);
   end;
+end;
+
+procedure ProbeOldEdge(Value, Slot: Integer);
+var i, j, sp, first, size, typ, wantCard, found: Integer;
+begin
+  if ProbeEdgeReports >= 12 then Exit;
+  for i := 0 to ProbeLossCount - 1 do
+    if (Value >= ProbeLossLo[i]) and (Value < ProbeLossHi[i]) then
+    begin
+      sp := RdW(MTable + ((Slot - MBase) shr PageShift) * 8);
+      first := RdW(sp + SBase);
+      size := RdW(sp + SElemSize);
+      typ := RdW(sp + SLargeType);
+      if RdW(sp + SState) = StSmall then
+      begin
+        first := first + (Slot - first) div size * size;
+        typ := RdW(sp + SHeapBits);
+        if typ = 0 then typ := RdW(first);
+      end;
+      wantCard := (Slot - MBase) div PageSize;
+      found := 0;
+      for j := 0 to ProbeDiagN - 1 do
+        if ProbeDiagCards[j] = wantCard then found := 1;
+      ProbeLogHex('edge from slot ', Slot);
+      ProbeLogHex('object base ', first);
+      ProbeLogHex('object size ', size);
+      ProbeLogHex('span class ', RdW(sp + SClass));
+      ProbeLogHex('object descriptor or bits ', typ);
+      ProbeLogHex('object first word ', RdW(first));
+      ProbeLogHex('object second word ', RdW(first + 8));
+      ProbeLogHex('incoming value ', Value);
+      ProbeLogHex('slot card was recorded ', found);
+      ProbeEdgeReports := ProbeEdgeReports + 1;
+      Exit;
+    end;
 end;
 
 { Every word from Lo to Hi that points into the heap: a stack, a
@@ -2456,7 +2889,10 @@ begin
   begin
     v := PInt(a)^;
     if (v >= b) and (v < e) then
+    begin
+      if ProbeFindEdge then ProbeOldEdge(v, a);
       MarkPtr(W, v);
+    end;
     a := a + 8;
   end;
 end;
@@ -2524,6 +2960,7 @@ begin
     Exit;
   end;
   st := RdW(G + GStatus) and 4294967295;
+  if st = GScanParked then st := GParked;
   if (MXRes <> 0) and (st >= 1) and (st <= 3) and (RdW(G + GSavedPC) = MPkRes) then
   begin
     pc := RdW(sp);
@@ -2778,7 +3215,10 @@ begin
     begin
       v := PInt(A + i * 8)^;
       if (v >= b) and (v < e) then
+      begin
+        if ProbeFindEdge then ProbeOldEdge(v, A + i * 8);
         MarkPtr(W, v);
+      end;
     end;
     j := j + 1;
     if j = ew then
@@ -2881,42 +3321,61 @@ end;
   cycle, with 4 three (P337). Says whether one was found. }
 function WakeIdle(H0, Ep: Integer): Boolean;
 var
-  allm, n, i, m, e, fd, one, r, pm: Integer;
+  allm, n, i, m, e, fd, one, r, pm, st, pass: Integer;
 begin
   Result := True;
   allm := RdW(H0 + HAllM);
   n := MCount(H0);
-  for i := 0 to n - 1 do
+  pm := 0;
+  if (RdW(H0 + HRtCaps) and 32) <> 0 then
+    pm := RdW(H0 + HPollerAt);
+  { Beside the program (HelpOpen) the world is not stopped: an idle M is
+    idle, not taken, and the one that polls is asked last, in a second
+    pass, since it helps only in turns between its looks at the network
+    (HelperWanted). }
+  for pass := 0 to 1 do
   begin
-    m := allm + i * MRecSize;
-    { an M with a thread: one rt_initsched counts idle before any
-      gave it one (P91) waits nowhere, and only M0's thread id, the
-      main thread's, stays 0 (P337) }
-    if (RdW(m + MState) = MsIdleTaken) and (RdW(m + 32) <> 0) and
-      ((i = 0) or (RdW(m + MTid) <> 0)) then
+    if (pass = 1) and (HelpOpen = 0) then
+      Break;
+    for i := 0 to n - 1 do
     begin
-      e := RdW(m + MEpoch);
-      if (e <> Ep) and (e <> -Ep) then
-        if AtomicCas(PInt(m + MEpoch), e, -Ep) then
-        begin
-          pm := 0;
-          if (RdW(H0 + HRtCaps) and 32) <> 0 then
-            pm := RdW(H0 + HPollerAt);
-          if (pm <> 0) and (AtomicLoad(PInt(pm)^) = m) then
+      m := allm + i * MRecSize;
+      st := RdW(m + MState);
+      if HelpOpen <> 0 then
+      begin
+        if st = MsIdle then
+          st := MsIdleTaken
+        else
+          st := MsRun;
+        if (pass = 0) and (pm <> 0) and (AtomicLoad(PInt(pm)^) = m) then
+          st := MsRun;
+      end;
+      { an M with a thread: one rt_initsched counts idle before any
+        gave it one (P91) waits nowhere, and only M0's thread id, the
+        main thread's, stays 0 (P337) }
+      if (st = MsIdleTaken) and (RdW(m + 32) <> 0) and
+        ((i = 0) or (RdW(m + MTid) <> 0)) then
+      begin
+        e := RdW(m + MEpoch);
+        if (e <> Ep) and (e <> -Ep) then
+          if AtomicCas(PInt(m + MEpoch), e, -Ep) then
           begin
-            fd := PInt(RdW(H0 + HEvFdAt))^;
-            if fd <> 0 then
+            if (pm <> 0) and (AtomicLoad(PInt(pm)^) = m) then
             begin
-              one := 1;
-              if Amd64 = 1 then
-                r := Syscall(1, fd, Int64(@one), 8)
-              else
-                r := Syscall(64, fd, Int64(@one), 8);
+              fd := PInt(RdW(H0 + HEvFdAt))^;
+              if fd <> 0 then
+              begin
+                one := 1;
+                if Amd64 = 1 then
+                  r := Syscall(1, fd, Int64(@one), 8)
+                else
+                  r := Syscall(64, fd, Int64(@one), 8);
+              end;
             end;
+            FutexWake(m + MFutex);
+            Exit;
           end;
-          FutexWake(m + MFutex);
-          Exit;
-        end;
+      end;
     end;
   end;
   Result := False;
@@ -3062,13 +3521,25 @@ var
   sp, esz, hb, bit0, i, v, words, b, e, k, base, size, n, o: Integer;
 begin
   Result := 1;
-  sp := PInt(MTable + ((Obj - MBase) shr PageShift) * 8)^;
+  sp := TraceSpan(Obj);
   if PInt(sp + SState)^ = StLarge then
   begin
     Result := 16;
     base := PInt(sp + SBase)^;
     size := PInt(sp + SNPages)^ * PageSize;
-    if Obj = base then
+    if (MParallel = 0) and (AtomicLoad(ProbeMarking) <> 0) then
+    begin
+      n := base + size - Obj;
+      if (n > ObletSize) and (PInt(sp + SLargeType)^ <> 0) then
+      begin
+        { A serial marker only needs the next oblet. Queuing the entire
+          span here would hold the allocator lock for work proportional
+          to the size of a block. Parallel marking retains Go's split. }
+        GreyPush(W, Obj + ObletSize);
+        n := ObletSize;
+      end;
+    end
+    else if Obj = base then
     begin
       n := size;
       if (MParallel <> 0) and (size > ObletSize) and (PInt(sp + SLargeType)^ <> 0) then
@@ -3113,10 +3584,71 @@ begin
     begin
       v := PInt(Obj + i * 8)^;
       if (v >= b) and (v < e) then
+      begin
+        if ProbeFindEdge then ProbeOldEdge(v, Obj + i * 8);
         MarkPtr(W, v);
+      end;
     end;
   end;
 end;
+
+{ A helper of a mark that runs beside the program (HelpOpen) is an M
+  that had nothing to run, and it leaves the marking when it has
+  something else to do, as Go's idle worker does: gcDrain with
+  gcDrainIdle returns when pollWork finds a goroutine that could run
+  (runtime/mgcmark.go gcDrainMarkWorkerIdle, runtime/proc.go). The
+  scheduler that wants a sleeping M writes its futex word (M+48,
+  MFutex) and wakes it there, where a helper is not asleep: it looks
+  at the word between blocks. The M that polls is asked by nobody: it
+  is the one that sees the network and the timers, so it helps for
+  PollerTurns looks of Drain and goes to look (Turns counts them; -1
+  says it has nothing to mark, 0 that it has just come). The cycle's
+  own M never leaves. }
+function HelperWanted(W, Turns: Integer): Boolean;
+var
+  m, pm: Integer;
+begin
+  Result := False;
+  if (HelpOpen = 0) or (W = ProbeWorker) then
+    Exit;
+  m := RdW(W + GM);
+  if (RdW(m + MFutex) and 4294967295) <> 0 then
+    Exit(True);
+  if Turns = 0 then
+    Exit;
+  pm := 0;
+  if (RdW(MMarkH0 + HRtCaps) and 32) <> 0 then
+    pm := RdW(MMarkH0 + HPollerAt);
+  if (pm <> 0) and (AtomicLoad(PInt(pm)^) = m) then
+    Result := (Turns < 0) or (Turns >= PollerTurns);
+end;
+
+{ A helper that goes gives every block it holds to the shared stack
+  first: a block is marked when it is queued, and one that left with
+  its holder would never be scanned. Whoever is left takes them, the
+  cycle's M at the latest (TraceProbeShared). Its M forgets the
+  marking (the epoch word, as JoinMark's turned-away M does), so that
+  it may join again when it next has nothing to run; the M that polls
+  and left blocks behind is marked as picked, and comes back after its
+  look (rt_idlepoll does not wait then). }
+function HelperLeaves(W, Turns: Integer): Boolean;
+var
+  n, m: Integer;
+begin
+  Result := HelperWanted(W, Turns);
+  if not Result then
+    Exit;
+  m := RdW(W + GM);
+  n := (PInt(W + WTop)^ - PInt(W + WGrey)^) div 8;
+  if n > 0 then
+    ShPut(W, n);
+  if (Turns > 0) and ((RdW(m + MFutex) and 4294967295) = 0) then
+    WrW(m + MEpoch, -AtomicLoad(PInt(MMarkH0 + HMarkEpoch)^))
+  else
+    WrW(m + MEpoch, 0);
+end;
+
+procedure DrainBuffer(B: Integer); forward;
 
 { W's grey blocks, each scanned; every 16 blocks' weight (ScanObj),
   when another worker waits, the shared stack is empty and W holds four
@@ -3132,8 +3664,9 @@ end;
   heap alive before it needs, and a heap that grew finds the rest so. }
 procedure Drain(W: Integer);
 var
-  o, t, n, c, nxt, k, enl: Integer;
+  o, t, n, c, nxt, k, enl, turns: Integer;
 begin
+  turns := 0;
   c := 0;
   nxt := 16;
   k := 0;
@@ -3148,6 +3681,21 @@ begin
     if c >= nxt then
     begin
       nxt := c + 16;
+      if HelpOpen <> 0 then
+      begin
+        { beside the program (TraceProbeShared): the cycle's M takes
+          what the program's stores shaded, one buffer a look as
+          TraceProbeHeap does; a helper that is wanted elsewhere gives
+          what it holds to the others and goes }
+        turns := turns + 1;
+        if W = ProbeWorker then
+        begin
+          DrainBuffer(NextShadeBuffer);
+          NextShadeBuffer := (NextShadeBuffer + 1) and 15;
+        end
+        else if HelperLeaves(W, turns) then
+          Break;
+      end;
       if MParallel <> 0 then
         if MShCount = 0 then
         begin
@@ -3169,15 +3717,99 @@ begin
   PInt(W + WMarked)^ := PInt(W + WMarked)^ + k;
 end;
 
+{ Scan a dirty page of an old span. Whole small objects that overlap
+  the page are bounded by the largest small-object size class. For a
+  large object read only the words of this page. }
+procedure MarkOldCard(H0, W, Card: Integer);
+var
+  address, sp, base, size, first, limit, bits, index: Integer;
+begin
+  address := MBase + Card * PageSize;
+  sp := RdW(PageSlot(H0, address));
+  if (sp = 0) or (RdW(sp + SGen) <> GenOld) or ((RdW(sp + SClass) and 1) <> 0) then
+    Exit;
+  base := RdW(sp + SBase);
+  if RdW(sp + SState) = StLarge then
+    ScanTiled(W, address, PageSize div 8, RdW(sp + SLargeType), (address - base) div 8)
+  else
+  begin
+    size := RdW(sp + SElemSize);
+    first := (address - base) div size;
+    limit := (address + PageSize - base + size - 1) div size;
+    if limit > RdW(sp + SNElems) then limit := RdW(sp + SNElems);
+    bits := RdW(sp + SAllocBits);
+    for index := first to limit - 1 do
+      if ((RdW(bits + (index shr 6) * 8) shr (index and 63)) and 1) <> 0 then
+        ScanObj(W, base + index * size);
+  end;
+end;
+
+{ Stop all producers before consuming the dirty pages. Unchanged
+  regions contribute only the fixed top words. A major clears the
+  recorded pages without treating them as roots. }
+procedure ConsumeDirtyCards(H0, W: Integer);
+var
+  t, s, l, card: Integer;
+  topBits, summaryBits, leafBits: QWord;
+begin
+  for t := 0 to GenTopWords - 1 do
+  begin
+    topBits := QWord(GenTop[t]);
+    GenTop[t] := 0;
+    while topBits <> 0 do
+    begin
+      s := 64 * t + TrailingZeros(topBits);
+      topBits := topBits and (topBits - 1);
+      summaryBits := QWord(GenSummary[s]);
+      GenSummary[s] := 0;
+      while summaryBits <> 0 do
+      begin
+        l := 64 * s + TrailingZeros(summaryBits);
+        summaryBits := summaryBits and (summaryBits - 1);
+        leafBits := QWord(GenLeaf[l]);
+        GenLeaf[l] := 0;
+        while (W <> 0) and (leafBits <> 0) do
+        begin
+          card := 64 * l + TrailingZeros(leafBits);
+          leafBits := leafBits and (leafBits - 1);
+          DirtyScans := DirtyScans + 1;
+          if ProbeDiagN < Length(ProbeDiagCards) then
+          begin
+            ProbeDiagCards[ProbeDiagN] := card;
+            ProbeDiagN := ProbeDiagN + 1;
+          end;
+          MarkOldCard(H0, W, card);
+        end;
+      end;
+    end;
+  end;
+end;
+
 { Root job J: 0 the globals by their types, 1 the Ms, 2 the persistent
   heap, then every routine record that has not finished, whole, and its
   stack (ScanStack). }
+procedure MarkG(W, G: Integer);
+begin
+  if (G = 0) or ((RdW(G + GStatus) and 4294967295) = GDead) then Exit;
+  PInt(W + WRoots)^ := PInt(W + WRoots)^ + 1;
+  ScanRange(W, G, G + GRecSize);
+  ScanStack(W, G, RdW(G + GStackLo), RdW(G + GStackHi));
+end;
+
 procedure MarkJob(H0, W, J: Integer);
 var
-  r, e, g, lo, hi, allm, c, hp, st: Integer;
+  r, e, g, allm, c, hp, st, span, firstCard, cards, i: Integer;
 begin
+  if OracleGlobals and (J <> 0) then
+    Exit;
   if J = 0 then
   begin
+    if SubsetGlobals then
+    begin
+      for r := 0 to CapturedGlobals - 1 do
+        ScanRange(W, DirtyGlobals[r], DirtyGlobals[r] + 8);
+      Exit;
+    end;
     r := RdW(H0 + HRootsStart);
     e := RdW(H0 + HRootsEnd);
     while r < e do
@@ -3214,16 +3846,33 @@ begin
       c := RdW(c);
     end;
   end
+  else if J = 3 then
+  begin
+    if GenMinor then
+    begin
+      ConsumeDirtyCards(H0, W);
+      if ProbeForceCards then
+      begin
+        span := OldHead;
+        while span <> 0 do
+        begin
+          firstCard := (RdW(span + SBase) - MBase) div PageSize;
+          cards := RdW(span + SNPages);
+          for i := 0 to cards - 1 do MarkOldCard(H0, W, firstCard + i);
+          span := RdW(span + SAll);
+        end;
+      end;
+      if CapturedValues > 0 then
+        ScanRange(W, Integer(@ExternalValues[0]), Integer(@ExternalValues[0]) + CapturedValues * 8);
+    end;
+  end
   else
   begin
-    g := RdW(RdW(H0 + HAllGs) + (J - 3) * 8);
-    if (RdW(g + GStatus) and 4294967295) <> GDead then
-    begin
-      ScanRange(W, g, g + GRecSize);
-      lo := RdW(g + GStackLo);
-      hi := RdW(g + GStackHi);
-      ScanStack(W, g, lo, hi);
-    end;
+    if SubsetRoots then
+      g := RootList[J - 4]
+    else
+      g := RdW(RdW(H0 + HAllGs) + (J - 4) * 8);
+    MarkG(W, g);
   end;
 end;
 
@@ -3244,6 +3893,8 @@ var
 begin
   while True do
   begin
+    if HelperLeaves(W, 0) then
+      Exit;
     j := MNJobs;
     if MMarkJob < MNJobs then
       j := AtomicAdd(@MMarkJob, 1) - 1;
@@ -3272,10 +3923,30 @@ begin
         AtomicAdd(@MMarkWait, 1);
         Continue;
       end;
-      if AtomicLoad(MMarkDone) <> 0 then
+      if (AtomicLoad(MMarkDone) <> 0) or HelperLeaves(W, -1) then
       begin
         AtomicAdd(@MMarkWait, -1);
         Exit;
+      end;
+      if HelpOpen <> 0 then
+      begin
+        { what the program shaded since the last look, before the
+          marking is called done: the stop that ends the cycle finds
+          the less }
+        if W = ProbeWorker then
+        begin
+          for j := 0 to 15 do
+            DrainBuffer(j);
+          if PInt(W + WTop)^ > PInt(W + WGrey)^ then
+          begin
+            AtomicAdd(@MMarkWait, -1);
+            Break;
+          end;
+        end;
+        { a helper that left is no longer among the busy, and what it
+          gave as it went is still to take }
+        if AtomicLoad(MShCount) > 0 then
+          Continue;
       end;
       if AtomicLoad(MMarkWait) >= AtomicLoad(MMarkActive) then
       begin
@@ -3307,7 +3978,7 @@ end;
   wakes the cycle's M if it waits for it (P219). }
 procedure JoinMark(H0, W: Integer);
 var
-  j: Integer;
+  j, a: Integer;
 begin
   if AtomicLoad(MMarkOpen) = 0 then
     Exit;
@@ -3319,11 +3990,23 @@ begin
       Exit;
     end;
   until AtomicCas(@MMarkJoined, j, j + 1);
+  if HelpOpen <> 0 then
+    repeat
+      a := AtomicLoad(HelpPeak);
+    until (j + 1 <= a) or AtomicCas(@HelpPeak, a, j + 1);
   AtomicAdd(@MMarkActive, 1);
   if AtomicLoad(MMarkOpen) <> 0 then
     MarkWork(H0, W);
+  { A helper that left before the end (HelperLeaves) frees its place
+    for the next M with nothing to run, or for itself. It was counted
+    busy: with it gone every worker left may be waiting, and one of
+    them must look again to say the marking is done. }
+  if (HelpOpen <> 0) and (AtomicLoad(MMarkDone) = 0) then
+    AtomicAdd(@MMarkJoined, -1);
   if AtomicAdd(@MMarkActive, -1) = 0 then
     FutexWake(Integer(@MMarkActive));
+  if (HelpOpen <> 0) and (AtomicLoad(MMarkDone) = 0) then
+    WakeSleeper;
 end;
 
 { An M that waits for a cycle to end marks with it (rt_gcwork, on its
@@ -3385,7 +4068,10 @@ begin
   allm := RdW(H0 + HAllM);
   n := MCount(H0);
   me := (RdW(RdW(H0 + HGcG) + GM) - allm) div MRecSize;
-  MNJobs := 3 + RdW(H0 + HNAllGs);
+  if SubsetRoots then
+    MNJobs := 4 + RootListN
+  else
+    MNJobs := 4 + RdW(H0 + HNAllGs);
   MMarkJob := 0;
   MMarkWait := 0;
   MMarkJoined := 1;
@@ -3399,6 +4085,7 @@ begin
     PInt(MWorkers + i * WorkerSize + WMarked)^ := 0;
     PInt(MWorkers + i * WorkerSize + WPops)^ := 0;
     PInt(MWorkers + i * WorkerSize + WScan)^ := 0;
+    PInt(MWorkers + i * WorkerSize + WRoots)^ := 0;
   end;
   MParallel := 0;
   if (RdW(H0 + HGcWant) > 1) and ((RdW(H0 + HRtCaps) and 2) <> 0) and (MMaxWorkers <> 1) then
@@ -3443,12 +4130,17 @@ begin
   end;
   w := 0;
   MLastScan := 0;
+  RootsScanned := 0;
+  RootsSkipped := 0;
   for i := 0 to n - 1 do
   begin
     if PInt(MWorkers + i * WorkerSize + WMarked)^ > 0 then
       w := w + 1;
     MLastScan := MLastScan + PInt(MWorkers + i * WorkerSize + WScan)^;
+    RootsScanned := RootsScanned + PInt(MWorkers + i * WorkerSize + WRoots)^;
   end;
+  if SubsetRoots then
+    RootsSkipped := RdW(H0 + HNAllGs) - RootsScanned;
   MLastWorkers := w;
 end;
 
@@ -3501,6 +4193,7 @@ var
   nw: Integer;
 begin
   nw := RdW(Sp + SNWords);
+  IndexPages(H0, RdW(Sp + SBase), RdW(Sp + SNPages), 0);
   FreeBits(H0, RdW(Sp + SAllocBits), nw);
   FreeBits(H0, RdW(Sp + SMarkBits), nw);
   WrW(H0 + HInUse, RdW(H0 + HInUse) - RdW(Sp + SNPages) * PageSize);
@@ -3515,92 +4208,96 @@ begin
   AddRun(H0, Sp);
 end;
 
-{ Every span: the mark bits become the alloc bits (Go's sweep), an empty
-  span frees its pages, one with free slots goes on its class's central
-  list, and what is alive is counted. }
-function Sweep(H0: Integer): Integer;
-var
-  sp, nx, all, n, live, st, nw, ab, mb, cnt, i, t, sc, poison: Integer;
-  keep: Boolean;
+{ Detach the marked spans and change the sweep stamp before mutators
+  resume. Allocations use fresh or already swept spans. }
+procedure PrepareSweep(H0: Integer);
+var i, t: Integer;
 begin
-  live := 0;
-  all := 0;
-  n := 0;
   t := RdW(H0 + HTables);
-  for i := 0 to MCacheEntries - 1 do
-    WrW(t + TCentral + i * 8, 0);
+  for i := 0 to MCacheEntries - 1 do WrW(t + TCentral + i * 8, 0);
+  SweepStamp := SweepStamp + 1;
+  SweepPending := RdW(H0 + HSpans);
+  WrW(H0 + HSpans, 0);
+  WrW(H0 + HNSpans, 0);
+  SweepSurvivors := OldLive;
+end;
+
+{ The mark bits become the allocation bits. Only swept empty spans
+  return to the young allocation lists. Nonempty spans age together. }
+procedure SweepMore(H0, Limit: Integer);
+var
+  sp, t, st, nw, ab, mb, cnt, i, sc, poison: Integer;
+  promote: Boolean;
+begin
+  t := RdW(H0 + HTables);
   poison := RdW(H0 + HPoison);
-  sp := RdW(H0 + HSpans);
-  while sp <> 0 do
+  while (SweepPending <> 0) and (Limit > 0) do
   begin
-    nx := RdW(sp + SAll);
+    Limit := Limit - 1;
+    sp := SweepPending;
+    SweepPending := RdW(sp + SAll);
+    SweepVisits := SweepVisits + 1;
     st := RdW(sp + SState);
-    nw := RdW(sp + SNWords);
-    ab := RdW(sp + SAllocBits);
     mb := RdW(sp + SMarkBits);
-    keep := True;
+    if (RdW(sp + SGen) and GenNew) <> 0 then
+      IndexPages(H0, RdW(sp + SBase), RdW(sp + SNPages), sp);
+    promote := GenEnabled;
     if st = StSmall then
     begin
+      nw := RdW(sp + SNWords);
+      ab := RdW(sp + SAllocBits);
       cnt := 0;
-      for i := 0 to nw - 1 do
-        cnt := cnt + PopBits(PInt(mb + i * 8)^);
-      if poison <> 0 then
-        PoisonFreed(sp);
+      for i := 0 to nw - 1 do cnt := cnt + PopBits(PInt(mb + i * 8)^);
+      if poison <> 0 then PoisonFreed(sp);
       WrW(sp + SAllocBits, mb);
       WrW(sp + SMarkBits, ab);
       ZeroMem(ab, nw * 8);
       WrW(sp + SFreeIndex, 0);
       WrW(sp + SAllocCount, cnt);
       WrW(sp + SNeedZero, 1);
-      { An empty span stays a span one cycle more, on its central list,
-        since a program that makes garbage at a steady rate takes it
-        again at once (rebuilding it, its record, bitmaps and pages, was
-        the most of b2str's cost); one still unused at the next sweep
-        (SReleased counts the sweeps it went through empty) frees its
-        pages. }
       if (cnt = 0) and (RdW(sp + SReleased) >= 1) then
       begin
         FreeSpan(H0, sp);
-        keep := False;
-      end
-      else
-      begin
-        if cnt = 0 then
-          WrW(sp + SReleased, 1)
-        else
-          WrW(sp + SReleased, 0);
-        live := live + cnt * RdW(sp + SElemSize);
-        if cnt < RdW(sp + SNElems) then
-        begin
-          sc := RdW(sp + SClass);
-          WrW(sp + SNext, RdW(t + TCentral + sc * 8));
-          WrW(t + TCentral + sc * 8, sp);
-        end;
+        Continue;
       end;
-    end
-    else if (PInt(mb)^ and 1) = 0 then
-    begin
-      if poison <> 0 then
-        FillWords(RdW(sp + SBase), RdW(sp + SNPages) * PageSize, PoisonWord);
-      FreeSpan(H0, sp);
-      keep := False;
+      WrW(sp + SReleased, Ord(cnt = 0));
+      SweepSurvivors := SweepSurvivors + cnt * RdW(sp + SElemSize);
+      promote := promote and (cnt > 0);
+      if not promote and (cnt < RdW(sp + SNElems)) then
+      begin
+        sc := RdW(sp + SClass);
+        WrW(sp + SNext, RdW(t + TCentral + sc * 8));
+        WrW(t + TCentral + sc * 8, sp);
+      end;
     end
     else
     begin
+      if (PInt(mb)^ and 1) = 0 then
+      begin
+        if poison <> 0 then FillWords(RdW(sp + SBase), RdW(sp + SNPages) * PageSize, PoisonWord);
+        FreeSpan(H0, sp);
+        Continue;
+      end;
       PInt(mb)^ := 0;
-      live := live + RdW(sp + SNPages) * PageSize;
+      SweepSurvivors := SweepSurvivors + RdW(sp + SNPages) * PageSize;
     end;
-    if keep then
+    WrW(sp + SSweepStamp, SweepStamp);
+    if promote then
     begin
-      WrW(sp + SAll, all);
-      all := sp;
-      n := n + 1;
+      WrW(sp + SGen, GenOld);
+      WrW(sp + SAll, OldHead);
+      if OldHead = 0 then OldTail := sp;
+      OldHead := sp;
+      OldCount := OldCount + 1;
+    end
+    else
+    begin
+      WrW(sp + SGen, 0);
+      WrW(sp + SAll, RdW(H0 + HSpans));
+      WrW(H0 + HSpans, sp);
+      WrW(H0 + HNSpans, RdW(H0 + HNSpans) + 1);
     end;
-    sp := nx;
   end;
-  WrW(H0 + HSpans, all);
-  WrW(H0 + HNSpans, n);
-  Result := live;
 end;
 
 { Go's scavenger, at the end of a cycle: free runs still resident past
@@ -3690,47 +4387,2136 @@ begin
   Result := True;
 end;
 
+{ Called only during a stopped cycle. Join the two lists in constant
+  time when a major collection needs to revisit old spans. }
+procedure CollectOldSpans(H0: Integer);
+begin
+  if OldHead = 0 then
+    Exit;
+  WrW(OldTail + SAll, RdW(H0 + HSpans));
+  WrW(H0 + HSpans, OldHead);
+  WrW(H0 + HNSpans, RdW(H0 + HNSpans) + OldCount);
+  OldHead := 0;
+  OldTail := 0;
+  OldCount := 0;
+  OldLive := 0;
+end;
+
+procedure RememberCard(Card: Integer);
+var leafIndex, summaryIndex: Integer;
+begin
+  leafIndex := Card shr 6;
+  if AtomicSetBit(GenLeaf[leafIndex], Card and 63) <> 0 then
+    Exit;
+  summaryIndex := leafIndex shr 6;
+  if AtomicSetBit(GenSummary[summaryIndex], leafIndex and 63) <> 0 then
+    Exit;
+  AtomicSetBit(GenTop[summaryIndex shr 6], summaryIndex and 63);
+end;
+
+procedure GcProbeMode(Minor: Boolean);
+begin
+  GenEnabled := True;
+  GenWantMinor := Minor;
+  GenAutoInterval := 0;
+end;
+
+{ The routine that runs the full collections asked for in the
+  background, for as long as the program runs. rt_gccollect
+  makes it a routine of the runtime's own, through rt_passys, when
+  PasGcCoordinatorDue gives it a descriptor to wait on: it is not
+  among the routines a program counts or numbers and it does not keep
+  the program alive. Until it has said where it waits
+  (CoordinatorFdPlusOne), GcDue leaves a full collection to the
+  routine that allocates. No statement of the language makes such a
+  routine, and the one that makes a background routine is newer than
+  the compiler of the bootstrap seed, which builds this unit
+  (scripts/check_bootstrap.sh). }
+procedure PasGcCoordinator(Fd: Integer);
+var n, token, h0: Integer;
+begin
+  AtomicStore(CoordinatorFdPlusOne, Fd + 1);
+  h0 := GcHeapState;
+  while True do
+  begin
+    n := BootRead(Fd, Integer(@token), 8);
+    if n = -11 then
+    begin
+      AtomicStore(GcpCoordinatorWaits, 1);
+      n := WaitFd(Fd);
+      AtomicStore(GcpCoordinatorWaits, 0);
+      if n >= 0 then Continue;
+    end;
+    if n <> 8 then Break;
+    if (AtomicLoad(PInt(h0 + HGcPercent)^) >= 0) and
+       (AtomicLoad(PInt(h0 + HAllocated)^) >= AtomicLoad(PInt(h0 + HGoal)^)) and
+       MajorDue(h0) then n := GcCollect;
+    AtomicStore(CoordinatorPending, 0);
+  end;
+  AtomicStore(CoordinatorFdPlusOne, 0);
+  AtomicStore(CoordinatorPending, 0);
+end;
+
+{ Preserve the application's ordinary pacing threshold. Select a major
+  after a finite number of young collections so old trash is reclaimed. }
+procedure GcProbeAutomatic(MinorsBetweenMajors: Integer);
+begin
+  GenEnabled := True;
+  GenAutoInterval := MinorsBetweenMajors;
+  GenAutoRemaining := 0;
+  GenAutoMinors := 0;
+  GenAutoMajors := 0;
+end;
+
+{ The generations on, when every unit of the program tells the collector
+  of its stores (Capability, the linker's count). }
+procedure PasGcStart(Capability: Pointer);
+var h0, sp, fd, nr: Integer;
+begin
+  h0 := GcHeapState;
+  if (h0 = 0) or (PInt(Capability)^ = 0) then Exit;
+  if (MVerify <> 0) or (RdW(h0 + HPoison) <> 0) or (RdW(h0 + HStressN) <> 0) then Exit;
+  ProbeSteady := True;
+  AdaptiveMajors := True;
+  ProbeKnowOwnStack := True;
+  ProbeKnowStatic := True;
+  ProbeStackIndex := True;
+  ProbeValueRoots := True;
+  ProbeAllocYield := True;
+  SpinLock(PInt(h0 + HLock));
+  BackgroundPolicy := True;
+  sp := RdW(h0 + HSpans);
+  while sp <> 0 do
+  begin
+    IndexPages(h0, RdW(sp + SBase), RdW(sp + SNPages), sp);
+    sp := RdW(sp + SAll);
+  end;
+  SpinUnlock(PInt(h0 + HLock));
+  GcProbeTrackRoots;
+  { Every minor collection scans every global root. The log of written
+    globals (GcProbeTrackGlobals) hears only of the stores that go
+    through this unit, and the compiler writes others itself: the start
+    of a program stores each json constant it parses, and the main
+    block keeps its hidden temporaries in globals. A minor that scanned
+    the logged ones alone freed a constant's document while 118 others
+    were still being made (scripts/check_jsonconst.py). The globals of a
+    program are few beside its heap; the log stays for a measurement. }
+  GcProbeAutomatic(3);
+  { The descriptor the routine of the background collections will wait
+    on (eventfd2, EFD_CLOEXEC or EFD_NONBLOCK: 290 on amd64 and 19 on
+    arm64, Go's zsysnum_linux_*.go), made now, as the runtime makes its
+    poller's before the program's first statement: a program that
+    counts its descriptors when it starts and when it ends finds the
+    same (testdata/http2fake), whenever the routine itself is made
+    (PasGcCoordinatorDue). With one P there is neither. }
+  if ProbeSteady and (RdW(h0 + HNProc) > 1) then
+  begin
+    if Amd64 = 1 then nr := 290 else nr := 19;
+    fd := Syscall(nr, 0, 526336);
+    if fd >= 0 then
+      CoordinatorEventFd := fd + 1;
+  end;
+end;
+
+{ Asked by rt_gccollect after each cycle, on the collector's own stack
+  and with the cycle's claim still held: is the routine of the
+  background collections to be made now? Once, when a full collection
+  that was due had to be run by a routine that allocates (GcDue wanted
+  the routine and there was none), in a program with generations and
+  more than one P; with one, the routine that allocates always runs
+  them. The result is 0, or one more than the descriptor on which
+  that routine is to wait, the one PasGcStart made. An M starts when
+  there is work for it (P91): a program whose heap never asks for a
+  second full collection, or that collects only when it says so
+  (GcCollect), has neither the routine nor a thread for it
+  (testdata/lazym). Made at the program's start, the routine was work
+  for a second M at the first system call; made after the first
+  collection, a thread started for it with PASLANG_GCWORKERS=1. }
+function PasGcCoordinatorDue: Integer;
+begin
+  Result := 0;
+  if (CoordinatorMade <> 0) or (AtomicLoad(CoordinatorWanted) = 0) then Exit;
+  if not BackgroundPolicy or (CoordinatorEventFd = 0) then Exit;
+  CoordinatorMade := 1;
+  Result := CoordinatorEventFd;
+end;
+
+{ An explicit collection still completes a full mark and sweep.
+  The winner checks the request with the world stopped. A caller that
+  joined a minor retries until a major has completed since it arrived,
+  the mark-and-sweep guarantee of Go's runtime.GC. }
+function GcProbeFullCollect: Integer;
+var before: Integer;
+begin
+  if GenAutoInterval = 0 then Exit(GcCollect);
+  before := AtomicLoad(GenAutoMajors);
+  repeat
+    AtomicStore(GenAutoForce, 1);
+    Result := GcCollect;
+    if Result = 0 then Exit;
+  until AtomicLoad(GenAutoMajors) > before;
+end;
+
+procedure GcProbeGenerationStages(out Minors, Majors: Integer);
+begin
+  Minors := GenAutoMinors;
+  Majors := GenAutoMajors;
+end;
+
+{ The current routine register is the same accessor used in pasdebug.
+  Go's getg gives ownership of the running routine without reading allgs. }
+function ProbeCurrentRoutine: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq %r14, %rax
+  end;
+  asm arm64 (Result: out x0)
+    mov x0, x28
+  end;
+end;
+
+{ The linker lists addresses, byte counts and types for global roots.
+  A known static destination cannot be an alias of a parked stack. }
+function IsRegisteredGlobal(H0, Address: Integer): Boolean;
+var entry, last, base: Integer;
+begin
+  entry := RdW(H0 + HRootsStart);
+  last := RdW(H0 + HRootsEnd);
+  while entry < last do
+  begin
+    base := RdW(entry);
+    if (Address >= base) and (Address - base < RdW(entry + 8)) then Exit(True);
+    entry := entry + 24;
+  end;
+  Result := False;
+end;
+
+{ The value can act as a root for this young cycle even if the
+  destination aliases another stack. A later overwrite may retain it
+  once. A major collection traces actual roots again. HLock protects
+  the buffer and the heap address range. Go runtime/mwbbuf.go keeps
+  incoming pointers for delayed marking. }
+procedure RecordExternalValue(H0, Value: Integer);
+begin
+  if (Value < RdW(H0 + HBase)) or (Value >= RdW(H0 + HCursor)) then Exit;
+  if ValuesWritten < Length(ExternalValues) then
+  begin
+    ExternalValues[ValuesWritten] := Value;
+    ValuesWritten := ValuesWritten + 1;
+  end
+  else
+  begin
+    if TrackRoots then AtomicStore(ExternalRootWrite, 1);
+    if TrackGlobals then UnknownGlobalWrite := True;
+  end;
+end;
+
+{ Open addressing records an exact set of pages as of the last cut.
+  Keeping pages until a full cut can give a false positive if Linux
+  reuses a freed stack address, but never a false negative. }
+function StackPageSlot(Page: Integer): Integer;
+begin
+  Result := (QWord(Page xor (Page shr 19)) * QWord($9E3779B97F4A7C15)) shr 45;
+  while (StackPageIndex[Result] <> 0) and (StackPageIndex[Result] <> Page) do
+    Result := (Result + 1) and (Length(StackPageIndex) - 1);
+end;
+
+function KnownStackPage(Address: Integer): Boolean;
+var page: Integer;
+begin
+  page := (Address shr PageShift) + 1;
+  Result := StackPageIndex[StackPageSlot(page)] <> 0;
+end;
+
+{ Call under the heap lock so the allocator cannot recycle the span.
+
+  Where is a typed pointer and stays one. It may name a word of the
+  running routine's own stack, and any call below can move that stack
+  (rt_morestack at a prologue). PasStackAdjust moves the words the stack
+  maps name, which are the Pointer slots, and leaves an Integer copy
+  aimed at the old stack: a store through such a copy was lost and its
+  bytes went into memory another routine may own. Every address that
+  can be on a stack is therefore held as a Pointer in this unit's
+  barrier routines and turned into a number only inside an expression
+  with no call. Go solves the same hazard by forbidding the stack to
+  move: typedmemmove and bulkBarrierPreWrite, which take their addresses
+  as uintptr, are //go:nosplit (golang/src/runtime/mbarrier.go and
+  mbitmap.go). }
+procedure RememberOldAddress(H0: Integer; Where: Pointer; Origin, Words, Value: Integer);
+var sp, g, j: Integer;
+begin
+  if (Integer(Where) < RdW(H0 + HBase)) or (Integer(Where) >= RdW(H0 + HCursor)) then
+  begin
+    if TrackRoots or TrackGlobals then
+    begin
+      g := ProbeCurrentRoutine;
+      if (g <> 0) and (Integer(Where) >= RdW(g + GStackLo)) and (Integer(Where) < RdW(g + GStackHi)) then
+      begin
+        Inc(ProbeOwnStackWrites);
+        { Its dispatch or the starting snapshot already records this G.
+          Cross-routine writes still require the conservative fallback. }
+        if ProbeKnowOwnStack then Exit;
+      end
+      else if IsRegisteredGlobal(H0, Integer(Where)) then
+      begin
+        Inc(ProbeStaticWrites);
+        if ProbeKnowStatic then
+        begin
+          { Global root correctness still uses the ordinary full scan. }
+          if TrackGlobals then UnknownGlobalWrite := True;
+          Exit;
+        end;
+      end
+      else
+      begin
+        if ProbeWriteOrigins[Origin] < 2 then
+          ProbeWriteSample[Origin, ProbeWriteOrigins[Origin]] := Integer(Where);
+        Inc(ProbeWriteOrigins[Origin]);
+        Inc(ProbeOtherWrites);
+        if StackIndexReady and not KnownStackPage(Integer(Where)) then
+        begin
+          { The page is outside every unlogged G's record and stack.
+            Static data still uses the ordinary global-root fallback. }
+          Inc(ProbeIndexMisses);
+          if TrackGlobals then UnknownGlobalWrite := True;
+          Exit;
+        end;
+        if ProbeValueRoots and (Words >= 0) then
+        begin
+          if Words = 0 then RecordExternalValue(H0, Value)
+          else for j := 0 to Words - 1 do
+            RecordExternalValue(H0, RdW(Integer(Where) + j * 8));
+          Exit;
+        end;
+        Inc(ProbeMissingWidth);
+      end;
+    end;
+    { The destination may be in a parked stack owned by another G.
+      Until every such address can be attributed, revisit all roots. }
+    if TrackRoots then AtomicStore(ExternalRootWrite, 1);
+    if TrackGlobals then UnknownGlobalWrite := True;
+    Exit;
+  end;
+  sp := RdW(PageSlot(H0, Integer(Where)));
+  if (sp <> 0) and ((RdW(sp + SGen) = GenOld) or
+    ((SweepBusy <> 0) and GenEnabled and (RdW(sp + SSweepStamp) <> SweepStamp))) then
+    RememberCard((Integer(Where) - RdW(H0 + HBase)) div PageSize);
+end;
+
+{ The writer owns HLock, as does the marker when it visits this
+  queue. Shade the old and new pointer before publishing a change
+  where possible, the hybrid barrier in Go's runtime/mbarrier.go. }
+procedure ShadeRaw(Value: Integer);
+begin
+  if (Value >= MBase) and (Value < MEnd) then MarkPtr(ProbeWorker, Value);
+end;
+
+procedure FlushShade(B: Integer);
+var i, w, v: Integer;
+begin
+  w := Integer(@ShadeWorkers[B,0]);
+  for i := 0 to ShadeBuffer[B].Count - 1 do
+  begin
+    v := ShadeBuffer[B].Values[i];
+    if (v >= MBase) and (v < MEnd) then MarkPtr(w, v);
+  end;
+  ShadeBuffer[B].Count := 0;
+end;
+
+procedure ProbeShade(Value: Integer);
+var g, b, n: Integer;
+begin
+  if (Value < MBase) or (Value >= MEnd) then Exit;
+  if not SnapshotActive then
+  begin
+    ShadeRaw(Value);
+    Exit;
+  end;
+  g := ProbeCurrentRoutine;
+  b := ((g shr 5) xor (g shr 12)) and 15;
+  SpinLock(@ShadeBuffer[b].Lock);
+  if ShadeBuffer[b].Count >= 512 then FlushShade(b);
+  n := ShadeBuffer[b].Count;
+  ShadeBuffer[b].Values[n] := Value;
+  ShadeBuffer[b].Count := n + 1;
+  SpinUnlock(@ShadeBuffer[b].Lock);
+end;
+
+{ Is a store into the Bytes at Destination one the collector need not
+  hear of now? Nearly always: no cycle is marking or sweeping, and the
+  place is in the storing routine's own stack, in a young object, or in
+  an old object whose card is already remembered. The caller then
+  stores at once. Go's compiled store asks one question, CMPL
+  runtime.writeBarrier(SB), $0, and stores (cmd/compile's writebarrier
+  pass); a collector with generations must also know the age of the
+  place, which is the rest of this routine.
+
+  It takes no lock and calls no routine, and that is what makes it
+  sound. The collector starts to mark and starts to sweep with every
+  other routine stopped (RunProbeMark and PasGcCycle set ProbeMarking
+  and SweepBusy between StopTheWorld and StartTheWorld), a routine
+  stops for it at a prologue's stack check alone, and no signal stops
+  the code of this unit (it is not in the pasasync table). So from the
+  two loads below to the caller's store there is no place to stop: the
+  test and the store are one step for the collector, as the
+  shade-buffer lock made them. While a cycle marks or sweeps the answer
+  is no, and the store takes the locked path, where the cards are
+  consumed and the spans change age; so it is for a global, another
+  routine's stack and a range that crosses a page.
+  scripts/check_quietstore.py holds this routine and its callers to
+  that in the assembly. The address is a number here because nothing
+  below can move a stack. }
+function RangeIsQuiet(Destination: Pointer; Bytes: Integer): Boolean;
+var
+  g, d, h0, base, sp, card: Integer;
+begin
+  Result := False;
+  if Bytes <= 0 then
+    Exit;
+  if (AtomicLoad(ProbeMarking) <> 0) or (AtomicLoad(SweepBusy) <> 0) then
+    Exit;
+  d := Integer(Destination);
+  g := 0;
+  asm amd64 (g: out rax)
+    movq %r14, %rax
+  end;
+  asm arm64 (g: out x0)
+    mov x0, x28
+  end;
+  if ProbeKnowOwnStack and (g <> 0) and (d >= PInt(g + GStackLo)^) and
+    (d < PInt(g + GStackHi)^) and (Bytes <= PInt(g + GStackHi)^ - d) then
+    Exit(True);
+  h0 := GcHeapState;
+  if h0 = 0 then
+    Exit;
+  base := PInt(h0 + HBase)^;
+  if (d < base) or (d >= AtomicLoad(PInt(h0 + HCursor)^)) then
+    Exit;
+  card := (d - base) shr PageShift;
+  if ((d - base + Bytes - 1) shr PageShift) <> card then
+    Exit;
+  sp := PInt(PInt(h0 + HTable)^ + card * 8)^;
+  if (sp <> 0) and ((PInt(sp + SGen)^ and GenOld) <> 0) then
+    if ((GenLeaf[card shr 6] shr (card and 63)) and 1) = 0 then
+      Exit;
+  Result := True;
+end;
+
+{ The major snapshot promotes everything allocated before mark termination.
+  Remember both pointer values for that snapshot. From the next minor's
+  point of view both values are already old. A phase change cannot occur
+  inside the buffer lock. Go runtime/mwbbuf.go, get2 and wbBufFlush. }
+{ With the world running, a valid heap destination keeps its span.
+  Only the sweep phase can change its age independently of this write.
+  At that time conservatively remember the page. The minor validates
+  its actual span under the stop. The buffer lock pins the writing G
+  across the phase test, the remembered edge and the final store. }
+function RememberFast(H0, G, B: Integer; Destination: Pointer; StaticData: Boolean): Boolean;
+var base, sp, n: Integer;
+begin
+  Result := True;
+  if not GenEnabled then Exit;
+  if StaticData then
+  begin
+    if not TrackGlobals then Exit;
+    n := ShadeBuffer[B].GlobalCount;
+    if (n > 0) and (n <= 256) then
+      if ShadeBuffer[B].Globals[n-1] = Integer(Destination) then Exit;
+    if n < 256 then ShadeBuffer[B].Globals[n] := Integer(Destination);
+    if n <= 256 then ShadeBuffer[B].GlobalCount := n + 1;
+    Exit;
+  end;
+  if ProbeKnowOwnStack and (G <> 0) and (Integer(Destination) >= RdW(G + GStackLo)) and
+    (Integer(Destination) < RdW(G + GStackHi)) then Exit;
+  base := RdW(H0 + HBase);
+  if (Integer(Destination) >= base) and (Integer(Destination) < AtomicLoad(PInt(H0 + HCursor)^)) then
+  begin
+    if AtomicLoad(SweepBusy) <> 0 then RememberCard((Integer(Destination) - base) shr PageShift)
+    else
+    begin
+      sp := RdW(PageSlot(H0, Integer(Destination)));
+      if (sp <> 0) and ((RdW(sp + SGen) and GenOld) <> 0) then
+        RememberCard((Integer(Destination) - base) shr PageShift);
+    end;
+    Exit;
+  end;
+  Result := False;
+end;
+
+function BeginBuffered(Destination: Pointer; StaticData: Boolean): Integer;
+var g, b: Integer;
+begin
+  Result := -1;
+  if (Integer(Destination) and 7) <> 0 then Exit;
+  g := ProbeCurrentRoutine;
+  b := ((g shr 5) xor (g shr 12)) and 15;
+  SpinLock(@ShadeBuffer[b].Lock);
+  if AtomicLoad(ProbeMarking) = 0 then
+  begin
+    if RememberFast(GcHeapState, g, b, Destination, StaticData) then Exit(b + 16);
+    SpinUnlock(@ShadeBuffer[b].Lock);
+    Exit;
+  end;
+  if GenMinor or (not SnapshotActive and (ShadeBuffer[b].Count > 510)) then
+  begin
+    SpinUnlock(@ShadeBuffer[b].Lock);
+    Exit;
+  end;
+  if ShadeBuffer[b].Count > 510 then FlushShade(b);
+  ShadeBuffer[b].Values[ShadeBuffer[b].Count] := RdW(Integer(Destination));
+  Result := b;
+end;
+
+procedure FinishBuffered(B: Integer; Destination: Pointer);
+var n: Integer;
+begin
+  if B >= 16 then
+  begin
+    SpinUnlock(@ShadeBuffer[B - 16].Lock);
+    Exit;
+  end;
+  n := ShadeBuffer[B].Count;
+  ShadeBuffer[B].Values[n + 1] := RdW(Integer(Destination));
+  ShadeBuffer[B].Count := n + 2;
+  SpinUnlock(@ShadeBuffer[B].Lock);
+end;
+
+{ Caller owns HLock or the world. Mutators never acquire HLock while
+  holding a buffer lock. The collector consumes the final partial batch
+  after stopping and before deciding that the work queue is empty. }
+procedure DrainBuffer(B: Integer);
+var i, n, w, t, first: Integer;
+begin
+  SpinLock(@ShadeBuffer[B].Lock);
+  n := ShadeBuffer[B].Count;
+  for i := 0 to n - 1 do ShadeRaw(ShadeBuffer[B].Values[i]);
+  ShadeBuffer[B].Count := 0;
+  w := Integer(@ShadeWorkers[B,0]);
+  t := RdW(w + WTop);
+  first := RdW(w + WGrey);
+  if t - first > 512 then first := t - 512;
+  while t > first do
+  begin
+    t := t - 8;
+    GreyPush(ProbeWorker, RdW(t));
+  end;
+  WrW(w + WTop, first);
+  SpinUnlock(@ShadeBuffer[B].Lock);
+end;
+
+procedure GcProbeStoreLocked(Destination, Value: Pointer);
+var b, h0, words: Integer;
+begin
+  b := BeginBuffered(Destination, False);
+  if b >= 0 then
+  begin
+    PInt(Destination)^ := Integer(Value);
+    FinishBuffered(b, Destination);
+    Exit;
+  end;
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  words := -1;
+  if (Integer(Destination) and 7) = 0 then words := 0;
+  RememberOldAddress(h0, Destination, 0, words, Integer(Value));
+  if (Integer(Destination) and (PageSize - 1)) > PageSize - 8 then
+    RememberOldAddress(h0, Destination + 7, 0, -1, 0);
+  if AtomicLoad(ProbeMarking) <> 0 then
+  begin
+    ProbeShade(PInt(Destination)^);
+    ProbeShade(Integer(Value));
+  end;
+  PInt(Destination)^ := Integer(Value);
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+{ Only a successful comparison overwrites Expected. Keep the same atomic
+  primitive with and without tracking. Like Go runtime/atomic_pointer.go,
+  preserve both ends of the update across concurrent mark. }
+function PasGcCas(Destination, Expected, Value: Pointer): Boolean;
+var h0: Integer;
+begin
+  if not GenEnabled then Exit(AtomicCas(PInt(Destination), Integer(Expected), Integer(Value)));
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  if AtomicLoad(ProbeMarking) <> 0 then
+  begin
+    ProbeShade(Integer(Expected));
+    ProbeShade(Integer(Value));
+  end;
+  Result := AtomicCas(PInt(Destination), Integer(Expected), Integer(Value));
+  if Result then RememberOldAddress(h0, Destination, 0, 0, Integer(Value));
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+procedure GcProbeStore(Destination, Value: Pointer);
+begin
+  if not GenEnabled or RangeIsQuiet(Destination, 8) then
+  begin
+    PInt(Destination)^ := Integer(Value);
+    Exit;
+  end;
+  GcProbeStoreLocked(Destination, Value);
+end;
+
+procedure GcProbeAssign(Value, Destination: Pointer);
+begin
+  if not GenEnabled or RangeIsQuiet(Destination, 8) then
+  begin
+    PInt(Destination)^ := Integer(Value);
+    Exit;
+  end;
+  GcProbeStoreLocked(Destination, Value);
+end;
+
+{ HLock is held, as with old heap cards. }
+procedure RememberGlobalAddress(Address: Integer);
+begin
+  if not TrackGlobals or (GlobalWrites >= Length(DirtyGlobals)) then Exit;
+  DirtyGlobals[GlobalWrites] := Address;
+  GlobalWrites := GlobalWrites + 1;
+  if GlobalWrites = Length(DirtyGlobals) then UnknownGlobalWrite := True;
+end;
+
+{ The compiler proved the destination is static data, so no heap card
+  or parked stack owns it. Shade both values for the global snapshot,
+  as Go does in runtime/mbarrier.go. }
+procedure GcProbeGlobalAssign(Value, Destination: Pointer);
+var b, h0: Integer;
+begin
+  if not GenEnabled then
+  begin
+    PInt(Destination)^ := Integer(Value);
+    Exit;
+  end;
+  b := BeginBuffered(Destination, True);
+  if b >= 0 then
+  begin
+    PInt(Destination)^ := Integer(Value);
+    FinishBuffered(b, Destination);
+    Exit;
+  end;
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  if AtomicLoad(ProbeMarking) <> 0 then
+  begin
+    ProbeShade(RdW(Integer(Destination)));
+    ProbeShade(Integer(Value));
+  end;
+  if Value <> nil then RememberGlobalAddress(Integer(Destination));
+  WrW(Integer(Destination), Integer(Value));
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+procedure GcProbeTrackGlobals;
+begin
+  TrackGlobals := True;
+  UnknownGlobalWrite := True;
+end;
+
+procedure GcProbeGateFirstStop;
+begin
+  ProbeFirstStopGate := True;
+end;
+
+{ Keep the language's ordinary string sharing and value semantics.
+  The first of its two words is the heap pointer in the GC descriptor. }
+{ Fresh: the string has no other holder (a literal, a concatenation,
+  what a routine returned; pasemit's FreshStrSrc), and its two words are
+  copied as they are. Any other string is assigned as the language
+  assigns one, which marks its characters shared (pasemit's ShareStr):
+  the store the compiler writes when no collector is told. }
+procedure ProbeStringAssign(const Value: string; var Destination: string; StaticData, Fresh: Boolean);
+var b, h0: Integer;
+begin
+  if not GenEnabled then
+  begin
+    if Fresh then Move(PByte(@Value)^, PByte(@Destination)^, 16)
+    else Destination := Value;
+    Exit;
+  end;
+  b := BeginBuffered(@Destination, StaticData);
+  if b >= 0 then
+  begin
+    if Fresh then Move(PByte(@Value)^, PByte(@Destination)^, 16)
+    else Destination := Value;
+    FinishBuffered(b, @Destination);
+    Exit;
+  end;
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  if StaticData then RememberGlobalAddress(Integer(@Destination))
+  else RememberOldAddress(h0, @Destination, 1, -1, 0);
+  if AtomicLoad(ProbeMarking) <> 0 then ProbeShade(RdW(Integer(@Destination)));
+  if Fresh then Move(PByte(@Value)^, PByte(@Destination)^, 16)
+  else Destination := Value;
+  if AtomicLoad(ProbeMarking) <> 0 then ProbeShade(RdW(Integer(@Destination)));
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+procedure GcProbeStringAssign(const Value: string; var Destination: string);
+begin
+  if GenEnabled and RangeIsQuiet(@Destination, 16) then
+  begin
+    Destination := Value;
+    Exit;
+  end;
+  ProbeStringAssign(Value, Destination, False, False);
+end;
+
+procedure GcProbeStringMove(const Value: string; var Destination: string);
+begin
+  if not GenEnabled or RangeIsQuiet(@Destination, 16) then
+  begin
+    Move(PByte(@Value)^, PByte(@Destination)^, 16);
+    Exit;
+  end;
+  ProbeStringAssign(Value, Destination, False, True);
+end;
+
+procedure GcProbeGlobalString(const Value: string; var Destination: string);
+begin
+  ProbeStringAssign(Value, Destination, True, False);
+end;
+
+procedure GcProbeGlobalStringMove(const Value: string; var Destination: string);
+begin
+  ProbeStringAssign(Value, Destination, True, True);
+end;
+
+{ As the two Move routines, for a string its caller computed into a
+  temporary of its own frame (what a routine returned, a concatenation,
+  Copy: pasemit passes those through a scratch slot): the store moves
+  the string out, and the temporary's pointer goes with it. A pointer
+  left there is dead for the stack's map, but PASLANG_GCVERIFY reads
+  every stack again word by word and keeps what it finds, so the block
+  of a string emptied right after would stay (testdata/setlenzero under
+  scripts/check_gc_golden.py); the store the compiler wrote before the
+  generations went from the registers to the place and left no copy.
+  A literal's descriptor is the program's constant and never comes
+  here. }
+procedure GcProbeStringTake(const Value: string; var Destination: string);
+begin
+  if not GenEnabled or RangeIsQuiet(@Destination, 16) then
+    Move(PByte(@Value)^, PByte(@Destination)^, 16)
+  else
+    ProbeStringAssign(Value, Destination, False, True);
+  PInt(@Value)^ := 0;
+end;
+
+procedure GcProbeGlobalStringTake(const Value: string; var Destination: string);
+begin
+  ProbeStringAssign(Value, Destination, True, True);
+  PInt(@Value)^ := 0;
+end;
+
+{ A dynamic array argument is passed by descriptor address. Its value
+  has a data pointer, length and capacity, and only the first word is
+  part of the heap graph. Copy all three words before releasing HLock. }
+procedure ProbeSliceAssign(Value, Destination: Pointer; StaticData: Boolean);
+var b, h0: Integer;
+begin
+  if not GenEnabled then
+  begin
+    if Value = nil then FillChar(PByte(Destination)^, 24, 0)
+    else Move(PByte(Value)^, PByte(Destination)^, 24);
+    Exit;
+  end;
+  b := BeginBuffered(Destination, StaticData);
+  if b >= 0 then
+  begin
+    if Value = nil then FillChar(PByte(Destination)^, 24, 0)
+    else Move(PByte(Value)^, PByte(Destination)^, 24);
+    FinishBuffered(b, Destination);
+    Exit;
+  end;
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  if StaticData then RememberGlobalAddress(Integer(Destination))
+  else RememberOldAddress(h0, Destination, 2, -1, 0);
+  if AtomicLoad(ProbeMarking) <> 0 then ProbeShade(RdW(Integer(Destination)));
+  if Value = nil then
+    FillChar(PByte(Destination)^, 24, 0)
+  else
+    Move(PByte(Value)^, PByte(Destination)^, 24);
+  if AtomicLoad(ProbeMarking) <> 0 then ProbeShade(RdW(Integer(Destination)));
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+procedure GcProbeSliceAssign(Value, Destination: Pointer);
+begin
+  if GenEnabled and RangeIsQuiet(Destination, 24) then
+  begin
+    if Value = nil then FillChar(PByte(Destination)^, 24, 0)
+    else Move(PByte(Value)^, PByte(Destination)^, 24);
+    Exit;
+  end;
+  ProbeSliceAssign(Value, Destination, False);
+end;
+
+procedure GcProbeGlobalSlice(Value, Destination: Pointer);
+begin
+  ProbeSliceAssign(Value, Destination, True);
+end;
+
+{ A conservative bulk barrier visits every potentially overwritten
+  pointer-sized heap slot, including the first and last partial slot.
+  The heap lock excludes observation of the copy before both halves
+  of the barrier have run. External destinations need their own path. }
+procedure ProbeShadeRange(H0: Integer; First: Pointer; Bytes: Integer; TypedValue: Boolean);
+var offset: Integer;
+begin
+  if AtomicLoad(ProbeMarking) = 0 then Exit;
+  if not TypedValue and ((Integer(First) < MBase) or
+    (Integer(First) + Bytes > RdW(H0 + HCursor))) then Exit;
+  { The word that holds the first byte, then each word to the last:
+    counted from First, which moves with its stack. }
+  offset := -(Integer(First) and 7);
+  while offset < Bytes do
+  begin
+    ProbeShade(RdW(Integer(First) + offset));
+    offset := offset + 8;
+  end;
+end;
+
+{ Visit and copy one destination card under the lock. Process an
+  overlapping destination from the end, like rt_memcpy. All pointer
+  slots are word aligned in the supported heap descriptors. }
+{ The scanner never interprets words in a noscan span. For other live
+  heap or own-stack destinations, shade overwritten and installed words
+  to the mutator's queue and remember the page before releasing its lock. }
+procedure BufferRange(B: Integer; Where: Pointer; Bytes: Integer);
+var offset, value, n: Integer;
+begin
+  offset := -(Integer(Where) and 7);
+  while offset < Bytes do
+  begin
+    value := RdW(Integer(Where) + offset);
+    if (value >= MBase) and (value < MEnd) then
+    begin
+      if ShadeBuffer[B].Count >= 512 then FlushShade(B);
+      n := ShadeBuffer[B].Count;
+      ShadeBuffer[B].Values[n] := value;
+      ShadeBuffer[B].Count := n + 1;
+    end;
+    offset := offset + 8;
+  end;
+end;
+
+function FastCopyPart(H0: Integer; Source, Dest: Pointer; Bytes: Integer): Boolean;
+var g, b, base, sp: Integer;
+    mark: Boolean;
+begin
+  Result := False;
+  if not BackgroundPolicy or (H0 = 0) then Exit;
+  base := RdW(H0 + HBase);
+  sp := 0;
+  { The routine first: this call can move the stack Dest may be in, and
+    Dest is read as a number only after it (see RememberOldAddress). }
+  g := ProbeCurrentRoutine;
+  if (Integer(Dest) >= base) and (Integer(Dest) < AtomicLoad(PInt(H0 + HCursor)^)) then
+  begin
+    sp := RdW(PageSlot(H0, Integer(Dest)));
+    if (sp = 0) or (Integer(Dest) < RdW(sp + SBase)) or
+      (RdW(sp + SLimit) - Integer(Dest) < Bytes) then Exit;
+    if (RdW(sp + SClass) and 1) <> 0 then
+    begin
+      Move(PByte(Source)^, PByte(Dest)^, Bytes);
+      Exit(True);
+    end;
+  end
+  else if (g = 0) or (Integer(Dest) < RdW(g + GStackLo)) or
+    (Integer(Dest) > RdW(g + GStackHi) - Bytes) then Exit;
+  b := ((g shr 5) xor (g shr 12)) and 15;
+  SpinLock(@ShadeBuffer[b].Lock);
+  mark := AtomicLoad(ProbeMarking) <> 0;
+  if mark and (not SnapshotActive or GenMinor) then
+  begin
+    SpinUnlock(@ShadeBuffer[b].Lock);
+    Exit;
+  end;
+  if mark then BufferRange(b, Dest, Bytes)
+  else if (sp <> 0) and GenEnabled then
+    if (AtomicLoad(SweepBusy) <> 0) or ((RdW(sp + SGen) and GenOld) <> 0) then
+      RememberCard((Integer(Dest) - base) shr PageShift);
+  Move(PByte(Source)^, PByte(Dest)^, Bytes);
+  if mark then BufferRange(b, Dest, Bytes);
+  SpinUnlock(@ShadeBuffer[b].Lock);
+  Result := True;
+end;
+
+procedure ProbeMoveLocked(Source, Destination: Pointer; Bytes: Integer; TypedValue: Boolean);
+var
+  h0, start, chunk, offset, boundary, words: Integer;
+  backwards: Boolean;
+begin
+  h0 := GcHeapState;
+  backwards := (Integer(Destination) > Integer(Source)) and
+    (Integer(Destination) - Integer(Source) < Bytes);
+  offset := 0;
+  while Bytes > 0 do
+  begin
+    if backwards then
+    begin
+      boundary := ((Integer(Destination) + Bytes - 1) and (PageSize - 1)) + 1;
+      chunk := Bytes;
+      if chunk > boundary then chunk := boundary;
+      start := Bytes - chunk;
+    end
+    else
+    begin
+      boundary := PageSize - ((Integer(Destination) + offset) and (PageSize - 1));
+      chunk := Bytes;
+      if chunk > boundary then chunk := boundary;
+      start := offset;
+    end;
+    { Source + start and Destination + start are worked out again at
+      each use: the calls between them can move the stack either is in. }
+    if not FastCopyPart(h0, Source + start, Destination + start, chunk) then
+    begin
+      ProbeAllocLock(h0);
+      ProbeShadeRange(h0, Destination + start, chunk, TypedValue);
+      Move(PByte(Source + start)^, PByte(Destination + start)^, chunk);
+      words := -1;
+      if (((Integer(Destination) + start) or chunk) and 7) = 0 then words := chunk div 8;
+      RememberOldAddress(h0, Destination + start, 3, words, 0);
+      ProbeShadeRange(h0, Destination + start, chunk, TypedValue);
+      SpinUnlock(PInt(h0 + HLock));
+    end;
+    Bytes := Bytes - chunk;
+    offset := offset + chunk;
+  end;
+end;
+
+{ The copy at once when the collector need not hear of it (RangeIsQuiet),
+  else under its locks. Move copies overlapping bytes as rt_memcpy does. }
+procedure ProbeMove(Source, Destination: Pointer; Bytes: Integer; TypedValue: Boolean);
+begin
+  if (Bytes <= 0) or (Source = Destination) then
+    Exit;
+  if not GenEnabled or RangeIsQuiet(Destination, Bytes) then
+  begin
+    Move(PByte(Source)^, PByte(Destination)^, Bytes);
+    Exit;
+  end;
+  ProbeMoveLocked(Source, Destination, Bytes, TypedValue);
+end;
+
+{ Preserve raw integer stores at their original byte width. A typed
+  pointer alias may write one part of a pointer at a time. }
+procedure PasGcInteger(Value: Integer; Dest: Pointer; Width: Integer);
+begin
+  ProbeMove(@Value, Dest, Width, True);
+end;
+
+{ FillChar can overwrite part of a pointer in a packed or untyped
+  destination. Feed those writes through the bulk barrier. A complete
+  range inside a pointer-free span needs only the ordinary fill. }
+procedure PasGcFillLocked(Dest: Pointer; Bytes, Value: Integer);
+var pattern: array[0..255] of Byte;
+    h0, span, count, used: Integer;
+    direct: Boolean;
+begin
+  h0 := GcHeapState;
+  direct := not GenEnabled;
+  if not direct and (Integer(Dest) >= RdW(h0 + HBase)) and
+    (Integer(Dest) < AtomicLoad(PInt(h0 + HCursor)^)) then
+  begin
+    span := RdW(PageSlot(h0, Integer(Dest)));
+    direct := (span <> 0) and ((RdW(span + SClass) and 1) <> 0) and
+      (Integer(Dest) >= RdW(span + SBase)) and (Bytes <= RdW(span + SLimit) - Integer(Dest));
+  end;
+  if direct then
+  begin
+    FillChar(PByte(Dest)^, Bytes, Byte(Value));
+    Exit;
+  end;
+  count := Bytes;
+  if count > SizeOf(pattern) then count := SizeOf(pattern);
+  FillChar(pattern, count, Byte(Value));
+  used := 0;
+  while used < Bytes do
+  begin
+    if count > Bytes - used then count := Bytes - used;
+    ProbeMove(@pattern[0], Dest + used, count, True);
+    used := used + count;
+  end;
+end;
+
+procedure PasGcFill(Dest: Pointer; Bytes, Value: Integer);
+begin
+  if Bytes <= 0 then
+    Exit;
+  if not GenEnabled or RangeIsQuiet(Dest, Bytes) then
+  begin
+    FillChar(PByte(Dest)^, Bytes, Byte(Value));
+    Exit;
+  end;
+  PasGcFillLocked(Dest, Bytes, Value);
+end;
+
+{ x := Default(T), T a type that holds a pointer and x a place that may
+  be in the heap or is a global: the emitter writes this call there and
+  zeroes a place of the storing routine's frame itself. The pointers
+  the place held are erased, and a full collection that marks beside
+  the program must be given them like those any other store erases:
+  the locked way feeds the range through the block barrier. With
+  nothing marking or sweeping and a quiet place the bytes are zeroed at
+  once, by the same test and under the same rule as every store here
+  (RangeIsQuiet; scripts/check_quietstore.py). }
+procedure GcProbeClear(Dest: Pointer; Bytes: Integer);
+begin
+  if Bytes <= 0 then
+    Exit;
+  if not GenEnabled or RangeIsQuiet(Dest, Bytes) then
+  begin
+    FillChar(PByte(Dest)^, Bytes, 0);
+    Exit;
+  end;
+  PasGcFillLocked(Dest, Bytes, 0);
+end;
+
+procedure GcProbeMove(Source, Destination: Pointer; Bytes: Integer);
+begin
+  ProbeMove(Source, Destination, Bytes, False);
+end;
+
+{ A typed destination has initialized or zeroed, word-aligned pointer
+  fields. The hybrid barrier must see its words even at a data or stack
+  address, as in Go's typedmemmove and cross-stack channel copy. }
+function GcProbeMoveValue(Source, Destination: Pointer; Bytes: Integer): Pointer;
+begin
+  ProbeMove(Source, Destination, Bytes, True);
+  Result := Destination;
+end;
+
+{ A raw kernel write into a pointer-bearing heap span can cross a
+  cycle. A cut that cannot see the finished write may not reclaim
+  bytes. Ordinary buffers in noscan spans do not hold this lease. }
+function GcProbeReadBegin(Address, Bytes: Integer): Boolean;
+var h0, sp: Integer;
+begin
+  Result := False;
+  if not GenEnabled or (Bytes <= 0) then
+    Exit;
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  if (Address >= RdW(h0 + HBase)) and (Address < RdW(h0 + HCursor)) then
+  begin
+    sp := RdW(PageSlot(h0, Address));
+    if (sp <> 0) and ((RdW(sp + SClass) and 1) = 0) and
+      ((RdW(sp + SState) = StSmall) or (RdW(sp + SState) = StLarge)) then
+    begin
+      AtomicAdd(@GcProbeReads, 1);
+      Result := True;
+    end;
+  end;
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+procedure GcProbeReadEnd(Address, Bytes: Integer);
+var h0, cursor, limit: Integer;
+begin
+  h0 := GcHeapState;
+  ProbeAllocLock(h0);
+  if Bytes > 0 then
+  begin
+    cursor := Address and (-PageSize);
+    limit := Address + Bytes;
+    while cursor < limit do
+    begin
+      RememberOldAddress(h0, cursor, 4, -1, 0);
+      cursor := cursor + PageSize;
+    end;
+  end;
+  AtomicAdd(@GcProbeReads, -1);
+  SpinUnlock(PInt(h0 + HLock));
+end;
+
+procedure GcProbeReadStats(out InFlight, Deferred: Integer);
+begin
+  InFlight := AtomicLoad(GcProbeReads);
+  Deferred := AtomicLoad(GcProbeDeferred);
+end;
+
+{ The test programs use scheduler readiness for every external stack
+  write. Programs with other aliases or unclassified system calls
+  must continue to use the full root walk. }
+procedure GcProbeTrackRoots;
+begin
+  TrackRoots := True;
+end;
+
+procedure GcProbeConcurrent;
+begin
+  ConcurrentProbe := 1;
+end;
+
+procedure GcProbeSweep;
+begin
+  WantDeferredSweep := 1;
+end;
+
+procedure GcProbeConcurrentSweep;
+begin
+  WantDeferredSweep := 2;
+end;
+
+function GcProbeIsSweeping: Boolean;
+begin
+  Result := AtomicLoad(SweepBusy) <> 0;
+end;
+
+procedure GcProbeSweepContinue;
+begin
+  AtomicStore(ProbeSweepGate, 1);
+end;
+
+procedure GcProbeBatch(RecordsPerStop: Integer);
+begin
+  ConcurrentProbe := 1;
+  ProbeBatchLimit := RecordsPerStop;
+end;
+
+procedure GcProbePauseBudget(Ns: Integer);
+begin
+  ProbeBudgetNs := Ns;
+end;
+
+procedure GcProbeParkedStacks;
+begin
+  ProbeParkedStacks := True;
+end;
+
+procedure GcProbeParkWork(out Claimed, Remaining: Integer);
+begin
+  Claimed := ParkOwned;
+  Remaining := ParkRemaining;
+end;
+
+procedure GcProbeHoldParked(G: Integer);
+begin
+  ParkHoldG := G;
+  AtomicStore(ParkHeld, 0);
+end;
+
+procedure GcProbeAfterParkGate;
+begin
+  ParkAfterGate := True;
+end;
+
+function GcProbeParkHeld: Boolean;
+begin
+  Result := AtomicLoad(ParkHeld) <> 0;
+end;
+
+procedure GcProbeStops(out StopCount, LongestNs: Integer);
+begin
+  StopCount := ProbeStopCount;
+  LongestNs := ProbeLongest;
+end;
+
+function GcProbeMarkActive: Boolean;
+begin
+  Result := AtomicLoad(ProbeMarking) <> 0;
+end;
+
+procedure GcProbeReleaseMarker;
+begin
+  AtomicStore(ProbeContinue, 1);
+end;
+
+procedure GcProbeRootWork(out Scanned, Skipped: Integer);
+begin
+  Scanned := RootsScanned;
+  Skipped := RootsSkipped;
+end;
+
+procedure GcProbeWork(out ScanBytes, DirtyPages, SweptSpans, OldBytes: Integer);
+begin
+  ScanBytes := MLastScan;
+  DirtyPages := DirtyScans;
+  SweptSpans := SweepVisits;
+  OldBytes := OldLive;
+end;
+
+{ The current heap checker expects a single list. Connect both lists
+  for the duration of this check in the otherwise idle test program. }
+function GcProbeCheck: Integer;
+begin
+  Result := PasHeapCheck(Pointer(GcHeapState));
+end;
+
+procedure PushRoot(G: Integer);
+var slot: Integer;
+begin
+  if G = 0 then Exit;
+  slot := ((QWord(G) shr 4) xor (QWord(G) shr 17)) and 65535;
+  if RootSeen[slot] = G then Exit;
+  RootSeen[slot] := G;
+  RootList[RootListN] := G;
+  RootListN := RootListN + 1;
+end;
+
+procedure AddStackPages(Lo, Hi: Integer);
+var page, last, slot: Integer;
+begin
+  if Lo >= Hi then Exit;
+  page := (Lo shr PageShift) + 1;
+  last := ((Hi - 1) shr PageShift) + 1;
+  while StackIndexReady and (page <= last) do
+  begin
+    slot := StackPageSlot(page);
+    if StackPageIndex[slot] = 0 then
+    begin
+      StackPageIndex[slot] := page;
+      ProbeIndexEntries := ProbeIndexEntries + 1;
+      if ProbeIndexEntries >= Length(StackPageIndex) * 3 div 4 then
+        StackIndexReady := False;
+    end;
+    page := page + 1;
+  end;
+end;
+
+{ The previous cut covers every unlogged G. The scheduler logs creation,
+  dispatch and ready, and we also log current Gs at each cut. Only those
+  routines can run, initialize or move their stack between these cuts.
+  Seed the set with a full stopped root list and update it with only
+  the current minor's scanned roots. Do not construct a full index
+  on a cut that will resume mutators during root enumeration. }
+procedure UpdateStackPages(H0: Integer; HaveChanges: Boolean);
+var i, g, count, base: Integer;
+begin
+  if not ProbeStackIndex then Exit;
+  if (ConcurrentProbe <> 0) and not HaveChanges then
+  begin
+    StackIndexReady := False;
+    Exit;
+  end;
+  if HaveChanges and StackIndexReady then
+  begin
+    count := RootListN;
+    base := Integer(@RootList[0]);
+  end
+  else
+  begin
+    ZeroMem(Integer(@StackPageIndex[0]), SizeOf(StackPageIndex));
+    ProbeIndexEntries := 0;
+    StackIndexReady := True;
+    count := RdW(H0 + HNAllGs);
+    base := RdW(H0 + HAllGs);
+  end;
+  for i := 0 to count - 1 do
+  begin
+    if not StackIndexReady then Exit;
+    g := RdW(base + i * 8);
+    if (g <> 0) and ((RdW(g + GStatus) and 4294967295) <> GDead) then
+    begin
+      AddStackPages(g, g + GRecSize);
+      AddStackPages(RdW(g + GStackLo), RdW(g + GStackHi));
+    end;
+  end;
+end;
+
+{ Collect changes since the previous cut, plus routines that can resume
+  without another dispatch. When the bounded log fills, visit the entire
+  routine list. Collisions in RootSeen can cause a duplicate visit only. }
+procedure PrepareRootLog(H0: Integer);
+var i, g, m, n: Integer;
+    haveChanges: Boolean;
+begin
+  RootListN := 0;
+  CapturedValues := 0;
+  if GenMinor then CapturedValues := ValuesWritten;
+  ValuesWritten := 0;
+  ProbeSeenIndexMisses := ProbeIndexMisses;
+  ProbeIndexMisses := 0;
+  ProbeSeenMissingWidth := ProbeMissingWidth;
+  ProbeMissingWidth := 0;
+  ProbeSeenOwn := ProbeOwnStackWrites;
+  ProbeSeenOther := ProbeOtherWrites;
+  ProbeSeenStatic := ProbeStaticWrites;
+  for i := 0 to 4 do
+  begin
+    ProbeSeenOrigins[i] := ProbeWriteOrigins[i];
+    ProbeSeenSample[i, 0] := ProbeWriteSample[i, 0];
+    ProbeSeenSample[i, 1] := ProbeWriteSample[i, 1];
+    ProbeWriteOrigins[i] := 0;
+    ProbeWriteSample[i, 0] := 0;
+    ProbeWriteSample[i, 1] := 0;
+  end;
+  ProbeStaticWrites := 0;
+  ProbeOwnStackWrites := 0;
+  ProbeOtherWrites := 0;
+  ProbeSeenRootEvents := GcRootN;
+  ProbeRootOverflow := Ord(GcRootN > Length(GcRootLog));
+  ProbeRootUnknown := AtomicLoad(ExternalRootWrite);
+  SubsetRoots := TrackRoots and GenMinor and (GcRootN <= Length(GcRootLog)) and
+    (AtomicLoad(ExternalRootWrite) = 0);
+  if not TrackRoots then Exit;
+  AtomicStore(ExternalRootWrite, 0);
+  { An audited earlier cut already lists every unlogged stack. A
+    bounded concurrent major may maintain that set from the same
+    change log while still tracing the full root graph. }
+  haveChanges := SubsetRoots or (ProbeStackIndex and StackIndexReady
+    and (ConcurrentProbe <> 0) and (GcRootN <= Length(GcRootLog)));
+  if haveChanges then
+  begin
+    FillChar(RootSeen, SizeOf(RootSeen), 0);
+    for i := 0 to GcRootN - 1 do
+      PushRoot(GcRootLog[i]);
+  end;
+  GcRootN := 0;
+  ZeroMem(Integer(@GcRootNoted[0]), SizeOf(GcRootNoted));
+  m := RdW(H0 + HAllM);
+  n := MCount(H0);
+  for i := 0 to n - 1 do
+  begin
+    g := RdW(m + i * MRecSize + MCurG);
+    if (g <> 0) and ((RdW(g + GStatus) and 4294967295) <> 2) then
+    begin
+      if haveChanges then PushRoot(g);
+      GcRootLog[GcRootN] := g;
+      GcRootN := GcRootN + 1;
+    end;
+  end;
+  UpdateStackPages(H0, haveChanges);
+end;
+
+{ Drain private work while allowing allocators between short batches.
+  Older spans are in the snapshot. The lock excludes any new page-to-span
+  mapping as this batch resolves conservative words in those spans. }
+var ProbeTraceBytes, ProbeGlobalBytes: Integer;
+
+function GcProbeGlobalBytes: Integer;
+begin
+  Result := ProbeGlobalBytes;
+end;
+
+function GcProbeTraceBytes: Integer;
+begin
+  Result := ProbeTraceBytes;
+end;
+
+procedure TraceProbeHeap(H0, W: Integer);
+var weight, top, before, scanned: Integer;
+    more: Boolean;
+begin
+  repeat
+    if not SnapshotActive then SpinLock(PInt(H0 + HLock));
+    DrainBuffer(NextShadeBuffer);
+    NextShadeBuffer := (NextShadeBuffer + 1) and 15;
+    weight := 0;
+    before := RdW(W + WScan);
+    while (weight < 16) and (RdW(W + WTop) > RdW(W + WGrey)) do
+    begin
+      top := RdW(W + WTop) - 8;
+      WrW(W + WTop, top);
+      weight := weight + ScanObj(W, RdW(top));
+    end;
+    scanned := RdW(W + WScan) - before;
+    if scanned > ProbeTraceBytes then ProbeTraceBytes := scanned;
+    more := RdW(W + WTop) > RdW(W + WGrey);
+    if not SnapshotActive then SpinUnlock(PInt(H0 + HLock));
+    if more and not SnapshotActive then ProbeOfferHeapLock;
+  until not more;
+end;
+
+{ The heap's trace beside the program, with the Ms that have nothing
+  to run (P698). The marking by every M of P95d stopped the world for
+  as long as it took; the trace that runs with the program had one
+  worker, this cycle's M, and a heap that four workers had marked took
+  one (testdata/parmark, markidle, gcwake). Go's concurrent mark is
+  helped by the Ps that are idle (gcMarkWorkerIdleMode, runtime/
+  mgc.go), and so is this one, with the machinery of P95d and P219:
+  the cycle's M opens a marking with no root jobs, takes what the
+  program's stores shaded and runs MarkWork; Drain gives blocks to the
+  shared stack and asks for one more worker as the work grows
+  (Enlist), which wakes an idle M that has a thread (WakeIdle); that
+  M marks from its own stack through rt_gcwork, as it does when the
+  world is stopped, and leaves when it is wanted (HelperWanted). The
+  mark bits are set by compare and swap already, since the program
+  shades beside the marker. The marking is closed, and every helper
+  out of it, before this returns: the caller stops the world next.
+  With one worker allowed (PASLANG_GCWORKERS=1, one P) it is
+  TraceProbeHeap. }
+procedure TraceProbeShared(H0, W: Integer);
+var
+  j, a, spin: Integer;
+begin
+  if not SnapshotActive or (RdW(H0 + HGcWant) <= 1) or ((RdW(H0 + HRtCaps) and 2) = 0) or
+     (MMaxWorkers = 1) then
+  begin
+    TraceProbeHeap(H0, W);
+    Exit;
+  end;
+  MNJobs := 0;
+  MMarkJob := 0;
+  MMarkWait := 0;
+  MMarkJoined := 1;
+  MMarkSleep := 0;
+  MMarkDone := 0;
+  MMarkH0 := H0;
+  MShTop := MSh;
+  MShCount := 0;
+  MMarkBudget := RdW(H0 + HGcWant);
+  MMarkWant := 1;
+  MParallel := 1;
+  AtomicAdd(PInt(H0 + HMarkEpoch), 1);
+  AtomicStore(HelpOpen, 1);
+  AtomicAdd(@MMarkOpen, 1);
+  AtomicAdd(@MMarkActive, 1);
+  for j := 0 to 15 do
+    DrainBuffer(j);
+  MarkWork(H0, W);
+  AtomicAdd(@MMarkActive, -1);
+  AtomicAdd(@MMarkOpen, -1);
+  spin := 0;
+  while True do
+  begin
+    a := AtomicLoad(MMarkActive);
+    if a = 0 then
+      Break;
+    if spin < MarkSpin then
+    begin
+      spin := spin + 1;
+      Pause;
+      Continue;
+    end;
+    FutexWait(Integer(@MMarkActive), a, 0);
+  end;
+  AtomicStore(HelpOpen, 0);
+  MParallel := 0;
+  { Every helper is out and none can come in. One that was wanted
+    after the marking was called done left its blocks on the shared
+    stack with nobody to take them: this M does, alone. }
+  while ShTake(W) do
+    Drain(W);
+end;
+
+{ Every object allocated during tracing is black, as in Go. This is a
+  separate span list from the original snapshot, and its spans have not
+  been reused since the first stop. Mark the used prefix of each new
+  span for the existing sweep and put both lists back together. }
+procedure MergeProbeSpans(H0, Snapshot, OriginalCount: Integer);
+var span, next, marks, index, used, body: Integer;
+begin
+  span := RdW(H0 + HSpans);
+  WrW(H0 + HNSpans, RdW(H0 + HNSpans) + OriginalCount);
+  body := Snapshot;
+  while span <> 0 do
+  begin
+    used := RdW(span + SFreeIndex);
+    marks := RdW(span + SMarkBits);
+    for index := 0 to used div 64 - 1 do
+      WrW(marks + index * 8, -1);
+    if (used and 63) <> 0 then
+      WrW(marks + (used div 64) * 8, (1 shl (used and 63)) - 1);
+    next := RdW(span + SAll);
+    WrW(span + SAll, body);
+    body := span;
+    span := next;
+  end;
+  WrW(H0 + HSpans, body);
+end;
+
+{ Capture roots during the first stop. Trace while the test mutator
+  runs and allocates in fresh spans, then stop to drain its write log.
+  The probe accepts explicit scalar write barriers only. }
+procedure ProbePause(Elapsed: Integer);
+begin
+  ProbeStopCount := ProbeStopCount + 1;
+  if Elapsed > ProbeLongest then ProbeLongest := Elapsed;
+end;
+
+{ Keep the data and BSS jobs bounded as in Go's runtime/mgcmark.go.
+  Save the typed position across stops, even inside an element. }
+function ProbeGlobals(W, Last: Integer; var Root, Offset: Integer): Boolean;
+var budget, count, words, typ, part: Integer;
+begin
+  budget := ObletSize div 8;
+  count := 0;
+  while (Root < Last) and (budget > 0) and (count < 16) do
+  begin
+    words := RdW(Root + 8) div 8;
+    typ := RdW(Root + 16);
+    if typ = 0 then words := 0;
+    part := words - Offset;
+    if part > budget then part := budget;
+    if part > 0 then
+    begin
+      ScanTiled(W, RdW(Root) + Offset * 8, part, typ, Offset);
+      Offset := Offset + part;
+      budget := budget - part;
+    end;
+    if Offset >= words then
+    begin
+      Root := Root + 24;
+      Offset := 0;
+      count := count + 1;
+    end;
+  end;
+  Result := Root = Last;
+end;
+
+{ A parked G record is stable across reallocation of the allg table.
+  Copy in bounded batches under the same table lock used by rt_allgadd.
+  The ready CAS waits while a stack's state is owned by this scan, as
+  Go does in runtime/preempt.go and runtime/proc.go. The original page
+  table remains in use, so serialize marking with the allocator. }
+procedure ProbeMarkParked(H0, W, Total, Pending: Integer);
+var
+  base, first, count, i, g, status, owned, untilNs: Integer;
+  gs: array [0..31] of Integer;
+begin
+  first := 0;
+  while first < Total do
+  begin
+    count := Total - first;
+    if count > Length(gs) then count := Length(gs);
+    SpinLock(PInt(H0 + HAllGLock));
+    base := RdW(H0 + HAllGs) + first * 8;
+    for i := 0 to count - 1 do gs[i] := RdW(base + i * 8);
+    SpinUnlock(PInt(H0 + HAllGLock));
+    if not SnapshotActive then SpinLock(PInt(H0 + HLock));
+    DrainBuffer((first shr 5) and 15);
+    for i := 0 to count - 1 do
+    begin
+      g := gs[i];
+      status := AtomicLoad(PInt(g + GStatus)^);
+      owned := (status and (-4294967296)) or GScanParked;
+      if ((status and 4294967295) = GParked) and AtomicCas(PInt(g + GStatus), status, owned) then
+      begin
+        MarkG(W, g);
+        if g = ParkHoldG then
+        begin
+          AtomicStore(ParkHeld, 1);
+          untilNs := Nanotime + 30000000;
+          while Nanotime < untilNs do Pause;
+          ParkHoldG := 0;
+          AtomicStore(ParkHeld, 0);
+        end;
+        if not AtomicCas(PInt(g + GStatus), owned, status) then
+          Die('probe: parked stack ownership lost');
+        ParkOwned := ParkOwned + 1;
+      end
+      else if (status and 4294967295) <> GDead then
+      begin
+        WrW(Pending + ParkRemaining * 8, g);
+        ParkRemaining := ParkRemaining + 1;
+      end;
+    end;
+    if not SnapshotActive then SpinUnlock(PInt(H0 + HLock));
+    if not SnapshotActive then ProbeOfferHeapLock;
+    first := first + count;
+  end;
+end;
+
+{ The audit of a full collection that marks beside the program (P698).
+
+  Such a mark reads each stack once and the heap while the program
+  writes it, and it is whole only if every store that erases a pointer
+  in the heap gives the collector the pointer erased: a routine whose
+  stack was read may have taken that pointer to its frame, and then
+  nothing else names the object (the half of Go's hybrid barrier that
+  shades the old value, runtime/mbarrier.go). A store that tells the
+  collector nothing loses an object only when the mark has not yet
+  read the place, so no run of a program shows it twice alike.
+
+  The oracle shows it every time. With the world stopped, before the
+  mark begins, it traces everything the globals reach through the
+  heap, keeps those marks aside and clears them. The stacks are left
+  out: what a stack alone holds its routine may drop before the mark
+  reads it, and that object is rightly never marked. When the mark
+  ends, every object of the oracle must be marked (ProbeSnapshotCheck).
+  One that is not was reachable from a global when the mark began and
+  lost its last pointer to a store the collector did not hear of,
+  whether or not the program still holds it. The mark it checks reads
+  every global in its first stop, as the oracle did, and not a piece a
+  stop: the compiler's own code writes its temporaries of the main
+  block in globals with no barrier, which the mark's last stop covers
+  by reading the globals again and an oracle cannot tell from a loss.
+
+  The marks must be clear when it starts, as a sweep leaves them. }
+procedure ProbeSnapshotOracle(H0: Integer);
+var
+  span, bytes, offset, words, marks, i, scan, seen, skipped, workers: Integer;
+  roots, globals: Boolean;
+begin
+  AuditSaved := 0;
+  AuditBytes := 0;
+  bytes := 0;
+  span := RdW(H0 + HSpans);
+  while span <> 0 do
+  begin
+    words := RdW(span + SNWords);
+    marks := RdW(span + SMarkBits);
+    for i := 0 to words - 1 do
+      if RdW(marks + i * 8) <> 0 then
+        Die('paslang: collector audit: marks were left from an earlier cycle');
+    bytes := bytes + 8 * words;
+    span := RdW(span + SAll);
+  end;
+  if bytes = 0 then
+    Exit;
+  AuditSaved := SysMmap(0, bytes, 3, 34);
+  if MapFailed(AuditSaved) then
+    Die('paslang: collector audit: no memory for the marks of its trace');
+  AuditBytes := bytes;
+  scan := MLastScan;
+  seen := RootsScanned;
+  skipped := RootsSkipped;
+  workers := MLastWorkers;
+  roots := SubsetRoots;
+  globals := SubsetGlobals;
+  SubsetRoots := False;
+  SubsetGlobals := False;
+  OracleGlobals := True;
+  MarkAll(H0);
+  OracleGlobals := False;
+  SubsetRoots := roots;
+  SubsetGlobals := globals;
+  MLastScan := scan;
+  RootsScanned := seen;
+  RootsSkipped := skipped;
+  MLastWorkers := workers;
+  span := RdW(H0 + HSpans);
+  offset := AuditSaved;
+  while span <> 0 do
+  begin
+    words := 8 * RdW(span + SNWords);
+    marks := RdW(span + SMarkBits);
+    Move(PByte(marks)^, PByte(offset)^, words);
+    ZeroMem(marks, words);
+    offset := offset + words;
+    span := RdW(span + SAll);
+  end;
+end;
+
+{ The mark has ended, the world is stopped: every object the oracle
+  marked in the spans that were there when the mark began (First, the
+  list RunProbeMark set aside, in the oracle's order) is marked now, or
+  the program stops with the first that is not. }
+procedure ProbeSnapshotCheck(First: Integer);
+var
+  span, offset, words, marks, i, missing, idx, size, count, bytes: Integer;
+  address, lost, lostSize, lostClass: Integer;
+begin
+  count := 0;
+  lost := 0;
+  lostSize := 0;
+  lostClass := 0;
+  bytes := 0;
+  span := First;
+  offset := AuditSaved;
+  while (span <> 0) and (bytes < AuditBytes) do
+  begin
+    words := RdW(span + SNWords);
+    marks := RdW(span + SMarkBits);
+    for i := 0 to words - 1 do
+    begin
+      missing := RdW(offset + i * 8) and not RdW(marks + i * 8);
+      while missing <> 0 do
+      begin
+        idx := i * 64 + TrailingZeros(missing);
+        missing := missing and (missing - 1);
+        if count = 0 then
+        begin
+          size := RdW(span + SElemSize);
+          if RdW(span + SState) = StLarge then size := RdW(span + SNPages) * PageSize;
+          address := RdW(span + SBase) + idx * size;
+          lost := address;
+          lostSize := size;
+          lostClass := RdW(span + SClass);
+        end;
+        count := count + 1;
+      end;
+    end;
+    offset := offset + 8 * words;
+    bytes := bytes + 8 * words;
+    span := RdW(span + SAll);
+  end;
+  if (span <> 0) or (bytes <> AuditBytes) then
+    Die('paslang: collector audit: the spans of the mark are not those of its trace');
+  SysMunmap(AuditSaved, AuditBytes);
+  AuditSaved := 0;
+  AuditBytes := 0;
+  if count > 0 then
+  begin
+    ProbeLogHex('collector audit: objects not marked ', count);
+    ProbeLogHex('first object base ', lost);
+    ProbeLogHex('first object size ', lostSize);
+    ProbeLogHex('first span class ', lostClass);
+    Die('paslang: collector audit: a full collection did not mark an object the globals reached when it began: a store erased its last pointer and the collector was not told');
+  end;
+  AuditChecked := AuditChecked + 1;
+end;
+
+procedure RunProbeMark(H0: Integer; var Start, FirstPause: Integer);
+var
+  allm, me, w, jobs, j, tables, snapshot, originalCount, untilNs: Integer;
+  started, traced, termination, limit, piece, channelRead: Integer;
+  globalRoot, globalEnd, globalWord, scanned, parkedTotal, pending: Integer;
+  more, parked, visitedParked: Boolean;
+begin
+  allm := RdW(H0 + HAllM);
+  me := (RdW(RdW(H0 + HGcG) + GM) - allm) div MRecSize;
+  w := MWorkers + me * WorkerSize;
+  for j := 0 to MCount(H0) - 1 do
+  begin
+    WrW(MWorkers + j * WorkerSize + WScan, 0);
+    WrW(MWorkers + j * WorkerSize + WRoots, 0);
+    WrW(MWorkers + j * WorkerSize + WMarked, 0);
+    WrW(MWorkers + j * WorkerSize + WPops, 0);
+  end;
+  AtomicStore(HelpPeak, 1);
+  MParallel := 0;
+  if SubsetRoots then
+    jobs := 4 + RootListN
+  else
+    jobs := 4 + RdW(H0 + HNAllGs);
+  parked := ProbeParkedStacks and not GenMinor and (ProbeBatchLimit > 0);
+  ProbeParkedStacks := False;
+  visitedParked := False;
+  ParkOwned := 0;
+  ParkRemaining := 0;
+  parkedTotal := 0;
+  pending := 0;
+  if parked then
+  begin
+    parkedTotal := jobs - 4;
+    jobs := 4;
+  end;
+  snapshot := RdW(H0 + HSpans);
+  originalCount := RdW(H0 + HNSpans);
+  WrW(H0 + HSpans, 0);
+  WrW(H0 + HNSpans, 0);
+  tables := RdW(H0 + HTables);
+  for j := 0 to MCacheEntries - 1 do WrW(tables + TCentral + j * 8, 0);
+  ProbeWorker := w;
+  AtomicStore(ProbeContinue, 0);
+  GcpChannelN := 0;
+  AtomicStore(GcpChannelMark, 1);
+  ProbeAllocCount := 0;
+  ProbeAllocSum := 0;
+  ProbeAllocMax := 0;
+  ProbeAllocSlow := 0;
+  SnapshotActive := BackgroundPolicy;
+  AtomicStore(ProbeMarking, 1);
+  ProbeStopCount := 0;
+  ProbeLongest := 0;
+  j := 0;
+  traced := 0;
+  ProbeTraceBytes := 0;
+  ProbeGlobalBytes := 0;
+  globalRoot := RdW(H0 + HRootsStart);
+  globalEnd := RdW(H0 + HRootsEnd);
+  globalWord := 0;
+  repeat
+    limit := jobs;
+    if (ProbeBatchLimit > 0) and (j + ProbeBatchLimit < limit) then
+      limit := j + ProbeBatchLimit;
+    while j < limit do
+    begin
+      if (j = 0) and (ProbeBatchLimit > 0) and not SubsetGlobals then
+      begin
+        scanned := RdW(w + WScan);
+        if ProbeGlobals(w, globalEnd, globalRoot, globalWord) then j := j + 1;
+        { the audit's oracle read every global in this stop; the mark
+          it checks reads them all here too, not a piece a stop }
+        while (AuditSaved <> 0) and (j = 0) do
+          if ProbeGlobals(w, globalEnd, globalRoot, globalWord) then j := j + 1;
+        scanned := RdW(w + WScan) - scanned;
+        if scanned > ProbeGlobalBytes then ProbeGlobalBytes := scanned;
+        if j = 0 then Break;
+      end
+      else
+      begin
+        if parked and (j >= 4) then MarkG(w, RdW(pending + (j - 4) * 8))
+        else MarkJob(H0, w, j);
+        j := j + 1;
+      end;
+      if (ProbeBatchLimit > 0) and ((j and 15) = 0) and (Nanotime - Start >= ProbeBudgetNs) then
+        Break;
+    end;
+    piece := Nanotime - Start;
+    FirstPause := FirstPause + piece;
+    ProbePause(piece);
+    StartTheWorld(H0);
+    if (ProbeStopCount = 1) and ((ProbeBatchLimit = 0) or ProbeFirstStopGate) then
+    begin
+      ProbeFirstStopGate := False;
+      untilNs := Nanotime + 4000000000;
+      while AtomicLoad(ProbeContinue) = 0 do
+      begin
+        if Nanotime >= untilNs then Die('probe: mutator did not run during mark');
+        Pause;
+      end;
+    end;
+    started := Nanotime;
+    if parked and (j = 4) and not visitedParked then
+    begin
+      pending := SysMmap(0, parkedTotal * 8, 3, 34);
+      if MapFailed(pending) then Die('probe: no storage for active roots');
+      ProbeMarkParked(H0, w, parkedTotal, pending);
+      if ParkAfterGate then
+      begin
+        ParkAfterGate := False;
+        untilNs := Nanotime + 4000000000;
+        while AtomicLoad(ProbeContinue) = 0 do
+        begin
+          if Nanotime >= untilNs then Die('probe: parked handoff did not finish');
+          Pause;
+        end;
+      end;
+      jobs := 4 + ParkRemaining;
+      visitedParked := True;
+    end;
+    TraceProbeShared(H0, w);
+    traced := traced + Nanotime - started;
+    Start := Nanotime;
+    StopTheWorld(H0);
+    CheckStopped(H0);
+  until j >= jobs;
+  if pending <> 0 then SysMunmap(pending, parkedTotal * 8);
+  { Stop exposes any writes that arrived after the last empty queue.
+    Move the resulting graph work outside the stop before retrying. }
+  channelRead := 0;
+  repeat
+    { The globals once more with the world stopped, as a stack is read
+      again: a pointer the compiler's own code stored in a global while
+      this cycle marked beside the program took no barrier, and nothing
+      else may know of the object. What it finds is traced like any
+      other late work, and the stop is tried again. }
+    if not SubsetGlobals then MarkJob(H0, w, 0);
+    for j := 0 to 15 do DrainBuffer(j);
+    if GcpChannelN > Length(GcpChannelLog) then Die('probe: channel shading log exceeded');
+    limit := GcpChannelN;
+    if limit > channelRead + 128 then limit := channelRead + 128;
+    while channelRead < limit do
+    begin
+      j := GcpChannelLog[channelRead];
+      if (j >= MBase) and (j < MEnd) then MarkPtr(w, j);
+      channelRead := channelRead + 1;
+    end;
+    more := (channelRead < GcpChannelN) or (RdW(w + WTop) > RdW(w + WGrey));
+    for j := 0 to 15 do
+      if ShadeWorkers[j, WTop div 8] > ShadeWorkers[j, WGrey div 8] then more := True;
+    if more then
+    begin
+      piece := Nanotime - Start;
+      FirstPause := FirstPause + piece;
+      ProbePause(piece);
+      StartTheWorld(H0);
+      started := Nanotime;
+      TraceProbeShared(H0, w);
+      traced := traced + Nanotime - started;
+      Start := Nanotime;
+      StopTheWorld(H0);
+      CheckStopped(H0);
+    end;
+  until not more;
+  if AuditSaved <> 0 then ProbeSnapshotCheck(snapshot);
+  termination := Nanotime;
+  ProbeBatchLimit := 0;
+  AtomicStore(GcpChannelMark, 0);
+  AtomicStore(ProbeMarking, 0);
+  SnapshotActive := False;
+  if AtomicLoad(GcProbeReads) <> 0 then
+    Die('probe: raw kernel output during concurrent trace');
+  FlushCaches(H0);
+  MergeProbeSpans(H0, snapshot, originalCount);
+  MMarkNs := traced + Nanotime - termination;
+  MLastScan := 0;
+  for j := 0 to MCount(H0) - 1 do
+    MLastScan := MLastScan + RdW(MWorkers + j * WorkerSize + WScan);
+  MLastWorkers := AtomicLoad(HelpPeak);
+  RootsScanned := RdW(w + WRoots);
+  RootsSkipped := RdW(H0 + HNAllGs) - RootsScanned;
+end;
+
+procedure GcProbeAuditMinors;
+begin
+  AuditMinors := True;
+end;
+
+procedure GcProbeAuditMajors;
+begin
+  AuditMajors := True;
+end;
+
+{ The full collections the audit has checked and found whole. }
+function GcProbeAudited: Integer;
+begin
+  Result := AuditChecked;
+end;
+
+{ In a stopped minor, preserve its marks before a full reachability
+  oracle. A complete mark may find fewer young slots, since a minor can
+  retain young referents of dead old objects. Every young slot the full
+  mark reaches must nonetheless be in the original marks.
+
+  The oracle reads every global and every object it reaches, old ones
+  whole and not by their remembered pages, and the stacks the minor
+  read: those of the routines that ran since the last collection. A
+  routine that has not run names nothing young, since everything its
+  stack named when it was last read survived and was aged; but a word
+  it no longer uses, a register saved where it sleeps, may still hold
+  the address of memory that was freed and given to a young object
+  since. An oracle that read that stack marked the object, which the
+  minor rightly did not: testdata/gcsnapshot showed it in 4 to 12 runs
+  of 20, the lost object named by one word of the main routine asleep
+  and by nothing else. }
+procedure ProbeVerifyYoung(H0: Integer);
+var span, bytes, saved, offset, marks, words, i, first, scan, seen, skipped, workers: Integer;
+    roots, globals: Boolean;
+  missing, idx, address, size, worker, card: Integer;
+begin
+  ProbeLossCount := 0;
+  first := RdW(H0 + HSpans);
+  bytes := 0;
+  span := first;
+  while span <> 0 do
+  begin
+    bytes := bytes + 8 * RdW(span + SNWords);
+    span := RdW(span + SAll);
+  end;
+  if bytes = 0 then Exit;
+  saved := SysMmap(0, bytes, 3, 34);
+  if MapFailed(saved) then Die('probe: could not save young marks');
+  span := first;
+  offset := saved;
+  while span <> 0 do
+  begin
+    words := RdW(span + SNWords) * 8;
+    marks := RdW(span + SMarkBits);
+    Move(PByte(marks)^, PByte(offset)^, words);
+    ZeroMem(marks, words);
+    offset := offset + words;
+    span := RdW(span + SAll);
+  end;
+  scan := MLastScan;
+  seen := RootsScanned;
+  skipped := RootsSkipped;
+  workers := MLastWorkers;
+  roots := SubsetRoots;
+  globals := SubsetGlobals;
+  GenMinor := False;
+  SubsetGlobals := False;
+  MarkAll(H0);
+  span := first;
+  offset := saved;
+  while span <> 0 do
+  begin
+    marks := RdW(span + SMarkBits);
+    words := RdW(span + SNWords);
+    for i := 0 to words - 1 do
+    begin
+      missing := RdW(marks + i * 8) and not RdW(offset + i * 8);
+      while (missing <> 0) and (ProbeLossCount < Length(ProbeLossLo)) do
+      begin
+        idx := i * 64 + TrailingZeros(missing);
+        missing := missing and (missing - 1);
+        size := RdW(span + SElemSize);
+        if RdW(span + SState) = StLarge then size := RdW(span + SNPages) * PageSize;
+        address := RdW(span + SBase) + idx * size;
+        ProbeLossLo[ProbeLossCount] := address;
+        ProbeLossHi[ProbeLossCount] := address + size;
+        ProbeLossCount := ProbeLossCount + 1;
+      end;
+    end;
+    Move(PByte(offset)^, PByte(marks)^, words * 8);
+    offset := offset + words * 8;
+    span := RdW(span + SAll);
+  end;
+  span := OldHead;
+  while span <> 0 do
+  begin
+    ZeroMem(RdW(span + SMarkBits), 8 * RdW(span + SNWords));
+    span := RdW(span + SAll);
+  end;
+  SysMunmap(saved, bytes);
+  if ProbeLossCount > 0 then
+  begin
+    ProbeLogHex('recorded missing objects ', ProbeLossCount);
+    ProbeFindEdge := True;
+    ProbeEdgeReports := 0;
+    GenMinor := True;
+    MParallel := 0;
+    worker := MWorkers + ((RdW(RdW(H0 + HGcG) + GM) - RdW(H0 + HAllM)) div MRecSize) * WorkerSize;
+    span := OldHead;
+    while (span <> 0) and (ProbeEdgeReports < 12) do
+    begin
+      address := (RdW(span + SBase) - MBase) div PageSize;
+      for card := 0 to RdW(span + SNPages) - 1 do MarkOldCard(H0, worker, address + card);
+      span := RdW(span + SAll);
+    end;
+    Die('probe: minor lost a reachable young object');
+  end;
+  MLastScan := scan;
+  RootsScanned := seen;
+  RootsSkipped := skipped;
+  MLastWorkers := workers;
+  GenMinor := True;
+  SubsetRoots := roots;
+  SubsetGlobals := globals;
+end;
+
 { One cycle, on the collector's own routine record (rt_gccollect put it
   there): stop the world, take back the mcaches' runs, mark from the
   roots, sweep, set the next goal, give memory back, start the world. }
 procedure PasGcCycle(H: Pointer);
 var
-  h0, t0, t1, live, dt: Integer;
+  h0, t0, t1, firstPause, live, dt, before, oldMark, mark, limit: Integer;
+  bucket, slot: Integer;
+  deferred, more, sweepGate, steady: Boolean;
 begin
   h0 := Integer(H);
+  oldMark := MMarkNs;
+  steady := ProbeSteady and (GenAutoInterval > 0) and (GenAutoMajors > 0) and
+    (MVerify = 0) and (RdW(h0 + HPoison) = 0) and (RdW(h0 + HNProc) > 1);
+  deferred := not ProbeForceSweepStop and ((WantDeferredSweep <> 0) or steady) and (MVerify = 0) and
+    (RdW(h0 + HPoison) = 0) and (RdW(h0 + HNProc) > 1);
+  sweepGate := WantDeferredSweep = 1;
+  WantDeferredSweep := 0;
+  firstPause := 0;
   t0 := Nanotime;
   StopTheWorld(h0);
   CheckStopped(h0);
+  if AtomicLoad(GcProbeReads) <> 0 then
+  begin
+    AtomicAdd(@GcProbeDeferred, 1);
+    StartTheWorld(h0);
+    Exit;
+  end;
   FlushCaches(h0);
+  if GenAutoInterval > 0 then
+  begin
+    GenMinor := not MajorDue(h0) and (OldHead <> 0) and (AtomicLoad(GenAutoForce) = 0);
+    AtomicStore(GenAutoForce, 0);
+  end
+  else
+    GenMinor := GenWantMinor and (OldHead <> 0);
+  if steady and not GenMinor then
+  begin
+    GcProbeBatch(8192);
+    GcProbeParkedStacks;
+  end;
+  { Only slots published since the prior cut can point to young spans.
+    Unknown destinations and a full log retain the ordinary root scan. }
+  for bucket := 0 to 15 do
+  begin
+    if ShadeBuffer[bucket].GlobalCount > 256 then UnknownGlobalWrite := True
+    else for slot := 0 to ShadeBuffer[bucket].GlobalCount - 1 do
+      RememberGlobalAddress(ShadeBuffer[bucket].Globals[slot]);
+    ShadeBuffer[bucket].GlobalCount := 0;
+  end;
+  SubsetGlobals := TrackGlobals and GenMinor and not UnknownGlobalWrite;
+  CapturedGlobals := GlobalWrites;
+  GlobalWrites := 0;
+  UnknownGlobalWrite := False;
+  PrepareRootLog(h0);
+  if ProbeForceRoots then
+  begin
+    SubsetRoots := False;
+    SubsetGlobals := False;
+  end;
+  DirtyScans := 0;
+  ProbeDiagN := 0;
+  SweepVisits := 0;
+  if not GenMinor then
+    CollectOldSpans(h0);
   MBase := RdW(h0 + HBase);
   MEnd := RdW(h0 + HCursor);
   MTable := RdW(h0 + HTable);
   t1 := Nanotime;
   MStopNs := t1 - t0;
-  MarkAll(h0);
-  MMarkNs := Nanotime - t1;
+  if ConcurrentProbe <> 0 then
+  begin
+    ConcurrentProbe := 0;
+    if AuditMajors then ProbeSnapshotOracle(h0);
+    RunProbeMark(h0, t0, firstPause);
+  end
+  else
+  begin
+    MarkAll(h0);
+    MMarkNs := Nanotime - t1;
+    if AuditMinors and GenMinor then ProbeVerifyYoung(h0);
+  end;
   if MVerify <> 0 then
     VerifyStacks(h0, MWorkers + ((RdW(RdW(h0 + HGcG) + GM) - RdW(h0 + HAllM)) div MRecSize) * WorkerSize);
   WrW(h0 + HMapMiss, RdW(h0 + HMapMiss) + MMapMiss);
   MMapMiss := 0;
+  if not GenMinor then ConsumeDirtyCards(h0, 0);
   t1 := Nanotime;
-  live := Sweep(h0);
+  before := RdW(h0 + HAllocated);
+  PrepareSweep(h0);
+  if deferred then
+  begin
+    mark := MMarkNs;
+    MMarkNs := oldMark;
+    AtomicStore(ProbeSweepGate, 0);
+    AtomicStore(SweepBusy, 1);
+    dt := Nanotime - t0;
+    StartTheWorld(h0);
+    limit := Nanotime + 4000000000;
+    while sweepGate and (AtomicLoad(ProbeSweepGate) = 0) do
+    begin
+      if Nanotime >= limit then Die('probe: mutator did not run during sweep');
+      Pause;
+    end;
+    repeat
+      SpinLock(PInt(h0 + HLock));
+      SweepMore(h0, 4);
+      more := SweepPending <> 0;
+      SpinUnlock(PInt(h0 + HLock));
+      if more then ProbeOfferHeapLock;
+    until not more;
+    SpinLock(PInt(h0 + HLock));
+    MMarkNs := mark;
+  end
+  else
+    SweepMore(h0, High(Integer));
   MSweepNs := Nanotime - t1;
+  live := SweepSurvivors;
+  if GenEnabled then OldLive := live;
   WrW(h0 + HLive, live);
-  WrW(h0 + HGoal, GcGoal(live, RdW(h0 + HGcPercent), GcMinHeapBytes));
-  WrW(h0 + HAllocated, live);
+  AtomicStore(PInt(h0 + HGoal)^, GcGoal(live, RdW(h0 + HGcPercent), GcMinHeapBytes));
+  AtomicAdd(PInt(h0 + HAllocated), live - before);
   Scavenge(h0);
   if MVerify <> 0 then
     AskMoves(h0);
   WrW(h0 + HNumGC, RdW(h0 + HNumGC) + 1);
-  dt := Nanotime - t0;
+  if GenAutoInterval > 0 then
+  begin
+    if GenMinor then
+    begin
+      GenAutoMinors := GenAutoMinors + 1;
+      if GenAutoRemaining > 0 then GenAutoRemaining := GenAutoRemaining - 1;
+    end
+    else
+    begin
+      AtomicStore(MajorBaseline, live);
+      AtomicStore(MajorCompletedAt, Nanotime);
+      AtomicAdd(@GenAutoMajors, 1);
+      GenAutoRemaining := GenAutoInterval;
+    end;
+  end;
+  if not deferred then dt := Nanotime - t0;
+  if firstPause > 0 then ProbePause(dt);
+  dt := firstPause + dt;
   WrW(h0 + HPauseLast, dt);
   WrW(h0 + HPauseTotal, RdW(h0 + HPauseTotal) + dt);
   if dt > MPauseMaxNs then
     MPauseMaxNs := dt;
   if MMarkNs > MMarkMaxNs then
     MMarkMaxNs := MMarkNs;
-  StartTheWorld(h0);
+  if deferred then
+  begin
+    AtomicStore(SweepBusy, 0);
+    SpinUnlock(PInt(h0 + HLock));
+  end
+  else StartTheWorld(h0);
   { HGcBusy is let go by rt_gccollect once it is off the collector's
     stack: let go here, another M took the next cycle and that stack
     while this one was still returning on it. }
@@ -3873,6 +6659,54 @@ begin
   Result := obj;
 end;
 
+{ Stage kernel output into byte storage when the destination can hold
+  managed pointers. A sleeping read cannot publish a new edge behind the
+  collector. On return copy only the bytes the kernel actually supplied.
+  Objects outside the managed heap retain the ordinary syscall contract. }
+function PasGcRead(Nr, Fd: Integer; Dest: Pointer; Bytes: Integer): Integer;
+var h0, span, base, size, mapped, g: Integer;
+    staging: Pointer;
+    needsBarrier: Boolean;
+    local: array[0..255] of Byte;
+begin
+  if not GenEnabled or (Bytes <= 0) then Exit(Syscall(Nr, Fd, Dest, Bytes));
+  h0 := GcHeapState;
+  needsBarrier := False;
+  { Dest is read as a number after each call, never kept as one across
+    it: a heap address does not move, a stack address can (see
+    RememberOldAddress). }
+  if (Integer(Dest) >= RdW(h0 + HBase)) and (Integer(Dest) < AtomicLoad(PInt(h0 + HCursor)^)) then
+  begin
+    span := SpanOf(h0, Integer(Dest));
+    if (span <> 0) and ((RdW(span + SClass) and 1) = 0) then
+    begin
+      base := ObjOf(h0, Integer(Dest), size);
+      needsBarrier := (base <> 0) and (Bytes <= size - (Integer(Dest) - base));
+    end;
+  end
+  else
+  begin
+    g := ProbeCurrentRoutine;
+    if (g <> 0) and (Integer(Dest) >= RdW(g + GStackLo)) and
+      (Integer(Dest) < RdW(g + GStackHi)) then
+      needsBarrier := Bytes <= RdW(g + GStackHi) - Integer(Dest)
+    else needsBarrier := IsRegisteredGlobal(h0, Integer(Dest));
+  end;
+  if not needsBarrier then Exit(Syscall(Nr, Fd, Dest, Bytes));
+  mapped := 0;
+  if Bytes <= SizeOf(local) then staging := @local[0]
+  else
+  begin
+    if Bytes > 2147479552 then Bytes := 2147479552;
+    mapped := SysMmap(0, Bytes, 3, 34);
+    if MapFailed(mapped) then Exit(mapped);
+    staging := Pointer(mapped);
+  end;
+  Result := Syscall(Nr, Fd, staging, Bytes);
+  if Result > 0 then ProbeMove(staging, Dest, Result, True);
+  if mapped <> 0 then SysMunmap(mapped, Bytes);
+end;
+
 function PasMemBase(H: Pointer; Addr: Integer): Integer;
 var
   sz: Integer;
@@ -3960,7 +6794,8 @@ var
 begin
   bad := 0;
   inuse := 0;
-  sp := RdW(H0 + HSpans);
+  sp := OldHead;
+  if sp = 0 then sp := RdW(H0 + HSpans);
   while sp <> 0 do
   begin
     if (RdW(sp + SState) <> StSmall) and (RdW(sp + SState) <> StLarge) then
@@ -3975,7 +6810,8 @@ begin
     if (RdW(sp + SFreeIndex) < 0) or (RdW(sp + SFreeIndex) > RdW(sp + SNElems)) then
       bad := bad + 1;
     inuse := inuse + RdW(sp + SNPages) * PageSize;
-    sp := RdW(sp + SAll);
+    if sp = OldTail then sp := RdW(h0 + HSpans)
+    else sp := RdW(sp + SAll);
   end;
   if inuse <> RdW(H0 + HInUse) then
     bad := bad + 1;
@@ -4043,7 +6879,8 @@ begin
   h0 := Integer(H);
   bad := 0;
   n := 0;
-  sp := RdW(h0 + HSpans);
+  sp := OldHead;
+  if sp = 0 then sp := RdW(h0 + HSpans);
   while sp <> 0 do
   begin
     n := n + 1;
@@ -4075,9 +6912,10 @@ begin
       else if RdW(sp + SHeapBits) <> 0 then
         bad := bad + 1;
     end;
-    sp := RdW(sp + SAll);
+    if sp = OldTail then sp := RdW(h0 + HSpans)
+    else sp := RdW(sp + SAll);
   end;
-  if n <> RdW(h0 + HNSpans) then
+  if n <> RdW(h0 + HNSpans) + OldCount then
     bad := bad + 1;
   mc := RdW(h0 + HMCaches);
   for p := 0 to RdW(h0 + HNProc) - 1 do
@@ -4141,7 +6979,25 @@ var
 begin
   h0 := Integer(H);
   Result := 0;
-  if K = 3 then
+  if K = 71 then Result := AtomicLoad(DebtWaits)
+  else if K = 40 then Result := ProbeAllocCount
+  else if K = 41 then Result := ProbeAllocSum
+  else if K = 42 then Result := ProbeAllocMax
+  else if K = 43 then Result := ProbeAllocSlow
+  else if K = 44 then Result := ProbeSeenOwn
+  else if K = 45 then Result := ProbeSeenOther
+  else if K = 46 then Result := ProbeRootOverflow
+  else if K = 47 then Result := ProbeRootUnknown
+  else if K = 48 then Result := ProbeSeenStatic
+  else if (K >= 50) and (K < 55) then Result := ProbeSeenOrigins[K - 50]
+  else if (K >= 55) and (K < 65) then Result := ProbeSeenSample[(K - 55) div 2, (K - 55) mod 2]
+  else if K = 65 then Result := CapturedValues
+  else if K = 66 then Result := ProbeSeenMissingWidth
+  else if K = 67 then Result := ProbeSeenIndexMisses
+  else if K = 68 then Result := ProbeIndexEntries
+  else if K = 69 then Result := Ord(StackIndexReady)
+  else if K = 70 then Result := ProbeSeenRootEvents
+  else if K = 3 then
     Result := RdW(h0 + HMapped)
   else if K = 20 then
     Result := MCount(h0)

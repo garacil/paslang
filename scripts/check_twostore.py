@@ -11,10 +11,25 @@ the element's own operand since P329; arm64: one stp of x8 and x27, its
 offset the field's or the frame's), and FillRecs stores interfaces,
 routine values, strings and method values so too (amd64 its slices from
 r11, r10 and r9; arm64 keeps a slice's three words on the stack).
+
+Since P698 a store into a place the collector tracks (an element, a
+field, a global, what a pointer points to) is a call of the collector's
+routine for that store, which must hear of it: pasheap's GcProbeMoveValue
+for a value of two words, GcProbeStringAssign and its Move and Take, and
+GcProbeSliceAssign. Such a call counts here beside the store from
+registers, which is left for the places nothing tracks; the old form,
+the value's words pushed and popped around its place, is still refused.
+The store from registers comes back to tracked places when the store's
+test is compiled into it (docs/GC.md 3.4, open).
 """
 
 import re
 import sys
+
+
+# a tracked store of a value of two or three words (P698)
+TRACKED = re.compile(r"^  (call|bl) p_f[.]7_pasheap\d+_gcprobe"
+                     r"(movevalue|stringassign|stringmove|stringtake|sliceassign)$")
 
 
 def body(lines, name):
@@ -57,8 +72,10 @@ def main():
         else:
             kept = sum(1 for i, l in enumerate(b) if i + 1 < len(b) and
                        next8(l, b[i + 1]))
-        if kept < want:
-            bad.append(f"{name}: {kept} two-word stores from registers, {want} at least")
+        tracked = sum(1 for l in b if TRACKED.match(l))
+        if kept + tracked < want:
+            bad.append(f"{name}: {kept} two-word stores from registers and {tracked} through the "
+                       f"collector, {want} at least")
         # a push of rdx then rax right before an address, the old store
         for i in range(len(b) - 1):
             if not arm and b[i] == "  pushq %rdx" and b[i + 1] == "  pushq %rax":

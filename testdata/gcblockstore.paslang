@@ -1,0 +1,230 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: a record goes to its place through the collector whatever gives
+  it.
+
+  A record assigned from a place or from a routine's result is copied by
+  pasheap's block routine, which remembers the page of an old object and
+  hands a mark beside the program the pointers erased. A record that
+  comes from anything else took the emitter's last way, rt_memcpy, and
+  the collector heard nothing: what an interface's method gives, a
+  property, a routine value, a method value, a receive from a channel,
+  a map's value. A young collection then freed the node and the string an
+  old array had just been given.
+
+  Each routine below stores one such record into an element of an array
+  of its own that a full collection has aged and that is larger than the
+  largest size class, so no other store remembers its page for it; a
+  record of two words, which a routine gives back in registers, goes the
+  same ways. Every young collection is checked against a full trace
+  (GcProbeAuditMinors), which stops the program at the first young
+  object a store left unreported, and the main routine reads back what
+  was stored. scripts/check_blockstore.py finds the collector's copy in
+  each routine and no rt_memcpy. }
+program gcblockstore;
+
+uses sysutils, pasheap;
+
+const
+  Wide = 2048;
+  Slots = 8;
+  Rounds = 20000;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Value: Integer;
+  end;
+  TCell = record
+    Node: PNode;
+    Title: string;
+    Stamp: Integer;
+  end;
+  TLink = record
+    Node: PNode;
+    Stamp: Integer;
+  end;
+  TCells = array of TCell;
+  TLinks = array of TLink;
+  IMaker = interface
+    function Make(Stamp: Integer): TCell;
+    function Link(Stamp: Integer): TLink;
+  end;
+  TMaker = class(IMaker)
+    Next: Integer;
+    function Make(Stamp: Integer): TCell;
+    function Link(Stamp: Integer): TLink;
+    function GetCell: TCell;
+    property Cell: TCell read GetCell;
+  end;
+  TMakeFn = function(Stamp: Integer): TCell;
+  TLinkFn = function(Stamp: Integer): TLink;
+  TMakeMeth = function(Stamp: Integer): TCell of object;
+  TCellMap = map[Integer] of TCell;
+
+var
+  Failures: Integer;
+
+function Build(Stamp: Integer): TCell;
+begin
+  New(Result.Node);
+  Result.Node^.Next := nil;
+  Result.Node^.Value := Stamp;
+  Result.Title := IntToStr(Stamp) + 'x';
+  Result.Stamp := Stamp;
+end;
+
+function BuildLink(Stamp: Integer): TLink;
+begin
+  New(Result.Node);
+  Result.Node^.Next := nil;
+  Result.Node^.Value := Stamp;
+  Result.Stamp := Stamp;
+end;
+
+function TMaker.Make(Stamp: Integer): TCell;
+begin
+  Result := Build(Stamp);
+end;
+
+function TMaker.Link(Stamp: Integer): TLink;
+begin
+  Result := BuildLink(Stamp);
+end;
+
+function TMaker.GetCell: TCell;
+begin
+  Result := Build(Next);
+end;
+
+procedure Fail(const Where: string; Stamp: Integer);
+begin
+  Inc(Failures);
+  if Failures = 1 then
+    WriteLn('gcblockstore: ', Where, ' is not the one stored, stamp ', Stamp);
+end;
+
+procedure Check(const C: TCell; Want: Integer; const Where: string);
+begin
+  if (C.Stamp <> Want) or (C.Node = nil) or (C.Node^.Value <> Want) or (C.Title <> IntToStr(Want) + 'x') then
+    Fail(Where, Want);
+end;
+
+procedure CheckLink(const L: TLink; Want: Integer; const Where: string);
+begin
+  if (L.Stamp <> Want) or (L.Node = nil) or (L.Node^.Value <> Want) then
+    Fail(Where, Want);
+end;
+
+procedure ByInterface(Cells: TCells; K: Integer; M: IMaker; Stamp: Integer);
+begin
+  Cells[K] := M.Make(Stamp);
+end;
+
+procedure ByProperty(Cells: TCells; K: Integer; M: TMaker);
+begin
+  Cells[K] := M.Cell;
+end;
+
+procedure ByRoutine(Cells: TCells; K: Integer; F: TMakeFn; Stamp: Integer);
+begin
+  Cells[K] := F(Stamp);
+end;
+
+procedure ByMethod(Cells: TCells; K: Integer; F: TMakeMeth; Stamp: Integer);
+begin
+  Cells[K] := F(Stamp);
+end;
+
+procedure ByReceive(Cells: TCells; K: Integer; C: chan of TCell);
+begin
+  Cells[K] := Recv(C);
+end;
+
+procedure ByMap(Cells: TCells; K: Integer; M: TCellMap; Key: Integer);
+begin
+  Cells[K] := M[Key];
+end;
+
+procedure LinkByInterface(Links: TLinks; K: Integer; M: IMaker; Stamp: Integer);
+begin
+  Links[K] := M.Link(Stamp);
+end;
+
+procedure LinkByRoutine(Links: TLinks; K: Integer; F: TLinkFn; Stamp: Integer);
+begin
+  Links[K] := F(Stamp);
+end;
+
+var
+  a, b, c, d, e, f: TCells;
+  la, lc: TLinks;
+  maker: TMaker;
+  im: IMaker;
+  ch: chan of TCell;
+  mp: TCellMap;
+  r, k, stamp, minors, majors: Integer;
+
+begin
+  if not GcConfigure(-1, 1048576) then
+    Halt(1);
+  GcProbeAuditMinors;
+  SetLength(a, Wide);
+  SetLength(b, Wide);
+  SetLength(c, Wide);
+  SetLength(d, Wide);
+  SetLength(e, Wide);
+  SetLength(f, Wide);
+  SetLength(la, 4 * Wide);
+  SetLength(lc, 4 * Wide);
+  maker := TMaker.Create;
+  im := maker;
+  ch := MakeChan(4);
+  New(mp);
+  { a full collection ages the arrays }
+  if GcCollect <> 1 then
+    Halt(1);
+  if not GcConfigure(50, 1048576) then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    stamp := 1000000 + r;
+    k := r and (Slots - 1);
+    ByInterface(a, k, im, stamp);
+    maker.Next := stamp;
+    ByProperty(b, k, maker);
+    ByRoutine(c, k, @Build, stamp);
+    ByMethod(d, k, @maker.Make, stamp);
+    Send(ch, Build(stamp));
+    ByReceive(e, k, ch);
+    mp[k] := Build(stamp);
+    ByMap(f, k, mp, k);
+    LinkByInterface(la, k, im, stamp);
+    LinkByRoutine(lc, k, @BuildLink, stamp);
+    if (r and 63) = 0 then
+    begin
+      Check(a[k], stamp, 'what an interface''s method gave');
+      Check(b[k], stamp, 'what a property gave');
+      Check(c[k], stamp, 'what a routine value gave');
+      Check(d[k], stamp, 'what a method value gave');
+      Check(e[k], stamp, 'what a channel gave');
+      Check(f[k], stamp, 'what a map gave');
+      CheckLink(la[k], stamp, 'the two words an interface''s method gave');
+      CheckLink(lc[k], stamp, 'the two words a routine value gave');
+    end;
+  end;
+  GcProbeGenerationStages(minors, majors);
+  if minors = 0 then
+  begin
+    WriteLn('gcblockstore: no minor collection ran');
+    Halt(1);
+  end;
+  if Failures <> 0 then
+  begin
+    WriteLn('gcblockstore: ', Failures, ' records read back wrong');
+    Halt(1);
+  end;
+  WriteLn('ok gcblockstore');
+end.

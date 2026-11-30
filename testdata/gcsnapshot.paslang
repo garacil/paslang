@@ -1,0 +1,221 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P698: a full collection that marks beside the program is given every
+  pointer a store erases.
+
+  Such a mark reads each stack once and the heap while the program
+  writes it. A routine may take a pointer out of an object to its frame
+  and erase it in the object; if the mark has read the routine's stack
+  and has not yet read the object, the store that erases must hand the
+  pointer over, or nothing names what the routine still holds (the half
+  of Go's hybrid barrier that shades the old value,
+  runtime/mbarrier.go).
+
+  Four routines each own a shelf of cells that a full collection has
+  aged, every cell with a token, a second token behind it, a string and
+  a slice. A routine takes a cell to its frame, erases it on the shelf
+  in one of six ways (Default over the element and through a pointer,
+  field by field, FillChar, another cell copied over it, the link of
+  its token cut), keeps what it took in an array of its frame for a few
+  rounds, reads it back there, and fills the cell again from a
+  function's result. The main routine runs one full collection after
+  another all the while.
+
+  Every full collection is audited (GcProbeAuditMajors): before it marks,
+  the collector traces what the globals reach with the world stopped,
+  and when its mark ends every object of that trace must be marked. An
+  erased pointer the collector was not told of stops the program there,
+  on every run, whether or not its memory was used again; without the
+  audit the routines would read another token's stamp only when it was.
+  With one processor a full collection stops the world and there is
+  nothing to audit. }
+program gcsnapshot;
+
+uses sysutils, pastime, pasheap;
+
+const
+  Routines = 4;
+  Cells = 2048;
+  Kept = 32;
+  Rounds = 60000;
+
+type
+  PToken = ^TToken;
+  TToken = record
+    Next: PToken;
+    Stamp: Integer;
+  end;
+  TInts = array of Integer;
+  TCell = record
+    Token: PToken;
+    Title: string;
+    Items: TInts;
+    Stamp: Integer;
+  end;
+  PCell = ^TCell;
+  TShelf = array of TCell;
+
+var
+  Shelves: array[0..Routines - 1] of TShelf;
+  Workers: waitgroup;
+  Failures, Finished: Integer;
+
+procedure Fail(const What: string; Who, Stamp: Integer);
+begin
+  if AtomicAdd(@Failures, 1) = 1 then
+    WriteLn('gcsnapshot: routine ', Who, ': ', What, ', stamp ', Stamp);
+end;
+
+function NewCell(Stamp: Integer): TCell;
+var
+  t: PToken;
+begin
+  New(t);
+  New(t^.Next);
+  t^.Next^.Next := nil;
+  t^.Next^.Stamp := Stamp + 1;
+  t^.Stamp := Stamp;
+  Result.Token := t;
+  Result.Title := IntToStr(Stamp) + 'x';
+  SetLength(Result.Items, 2);
+  Result.Items[0] := Stamp;
+  Result.Items[1] := Stamp + 1;
+  Result.Stamp := Stamp;
+end;
+
+{ what a cell holds for its stamp; Behind is the token behind its token,
+  nil when the cell's own link was cut and the caller holds it }
+procedure Check(const C: TCell; Behind: PToken; Who: Integer; const Where: string);
+begin
+  if C.Stamp = 0 then
+    Exit;
+  if (C.Token = nil) or (C.Token^.Stamp <> C.Stamp) then
+    Fail(Where + ': the token is not the one stored', Who, C.Stamp)
+  else if (Behind <> nil) and (Behind^.Stamp <> C.Stamp + 1) then
+    Fail(Where + ': the token behind is not the one stored', Who, C.Stamp)
+  else if (Behind = nil) and (C.Token^.Next <> nil) and (C.Token^.Next^.Stamp <> C.Stamp + 1) then
+    Fail(Where + ': the token linked is not the one stored', Who, C.Stamp)
+  else if C.Title <> IntToStr(C.Stamp) + 'x' then
+    Fail(Where + ': the string is not the one stored', Who, C.Stamp)
+  else if (Length(C.Items) <> 2) or (C.Items[0] <> C.Stamp) or (C.Items[1] <> C.Stamp + 1) then
+    Fail(Where + ': the slice is not the one stored', Who, C.Stamp);
+end;
+
+procedure Work(Who: Integer);
+var
+  keep: array[0..Kept - 1] of TCell;
+  behind: array[0..Kept - 1] of PToken;
+  held: TCell;
+  cut: PToken;
+  p: PCell;
+  r, i, j, k, seed, stamp: Integer;
+begin
+  for k := 0 to Kept - 1 do
+  begin
+    keep[k].Stamp := 0;
+    behind[k] := nil;
+  end;
+  seed := 987654321 + 7919 * Who;
+  for r := 1 to Rounds do
+  begin
+    seed := (seed * 6364136223846793005 + 1442695040888963407) and $7FFFFFFFFFFFFFFF;
+    i := (seed shr 20) and (Cells - 1);
+    j := (seed shr 40) and (Cells - 1);
+    stamp := (Who + 1) * 100000000 + r * 2;
+    { the cell to the frame, then gone from the shelf }
+    held := Shelves[Who][i];
+    cut := nil;
+    case r mod 6 of
+      0:
+        Shelves[Who][i] := Default(TCell);
+      1:
+        begin
+          Shelves[Who][i].Token := nil;
+          Shelves[Who][i].Title := '';
+          Shelves[Who][i].Items := nil;
+          Shelves[Who][i].Stamp := 0;
+        end;
+      2:
+        FillChar(Shelves[Who][i], SizeOf(TCell), 0);
+      3:
+        if i <> j then
+          Shelves[Who][i] := Shelves[Who][j];
+      4:
+        begin
+          p := @Shelves[Who][i];
+          p^ := Default(TCell);
+        end;
+      5:
+        if held.Token <> nil then
+        begin
+          { the token stays on the shelf; the one behind it leaves }
+          cut := held.Token^.Next;
+          held.Token^.Next := nil;
+        end;
+    end;
+    { what was taken stays in this frame for Kept rounds }
+    k := r and (Kept - 1);
+    Check(keep[k], behind[k], Who, 'a cell kept in the frame');
+    keep[k] := held;
+    behind[k] := cut;
+    { and the cell is filled again }
+    if (r mod 6) <> 3 then
+      Shelves[Who][i] := NewCell(stamp);
+    if (r and 1023) = 0 then
+      for k := 0 to Kept - 1 do
+        Check(keep[k], behind[k], Who, 'a cell kept in the frame');
+  end;
+  AtomicAdd(@Finished, 1);
+  Workers.Done;
+end;
+
+var
+  w, i, majors, minors, checked: Integer;
+
+begin
+  if not GcConfigure(-1, 1048576) then
+    Halt(1);
+  GcProbeAuditMinors;
+  GcProbeAuditMajors;
+  for w := 0 to Routines - 1 do
+  begin
+    SetLength(Shelves[w], Cells);
+    for i := 0 to Cells - 1 do
+      Shelves[w][i] := NewCell((w + 1) * 100000000 + 50000000 + i * 2);
+  end;
+  { a full collection ages the shelves }
+  if GcCollect <> 1 then
+    Halt(1);
+  if not GcConfigure(50, 1048576) then
+    Halt(1);
+  Workers.Add(Routines);
+  for w := 0 to Routines - 1 do
+    pas Work(w);
+  checked := 0;
+  while AtomicAdd(@Finished, 0) < Routines do
+  begin
+    if GcCollect <> 1 then
+      Halt(1);
+    checked := checked + 1;
+    Sleep(1);
+  end;
+  Workers.Wait;
+  if GcCollect <> 1 then
+    Halt(1);
+  for w := 0 to Routines - 1 do
+    for i := 0 to Cells - 1 do
+      Check(Shelves[w][i], nil, w, 'a cell of the shelf');
+  GcProbeGenerationStages(minors, majors);
+  if Failures <> 0 then
+  begin
+    WriteLn('gcsnapshot: ', Failures, ' cells read back wrong');
+    Halt(1);
+  end;
+  if (HeapStat(22) > 1) and (GcProbeAudited < 3) then
+  begin
+    WriteLn('gcsnapshot: ', GcProbeAudited, ' full collections audited of ', checked, ', 3 at least');
+    Halt(1);
+  end;
+  WriteLn('ok gcsnapshot');
+end.

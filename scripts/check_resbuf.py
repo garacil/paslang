@@ -12,7 +12,12 @@ Result into, keeps the buffer's address (rax, x8 with --arm) in its
 frame before it calls anything but its stack check's rt_morestack, and
 tests for a buffer of 0; every call of one of them sets rax (x8) right
 before the call instruction; and at least N of those calls (--dest=N)
-give a global's own address, the variable the assignment writes.
+give a global's own address, the variable the assignment writes. Since
+P698 that is a global whose type holds no pointer: into one that does,
+the result goes from the statement's buffer through the collector's
+copy, which hands a mark beside the program the pointers it erases
+(ResDestAssign), so testdata/recres has 4 such calls on both machines
+where it had 7 and 8.
 
 With --all, over every .s file in the directories named, a program's and
 the units' alike: every routine marked .set .Lrb.<routine> takes a

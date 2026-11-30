@@ -13,10 +13,26 @@ into rax right before them, and a field's offset is in that operand, no
 add after the lea. arm64: one ldp or stp a pair, its offset the frame's
 or the field's where the add before it was, and no add or sub of x0
 right before an ldp or stp from [x0] that could take it.
+
+Since P698 a store into an element, a field or a global the collector
+tracks is a call of the collector's routine for that store, which must
+hear of it: pasheap's GcProbeMoveValue for a value of two words,
+GcProbeStringAssign and its Move and Take, and GcProbeSliceAssign. Such
+a call counts toward --pairs beside the pairs at their operands. The
+loads, and the stores into the routine's own frame (Local's array, which
+no collector is told of), keep the operand forms, and --direct says how
+many pairs must: a store into the frame that became a call, or a load
+that lost its operand, falls under it. The store from registers comes
+back to tracked places when the store's test is compiled into it
+(docs/GC.md 3.4, open).
 """
 
 import re
 import sys
+
+# a tracked store of a value of two or three words (P698)
+TRACKED = re.compile(r"^  (call|bl) p_f[.]7_pasheap\d+_gcprobe"
+                     r"(movevalue|stringassign|stringmove|stringtake|sliceassign)$")
 
 ROUTINES = ("p_f.0_6_sumfns", "p_f.0_5_local", "p_f.0_4_strs", "p_f.0_5_boxes", "p_f.0_6_slices", "p_f.0_6_fields")
 
@@ -88,14 +104,16 @@ def arm64(b):
 def main():
     arm = "--arm" in sys.argv[1:]
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    want = 0
+    want, direct = 0, 0
     for a in sys.argv[1:]:
         if a.startswith("--pairs="):
             want = int(a.split("=", 1)[1])
+        if a.startswith("--direct="):
+            direct = int(a.split("=", 1)[1])
     if len(args) != 1:
-        raise SystemExit("usage: check_elemop.py file.s [--arm] [--pairs=N]")
+        raise SystemExit("usage: check_elemop.py file.s [--arm] [--pairs=N] [--direct=N]")
     lines = open(args[0]).read().splitlines()
-    bad, total = [], 0
+    bad, total, tracked = [], 0, 0
     for name in ROUTINES:
         b = body(lines, name)
         if not b:
@@ -103,13 +121,18 @@ def main():
             continue
         n, old = arm64(b) if arm else amd64(b)
         total += n
+        tracked += sum(1 for l in b if TRACKED.match(l))
         bad += [f"{name}: {o}" for o in old]
-    if total < want:
-        bad.append(f"{total} pairs from their own operands, {want} at least")
+    if total < direct:
+        bad.append(f"{total} pairs from their own operands, {direct} at least")
+    if total + tracked < want:
+        bad.append(f"{total} pairs from their own operands and {tracked} stores through the collector, "
+                   f"{want} at least")
     if bad:
         print("\n".join(bad[:10]))
         raise SystemExit(f"check_elemop: {len(bad)} forms missing in {args[0]}")
-    print(f"check_elemop: {total} pairs from their elements' operands in {args[0]}")
+    print(f"check_elemop: {total} pairs from their elements' operands and {tracked} stores through "
+          f"the collector in {args[0]}")
 
 
 if __name__ == "__main__":
