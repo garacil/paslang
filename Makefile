@@ -983,6 +983,9 @@ GOLDEN_A64 += tcpreadmax
 # P666: paslib's CString for a system call, nil for a string with a NUL inside.
 GOLDEN += cstring
 GOLDEN_A64 += cstring
+# P231: pointer walks across chunk and page boundaries, and main-frame GC roots.
+GOLDEN += ptrchunk
+GOLDEN_A64 += ptrchunk
 
 # The core units are part of the language: every program links pasmap
 # (map[K] of V) and sees pasroutines (mutex, waitgroup, ...) without a
@@ -1422,7 +1425,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-bmi1 check-routine-ids $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6228,6 +6231,35 @@ QEMU_A64 := $(BUILDDIR)/qemu-aarch64
 
 $(BUILDDIR)/qemu-aarch64: scripts/build_qemu.py $(wildcard scripts/qemu/*.patch) | $(BUILDDIR)
 	python3 scripts/build_qemu.py $(BUILDDIR) docs/ref/qemu/qemu-11.1.1.tar.xz
+
+# P231: compare full pages, scalar tails and checked pointer walks on each CPU.
+.PHONY: check-pointer-walks
+check-pointer-walks: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    units=$(A64DIR); runner="$(QEMU_A64) -cpu $$model"; \
+	  fi; \
+	  case "$$profile" in amd64/base) op=punpckhdq;; amd64/native) op='punpckhdq|v?pmovzxdq';; arm64/*) op=uadalp;; esac; \
+	  for mode in plain checked; do \
+	    p=$(BUILDDIR)/ptrchunk-$$target-$$cpu-$$mode; flags=; \
+	    if [ "$$mode" = checked ]; then flags=-checkptr; fi; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -o $$p testdata/ptrchunk.paslang; \
+	    PASLANG_GCSTRESS=1 PASLANG_GCVERIFY=1 PASLANG_MAXPROCS=2 timeout 180 $$runner $$p > $$p.got; \
+	    diff -u testdata/ptrchunk.out $$p.got; \
+	    sed -n '/^p_f[.]0_5_words:/,/cfi_endproc/p' $$p.s > $$p.words; \
+	    test -s $$p.words; \
+	    if grep -Eqw "$$op" $$p.words; then actual=plain; else actual=checked; fi; \
+	    test "$$mode" = "$$actual" || { echo "$$profile: expected $$mode pointer reduction in $$p.words"; exit 1; }; \
+	    sed -n '/^p_f[.]0_4_walk:/,/cfi_endproc/p' $$p.s > $$p.walk; \
+	    test -s $$p.walk; \
+	    if grep -Eq '^[[:space:]]+(call|bl) rt_memcpy$$' $$p.walk; then actual=plain; else actual=checked; fi; \
+	    test "$$mode" = "$$actual" || { echo "$$profile: expected $$mode byte stores in $$p.walk"; exit 1; }; \
+	    echo "ok ptrchunk $$profile $$mode"; \
+	  done; \
+	done
 
 # P702: multiple spawners allocate both ordinary and background routine IDs.
 .PHONY: check-routine-ids

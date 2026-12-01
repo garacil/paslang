@@ -162,8 +162,25 @@ separate traced runs per reference comparison.
 | base | 1.5010 | 3.6632 | 3.3623 | 37,800 / 51,364 / 66,576 |
 
 Every executable printed `72067594031150720`. Both pointer-check overhead
-measurements passed. P231 remains open because the plain build exceeded
-the 0.99 time budget against both references on both profiles.
+measurements passed. The plain build exceeded the time budget in all four
+comparisons.
+
+On the same Ryzen 7 4800H on 2026-12-01, the P231 compiler kept private
+pointer variables in typed slots of the main routine's stack frame.
+A checked build still checks each dereference. The plain build can batch
+contiguous byte stores and widen adjacent unsigned words before summing
+them. The benchmark sources and budgets stayed fixed.
+
+| CPU | Paslang / Go (median, Q3) | Paslang / Rust (median, Q3) | Checked / plain | Peak RSS in KiB (Paslang / Go / Rust) |
+|---|---:|---:|---:|---:|
+| native | 0.8550, 0.8704 | 0.5810, 0.5917 | 5.1845 | 37,804 / 51,400 / 66,616 |
+| base | 0.7168, 0.7346 | 0.5807, 0.5893 | 5.3847 | 37,804 / 51,376 / 66,576 |
+
+These are 40 alternating pairs per time comparison on logical CPU 10,
+plus five independent pairs per memory comparison, using the staged
+1.3.109 compiler, Go 1.27.4-X:nodwarf5 (v3 and v1) and Rust 1.99.1
+(x86_64-unknown-linux-musl). The checked runs took 0.586 seconds native
+and 0.598 seconds base. Every run matched the expected sum.
 
 ### When the pointer walks slowed down
 
@@ -204,7 +221,11 @@ the expected sum in every run.
 Both compilers emit the same 238 amd64 instructions from the entry of
 `pas_main` through the completed walks, allowing for the label of the
 identical node type descriptor. The output routines differ after the
-walk. The same-host timing and assembly give no evidence of a slowdown
+walk. The Linux amd64 compiler from the original release archive also emits the
+same instructions through the walks on both profiles.
+[Original v1.1.1 release](https://github.com/garacil/paslang/releases/tag/v1.1.1)
+
+The same-host timing and assembly give no evidence of a slowdown
 between these two releases. The exact contribution of the pre-release
 compiler and the change of machine to the September result remains open.
 

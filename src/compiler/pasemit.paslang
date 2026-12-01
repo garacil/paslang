@@ -1004,6 +1004,9 @@ type
     procedure ForChunk(S: PStmt; const R, CH, L, T: string);
     procedure AccCmp(S: PStmt; const R: string);
     procedure AccStep(S: PStmt; const R: string);
+    function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string): Boolean;
+    procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
+    function PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
     procedure EmitFor(S: PStmt);
     procedure ForEnter(S: PStmt; const Skip: string);
     procedure JumpCC(const CC, L: string);
@@ -1396,6 +1399,7 @@ type
     procedure RangeCmp(X: PExpr; Lo, Hi: Int64);
     procedure EmitProc(const Pr: TProc);
     procedure EmitProcAt(const Pr: TProc);
+    function MainFrameVars(const Prog: TProgram): LongInt;
     procedure LoadGlobals(const Prog: TProgram);
     procedure EmitJournalRuntime;
     procedure EmitRuntime;
@@ -7501,6 +7505,35 @@ begin
   Result.Boxed := False;
   Result.BoxOff := 0;
   Result.InBox := False;
+end;
+
+{ A program's private pointer named only by main has the lifetime of
+  main's frame. MapBegin describes the zeroed slots like declared locals.
+  Keep observable addresses and aliased storage in the global root set.
+  Sixteen slots fit ZeroFrame's inline prologue, before any call map. }
+function TEmitter.MainFrameVars(const Prog: TProgram): LongInt;
+var
+  i: SizeInt;
+  names: TStrArray;
+begin
+  Result := 0;
+  if FDebug or not HasLoop(Prog.Body) or HasAsm(Prog.Body) or
+    (Prog.InitBody <> nil) or (Prog.FiniBody <> nil) then Exit;
+  for i := 0 to High(Prog.Vars) do
+    if Prog.Vars[i].Alias then Exit;
+  FSawDump := False;
+  CollectNames(Prog.Body, names);
+  if FSawDump then Exit;
+  for i := 0 to High(Prog.Vars) do
+    if (TKind(FSym[i].Typ) = tykPointer) and not Prog.Vars[i].Ext and not Prog.Vars[i].Pub and
+      (Prog.Vars[i].Init = '') and (Prog.Vars[i].Sym = '') and not AddrTaken(FSym[i].Name) and
+      InNames(names, NormName(FSym[i].Name)) and GlobalOwnedByMain(FSym[i].Name) then
+    begin
+      Inc(Result, 8);
+      FSym[i].Off := -Result;
+      FSym[i].Global := False;
+      if Result = 128 then Exit;
+    end;
 end;
 
 procedure TEmitter.LoadGlobals(const Prog: TProgram);
@@ -13979,6 +14012,223 @@ begin
   end;
 end;
 
+{ P231: p^ := Byte(counter [+ offset]); Inc(p). The byte sequence repeats
+  every 256 values. A complete run copies from that sequence with the same
+  bounded Move kernel as a user copy (cf. Go runtime/memmove_amd64.s and memmove_arm64.s).
+  The promoted offset is invariant and cannot alias a byte in the output.
+  Keep a crossing run scalar: a fault on the next page must expose every
+  earlier store and both induction variables at that iteration. }
+function TEmitter.ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string): Boolean;
+var
+  valueExpr, idx, offset: PExpr;
+  bias: TSym;
+  table, sym: string;
+  i: SizeInt;
+begin
+  Result := False;
+  if (Ctr.Typ <> TyInteger) or ((not FArm) and RdiLent) or
+    (PutSt^.Dest^.Kind <> ekDeref) or (PutSt^.Dest^.Typ <> TyByte) or
+    (PutSt^.Dest^.L^.Kind <> ekVar) or not SameSym(PutSt^.Dest^.L^.Name, Ptr.Name) then Exit;
+  valueExpr := PutSt^.E;
+  if (valueExpr <> nil) and (valueExpr^.Kind = ekUn) and (valueExpr^.Un = uoConv) and
+    (valueExpr^.Typ = TyByte) then valueExpr := valueExpr^.L;
+  if valueExpr = nil then Exit;
+  idx := valueExpr;
+  if (valueExpr^.Kind = ekBin) and (valueExpr^.Bin = boAdd) then
+  begin
+    idx := valueExpr^.L;
+    offset := valueExpr^.R;
+    if (idx^.Kind <> ekVar) or not SameSym(idx^.Name, Ctr.Name) then
+    begin
+      idx := valueExpr^.R;
+      offset := valueExpr^.L;
+    end;
+    if offset^.Kind <> ekInt then
+      if (offset^.Kind <> ekVar) or SameSym(offset^.Name, Ctr.Name) or
+        not TryFindSym(offset^.Name, bias) or (bias.Typ <> TyInteger) or
+        (bias.Reg = '') then Exit;
+  end;
+  if (idx^.Kind <> ekVar) or not SameSym(idx^.Name, Ctr.Name) then Exit;
+  { ForChunk's final conditional move/select preserves the distance flags. }
+  JumpCC('lo', Body);
+  if FArm then
+  begin
+    Line('  and x0, ' + ptr.Reg + ', #4095');
+    Line('  cmp x0, #3072');
+  end
+  else
+  begin
+    Line('  movq %' + ptr.Reg + ', %rax');
+    Line('  andl $4095, %eax');
+    Line('  cmpl $3072, %eax');
+  end;
+  JumpCC('hi', Body);
+  { Do the first store as written, at its own source location. If it
+    succeeds the rest of the run lies on that same writable page. }
+  EmitStmt(PutSt);
+  EmitExpr(PutSt^.E);
+  SetLength(table, 1279);
+  for i := 1 to Length(table) do table[i] := Char((i - 1) and 255);
+  sym := InternStr(table);
+  if FArm then
+  begin
+    LeaS(sym + '+1', 'x1');
+    Line('  add x1, x1, w0, uxtb');
+    Line('  add x0, ' + ptr.Reg + ', #1');
+    Line('  mov x2, #1023');
+    Line('  bl rt_memcpy');
+    Line('  add ' + ptr.Reg + ', ' + ptr.Reg + ', #1024');
+    Line('  mov ' + Ctr.Reg + ', ' + FChunkReg);
+  end
+  else
+  begin
+    Line('  leaq ' + sym + '+1(%rip), %rsi');
+    Line('  movzbl %al, %eax');
+    Line('  addq %rax, %rsi');
+    Line('  leaq 1(%' + ptr.Reg + '), %rdi');
+    Line('  movl $1023, %ecx');
+    Line('  call rt_memcpy');
+    Line('  addq $1024, %' + ptr.Reg);
+    Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
+  end;
+  JumpCC('', Test);
+  Result := True;
+end;
+
+{ Reduce 1024 consecutive UInt32s into a machine integer, modulo 2^64.
+  Rust/LLVM widens before adding (VPMOVZXDQ/VPADDQ). NEON UADALP
+  widens pairs directly. The full aligned run touches a single page:
+  a fault on the first load leaves every Pascal variable at entry.
+  The original scalar loop handles other addresses and partial runs. }
+procedure TEmitter.SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
+var
+  top, mem: string;
+  wide, sse41: Boolean;
+  saved: LongInt;
+  k: SizeInt;
+begin
+  top := Lab;
+  EmitLoc(PutSt^.Line);
+  OpLineIn(LoadExpr, saved);
+  if FArm then
+  begin
+    Line('  tst ' + Ptr.Reg + ', #4095');
+    JumpCC('ne', Slow);
+    Line('  mov x0, ' + Ptr.Reg);
+    Line('  add x1, x0, #4096');
+    Line('  movi v0.2d, #0');
+    Line(top + ':');
+    Line('  ldp q1, q2, [x0], #32');
+    Line('  uadalp v0.2d, v1.4s');
+    Line('  uadalp v0.2d, v2.4s');
+    Line('  cmp x0, x1');
+    JumpCC('ne', top);
+    Line('  addp d0, v0.2d');
+    Line('  fmov x2, d0');
+    Line('  add ' + Acc.Reg + ', ' + Acc.Reg + ', x2');
+    Line('  mov ' + Ptr.Reg + ', x1');
+    Line('  mov ' + Ctr.Reg + ', ' + FChunkReg);
+  end
+  else
+  begin
+    Line('  testq $4095, %' + Ptr.Reg);
+    JumpCC('ne', Slow);
+    wide := HasFeat(CpuFeatBit('avx2', False));
+    sse41 := HasFeat(CpuFeatBit('sse41', False));
+    mem := '(%' + Ptr.Reg + ',%rax)';
+    Line('  xorl %eax, %eax');
+    if wide then
+      Line('  vpxor %xmm0, %xmm0, %xmm0')
+    else
+    begin
+      Line('  pxor %xmm0, %xmm0');
+      if not sse41 then Line('  pxor %xmm3, %xmm3');
+    end;
+    Line(top + ':');
+    if wide then
+    begin
+      for k := 0 to 3 do
+      begin
+        Line('  vpmovzxdq ' + IntToStr(k * 16) + mem + ', %ymm1');
+        Line('  vpaddq %ymm1, %ymm0, %ymm0');
+      end;
+      Line('  addq $64, %rax');
+    end
+    else if sse41 then
+    begin
+      Line('  pmovzxdq ' + mem + ', %xmm1');
+      Line('  pmovzxdq 8' + mem + ', %xmm2');
+      Line('  paddq %xmm2, %xmm1');
+      Line('  paddq %xmm1, %xmm0');
+      Line('  addq $16, %rax');
+    end
+    else
+    begin
+      Line('  movdqa ' + mem + ', %xmm1');
+      Line('  movdqa %xmm1, %xmm2');
+      Line('  punpckldq %xmm3, %xmm1');
+      Line('  punpckhdq %xmm3, %xmm2');
+      Line('  paddq %xmm2, %xmm1');
+      Line('  paddq %xmm1, %xmm0');
+      Line('  addq $16, %rax');
+    end;
+    Line('  cmpq $4096, %rax');
+    JumpCC('ne', top);
+    if wide then
+    begin
+      Line('  vextracti128 $1, %ymm0, %xmm1');
+      Line('  vpaddq %xmm1, %xmm0, %xmm0');
+      Line('  vzeroupper');
+    end;
+    Line('  pshufd $238, %xmm0, %xmm1');
+    Line('  paddq %xmm1, %xmm0');
+    Line('  movq %xmm0, %rdx');
+    Line('  addq %rdx, %' + Acc.Reg);
+    Line('  addq %rax, %' + Ptr.Reg);
+    Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
+  end;
+  FOpLine := saved;
+  JumpCC('', Test);
+end;
+
+function TEmitter.PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
+var
+  putSt, step: PStmt;
+  rhs, loadExpr: PExpr;
+  ptr, acc: TSym;
+begin
+  Result := False;
+  if FCheckPtr or FDebug or FFlat or (Length(FVPromo) <> 0) or (S^.Body^.Kind <> skBlock) or
+    (Length(S^.Body^.Stmts) <> 2) then Exit;
+  putSt := S^.Body^.Stmts[0];
+  step := S^.Body^.Stmts[1];
+  if (putSt^.Kind <> skAssign) or (putSt^.Track <> '') or (putSt^.Dest = nil) or
+    (step^.Kind <> skInc) or (step^.Dest = nil) or (step^.Dest^.Kind <> ekVar) or
+    (step^.E = nil) or (step^.E^.Kind <> ekInt) or
+    not TryFindSym(step^.Dest^.Name, ptr) or (TKind(ptr.Typ) <> tykPointer) or
+    (ptr.Reg = '') then Exit;
+  if not S^.Down and (step^.E^.Num = 1) and ByteRun(putSt, Ctr, ptr, Body, Test) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  rhs := putSt^.E;
+  if (putSt^.Dest^.Kind <> ekVar) or (rhs = nil) or (rhs^.Kind <> ekBin) or
+    (rhs^.Bin <> boAdd) or (rhs^.L^.Kind <> ekVar) or
+    not SameSym(rhs^.L^.Name, putSt^.Dest^.Name) then Exit;
+  loadExpr := rhs^.R;
+  if (loadExpr^.Kind = ekUn) and (loadExpr^.Un = uoConv) then loadExpr := loadExpr^.L;
+  if (loadExpr^.Kind <> ekDeref) or (loadExpr^.L^.Kind <> ekVar) or
+    not SameSym(loadExpr^.L^.Name, ptr.Name) then Exit;
+  if (step^.E^.Num <> 4) or (loadExpr^.Typ <> TyUInt32) or
+    (putSt^.Dest^.Typ <> TyInteger) or (rhs^.Typ <> TyInteger) or
+    ((rhs^.R <> loadExpr) and (rhs^.R^.Typ <> TyInteger)) or
+    not TryFindSym(putSt^.Dest^.Name, acc) or (acc.Reg = '') then Exit;
+  JumpCC('lo', Body);
+  SumDWordRun(putSt, loadExpr, ptr, acc, Ctr, Body, Test);
+  Result := True;
+end;
+
 { for S: the counter is compared with the limit before it steps, so it
   stops on the limit and never passes it: a loop up to High(Integer)
   ends, and the counter holds the limit after a loop that ran to its
@@ -14081,7 +14331,9 @@ begin
     else
       ForChunk(S, vs.Reg, FChunkReg, 'rax', 'rdx');
     if Length(proofs) = 0 then
-      JumpCC('', body)
+    begin
+      if not PointerRun(S, vs, body, test) then JumpCC('', body);
+    end
     else
     begin
       { Every such index in range from the counter to the run's end:
@@ -32365,8 +32617,8 @@ begin
           Line('  bl rt_alloc');
           PshK('x0', 1);
           EmitAddr(S^.Dest);
-          if (S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
-            (S^.Name = 'p_f.7_pasheap13_gcprobeassign') then
+          if ((S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
+            (S^.Name = 'p_f.7_pasheap13_gcprobeassign')) and not OwnFramePlace(S^.Dest) then
           begin
             Line('  mov x1, x0');
             Ppop('x0');
@@ -33158,8 +33410,8 @@ begin
         Line('  call rt_alloc');
         PushK('rax', 1);
         EmitAddr(S^.Dest);
-        if (S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
-          (S^.Name = 'p_f.7_pasheap13_gcprobeassign') then
+        if ((S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
+          (S^.Name = 'p_f.7_pasheap13_gcprobeassign')) and not OwnFramePlace(S^.Dest) then
         begin
           Line('  movq %rax, %rsi');
           Line('  popq %rdi');
@@ -57361,7 +57613,7 @@ end;
 function TEmitter.Emit(const Prog: TProgram): string;
 var
   i, j, k, mi, mb0, ph, ps, pl0: SizeInt;
-  sz, rp, slot: LongInt;
+  sz, rp, slot, mainBytes: LongInt;
   big: Int64;
   sruns: TInt64Arr;
   msym: string;
@@ -57568,6 +57820,8 @@ begin
       Line('  call rt_boot');
     end;
     Line('');
+    mainBytes := MainFrameVars(Prog);
+    FScratchOff := -mainBytes;
     CpuNote('pas_main', Prog.MainCpu, Prog.MainTune);
     Line('pas_main:');
     Line('  .cfi_startproc');
@@ -57581,6 +57835,7 @@ begin
       Line('  mov x29, sp');
       Line('  .cfi_def_cfa_register 29');
       FrameMarkArm;
+      ZeroFrame(-mainBytes, mainBytes);
       MapBegin;
       EmitInitCalls(Prog);
       if FDebug then
@@ -57622,7 +57877,7 @@ begin
       if FDebug then
         Line('.Lmainend:');
       PlainAsync('pas_main');
-      SetFrame(FFrameSym, 0);
+      SetFrame(FFrameSym, mainBytes);
     end
     else
     begin
@@ -57632,6 +57887,7 @@ begin
       Line('  movq %rsp, %rbp');
       Line('  .cfi_def_cfa_register %rbp');
       Line('  subq $' + FFrameSym + ', %rsp');
+      ZeroFrame(-mainBytes, mainBytes);
       MapBegin;
       EmitInitCalls(Prog);
       if FDebug then
@@ -57667,8 +57923,10 @@ begin
       if FDebug then
         Line('.Lmainend:');
       PlainAsync('pas_main');
-      SetFrame(FFrameSym, 0);
+      SetFrame(FFrameSym, mainBytes);
     end;
+    if mainBytes > 0 then LoadGlobals(Prog);
+    FScratchOff := 0;
   end;
   { the main block's lines, up to where the runtime's code starts, which
     has none (P572) }

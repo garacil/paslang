@@ -166,6 +166,8 @@ SECTIONS = {
 }
 CHECKPTR = ["b8ptr"]
 PROBES = ["p1alloccap", "p2deeprec", "p3divzero", "p4nil", "p5bounds", "p6strbounds", "p7parked"]
+# P231 retains the 0.99 pointer-walk time and RSS bounds. The measured
+# medians and upper quartiles against Go and Rust are in README.md.
 # paslang / Go time allowed, per pair: the median of the rounds' ratios (P223,
 # Regla 12: faster than Go in everything, so every budget is below 1.00 and a
 # pair Go wins or ties fails make bench). The history: 1.1 for most pairs from
