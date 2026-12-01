@@ -165,6 +165,31 @@ Every executable printed `72067594031150720`. Both pointer-check overhead
 measurements passed. P231 remains open because the plain build exceeded
 the 0.99 time budget against both references on both profiles.
 
+### When the pointer walks slowed down
+
+On 2026-12-01, two consecutive revisions compiled the identical
+`b8ptr.paslang` source. The parent of P698 was `7567962` and the commit
+that introduced the generational collector was `7a2de78`. On logical CPU
+10 of the same Ryzen 7 4800H, both builds printed `72067594031150720`
+in all 40 alternating pairs per profile. Times are medians in milliseconds.
+The last column is the median of the individual after/before ratios.
+
+| CPU | Before P698 (ms) | With P698 (ms) | Paired time ratio |
+|---|---:|---:|---:|
+| native | 143.87 | 649.73 | 4.495 |
+| base | 153.22 | 646.88 | 4.244 |
+
+The emitted code shows two changes in the hot loops. The byte and word
+walks update their global cursors in memory. Each step through the linked
+list calls the collector's global pointer assignment routine. This
+comparison isolates the November regression on one machine.
+
+The September run recorded Paslang 1.0.147 on a Ryzen 9 5950X at 0.886
+of Go's time. The October P231 record gives 1.084 on the Ryzen 7 4800H
+with Paslang 1.1.106. Both measurements predate P698. The first published
+source commit, `9ec7c34`, declares 1.1.1. The comparison above leaves
+the September-to-October change unattributed.
+
 ## Recorded integer-append comparison
 
 The [frozen 1.2.405 measurements](https://github.com/garacil/paslang/wiki/Benchmark-Results-P525-405)
