@@ -102,6 +102,48 @@ some clients, shuts down the server with over 2,000 still connected, and
 verifies that its sockets and connection routines have been released before
 the process exits.
 
+## `xoshiro256**` mixer (P230)
+
+`b10rot` generates 100 million values from the initial state (1, 2, 3, 4)
+and prints the sum and the final first state word. Paslang at `ed257cc`,
+Go 1.27.4-X:nodwarf5 and Rust 1.99.1 all printed
+`-5234804589180920489 -5109605213444730132`. Each timing series used
+40 alternating pairs on logical CPU 10 of a Ryzen 7 4800H. The table gives
+the median and upper quartile of the paired Paslang/reference time ratios.
+Peak RSS is the median of separate traced runs.
+
+| Reference | Profile | Median time ratio | Time Q3 | RSS pairs | Paslang KiB | Reference KiB |
+|---|---|---:|---:|---:|---:|---:|
+| Go | native | 0.9374 | 0.9425 | 5 | 396 | 1912 |
+| Go | base | 0.9389 | 0.9423 | 5 | 396 | 1916 |
+| Rust GNU | native | 0.9742 | 0.9759 | 5 | 396 | 2356 |
+| Rust musl | native | 0.9862 | 0.9868 | 41 | 396 | 380 |
+| Rust musl | base | 0.9854 | 0.9865 | 41 | 396 | 380 |
+
+The 2026-11-30 Go and Rust GNU runs passed both budgets. The 2026-12-01
+Rust musl repeat passed the time checks on both profiles and exceeded the
+0.99 memory budget on both. The middle half of Rust musl peaks spanned
+372–432 KiB in each profile. The earlier five-pair musl sample had given
+a pass in base and a failure in native. In a separate 20-pair native
+sample taken during computation, resident main-stack and anonymous pages
+accounted for medians of 88 and 100 KiB in Paslang and 8 and 8 KiB in
+Rust musl. Resident executable mappings were 204 and 288 KiB, respectively.
+
+Commit `9e064c4` kept the shifted temporary in a register across the XORs.
+A control that varied only its storage took 142.23 ms with a store and
+reload and 92.57 ms with the register, over 40 alternating pairs.
+Paslang emits two constant left rotations per step. Rust's native code uses
+BMI2 right rotations by 57 and 19 bits for the same result. Its base code
+uses left rotations and processes two generator steps per loop branch.
+The mixer and the register regression produced the expected output on
+amd64 (native and base) and arm64 under QEMU (max and base).
+
+P230's historical comparison remains open. On the same Ryzen 7, rebuilt
+Paslang 1.1.1 and 1.1.106 emitted the same inner loop and both took about
+1.40 times Go's time. The September result of 1.006 for Paslang 1.0.147
+was measured on a Ryzen 9 5950X. Measuring that revision on the Ryzen 7
+is still needed to attribute the difference.
+
 ## Recorded integer-append comparison
 
 The [frozen 1.2.405 measurements](https://github.com/garacil/paslang/wiki/Benchmark-Results-P525-405)

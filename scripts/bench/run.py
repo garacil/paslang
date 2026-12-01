@@ -180,6 +180,8 @@ PROBES = ["p1alloccap", "p2deeprec", "p3divzero", "p4nil", "p5bounds", "p6strbou
 # P229 b2str (2026-11-23, 40 alternating Go rounds): building the prefix
 # and decimal digits in one allocation put time at 0.675/0.701 of Go
 # (native/base) on the Ryzen 7 4800H and 0.704 native on the Ryzen 9 5950X.
+# P230 b10rot on the Ryzen 7 4800H (2026-11-30, 40 paired Go rounds)
+# reached 0.9374 native and 0.9389 base with the shifted value in a register.
 BUDGET = {"b1loop": 0.99, "b2str": 0.99, "b3spawn": 0.90, "b4chan": 0.30, "b5map": 0.99,
           "b6smap": 0.99, "b7narrow": 0.90, "b8ptr": 0.99, "b9hash": 0.99, "b10rot": 0.99,
           "b11tree": 0.95}
