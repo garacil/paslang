@@ -209,6 +209,38 @@ source commit, `9ec7c34`, declares 1.1.1. Its changelog describes
 1.0.147. The P116 publication record dates the initialization of Git to
 that first release. [Initial compiler source](https://github.com/garacil/paslang/blob/9ec7c34cc4199096c5e38a4adb2c909a348abed7/src/compiler/pashelp.paslang#L1169)
 
+The original October driver printed every field that it serialized for
+each pair. Its surviving standard output recovers all 22 rows of the
+40-round report. Reformatting the rows reproduces the printed table and
+the archived JSON length of 4,339 bytes. These are the two `b8ptr` rows
+that prompted P231. Both programs printed the same result.
+
+| October 13 run | CPU | Paslang (ms) | Go (ms) | Median ratio | Q1–Q3 |
+|---|---|---:|---:|---:|---:|
+| Original | native | 102.1 | 94.2 | 1.084 | 1.070–1.095 |
+| Original | base | 101.7 | 94.6 | 1.084 | 1.055–1.099 |
+| Later that morning | native | 101.3 | 94.7 | 1.070 | 1.056–1.087 |
+| Later that morning | base | 101.6 | 93.9 | 1.084 | 1.076–1.091 |
+
+Both September and October used Go 1.27.1-X:nodwarf5. On December 2,
+the signed Arch Linux package rebuilt the Go twin for the Ryzen 7 4800H.
+The October driver ran the same Go binary with its normal CPU detection
+for native and with `GODEBUG=cpu.all=off` for base. Each cell below is the
+median Paslang/Go ratio from 40 alternating pairs. All outputs matched.
+[October driver](https://github.com/garacil/paslang/blob/341870203e00a7b9f6dd04098447e49355e658a0/scripts/bench/rounds.py)
+
+| Paslang compiler | Native, CPUs 0–15 | Base, CPUs 0–15 | Native, CPU 10 | Base, CPU 10 |
+|---|---:|---:|---:|---:|
+| 1.1.1 release archive | 1.029 | 1.047 | 1.056 | 1.044 |
+| 1.1.106 | 1.049 | 1.014 | 1.069 | 1.002 |
+| 1.3.109 | 1.096 | 0.939 | 1.029 | 0.973 |
+
+On the same day the current benchmark repeated the December 1 test with
+Go 1.27.4 and Rust 1.99.1 on CPU 10. Native Paslang/Go had a median of
+0.960 and Q3 of 1.108, exceeding the Q3 limit of 1.000. Base Paslang/Go
+passed (0.758, Q3 0.820), as did both Rust comparisons (native 0.644,
+Q3 0.700 and base 0.601, Q3 0.645). Both pointer-check budgets passed.
+
 A separate 40-pair comparison on the same logical CPU tested the first
 published compiler and the October compiler (`f8c1441`). Both produced
 the expected sum in every run.
