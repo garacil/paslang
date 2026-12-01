@@ -403,6 +403,7 @@ if kind=='rustc' and args[:2]==['--print','cfg']: print('target_arch="x86_64"');
 out=Path(args[args.index('-o')+1])
 body='import os\n# Explicit synthetic benchmark workload.\n'
 answer=b'first\ncomplete\n'
+if '-checkptr' in args and os.environ.get('BENCH_STUB_MODE') == 'wrong-checkptr': answer=b'wrong checked result\n'
 if kind=='rustc' and os.environ.get('BENCH_STUB_MODE')=='wrong-rust': answer=b'first\nWRONG\n'
 body+='os.write(1,'+repr(answer)+')\n'
 mode=os.environ.get('BENCH_STUB_MODE','')
@@ -507,12 +508,16 @@ def synthetic_once(executable, env=None, args=()):
     timing_calls += 1
     if mode == 'interrupt-timing' and timing_calls == 4:
         raise KeyboardInterrupt('synthetic interrupted timed sample')
+    if mode == 'interrupt-checkptr' and executable.endswith('.checked.paslang') and counts.get(executable) == 1:
+        raise KeyboardInterrupt('synthetic interrupted checked sample')
     wall, status, answer = original_once(executable, env, args)
     if status == 0:
         pascal = executable.endswith('.paslang')
         counts[executable] = counts.get(executable, 0) + 1
         wall = ((0.2, 0.2, 1.2, 1.2)[(counts[executable] - 1) % 4]
                 if pascal and mode == 'quartile' else (0.5 if pascal else 1.0))
+        if mode == 'slow-checkptr' and executable.endswith('.checked.paslang'):
+            wall = 6.0  # plain Paslang takes 0.5
         bench.LAST_ONCE[(executable, tuple(args))]['wall_s'] = wall
     return wall, status, answer
 
@@ -549,9 +554,10 @@ def cli_checks(folder):
                  'metadata_scope.py', 'check_metadata_scope.py', 'go_cpu_probe.go', 'go_cpu_probe.s'):
         shutil.copy(Path(bench.HERE) / name, here / name)
     (here / 'rust').mkdir()
-    for suffix in ('paslang', 'go', 'rs'):
-        source = here / ('rust/b1loop.rs' if suffix == 'rs' else 'b1loop.' + suffix)
-        source.write_text('synthetic compiler-stub input\n')
+    for name in ('b1loop', 'b8ptr'):
+        for suffix in ('paslang', 'go', 'rs'):
+            source = here / ('rust/' + name + '.rs' if suffix == 'rs' else name + '.' + suffix)
+            source.write_text('synthetic compiler-stub input\n')
     bindir = root / 'tools'
     bindir.mkdir()
     for tool in ('paslangc', 'go', 'rustc'):
@@ -580,7 +586,8 @@ def cli_checks(folder):
     result = launch('run.py', common)
     require(result.returncode == 0, 'normal CLI synthetic run failed: ' + result.stderr + result.stdout)
     data = strict_json(report)
-    require(data['format'] == 'paslang-bench-refs-v1' and data['ok'] and len(data['pairs']) == 4,
+    require(data['format'] == 'paslang-bench-refs-v1' and data['ok'] and len(data['pairs']) == 4 and
+            not data['checkptr'],
             'normal CLI did not retain all references/CPUs')
     for row in data['pairs']:
         require(row['completed_rounds'] == 2 and len(row['reference_memory']) == 2 and
@@ -721,6 +728,48 @@ def cli_checks(folder):
                 'omitted provider gate mutant did not reach the intended dynamic-base violation')
     finally:
         path.write_text(original)
+
+    pointer_args = list(common)
+    pointer_args[pointer_args.index('b1loop')] = 'b8ptr'
+    log.write_text('')
+    result = launch('run.py', pointer_args)
+    data = strict_json(report)
+    checked = data.get('checkptr', [])
+    require(result.returncode == 0 and data['ok'] and len(checked) == 2 and
+            {r['cpu'] for r in checked} == {'native', 'base'} and
+            all(r['ok'] and r['same_output'] and r['ratio'] == 1 and
+                r['budget'] == bench.CHECKPTR_BUDGET['b8ptr'] and
+                [part['first'] for part in r['rounds']] == ['a', 'b'] for r in checked),
+            'b8ptr must compare checked and plain Paslang once per CPU across references')
+    commands = [json.loads(line) for line in log.read_text().splitlines()]
+    require(sum('-checkptr' in cmd['args'] for cmd in commands) == 2,
+            'missing or duplicated checked Paslang build')
+    log.write_text('')
+    result = launch('rounds.py', pointer_args, {'BENCH_STUB_MODE': 'slow-checkptr'})
+    data = strict_json(report)
+    require(result.returncode == 1 and not data['ok'] and all(row['ok'] for row in data['pairs']) and
+            all(row['same_output'] and row['ratio'] == 12 and not row['ok'] for row in data['checkptr']) and
+            not any('-o' in json.loads(line)['args'] for line in log.read_text().splitlines()),
+            'rounds must reuse artifacts and enforce the checked/plain overhead budget')
+    result = launch('rounds.py', pointer_args, {'BENCH_STUB_MODE': 'interrupt-checkptr'})
+    data = strict_json(report)
+    partial = data['checkptr'][0]
+    require(result.returncode != 0 and not data['ok'] and 'KeyboardInterrupt' in data['error'] and
+            not partial['ok'] and partial['completed_rounds'] == 1 and len(partial['rounds']) == 2 and
+            partial['rounds'][0]['completed'] and partial['rounds'][1]['b']['status'] == 'interrupted',
+            'interrupted checkptr run lost the completed pair or the interrupted sample')
+    checked_exe = root / 'build/bench/b8ptr.refs.base.checked.paslang'
+    checked_exe.write_bytes(checked_exe.read_bytes() + b'# stale\n')
+    result = launch('rounds.py', pointer_args)
+    data = strict_json(report)
+    require(result.returncode == 1 and not data['ok'] and 'stale executable' in data['error'] and
+            data['checkptr'][0]['ok'] and not data['checkptr'][1]['ok'],
+            'rounds reused a changed checked binary or lost the completed native comparison')
+    result = launch('run.py', pointer_args, {'BENCH_STUB_MODE': 'wrong-checkptr'})
+    data = strict_json(report)
+    require(result.returncode == 1 and not data['ok'] and all(row['ok'] for row in data['pairs']) and
+            all(not row['same_output'] and 'complete stdout differs' in row['rounds'][0]['errors']
+                for row in data['checkptr']), 'wrong checked output passed or lost its diagnostics')
 
     # An unsupported Rust request must fail before even compiler metadata.
     for pair in ('b45nist:p256', 'b3spawn'):

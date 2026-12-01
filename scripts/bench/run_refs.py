@@ -393,7 +393,7 @@ def main(argv=None, *, rounds_only=False):
               "go_levels": {cpu: go_level(cpu, options.go_native_level) for cpu in cpus} if "go" in references else {},
               "capability_review": "explicit Go ISA policy and Rust per-binary capability gate",
               "go_policy": go_policy_description() if probe_go else None,
-              "source_sha256": {}, "build_observations": [], "pairs": [],
+              "source_sha256": {}, "build_observations": [], "pairs": [], "checkptr": [],
               "coverage": {"requested_sections": len(units), "go_programs": len(bench.PAIRS),
                            "audited_rust_programs": len(RUST_SECTIONS),
                            "audited_rust_sections": sum(map(len, RUST_SECTIONS.values()))},
@@ -572,6 +572,14 @@ def main(argv=None, *, rounds_only=False):
                     row.update(ratio_memory=memory_ratio, same_output=same, ok=good, completed=True)
                     print(f"{row['pair']:20s} {cpu:6s} {reference:4s} ratio {ratio:.3f}/{budget:.2f} "
                           f"memory {memory_ratio!s}/{bench.MEM_BUDGET:.2f} stdout {same} {'PASS' if good else 'FAIL'}", flush=True)
+                if name in bench.CHECKPTR:
+                    checked = out / (name + ".refs." + cpu + ".checked.paslang")
+                    row = {"pair": name, "cpu": cpu, "budget": bench.CHECKPTR_BUDGET[name], "ok": False}
+                    record["checkptr"].append(row)
+                    build([tools["paslangc"], "-cpu", cpu, "-checkptr", "-o", checked,
+                           Path(bench.HERE) / (name + ".paslang")], checked, record, reuse=options.no_build)
+                    if not bench.measure_checkptr(pl, checked, options.n, row):
+                        failed = True
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         record["error"] = str(error)
         failed = True

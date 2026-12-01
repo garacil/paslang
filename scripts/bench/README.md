@@ -144,6 +144,27 @@ Paslang 1.1.1 and 1.1.106 emitted the same inner loop and both took about
 was measured on a Ryzen 9 5950X. Measuring that revision on the Ryzen 7
 is still needed to attribute the difference.
 
+## Pointer walks and checked builds (P231, P708)
+
+When `b8ptr` is selected, `make bench` and `make bench-rounds` also compare
+Paslang's `-checkptr` build with its plain build once per CPU profile. The
+outputs must match in every round and the median checked/plain time ratio
+must stay within 10. The JSON records these rounds in `checkptr`.
+
+On 2026-12-01, Paslang 1.3.108, Go 1.27.4-X:nodwarf5 and Rust 1.99.1
+(musl) ran on logical CPU 10 of a Ryzen 7 4800H. Each time ratio is the
+median of 40 alternating pairs. Each peak RSS is the median of five
+separate traced runs per reference comparison.
+
+| CPU | Checked/plain time | Plain/Go time | Plain/Rust time | Plain / Go / Rust peak RSS (KiB) |
+|---|---:|---:|---:|---:|
+| native | 1.5403 | 4.1692 | 3.3515 | 37,800 / 51,400 / 66,612 |
+| base | 1.5010 | 3.6632 | 3.3623 | 37,800 / 51,364 / 66,576 |
+
+Every executable printed `72067594031150720`. Both pointer-check overhead
+measurements passed. P231 remains open because the plain build exceeded
+the 0.99 time budget against both references on both profiles.
+
 ## Recorded integer-append comparison
 
 The [frozen 1.2.405 measurements](https://github.com/garacil/paslang/wiki/Benchmark-Results-P525-405)

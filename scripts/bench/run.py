@@ -34,9 +34,9 @@ Its --json record retains every full timed/memory output and failure. Use
 --reference go,rust --help for all selected-mode options. The default command
 retains the legacy full Go suite and the CPU policy documented below.
 
-After the table, the pairs in CHECKPTR run again built with paslangc -checkptr
-(P104): the line gives that build's time as a multiple of the plain one, held
-to CHECKPTR_BUDGET, and its output must be the same.
+Each selected CHECKPTR pair also runs with paslangc -checkptr (P104).
+For each CPU, compare its output with the plain Paslang build and hold the
+median checked/plain time ratio to CHECKPTR_BUDGET.
 
 make bench runs it with this tree's bin/paslangc first on the PATH (P89).
 
@@ -602,7 +602,6 @@ LAST_PEAKS = {}
 LAST_MEMORY = {}
 LAST_ONCE = {}
 LAST_ROUNDS = {}
-LAST_CHECKPTR = []
 
 
 def machine():
@@ -648,24 +647,23 @@ def machine():
     return info
 
 
-def checkptr(n, scale, cpu):
-    """The pairs in CHECKPTR built with -checkptr: time over the plain build's."""
-    bad = 0
-    for b in CHECKPTR:
-        sh(["paslangc", "-cpu", cpu, "-checkptr", "-o", pl_path(b, cpu, ".cp"), os.path.join(HERE, b + ".paslang")])
-        (pw, ps, pl_out), (cw, cs, cp_out), ratio = alternate(pl_path(b, cpu), pl_path(b, cpu, ".cp"), n)
-        LAST_RATIOS.pop((pl_path(b, cpu), pl_path(b, cpu, ".cp"), ()), None)
-        budget = CHECKPTR_BUDGET[b] * scale
-        rounds = LAST_ROUNDS[(pl_path(b, cpu), pl_path(b, cpu, ".cp"), ())]
-        same = "yes" if (len(rounds) == n and not any(r["errors"] for r in rounds)
-                         and cp_out == pl_out and cs == 0 and ps == 0) else "NO (see round errors)"
-        flag = "  OVER BUDGET" if ratio > budget else ""
-        bad += bool(flag) or same != "yes"
-        LAST_CHECKPTR.append({"pair": b, "cpu": cpu, "ratio": ratio,
-                              "budget": budget, "same_output": same == "yes",
-                              "rounds": rounds, "over": flag.strip()})
-        print(f"{b:10s} {cpu:6s} -checkptr {cw:7.3f} s, {ratio:5.1f} times the plain build (budget {budget:.1f})  same output: {same}{flag}")
-    return bad
+def measure_checkptr(plain, checked, n, row):
+    """Measure checked/plain time and retain every output, including partial rounds."""
+    plain, checked = str(plain), str(checked)
+    rounds = row["rounds"] = []
+    row.update(requested_rounds=n, ratio=None, same_output=False, ok=False)
+    try:
+        plain_result, checked_result, ratio = alternate(plain, checked, n, rows=rounds)
+    finally:
+        row["completed_rounds"] = sum(part["completed"] for part in rounds)
+    same = row["completed_rounds"] == n and not any(part["errors"] for part in rounds)
+    budget = row["budget"]
+    row.update(plain_s=plain_result[0], checked_s=checked_result[0],
+               ratio=ratio, same_output=same, ok=same and ratio <= budget,
+               over="OVER BUDGET" if ratio > budget else "")
+    print(f"{row['pair']:10s} {row['cpu']:6s} -checkptr {checked_result[0]:.3f} s, {ratio:.2f} times the plain build "
+          f"(budget {budget:.1f})  same output: {same}  {'PASS' if row['ok'] else 'FAIL'}")
+    return row["ok"]
 
 
 def probes():
@@ -790,8 +788,12 @@ def main():
                                     "over": flag.strip()})
     print()
     for cpu in cpus:
-        bad += checkptr(n, scale, cpu)
-    record["checkptr"] = list(LAST_CHECKPTR)
+        for name in CHECKPTR:
+            checked = pl_path(name, cpu, ".cp")
+            sh(["paslangc", "-cpu", cpu, "-checkptr", "-o", checked, os.path.join(HERE, name + ".paslang")])
+            row = {"pair": name, "cpu": cpu, "budget": CHECKPTR_BUDGET[name] * scale}
+            record["checkptr"].append(row)
+            bad += not measure_checkptr(pl_path(name, cpu), checked, n, row)
     print()
     probes()
     if json_path:
