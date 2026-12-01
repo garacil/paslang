@@ -182,13 +182,31 @@ The last column is the median of the individual after/before ratios.
 The emitted code shows two changes in the hot loops. The byte and word
 walks update their global cursors in memory. Each step through the linked
 list calls the collector's global pointer assignment routine. This
-comparison isolates the November regression on one machine.
+comparison isolates the November regression on one machine. A second run of
+40 pairs per profile gave ratios of 4.626 on native and 4.599 on base.
 
 The September run recorded Paslang 1.0.147 on a Ryzen 9 5950X at 0.886
 of Go's time. The October P231 record gives 1.084 on the Ryzen 7 4800H
 with Paslang 1.1.106. Both measurements predate P698. The first published
-source commit, `9ec7c34`, declares 1.1.1. The comparison above leaves
-the September-to-October change unattributed.
+source commit, `9ec7c34`, declares 1.1.1. Its changelog describes
+1.0.147. The P116 publication record dates the initialization of Git to
+that first release. [Initial compiler source](https://github.com/garacil/paslang/blob/9ec7c34cc4199096c5e38a4adb2c909a348abed7/src/compiler/pashelp.paslang#L1169)
+
+A separate 40-pair comparison on the same logical CPU tested the first
+published compiler and the October compiler (`f8c1441`). Both produced
+the expected sum in every run.
+
+| CPU | 1.1.1 (ms) | 1.1.106 (ms) | Paired time ratio |
+|---|---:|---:|---:|
+| native | 128.52 | 128.57 | 0.9998 |
+| base | 127.68 | 127.61 | 1.0000 |
+
+Both compilers emit the same 238 amd64 instructions from the entry of
+`pas_main` through the completed walks, allowing for the label of the
+identical node type descriptor. The output routines differ after the
+walk. The same-host timing and assembly give no evidence of a slowdown
+between these two releases. The exact contribution of the pre-release
+compiler and the change of machine to the September result remains open.
 
 ## Recorded integer-append comparison
 
