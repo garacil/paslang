@@ -235,11 +235,18 @@ median Paslang/Go ratio from 40 alternating pairs. All outputs matched.
 | 1.1.106 | 1.049 | 1.014 | 1.069 | 1.002 |
 | 1.3.109 | 1.096 | 0.939 | 1.029 | 0.973 |
 
-On the same day the current benchmark repeated the December 1 test with
-Go 1.27.4 and Rust 1.99.1 on CPU 10. Native Paslang/Go had a median of
-0.960 and Q3 of 1.108, exceeding the Q3 limit of 1.000. Base Paslang/Go
-passed (0.758, Q3 0.820), as did both Rust comparisons (native 0.644,
-Q3 0.700 and base 0.601, Q3 0.645). Both pointer-check budgets passed.
+The current benchmark also ran twice on December 2 with the same executables,
+source hashes, Go 1.27.4 and Rust 1.99.1 on CPU 10. Each entry gives the
+median and Q3 of 40 alternating pairs. Native Go exceeded the Q3 limit in
+the first run. A separate native-only repeat also missed (median 1.165,
+Q3 1.393). The last full run passed every time, memory and pointer-check
+budget. The checked/plain ratios in that run were 5.070 native and 5.210
+base. Every timed program printed `72067594031150720`.
+
+| Full run | Native / Go | Base / Go | Native / Rust | Base / Rust |
+|---|---:|---:|---:|---:|
+| First | 0.960, 1.108 | 0.758, 0.820 | 0.644, 0.700 | 0.601, 0.645 |
+| Last | 0.833, 0.869 | 0.710, 0.726 | 0.591, 0.602 | 0.614, 0.631 |
 
 A separate 40-pair comparison on the same logical CPU tested the first
 published compiler and the October compiler (`f8c1441`). Both produced
