@@ -36,6 +36,16 @@ rustc --edition=2021 -O -C target-cpu=native -o "$out/rust" "$src/ticket.rs"
 python3 -I "$src/compare.py" "$out" --one-cpu 10 --eight-cpus 0 1 2 3 4 5 6 7
 ```
 
+P702 passed the concurrent-ID regression tests on amd64 and arm64 in
+commit `ed257cc`. On 2026-11-30 the Ryzen 7 4800H ran the comparison above
+with that build, Go 1.27.4-X:nodwarf5 and Rust 1.100.0. Each entry is the
+median wall time for reserving 24 million IDs across all workers.
+
+| Workers | Paslang (ms) | Go (ms) | Rust (ms) |
+|---:|---:|---:|---:|
+| 1 | 99.655 | 100.340 | 99.976 |
+| 8 | 204.759 | 205.007 | 214.321 |
+
 ## Collector comparison (P698)
 
 The [collector benchmarks](gc/README.md) measure object replacement in Paslang,
