@@ -513,7 +513,7 @@ var
     ever marking together, and the cap is on the latter. }
   HelpPeak: Integer;
   AdaptiveMajors: Boolean;
-  MajorBaseline, MajorCompletedAt, DebtWaits: Integer;
+  MajorBaseline, StressPromotedBytes, MajorCompletedAt, DebtWaits: Integer;
   ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
   ProbeBatchLimit, ProbeStopCount, ProbeLongest: Integer;
   ProbeBudgetNs: Integer = 500000;
@@ -2210,6 +2210,11 @@ begin
     if target < live + headroom then target := live + headroom;
   end
   else target := High(Integer);
+  { A stress refill can promote a span with only one surviving slot.
+    Charge all its pages to the young collections since the last full
+    trace. Empty spans kept for reuse are outside the old generation. }
+  if (RdW(H0 + HStressN) > 0) and
+     (AtomicLoad(StressPromotedBytes) > target - live) then Exit(True);
   Result := AtomicLoad(PInt(H0 + HLive)^) > target;
 end;
 
@@ -4227,10 +4232,11 @@ end;
 procedure SweepMore(H0, Limit: Integer);
 var
   sp, t, st, nw, ab, mb, cnt, i, sc, poison: Integer;
-  promote: Boolean;
+  promote, stressMinor: Boolean;
 begin
   t := RdW(H0 + HTables);
   poison := RdW(H0 + HPoison);
+  stressMinor := GenMinor and (RdW(H0 + HStressN) > 0);
   while (SweepPending <> 0) and (Limit > 0) do
   begin
     Limit := Limit - 1;
@@ -4284,6 +4290,7 @@ begin
     WrW(sp + SSweepStamp, SweepStamp);
     if promote then
     begin
+      if stressMinor then AtomicAdd(@StressPromotedBytes, RdW(sp + SNPages) * PageSize);
       WrW(sp + SGen, GenOld);
       WrW(sp + SAll, OldHead);
       if OldHead = 0 then OldTail := sp;
@@ -4475,7 +4482,6 @@ var h0, sp, fd, nr: Integer;
 begin
   h0 := GcHeapState;
   if (h0 = 0) or (PInt(Capability)^ = 0) then Exit;
-  if (MVerify <> 0) or (RdW(h0 + HPoison) <> 0) or (RdW(h0 + HStressN) <> 0) then Exit;
   ProbeSteady := True;
   AdaptiveMajors := True;
   ProbeKnowOwnStack := True;
@@ -6374,7 +6380,9 @@ begin
   h0 := Integer(H);
   oldMark := MMarkNs;
   steady := ProbeSteady and (GenAutoInterval > 0) and (GenAutoMajors > 0) and
-    (MVerify = 0) and (RdW(h0 + HPoison) = 0) and (RdW(h0 + HNProc) > 1);
+    (RdW(h0 + HNProc) > 1);
+  { As in Go runtime/mgc.go, check the completed mark while all stacks
+    are stopped. Keep the world stopped through poisoning and AskMoves. }
   deferred := not ProbeForceSweepStop and ((WantDeferredSweep <> 0) or steady) and (MVerify = 0) and
     (RdW(h0 + HPoison) = 0) and (RdW(h0 + HNProc) > 1);
   sweepGate := WantDeferredSweep = 1;
@@ -6496,6 +6504,7 @@ begin
     end
     else
     begin
+      if RdW(h0 + HStressN) > 0 then AtomicStore(StressPromotedBytes, 0);
       AtomicStore(MajorBaseline, live);
       AtomicStore(MajorCompletedAt, Nanotime);
       AtomicAdd(@GenAutoMajors, 1);

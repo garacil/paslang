@@ -22,8 +22,8 @@ var
   trees: array of PNode;
   big: array of string;
   m: map[Integer] of string;
-  wg: waitgroup;
-  stop, errs, i, k, maxw, lim, bad, w, cycles: Integer;
+  wg, parked, resume: waitgroup;
+  parkChurn, stop, errs, i, k, maxw, lim, bad, w, cycles: Integer;
 
 function MakeTree(Depth, V: Integer): PNode;
 var
@@ -67,14 +67,22 @@ var
 begin
   own := MakeTree(10, Seed);
   n := 0;
-  while stop = 0 do
+  while AtomicLoad(stop) = 0 do
   begin
     New(g);
     g^.Name := 'garbage' + IntToStr(n);
     t := g^.Name + '.';
     n := n + 1;
     if n mod 4096 = 0 then
+    begin
+      if AtomicLoad(parkChurn) <> 0 then
+      begin
+        parked.Done;
+        resume.Wait;
+        Break;
+      end;
       Yield;
+    end;
   end;
   bad2 := Check(own, Seed);
   if Count(own) <> 2047 then
@@ -121,8 +129,20 @@ begin
       if i mod 20 = k then
         big[i] := 'b' + IntToStr(i);
     trees[k mod 8] := MakeTree(13, k mod 8 + 1);
+    { Concurrent helpers use idle processors. Six busy routines can
+      occupy all of them for every retry. After the twenty collections
+      under load, keep the same six private trees live on parked stacks
+      while another worker takes its share of the mark. }
+    if (k = 20) and (lim > 1) and (maxw < 2) then
+    begin
+      parked.Add(6);
+      resume.Add(1);
+      AtomicStore(parkChurn, 1);
+      parked.Wait;
+    end;
   end;
-  AtomicAdd(@stop, 1);
+  AtomicStore(stop, 1);
+  if AtomicLoad(parkChurn) <> 0 then resume.Done;
   wg.Wait;
   GcCollect;
   bad := 0;

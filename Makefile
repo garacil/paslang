@@ -6325,10 +6325,6 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 60 $$runner $$p $$mode > $$p.$$mode.got; \
 	    diff -u testdata/gcrawstore-$$mode.out $$p.$$mode.got; \
 	  done; \
-	  p=$(BUILDDIR)/gcquietstore-$$target-$$cpu; \
-	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcquietstore.paslang; \
-	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
-	  diff -u testdata/gcquietstore.out $$p.got; \
 	  : the Ms with nothing to run help a full mark beside the program and leave it when a routine wants them P698; \
 	  p=$(BUILDDIR)/gchelp-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gchelp.paslang; \
@@ -6343,11 +6339,20 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$q > $$q.got; \
 	    diff -u testdata/gcframestore.out $$q.got; \
 	  done; \
-	  : a full collection that marks beside the program is given every pointer a store erases P698 with each one audited; \
-	  p=$(BUILDDIR)/gcsnapshot-$$target-$$cpu; \
-	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcsnapshot.paslang; \
-	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS PASLANG_MAXPROCS=4 timeout 600 $$runner $$p > $$p.got; \
-	  diff -u testdata/gcsnapshot.out $$p.got; \
+	  : P705 keep partially occupied promoted spans within the original gcbasic memory bounds under parallel churn; \
+	  p=$(BUILDDIR)/gcbasic-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcbasic.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3 PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcbasic.out $$p.got; \
+	  : P705 test writes from old objects to young ones and audit the concurrent full mark in each diagnostic mode; \
+	  for check in gcquietstore/300 gcsnapshot/600; do \
+	    name=$${check%/*}; limit=$${check#*/}; p=$(BUILDDIR)/$$name-$$target-$$cpu; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/$$name.paslang; \
+	    for modes in "" PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=50 "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3"; do \
+	      env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS $$modes PASLANG_MAXPROCS=4 timeout $$limit $$runner $$p > $$p.got || { cat $$p.got; echo "$$name $$profile $$modes"; exit 1; }; \
+	      diff -u testdata/$$name.out $$p.got; \
+	    done; \
+	  done; \
 	  : a pointer a string and a slice stored into a variable a closure took go through the collector P698; \
 	  p=$(BUILDDIR)/gcboxstore-$$target-$$cpu; \
 	  for inl in 0 40; do \

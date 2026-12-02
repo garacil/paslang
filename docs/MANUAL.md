@@ -15347,10 +15347,10 @@ full collection, after the first, marks beside the program: it stops
 it for the roots in short pieces and once more to finish, and the
 threads with nothing to run help it mark and leave when a routine
 wants them; `HeapStat(14)` is then the most workers that marked at
-once. A program linked with a unit that an older compiler built, and
-one run under `PASLANG_GCSTRESS`, `PASLANG_GCPOISON` or
-`PASLANG_GCVERIFY`, collects as before, the whole heap with the world
-stopped.
+once. A program linked with a unit that does not report its pointer
+stores collects the whole heap with the world stopped. Diagnostic modes
+use the same generations and concurrent marking as an ordinary build.
+Verification and poisoning finish while the world is stopped.
 `FreeMem` does nothing: a block goes
 when nothing points to it any more. An `Integer` holding an address
 does not keep a block alive, as in Go; keep the pointer too.

@@ -747,8 +747,13 @@ faults at the statement, as Go checks nil before its barrier.
 An object file whose stores are tracked adds a byte to a section,
 `pasgcunits`, and the link compares the section's size with the number
 of object files: generations are on when every one of the program's has
-it (`PasGcStart`). Under `PASLANG_GCVERIFY`, `PASLANG_GCPOISON` or
-`PASLANG_GCSTRESS` the collector of section 2 runs alone.
+it (`PasGcStart`). The stress, poison and verify modes use the same
+barriers, young collections and concurrent full mark. With verify or
+poison enabled, sweeping finishes before the program runs again. Stress
+can promote a span with only a few occupied slots on each refill. It
+charges the full size of each span promoted by a young collection.
+When those bytes exceed the allowance for growth since the last full
+collection, the next collection marks both generations.
 
 ### 3.2 A store when nothing is marking
 
@@ -868,10 +873,11 @@ now). The test belongs in the compiled store, with the instructions
 between the test and the store marked as a place where a signal must
 not stop the routine, as Go marks its own.
 
-Also open: the stress, poison and verify modes turn the generations
-off, so the tests that run under them prove the collector of section 2;
-`PASLANG_GCAUDIT` and `make check-gc-stores` are what proves the
-barriers, and `testdata/gchelp` the helpers of the mark: a helper that
+`make check-gc-stores` runs `gcquietstore` and `gcsnapshot` in each
+diagnostic mode and with all three combined. They check writes into
+aged objects across young collections and audit the objects reachable
+from globals at the start of a concurrent full mark.
+`testdata/gchelp` checks the helpers of the mark: a helper that
 drops what it holds when it leaves is caught on every run. The audit of
 a full collection starts from the globals: a pointer that only a stack
 held when the mark began, stored into the heap and erased there, is
