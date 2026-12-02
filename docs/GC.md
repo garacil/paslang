@@ -808,6 +808,15 @@ helped the same way by the Ps that are idle: `gcDrain` with
 world once more to finish, and sweeps with the program running.
 `HeapStat(14)` gives the most workers the mark had at once.
 
+The write barrier uses a page index to recognize destinations outside
+the stacks of routines that have stayed asleep. A full mark updates the
+index while it owns each parked stack. It indexes the remaining stacks
+during their stopped root visits. Until the collector publishes the
+completed index, a store to an unclassified destination records the
+incoming value or requests a full root scan. If a routine runs or
+moves its stack after the visit, the scheduler records it for the next
+young collection.
+
 Until the heap asks for a second full collection, the routine that
 allocates runs them. Then the runtime makes a routine of its own for
 the full collections that are due, which waits on an eventfd made at

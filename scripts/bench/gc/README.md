@@ -80,6 +80,46 @@ than in 1.3.106, the price of the store's test, and 23% less than in
 Go; Rust, which frees each object as it is replaced, takes 56% of the
 time. The store's test is the open work described below.
 
+## Full marking with 100,000 TLS sessions (P707)
+
+On 2026-12-02 the original node fixture ran on an AMD Ryzen 7 4800H.
+The server used logical CPUs 0, 2, 4 and 6, the Go driver used 12 and 14,
+and the observer used 8. Each fresh process held 100,000 loopback
+TLS 1.3 sessions open, warmed 96 senders and forced one full
+collection before the 140-second load at 3,600 page requests per
+second. The fixture checked the active session count during collection
+and verified the original ping payload on 1,024 held connections
+after the load.
+
+| Run | Scheduler log entries at the first stop | Stops | Longest stop (ms) | All stops combined (ms) |
+|---|---:|---:|---:|---:|
+| Original report, Nov 30 | 20,214 | 5 | 3.444 | 3.653 |
+| Reproduction | 6,226 | 5 | 1.306 | 1.648 |
+| Reproduction with phase timers | 23,629 | 5 | 4.180 | 4.323 |
+| Updated collector, run 1 | 6,036 | 5 | 0.194 | 0.320 |
+| Updated collector, run 2 | 21,534 | 5 | 0.190 | 0.320 |
+| Updated collector, run 3 | 22,133 | 5 | 0.192 | 0.334 |
+
+The instrumented build stored timestamps in a fixed buffer and wrote
+them after the collection. The five measured durations reproduced both
+the total and the maximum reported by the collector. During the first
+stop, waiting for the other threads took 0.113 ms. Updating the stack
+page index for 23,625 changed routines took 3.834 ms, before the
+budgeted root batches began. Each of the four later stops lasted less
+than 0.085 ms.
+
+The full mark now indexes each parked stack when it owns that stack
+for scanning. Across the three updated runs, all 15 stops
+of the forced collections were within the 0.500 ms per-stop budget.
+The node's lifetime maximum also includes young collections and earlier
+cycles during connection setup.
+
+In the separate four-core comparison above, median pause totals for
+100,000 parked routines were 0.170 ms in Paslang and
+0.051 ms in Go 1.27.4. The 2,097,152 replacements took
+38.67 ms in Paslang, 53.43 ms in Go and 21.33 ms in Rust 1.100.0.
+Rust releases each replaced `Box` at the store.
+
 ## Stores a collector may track
 
 `stores` writes 64-bit words (`word`, 163,840,000 stores) or single bytes

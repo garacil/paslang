@@ -4617,9 +4617,9 @@ begin
   end;
 end;
 
-{ Open addressing records an exact set of pages as of the last cut.
-  Keeping pages until a full cut can give a false positive if Linux
-  reuses a freed stack address, but never a false negative. }
+{ The index covers the record and stack pages of every unlogged G at
+  the last cut. A stale page reused for other data takes the conservative
+  write barrier until the table is rebuilt. }
 function StackPageSlot(Page: Integer): Integer;
 begin
   Result := (QWord(Page xor (Page shr 19)) * QWord($9E3779B97F4A7C15)) shr 45;
@@ -5564,32 +5564,36 @@ begin
   RootListN := RootListN + 1;
 end;
 
-procedure AddStackPages(Lo, Hi: Integer);
+procedure AddStackPages(Lo, Hi: Integer; var Entries: Integer);
 var page, last, slot: Integer;
 begin
   if Lo >= Hi then Exit;
   page := (Lo shr PageShift) + 1;
   last := ((Hi - 1) shr PageShift) + 1;
-  while StackIndexReady and (page <= last) do
+  while (Entries < Length(StackPageIndex) * 3 div 4) and (page <= last) do
   begin
     slot := StackPageSlot(page);
     if StackPageIndex[slot] = 0 then
     begin
       StackPageIndex[slot] := page;
-      ProbeIndexEntries := ProbeIndexEntries + 1;
-      if ProbeIndexEntries >= Length(StackPageIndex) * 3 div 4 then
-        StackIndexReady := False;
+      Entries := Entries + 1;
     end;
     page := page + 1;
   end;
 end;
 
+procedure IndexStack(G: Integer; var Entries: Integer);
+begin
+  AddStackPages(G, G + GRecSize, Entries);
+  AddStackPages(RdW(G + GStackLo), RdW(G + GStackHi), Entries);
+end;
+
 { The previous cut covers every unlogged G. The scheduler logs creation,
   dispatch and ready, and we also log current Gs at each cut. Only those
   routines can run, initialize or move their stack between these cuts.
-  Seed the set with a full stopped root list and update it with only
-  the current minor's scanned roots. Do not construct a full index
-  on a cut that will resume mutators during root enumeration. }
+  A stopped collection seeds the index from all stacks or updates it
+  from the changed roots. A full mark that claims parked stacks
+  maintains the index during its own visits. }
 procedure UpdateStackPages(H0: Integer; HaveChanges: Boolean);
 var i, g, count, base: Integer;
 begin
@@ -5618,8 +5622,8 @@ begin
     g := RdW(base + i * 8);
     if (g <> 0) and ((RdW(g + GStatus) and 4294967295) <> GDead) then
     begin
-      AddStackPages(g, g + GRecSize);
-      AddStackPages(RdW(g + GStackLo), RdW(g + GStackHi));
+      IndexStack(g, ProbeIndexEntries);
+      StackIndexReady := ProbeIndexEntries < Length(StackPageIndex) * 3 div 4;
     end;
   end;
 end;
@@ -5627,7 +5631,7 @@ end;
 { Collect changes since the previous cut, plus routines that can resume
   without another dispatch. When the bounded log fills, visit the entire
   routine list. Collisions in RootSeen can cause a duplicate visit only. }
-procedure PrepareRootLog(H0: Integer);
+procedure PrepareRootLog(H0: Integer; IndexDuringMark: Boolean);
 var i, g, m, n: Integer;
     haveChanges: Boolean;
 begin
@@ -5664,6 +5668,7 @@ begin
   { An audited earlier cut already lists every unlogged stack. A
     bounded concurrent major may maintain that set from the same
     change log while still tracing the full root graph. }
+  if IndexDuringMark then StackIndexReady := False;
   haveChanges := SubsetRoots or (ProbeStackIndex and StackIndexReady
     and (ConcurrentProbe <> 0) and (GcRootN <= Length(GcRootLog)));
   if haveChanges then
@@ -5686,7 +5691,7 @@ begin
       GcRootN := GcRootN + 1;
     end;
   end;
-  UpdateStackPages(H0, haveChanges);
+  if not IndexDuringMark then UpdateStackPages(H0, haveChanges);
 end;
 
 { Drain private work while allowing allocators between short batches.
@@ -5870,7 +5875,7 @@ end;
   The ready CAS waits while a stack's state is owned by this scan, as
   Go does in runtime/preempt.go and runtime/proc.go. The original page
   table remains in use, so serialize marking with the allocator. }
-procedure ProbeMarkParked(H0, W, Total, Pending: Integer);
+procedure ProbeMarkParked(H0, W, Total, Pending: Integer; IndexDuringMark: Boolean; var Entries: Integer);
 var
   base, first, count, i, g, status, owned, untilNs: Integer;
   gs: array [0..31] of Integer;
@@ -5894,6 +5899,7 @@ begin
       if ((status and 4294967295) = GParked) and AtomicCas(PInt(g + GStatus), status, owned) then
       begin
         MarkG(W, g);
+        if IndexDuringMark then IndexStack(g, Entries);
         if g = ParkHoldG then
         begin
           AtomicStore(ParkHeld, 1);
@@ -6058,11 +6064,12 @@ begin
   AuditChecked := AuditChecked + 1;
 end;
 
-procedure RunProbeMark(H0: Integer; var Start, FirstPause: Integer);
+procedure RunProbeMark(H0: Integer; IndexDuringMark: Boolean; var Start, FirstPause: Integer);
 var
   allm, me, w, jobs, j, tables, snapshot, originalCount, untilNs: Integer;
   started, traced, termination, limit, piece, channelRead: Integer;
   globalRoot, globalEnd, globalWord, scanned, parkedTotal, pending: Integer;
+  entries, g: Integer;
   more, parked, visitedParked: Boolean;
 begin
   allm := RdW(H0 + HAllM);
@@ -6084,6 +6091,7 @@ begin
   parked := ProbeParkedStacks and not GenMinor and (ProbeBatchLimit > 0);
   ProbeParkedStacks := False;
   visitedParked := False;
+  entries := ProbeIndexEntries;
   ParkOwned := 0;
   ParkRemaining := 0;
   parkedTotal := 0;
@@ -6138,7 +6146,13 @@ begin
       end
       else
       begin
-        if parked and (j >= 4) then MarkG(w, RdW(pending + (j - 4) * 8))
+        if parked and (j >= 4) then
+        begin
+          g := RdW(pending + (j - 4) * 8);
+          MarkG(w, g);
+          if IndexDuringMark and ((RdW(g + GStatus) and 4294967295) <> GDead) then
+            IndexStack(g, entries);
+        end
         else MarkJob(H0, w, j);
         j := j + 1;
       end;
@@ -6164,7 +6178,17 @@ begin
     begin
       pending := SysMmap(0, parkedTotal * 8, 3, 34);
       if MapFailed(pending) then Die('probe: no storage for active roots');
-      ProbeMarkParked(H0, w, parkedTotal, pending);
+      { Like Go's runtime/mgcmark.go, visit a parked stack under its
+        scan claim. Build the stack page index during the same visit.
+        Until publication, external stores use the value or full-root
+        fallback. The scheduler logs stacks created or moved after
+        their visit for the next young collection. }
+      if IndexDuringMark and (entries >= Length(StackPageIndex) * 3 div 4) then
+      begin
+        ZeroMem(Integer(@StackPageIndex[0]), SizeOf(StackPageIndex));
+        entries := 0;
+      end;
+      ProbeMarkParked(H0, w, parkedTotal, pending, IndexDuringMark, entries);
       if ParkAfterGate then
       begin
         ParkAfterGate := False;
@@ -6184,6 +6208,11 @@ begin
     StopTheWorld(H0);
     CheckStopped(H0);
   until j >= jobs;
+  if IndexDuringMark then
+  begin
+    ProbeIndexEntries := entries;
+    StackIndexReady := entries < Length(StackPageIndex) * 3 div 4;
+  end;
   if pending <> 0 then SysMunmap(pending, parkedTotal * 8);
   { Stop exposes any writes that arrived after the last empty queue.
     Move the resulting graph work outside the stop before retrying. }
@@ -6375,7 +6404,7 @@ procedure PasGcCycle(H: Pointer);
 var
   h0, t0, t1, firstPause, live, dt, before, oldMark, mark, limit: Integer;
   bucket, slot: Integer;
-  deferred, more, sweepGate, steady: Boolean;
+  deferred, more, sweepGate, steady, indexDuringMark: Boolean;
 begin
   h0 := Integer(H);
   oldMark := MMarkNs;
@@ -6423,7 +6452,9 @@ begin
   CapturedGlobals := GlobalWrites;
   GlobalWrites := 0;
   UnknownGlobalWrite := False;
-  PrepareRootLog(h0);
+  indexDuringMark := TrackRoots and ProbeStackIndex and not GenMinor and
+    (ConcurrentProbe <> 0) and ProbeParkedStacks and (ProbeBatchLimit > 0);
+  PrepareRootLog(h0, indexDuringMark);
   if ProbeForceRoots then
   begin
     SubsetRoots := False;
@@ -6443,7 +6474,7 @@ begin
   begin
     ConcurrentProbe := 0;
     if AuditMajors then ProbeSnapshotOracle(h0);
-    RunProbeMark(h0, t0, firstPause);
+    RunProbeMark(h0, indexDuringMark, t0, firstPause);
   end
   else
   begin

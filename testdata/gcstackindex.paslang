@@ -1,0 +1,60 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ The first stop publishes the marking barrier. Check that the stack
+  index stays unavailable until the collector has visited the new
+  parked stacks, then wake each sleeper and check its private root. }
+program gcstackindex;
+uses pasheap;
+
+const Sleepers = 512;
+var
+  arrived, resume, finished, observed: waitgroup;
+  failures, partial, pagesBefore, i, claimed, remaining: Integer;
+
+procedure Sleeper(N: Integer);
+var value: ^Integer;
+begin
+  New(value);
+  value^ := N;
+  arrived.Done;
+  resume.Wait;
+  if value^ <> N then AtomicAdd(@failures, 1);
+  finished.Done;
+end;
+
+procedure ObserveMark;
+begin
+  while not GcProbeMarkActive do Yield;
+  partial := HeapStat(69);
+  GcProbeReleaseMarker;
+  observed.Done;
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  { Establish a complete index before creating these stacks. }
+  GcCollect;
+  if HeapStat(69) <> 1 then Halt(1);
+  pagesBefore := HeapStat(68);
+  arrived.Add(Sleepers);
+  finished.Add(Sleepers);
+  resume.Add(1);
+  for i := 1 to Sleepers do pas Sleeper(i);
+  arrived.Wait;
+  observed.Add(1);
+  GcProbeGateFirstStop;
+  pas ObserveMark;
+  GcCollect;
+  observed.Wait;
+  GcProbeParkWork(claimed, remaining);
+  if (partial <> 0) or (HeapStat(69) <> 1) or
+     (HeapStat(68) < pagesBefore + Sleepers div 32) or (claimed < Sleepers div 2) then
+  begin
+    WriteLn('index ', partial, ' ', HeapStat(69), ' pages ', HeapStat(68), ' parked ', claimed);
+    Halt(1);
+  end;
+  resume.Done;
+  finished.Wait;
+  if (failures <> 0) or (HeapCheck <> 0) then Halt(1);
+  WriteLn('parked stack index ok');
+end.

@@ -6339,6 +6339,10 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$q > $$q.got; \
 	    diff -u testdata/gcframestore.out $$q.got; \
 	  done; \
+	  p=$(BUILDDIR)/gcstackindex-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcstackindex.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 60 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcstackindex.out $$p.got; \
 	  : P705 keep partially occupied promoted spans within the original gcbasic memory bounds under parallel churn; \
 	  p=$(BUILDDIR)/gcbasic-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcbasic.paslang; \
