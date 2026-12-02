@@ -15375,7 +15375,13 @@ zero floor, each cycle allows fresh allocation before the next automatic cycle.
 `MinHeapBytes` and `GoalBytes` describe the current policy and goal.
 `AllocatedBytes` includes the last cycle's live bytes plus slots
 handed out to allocation caches since then. `Cycles` and `LiveBytes`
-report the completed cycle count and surviving bytes. `PauseTotalNs`,
+report the completed cycle count and surviving bytes. `OldSpanBytes` and
+`YoungSpanBytes` count the capacity of spans in use by each generation,
+including vacant slots. A partially reused old span counts toward old
+capacity even while it contains new young objects. Both counters come
+from the same observation. Their sum
+is the capacity reported by `HeapStat(5)`. Read either generation on its
+own with `HeapStat(72)` (old) or `HeapStat(73)` (young). `PauseTotalNs`,
 `PauseLastNs`, `PauseMaxNs`, `MarkLastNs` and `MarkMaxNs` report
 nanoseconds. Both maxima cover all completed cycles since startup.
 A mark made with the world stopped is part of its cycle's pause; the

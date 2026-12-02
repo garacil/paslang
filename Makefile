@@ -6295,6 +6295,11 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for percent in 50 off; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY PASLANG_MAXPROCS=4 PASLANG_GC=$$percent timeout 60 $$runner $$p $$percent; \
 	  done; \
+	  p=$(BUILDDIR)/gcspanreuse-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcspanreuse.paslang; \
+	  for modes in "" PASLANG_GCPOISON=1; do \
+	    env $$modes PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
+	  done; \
 	done
 
 # P698: a tracked store lands where it was aimed when the stack moves

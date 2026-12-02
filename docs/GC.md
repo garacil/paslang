@@ -782,9 +782,14 @@ kinds of store at every depth of a stack that grows under them.
 
 ### 3.3 Young collections and full ones
 
-The age belongs to the span. A span whose objects survive a sweep
-becomes old and leaves the allocator's lists; a new span is young. A
-young collection marks from the stacks, the global roots and the
+The age belongs to the span. A fresh span is young. A nonempty span
+becomes old after sweeping. Vacant slots of swept old spans take
+allocations of the same class before the allocator requests more pages.
+The span's allocation bitmap identifies its previous occupants. New
+objects in its holes start young. The next young collection traces the
+new objects, preserves the old occupants and returns dead slots to the
+allocator. During concurrent marking, allocations use fresh spans until
+the snapshot has been traced. A young collection marks from the stacks, the global roots and the
 remembered pages of the old spans, and sweeps the young spans alone. A
 full collection is due when the bytes that survived have grown past the
 goal since the last full one, or after two minutes, as Go bounds the

@@ -1,0 +1,102 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcspanreuse;
+uses pasheap;
+
+const Waves = 12; PerWave = 32768; Stride = 64;
+type
+  TCell = record Words: array[0..5] of Integer; end;
+  PCell = ^TCell;
+  PLink = ^TLink;
+  TChild = record Words: array[0..11] of Integer; end;
+  TLink = record Child: ^TChild; Tag: Integer; end;
+var
+  Keep: array[0..Waves * PerWave div Stride - 1] of PCell;
+  Links: array[0..8191] of PLink;
+  Stats: TGcStats;
+  LiveAtCut, Wave, FirstCapacity, PeakCapacity, I: Integer;
+
+procedure FillWave(N: Integer; Retain: Boolean);
+var J: Integer; P: PCell;
+begin
+  for J := 0 to PerWave - 1 do
+  begin
+    New(P);
+    P^.Words[0] := N * PerWave + J;
+    if Retain and (J mod Stride = 0) then Keep[(N * PerWave + J) div Stride] := P;
+  end;
+end;
+
+{ Keep holes in spans of pointer-bearing records. Refill them across a
+  minor with the cache only partly consumed, and keep each fresh child
+  by its recycled parent alone. }
+procedure MakeLinks(First, Last: Integer; Sparse: Boolean);
+var J: Integer; Link: PLink;
+begin
+  for J := First to Last do
+  begin
+    New(Link);
+    if Sparse and (J mod 32 <> 0) then Continue;
+    if (Link^.Child <> nil) or (Link^.Tag <> 0) then Halt(9);
+    Link^.Tag := J;
+    New(Link^.Child);
+    Link^.Child^.Words[0] := 113 + J;
+    Links[J] := Link;
+  end;
+end;
+
+procedure CheckLinks;
+var J, AtCut, Current: Integer;
+begin
+  MakeLinks(0, High(Links), True);
+  GcCollect;
+  GcProbeMode(True);
+  GcProbeAuditMinors;
+  AtCut := HeapStat(5);
+  for J := 0 to 4 do
+  begin
+    MakeLinks(J * 1511, (J + 1) * 1511 - 1, False);
+    GcCollect;
+  end;
+  Current := HeapStat(5);
+  if Current - AtCut > 8192 * SizeOf(TChild) + 65536 then Halt(10);
+  for J := 0 to 5 * 1511 - 1 do
+    if (Links[J]^.Tag <> J) or (Links[J]^.Child^.Words[0] <> 113 + J) then Halt(11);
+  GcProbeMode(False);
+  GcCollect;
+  if HeapCheck <> 0 then Halt(12);
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  for Wave := 0 to Waves - 1 do
+  begin
+    FillWave(Wave, True);
+    GcReadStats(Stats);
+    if Stats.OldSpanBytes + Stats.YoungSpanBytes <> HeapStat(5) then Halt(6);
+    if (Wave = 0) and (Stats.YoungSpanBytes < PerWave * SizeOf(TCell)) then Halt(7);
+    if GcCollect <> 1 then Halt(2);
+    GcReadStats(Stats);
+    if (Stats.OldSpanBytes < (Wave + 1) * PerWave div Stride * SizeOf(TCell)) or
+       (Stats.OldSpanBytes <> HeapStat(72)) or (Stats.YoungSpanBytes <> HeapStat(73)) or
+       (Stats.OldSpanBytes + Stats.YoungSpanBytes <> HeapStat(5)) then Halt(8);
+    if Wave = 0 then FirstCapacity := HeapStat(5);
+    if HeapStat(5) > PeakCapacity then PeakCapacity := HeapStat(5);
+  end;
+  for I := 0 to Length(Keep) - 1 do
+    if Keep[I]^.Words[0] <> I * Stride then Halt(3);
+  if ParamStr(1) = 'measure' then
+    WriteLn('first ', FirstCapacity, ' peak ', PeakCapacity, ' live ', HeapStat(1));
+  if PeakCapacity > 2 * FirstCapacity then Halt(4);
+  if HeapCheck <> 0 then Halt(5);
+  { Short-lived allocations in old holes die in a minor. The live
+    count includes at most a few conservative register roots. }
+  LiveAtCut := HeapStat(1);
+  GcProbeMode(True);
+  FillWave(0, False);
+  GcCollect;
+  if HeapStat(1) > LiveAtCut + 16384 then Halt(13);
+  GcProbeMode(False);
+  CheckLinks;
+  WriteLn('promoted span slots reused');
+end.

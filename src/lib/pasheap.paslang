@@ -53,6 +53,7 @@ type
     Percent, MinHeapBytes, GoalBytes, AllocatedBytes: Integer;
     Cycles, LiveBytes, PauseTotalNs, PauseLastNs, PauseMaxNs: Integer;
     MarkLastNs, MarkMaxNs: Integer;
+    OldSpanBytes, YoungSpanBytes: Integer;
   end;
 
 function GcConfigure(Percent, MinHeapBytes: Integer): Boolean;
@@ -373,6 +374,9 @@ const
   SpanRecSize = 176;
   GenOld = 1;
   GenNew = 2;
+  { A swept old span lent to a P. Allocation bits name old objects;
+    allocations into its holes are young until their next sweep. }
+  GenMixed = 5;
   GenCardCount = HeapReserve div PageSize;
   GenLeafWords = GenCardCount div 64;
   GenSummaryWords = GenLeafWords div 64;
@@ -498,6 +502,10 @@ var
   GenWantMinor, GenMinor: Boolean;
   GenAutoInterval, GenAutoRemaining, GenAutoMinors, GenAutoMajors, GenAutoForce: Integer;
   OldHead, OldTail, OldCount, OldLive: Integer;
+  { Swept old spans with vacancies, one list per span class. An mcache
+    owns a span until exhausted or returned at a stop. }
+  OldPartial: array[0..MCacheEntries - 1] of Integer;
+  OldCapacity: Integer;
   DirtyScans, SweepVisits: Integer;
   GcProbeReads, GcProbeDeferred: Integer;
   ConcurrentProbe, ProbeContinue: Integer;
@@ -2270,6 +2278,28 @@ begin
   end;
 end;
 
+{ As in Go runtime/mcentral.go cacheSpan, fill a swept partial span
+  before requesting pages. Move it from the old list to the next sweep
+  under HLock. The old allocation bitmap stays immutable until that cut. }
+function TakeSmallSpan(H0, K: Integer): Integer;
+var prev, following: Integer;
+begin
+  Result := 0;
+  if AtomicLoad(ProbeMarking) = 0 then
+    Result := TakeReadySpan(Integer(@OldPartial[K]));
+  if Result = 0 then
+    Exit(TakeReadySpan(RdW(H0 + HTables) + TCentral + K * 8));
+  prev := RdW(Result + SPrev);
+  following := RdW(Result + SAll);
+  if prev = 0 then OldHead := following else WrW(prev + SAll, following);
+  if following = 0 then OldTail := prev else WrW(following + SPrev, prev);
+  OldCount := OldCount - 1;
+  WrW(Result + SGen, GenMixed);
+  WrW(Result + SAll, RdW(H0 + HSpans));
+  WrW(H0 + HSpans, Result);
+  WrW(H0 + HNSpans, RdW(H0 + HNSpans) + 1);
+end;
+
 { The mcache entry of span class SC (and 255) ran out: the next run of
   its span, else, unless a cycle is due, a span with free slots of that
   class, else a new one. 1 done, 3 done and the run must be cleared, 0
@@ -2313,7 +2343,7 @@ end;
 
 function PasHeapRefill(H, MC: Pointer; SC: Integer): Integer;
 var
-  h0, k, cls, size, npages, sp, e, t: Integer;
+  h0, k, cls, size, npages, sp, e: Integer;
   gc, bits: Boolean;
 begin
   Result := 0;
@@ -2352,15 +2382,14 @@ begin
   if gc then
   begin
     if SweepPending <> 0 then SweepMore(h0, 4);
-    t := RdW(h0 + HTables) + TCentral + k * 8;
-    sp := TakeReadySpan(t);
+    sp := TakeSmallSpan(h0, k);
   end;
   if sp = 0 then
     sp := NewSpan(h0, npages, size, k);
   if (sp = 0) and (SweepPending <> 0) then
   begin
     SweepMore(h0, High(Integer));
-    sp := TakeReadySpan(t);
+    sp := TakeSmallSpan(h0, k);
     if sp = 0 then sp := NewSpan(h0, npages, size, k);
   end;
   SpinUnlock(PInt(h0 + HLock));
@@ -2529,7 +2558,10 @@ begin
       if gc then
         WrW(h0 + HInUse, RdW(h0 + HInUse) + add);
       if (RdW(sp + SGen) and GenOld) <> 0 then
+      begin
         OldLive := OldLive + add;
+        OldCapacity := OldCapacity + add;
+      end;
     end;
   end;
   SpinUnlock(PInt(h0 + HLock));
@@ -2783,13 +2815,13 @@ end;
   when it is below its span's FreeIndex or its alloc bit is set. }
 procedure MarkPtr(W, P: Integer);
 var
-  sp, st, idx, off, mb, bit, v: Integer;
+  sp, st, idx, off, mb, bit, v, age: Integer;
 begin
   sp := TraceSpan(P);
   if sp = 0 then
     Exit;
-  if ((RdW(sp + SGen) and GenNew) <> 0) or
-    (GenMinor and ((RdW(sp + SGen) and GenOld) <> 0)) then
+  age := RdW(sp + SGen);
+  if ((age and GenNew) <> 0) or (GenMinor and (age = GenOld)) then
     Exit;
   st := PInt(sp + SState)^;
   if st = StSmall then
@@ -2803,6 +2835,8 @@ begin
     if idx >= PInt(sp + SFreeIndex)^ then
       if ((PInt(PInt(sp + SAllocBits)^ + (idx shr 6) * 8)^ shr (idx and 63)) and 1) = 0 then
         Exit;
+    if GenMinor and (age = GenMixed) then
+      if ((RdW(RdW(sp + SAllocBits) + (idx shr 6) * 8) shr (idx and 63)) and 1) <> 0 then Exit;
     mb := PInt(sp + SMarkBits)^ + (idx shr 6) * 8;
     bit := 1 shl (idx and 63);
     v := PInt(mb)^;
@@ -3731,7 +3765,7 @@ var
 begin
   address := MBase + Card * PageSize;
   sp := RdW(PageSlot(H0, address));
-  if (sp = 0) or (RdW(sp + SGen) <> GenOld) or ((RdW(sp + SClass) and 1) <> 0) then
+  if (sp = 0) or ((RdW(sp + SGen) and GenOld) = 0) or ((RdW(sp + SClass) and 1) <> 0) then
     Exit;
   base := RdW(sp + SBase);
   if RdW(sp + SState) = StLarge then
@@ -3746,6 +3780,29 @@ begin
     for index := first to limit - 1 do
       if ((RdW(bits + (index shr 6) * 8) shr (index and 63)) and 1) <> 0 then
         ScanObj(W, base + index * size);
+  end;
+end;
+
+{ Audit both the untouched old spans and the old slots in spans lent
+  to a P since the last collection. A full-only page scan and a lost
+  edge report use the same enumeration. }
+procedure CheckOldCards(H0, W: Integer; ReportLoss: Boolean);
+var list, span, first, pages, i: Integer;
+begin
+  for list := 0 to 1 do
+  begin
+    if list = 0 then span := OldHead else span := RdW(H0 + HSpans);
+    while span <> 0 do
+    begin
+      if ReportLoss and (ProbeEdgeReports >= 12) then Exit;
+      if (RdW(span + SGen) and GenOld) <> 0 then
+      begin
+        first := (RdW(span + SBase) - MBase) div PageSize;
+        pages := RdW(span + SNPages);
+        for i := 0 to pages - 1 do MarkOldCard(H0, W, first + i);
+      end;
+      span := RdW(span + SAll);
+    end;
   end;
 end;
 
@@ -3803,7 +3860,7 @@ end;
 
 procedure MarkJob(H0, W, J: Integer);
 var
-  r, e, g, allm, c, hp, st, span, firstCard, cards, i: Integer;
+  r, e, g, allm, c, hp, st: Integer;
 begin
   if OracleGlobals and (J <> 0) then
     Exit;
@@ -3856,17 +3913,7 @@ begin
     if GenMinor then
     begin
       ConsumeDirtyCards(H0, W);
-      if ProbeForceCards then
-      begin
-        span := OldHead;
-        while span <> 0 do
-        begin
-          firstCard := (RdW(span + SBase) - MBase) div PageSize;
-          cards := RdW(span + SNPages);
-          for i := 0 to cards - 1 do MarkOldCard(H0, W, firstCard + i);
-          span := RdW(span + SAll);
-        end;
-      end;
+      if ProbeForceCards then CheckOldCards(H0, W, False);
       if CapturedValues > 0 then
         ScanRange(W, Integer(@ExternalValues[0]), Integer(@ExternalValues[0]) + CapturedValues * 8);
     end;
@@ -4198,6 +4245,8 @@ var
   nw: Integer;
 begin
   nw := RdW(Sp + SNWords);
+  if (RdW(Sp + SGen) and GenOld) <> 0 then
+    OldCapacity := OldCapacity - RdW(Sp + SNPages) * PageSize;
   IndexPages(H0, RdW(Sp + SBase), RdW(Sp + SNPages), 0);
   FreeBits(H0, RdW(Sp + SAllocBits), nw);
   FreeBits(H0, RdW(Sp + SMarkBits), nw);
@@ -4227,12 +4276,12 @@ begin
   SweepSurvivors := OldLive;
 end;
 
-{ The mark bits become the allocation bits. Only swept empty spans
-  return to the young allocation lists. Nonempty spans age together. }
+{ The mark bits become the allocation bits. Nonempty spans age together.
+  Vacant slots in an old span can take another cohort of young objects. }
 procedure SweepMore(H0, Limit: Integer);
 var
   sp, t, st, nw, ab, mb, cnt, i, sc, poison: Integer;
-  promote, stressMinor: Boolean;
+  promote, stressMinor, mixedMinor: Boolean;
 begin
   t := RdW(H0 + HTables);
   poison := RdW(H0 + HPoison);
@@ -4253,6 +4302,15 @@ begin
       nw := RdW(sp + SNWords);
       ab := RdW(sp + SAllocBits);
       cnt := 0;
+      mixedMinor := GenMinor and (RdW(sp + SGen) = GenMixed);
+      if mixedMinor then
+      begin
+        { Old objects survive a minor. The other marked bits are the
+          live objects allocated into its holes since the last sweep. }
+        for i := 0 to nw - 1 do
+          WrW(mb + i * 8, RdW(mb + i * 8) or RdW(ab + i * 8));
+        SweepSurvivors := SweepSurvivors - RdW(sp + SAllocCount) * RdW(sp + SElemSize);
+      end;
       for i := 0 to nw - 1 do cnt := cnt + PopBits(PInt(mb + i * 8)^);
       if poison <> 0 then PoisonFreed(sp);
       WrW(sp + SAllocBits, mb);
@@ -4269,11 +4327,19 @@ begin
       WrW(sp + SReleased, Ord(cnt = 0));
       SweepSurvivors := SweepSurvivors + cnt * RdW(sp + SElemSize);
       promote := promote and (cnt > 0);
-      if not promote and (cnt < RdW(sp + SNElems)) then
+      if cnt < RdW(sp + SNElems) then
       begin
         sc := RdW(sp + SClass);
-        WrW(sp + SNext, RdW(t + TCentral + sc * 8));
-        WrW(t + TCentral + sc * 8, sp);
+        if promote then
+        begin
+          WrW(sp + SNext, OldPartial[sc]);
+          OldPartial[sc] := sp;
+        end
+        else
+        begin
+          WrW(sp + SNext, RdW(t + TCentral + sc * 8));
+          WrW(t + TCentral + sc * 8, sp);
+        end;
       end;
     end
     else
@@ -4290,15 +4356,21 @@ begin
     WrW(sp + SSweepStamp, SweepStamp);
     if promote then
     begin
-      if stressMinor then AtomicAdd(@StressPromotedBytes, RdW(sp + SNPages) * PageSize);
+      if stressMinor and ((RdW(sp + SGen) and GenOld) = 0) then
+        AtomicAdd(@StressPromotedBytes, RdW(sp + SNPages) * PageSize);
+      if (RdW(sp + SGen) and GenOld) = 0 then
+        OldCapacity := OldCapacity + RdW(sp + SNPages) * PageSize;
       WrW(sp + SGen, GenOld);
       WrW(sp + SAll, OldHead);
-      if OldHead = 0 then OldTail := sp;
+      WrW(sp + SPrev, 0);
+      if OldHead = 0 then OldTail := sp else WrW(OldHead + SPrev, sp);
       OldHead := sp;
       OldCount := OldCount + 1;
     end
     else
     begin
+      if (RdW(sp + SGen) and GenOld) <> 0 then
+        OldCapacity := OldCapacity - RdW(sp + SNPages) * PageSize;
       WrW(sp + SGen, 0);
       WrW(sp + SAll, RdW(H0 + HSpans));
       WrW(H0 + HSpans, sp);
@@ -4398,6 +4470,8 @@ end;
   time when a major collection needs to revisit old spans. }
 procedure CollectOldSpans(H0: Integer);
 begin
+  OldLive := 0;
+  ZeroMem(Integer(@OldPartial[0]), SizeOf(OldPartial));
   if OldHead = 0 then
     Exit;
   WrW(OldTail + SAll, RdW(H0 + HSpans));
@@ -4406,7 +4480,6 @@ begin
   OldHead := 0;
   OldTail := 0;
   OldCount := 0;
-  OldLive := 0;
 end;
 
 procedure RememberCard(Card: Integer);
@@ -4704,7 +4777,7 @@ begin
     Exit;
   end;
   sp := RdW(PageSlot(H0, Integer(Where)));
-  if (sp <> 0) and ((RdW(sp + SGen) = GenOld) or
+  if (sp <> 0) and (((RdW(sp + SGen) and GenOld) <> 0) or
     ((SweepBusy <> 0) and GenEnabled and (RdW(sp + SSweepStamp) <> SweepStamp))) then
     RememberCard((Integer(Where) - RdW(H0 + HBase)) div PageSize);
 end;
@@ -6305,7 +6378,7 @@ end;
 procedure ProbeVerifyYoung(H0: Integer);
 var span, bytes, saved, offset, marks, words, i, first, scan, seen, skipped, workers: Integer;
     roots, globals: Boolean;
-  missing, idx, address, size, worker, card: Integer;
+  missing, idx, address, size, worker: Integer;
 begin
   ProbeLossCount := 0;
   first := RdW(H0 + HSpans);
@@ -6348,6 +6421,8 @@ begin
     for i := 0 to words - 1 do
     begin
       missing := RdW(marks + i * 8) and not RdW(offset + i * 8);
+      if RdW(span + SGen) = GenMixed then
+        missing := missing and not RdW(RdW(span + SAllocBits) + i * 8);
       while (missing <> 0) and (ProbeLossCount < Length(ProbeLossLo)) do
       begin
         idx := i * 64 + TrailingZeros(missing);
@@ -6379,13 +6454,7 @@ begin
     GenMinor := True;
     MParallel := 0;
     worker := MWorkers + ((RdW(RdW(H0 + HGcG) + GM) - RdW(H0 + HAllM)) div MRecSize) * WorkerSize;
-    span := OldHead;
-    while (span <> 0) and (ProbeEdgeReports < 12) do
-    begin
-      address := (RdW(span + SBase) - MBase) div PageSize;
-      for card := 0 to RdW(span + SNPages) - 1 do MarkOldCard(H0, worker, address + card);
-      span := RdW(span + SAll);
-    end;
+    CheckOldCards(H0, worker, True);
     Die('probe: minor lost a reachable young object');
   end;
   MLastScan := scan;
@@ -6429,11 +6498,11 @@ begin
   FlushCaches(h0);
   if GenAutoInterval > 0 then
   begin
-    GenMinor := not MajorDue(h0) and (OldHead <> 0) and (AtomicLoad(GenAutoForce) = 0);
+    GenMinor := not MajorDue(h0) and (OldCapacity <> 0) and (AtomicLoad(GenAutoForce) = 0);
     AtomicStore(GenAutoForce, 0);
   end
   else
-    GenMinor := GenWantMinor and (OldHead <> 0);
+    GenMinor := GenWantMinor and (OldCapacity <> 0);
   if steady and not GenMinor then
   begin
     GcProbeBatch(8192);
@@ -6830,10 +6899,11 @@ end;
   use and free make the heap, resident and given back make the free. }
 function CheckGc(H0: Integer): Integer;
 var
-  bad, sp, i, j, cnt, nw, inuse, free, dirty, rel, t, r: Integer;
+  bad, sp, i, j, cnt, nw, inuse, old, free, dirty, rel, t, r: Integer;
 begin
   bad := 0;
   inuse := 0;
+  old := 0;
   sp := OldHead;
   if sp = 0 then sp := RdW(H0 + HSpans);
   while sp <> 0 do
@@ -6850,10 +6920,11 @@ begin
     if (RdW(sp + SFreeIndex) < 0) or (RdW(sp + SFreeIndex) > RdW(sp + SNElems)) then
       bad := bad + 1;
     inuse := inuse + RdW(sp + SNPages) * PageSize;
+    if (RdW(sp + SGen) and GenOld) <> 0 then old := old + RdW(sp + SNPages) * PageSize;
     if sp = OldTail then sp := RdW(h0 + HSpans)
     else sp := RdW(sp + SAll);
   end;
-  if inuse <> RdW(H0 + HInUse) then
+  if (inuse <> RdW(H0 + HInUse)) or (old <> OldCapacity) then
     bad := bad + 1;
   t := RdW(H0 + HTables);
   for i := 0 to MCacheEntries - 1 do
@@ -7000,6 +7071,8 @@ begin
   Stats.PauseMaxNs := MPauseMaxNs;
   Stats.MarkLastNs := MMarkNs;
   Stats.MarkMaxNs := MMarkMaxNs;
+  Stats.OldSpanBytes := OldCapacity;
+  Stats.YoungSpanBytes := RdW(h0 + HInUse) - OldCapacity;
   SpinUnlock(PInt(h0 + HLock));
 end;
 
@@ -7064,6 +7137,13 @@ begin
     Result := RdW(h0 + HGoal)
   else if K = 4 then
     Result := RdW(h0 + HReleased)
+  else if (K = 72) or (K = 73) then
+  begin
+    SpinLock(PInt(h0 + HLock));
+    if K = 72 then Result := OldCapacity
+    else Result := RdW(h0 + HInUse) - OldCapacity;
+    SpinUnlock(PInt(h0 + HLock));
+  end
   else if K = 5 then
     Result := RdW(h0 + HInUse)
   else if K = 6 then

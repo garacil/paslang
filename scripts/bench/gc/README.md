@@ -217,3 +217,70 @@ Paslang still calls `rt_gcstorep` for each pointer store. In the amd64
 executables Go branches to its barrier when marking requires it, and
 Rust unrolls two pointer loads and stores per iteration. P701 tracks
 the absolute cost of pointer stores.
+
+## Vacant slots in promoted spans (P709)
+
+Twelve waves of 32,768 allocations of 48 bytes, keeping one object in 64,
+left the same 294,912 live bytes on each SDK. The first collection had
+1,581,056 bytes in spans. With the single-generation collector the peak
+was 1,851,392 bytes. It grew to 18,972,672 after generations were added.
+Reusing holes in old spans restores the 1,851,392-byte peak. The
+`gcspanreuse` regression also allocates a wave into these holes and drops
+it. A young collection reclaims the new objects while keeping the old
+occupants and the children of newly reachable objects.
+
+The `sparse` benchmark holds all 32,768 six-word records of a wave,
+reads their contents, keeps one in 64 and drops the rest. Paslang and
+Go force a collection after each wave. Rust drops the unreferenced
+boxes. With the program waiting at each cut, the parent reads Linux
+`Pss_Anon` from `smaps_rollup` and checks every wave's checksum and
+the final survivors. Startup footprints differ. The measurements below
+show the largest increase over each process's own starting footprint,
+across the twelve cuts. Each result is the median of five interleaved
+runs on four cores of the Ryzen 7 4800H on 2026-12-02.
+
+| Compiler | Peak increase in anonymous resident memory (KiB) |
+|---|---:|
+| Paslang before old-span reuse | 19,436 |
+| Paslang with old-span reuse | 2,224 |
+| Go 1.27.4 | 2,860 |
+| Rust 1.100.0 | 2,656 |
+
+Run the following from the repository root. Additional paths to
+`sparse` binaries built with earlier SDKs can be passed to the runner.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/gc
+paslangc -cpu v3 -o "$out/sparse-paslang" "$src/sparse.paslang"
+GOAMD64=v3 go build -o "$out/sparse-go" "$src/sparse.go"
+rustc -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/sparse-rust" "$src/sparse.rs"
+taskset -c 0,2,4,6 python3 "$src/sparse.py" "$out/sparse-paslang" "$out/sparse-go" "$out/sparse-rust"
+```
+
+On the Ryzen 7 4800H, the NODE7 TLS fixture held 100,000 connections
+and ran 96 senders at 3,600 requests/s for 140 seconds on four server
+cores. The same driver checked 1,024 held connections after each run.
+
+| NODE7 measurement | Before (P707 run 3) | With old-span reuse |
+|---|---:|---:|
+| Held RSS above baseline per connection (KiB) | 36.76 | 28.08 |
+| Live bytes after forced full collection | 860,334,024 | 860,325,528 |
+| Longest stop of that collection (ms) | 0.192 | 0.154 |
+| Request p99 (ms) | 6.67 | 8.34 |
+
+A second NODE7 comparison held 10,000 loopback TLS connections and
+replaced them round-robin at 51.2/s for 30 minutes per compiler. Both
+runs completed 92,160 replacements and checked 1,024 held connections
+by ping. In minutes 15 through 30 the median anonymous footprint was
+513.2 MiB before and 345.8 MiB with reuse. This figure adds Linux
+`Pss_Anon` and `SwapPss` at each cut because memory pressure moved
+pages to swap during the control. Live heap at the final full collection
+was 104,345,936 and 104,362,224 bytes respectively.
+
+The four-core `nodes` benchmark above took 38.79 ms in
+Paslang, 53.50 ms in Go and 21.82 ms in Rust for
+2,097,152 replacements. The parked-routine median pause total was
+0.165 ms in Paslang and 0.054 ms in Go. NODE16
+uses a different session topology, adds 10,000 waiters and measures
+30 minutes of session turnover. That acceptance run remains open.
