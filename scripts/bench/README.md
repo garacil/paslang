@@ -264,9 +264,11 @@ walk. The Linux amd64 compiler from the original release archive also emits the
 same instructions through the walks on both profiles.
 [Original v1.1.1 release](https://github.com/garacil/paslang/releases/tag/v1.1.1)
 
-The same-host timing and assembly give no evidence of a slowdown
-between these two releases. The exact contribution of the pre-release
-compiler and the change of machine to the September result remains open.
+P231 closed on 2026-12-02 with the comparison of 1.1.1 and 1.1.106
+on the Ryzen 7 4800H as its historical control. The paired timings and
+assembly showed no measurable slowdown between those releases. Paslang
+1.0.147 was measured only on the Ryzen 9 5950X, so the September and
+October runs leave the separate effects of the machine and compiler unknown.
 
 ## Recorded integer-append comparison
 
