@@ -179,3 +179,41 @@ routine of the collector: 4.2 and 9.4 times Go's time. Go compiles the test
 of its write barrier into the store itself, one compare and a branch not
 taken outside a marking phase (`cmd/compile/internal/ssacompile/writebarrier.go`).
 Compiling paslang's test into the store the same way is the open work.
+
+### Main-block counters shadowed by a routine (P703)
+
+The original reproducer adds a function with locals named `i` and `r` to
+`tracked.paslang`. Its `ptr` branch still performs the same 131,072,000
+stores. This smaller declaration produces the same inner loop as that
+reproducer on both architectures. Run the two programs with `ptr`.
+
+```sh
+out=$(mktemp -d)
+sed '/^begin$/i function Shadow(r: Integer): Integer; var i: Integer; begin i := r; Result := i; end;' \
+    scripts/bench/gc/tracked.paslang > "$out/shadow.paslang"
+paslangc -cpu base -o "$out/plain" scripts/bench/gc/tracked.paslang
+paslangc -cpu base -o "$out/shadow" "$out/shadow.paslang"
+taskset -c 10 python3 scripts/bench/gc/storetime.py 9 ptr "$out/plain" "$out/shadow"
+```
+
+On 2026-12-02, each executable ran once to warm up and nine times in
+interleaved order on CPU 10 of a Ryzen 7 4800H. Every run printed
+`16106029056`. The table gives median whole-process milliseconds for Paslang 1.3.111
+and 1.3.112 alongside the Go and Rust controls.
+The arm64 executables ran under QEMU 11.1.1 with the Cortex-A53 CPU
+model. Rust used optimization level 3 and Go used its base CPU target.
+
+| Target | Before, plain | Before, shadow | Fixed, plain | Fixed, shadow | Go 1.27.4 | Rust 1.100.0 |
+|---|---:|---:|---:|---:|---:|---:|
+| amd64 | 492.0 | 516.8 | 492.4 | 493.0 | 105.7 | 82.7 |
+| arm64 | 7,882.0 | 7,939.9 | 7,879.4 | 7,881.7 | 541.7 | 409.7 |
+
+The median paired shadow/plain ratio on the fixed compiler was **0.9995**
+on amd64 and **1.0005** under arm64 emulation. The instructions from
+the inner loop header through both backedges matched between variants,
+including register assignments. Before the fix, the shadowed build
+reloaded the counter from the global slot to test the inner backedge.
+Paslang still calls `rt_gcstorep` for each pointer store. In the amd64
+executables Go branches to its barrier when marking requires it, and
+Rust unrolls two pointer loads and stores per iteration. P701 tracks
+the absolute cost of pointer stores.

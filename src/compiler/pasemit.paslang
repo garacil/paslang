@@ -590,10 +590,9 @@ type
     FProbing: Boolean;      { Line is writing the probe and the call of a tracked store (P698) }
     FRtUnit: Boolean;       { the unit compiled is one of the runtime's: none of its code goes in the pasasync table (P293) }
     FNestNames: TStrArray;  { the names the routines nested in the one emitted use (P293) }
-    FRoutTab: TStrArray;    { a hash set of the names every routine of the program uses (P293) }
-    FRoutTabN: SizeInt;
-    FRoutTabOn: Boolean;
-    FNameSink: LongInt;
+    FGlobalUses: TWrittenNames; { program variables a routine can name }
+    FScopeNames: TWrittenNames; { local bindings while scanning a routine for global uses }
+    FGlobalAsm: Boolean;
     FStubs: string;         { the slow paths of a promoted loop's checks, placed after it }
     FStubMaps: TMapSites;   { their complete snapshots, placed with the code (P591) }
     FCold: string;          { the failures of this routine's checks, placed after its ret (P299) }
@@ -1390,7 +1389,8 @@ type
     function HasAsm(S: PStmt): Boolean;
     procedure PlainAsync(const Entry: string);
     procedure NoteName(const N: string);
-    function RoutNamed(const N: string): Boolean;
+    procedure BindRoutineScope(ProcIdx: SizeInt);
+    procedure NoteAddress(const N: string);
     procedure NameScanE(E: PExpr);
     procedure NameScanS(S: PStmt);
     function GlobalOwnedByMain(const N: string): Boolean;
@@ -34025,20 +34025,26 @@ begin
     end;
 end;
 
+{ During the program-wide scan only addresses of visible globals count.
+  Each routine later collects its local addresses in a separate pass. }
+procedure TEmitter.NoteAddress(const N: string);
+var
+  l: string;
+begin
+  l := ToLower(N);
+  if (FScopeNames <> nil) and (l in FScopeNames) then Exit;
+  if not InNames(FAddrNames, l) then AddName(FAddrNames, l);
+end;
+
 procedure TEmitter.ScanAddrE(E: PExpr);
 var
-  i, n: SizeInt;
+  i: SizeInt;
 begin
   if E = nil then
     Exit;
   if (E^.Kind = ekAddr) and (E^.L <> nil) and (E^.L^.Kind = ekVar) then
   begin
-    if not AddrTaken(E^.L^.Name) then
-    begin
-      n := Length(FAddrNames);
-      SetLength(FAddrNames, n + 1);
-      FAddrNames[n] := ToLower(E^.L^.Name);
-    end;
+    NoteAddress(E^.L^.Name);
     if not AddrKept(E^.L^.Name) then
       AddName(FAddrKept, ToLower(E^.L^.Name));
   end;
@@ -34056,7 +34062,7 @@ end;
 
 procedure TEmitter.ScanAddrS(S: PStmt);
 var
-  i, n: SizeInt;
+  i: SizeInt;
   a: PExpr;
 begin
   if S = nil then
@@ -34073,12 +34079,7 @@ begin
       (S^.Name = 'rt_move') or (S^.Name = 'rt_fillchar')) and (a <> nil) and
       (a^.Kind = ekAddr) and (a^.L <> nil) and (a^.L^.Kind = ekVar) then
     begin
-      if not AddrTaken(a^.L^.Name) then
-      begin
-        n := Length(FAddrNames);
-        SetLength(FAddrNames, n + 1);
-        FAddrNames[n] := ToLower(a^.L^.Name);
-      end;
+      NoteAddress(a^.L^.Name);
       ScanAddrE(a^.L);
     end
     else
@@ -34099,78 +34100,55 @@ begin
   end;
 end;
 
-{ A name a body uses (P293): to FNestNames, or to the hash set FRoutTab
-  when FNameSink is 1 (FNV-1a over the name in lower case, open
-  addressing, doubled at half full). }
+{ Pascal scopes hide outer declarations of the same spelling (ISO 7185
+  6.2.2.5). Like Go ir.Name.Curfn and Rust MIR's body-local Local, count
+  a reference against the declaration it can reach. VarSym has already
+  resolved an absolute alias to the name of its storage. }
+procedure TEmitter.BindRoutineScope(ProcIdx: SizeInt);
+var
+  i, owner: SizeInt;
+  pr: ^TProc;
+  later: TStrArray;
+  name: string;
+begin
+  owner := ProcIdx;
+  later := nil;
+  New(FScopeNames);
+  while ProcIdx >= 0 do
+  begin
+    pr := @FProgProcs[ProcIdx];
+    for i := 0 to High(pr^.Params) do
+      FScopeNames[ToLower(pr^.Params[i].Name)] := True;
+    for i := 0 to High(pr^.Locals) do
+    begin
+      name := ToLower(pr^.Locals[i].Name);
+      if not InNames(later, name) then FScopeNames[name] := True;
+    end;
+    if pr^.IsFunc then
+    begin
+      FScopeNames['result'] := True;
+      if ProcIdx = owner then FScopeNames[ToLower(pr^.Name)] := True;
+    end;
+    if HasSelf(pr^) then
+      FScopeNames['self'] := True;
+    if pr^.ParentSym = '' then Exit;
+    later := pr^.LaterParentLocals;
+    ProcIdx := FProcHash[ProcSlot(pr^.ParentSym)];
+  end;
+end;
+
 procedure TEmitter.NoteName(const N: string);
 var
   l: string;
-  h, i, m: SizeInt;
-  hv: Int64;
-  old: TStrArray;
 begin
-  if N = '' then
-    Exit;
+  if N = '' then Exit;
   l := ToLower(N);
-  if FNameSink = 0 then
+  if FScopeNames <> nil then
   begin
-    if not InNames(FNestNames, l) then
-      AddName(FNestNames, l);
-    Exit;
-  end;
-  if FRoutTabN * 2 >= Length(FRoutTab) then
-  begin
-    old := FRoutTab;
-    m := Length(old) * 2;
-    if m < 1024 then
-      m := 1024;
-    FRoutTab := nil;
-    SetLength(FRoutTab, m);
-    FRoutTabN := 0;
-    for i := 0 to High(old) do
-      if old[i] <> '' then
-        NoteName(old[i]);
-  end;
-  m := Length(FRoutTab);
-  hv := 2166136261;
-  for i := 1 to Length(l) do
-    hv := ((hv xor Int64(Ord(l[i]))) * 16777619) and 4294967295;
-  h := SizeInt(hv and Int64(m - 1));
-  while FRoutTab[h] <> '' do
-  begin
-    if FRoutTab[h] = l then
-      Exit;
-    h := (h + 1) and (m - 1);
-  end;
-  FRoutTab[h] := l;
-  Inc(FRoutTabN);
-end;
-
-{ N is in FRoutTab: some routine of the program uses the name. }
-function TEmitter.RoutNamed(const N: string): Boolean;
-var
-  l: string;
-  h, i, m: SizeInt;
-  hv: Int64;
-begin
-  Result := False;
-  m := Length(FRoutTab);
-  if m = 0 then
-    Exit;
-  l := ToLower(N);
-  hv := 2166136261;
-  for i := 1 to Length(l) do
-    hv := ((hv xor Int64(Ord(l[i]))) * 16777619) and 4294967295;
-  h := SizeInt(hv and Int64(m - 1));
-  while FRoutTab[h] <> '' do
-  begin
-    if FRoutTab[h] = l then
-    begin
-      Result := True;
-      Exit;
-    end;
-    h := (h + 1) and (m - 1);
-  end;
+    if not (l in FScopeNames) then FGlobalUses[l] := True;
+  end
+  else if not InNames(FNestNames, l) then
+    AddName(FNestNames, l);
 end;
 
 procedure TEmitter.NameScanE(E: PExpr);
@@ -34215,29 +34193,9 @@ begin
   end;
 end;
 
-{ A program's global no routine names, once: the routines' names in
-  FRoutTab. A routine with asm may name anything in its text, so then
-  every name counts as used. }
 function TEmitter.GlobalOwnedByMain(const N: string): Boolean;
-var
-  i: SizeInt;
 begin
-  if not FRoutTabOn then
-  begin
-    FRoutTabOn := True;
-    FRoutTab := nil;
-    FRoutTabN := 0;
-    FNameSink := 1;
-    NoteName('$');
-    for i := 0 to High(FProgProcs) do
-    begin
-      if HasAsm(FProgProcs[i].Body) then
-        NoteName('$asm');
-      NameScanS(FProgProcs[i].Body);
-    end;
-    FNameSink := 0;
-  end;
-  Result := (not RoutNamed('$asm')) and not RoutNamed(N);
+  Result := not FGlobalAsm and not (ToLower(N) in FGlobalUses);
 end;
 
 { A variable a loop may keep in a register: an 8-byte integer, enum or
@@ -45170,6 +45128,8 @@ begin
       begin
         for j := 0 to High(FOwnSyms[i]) do
         begin
+          if (Length(Pr.LaterParentLocals) > 0) and (FOwnSyms[i][j].Up = 0) and
+            InNames(Pr.LaterParentLocals, ToLower(FOwnSyms[i][j].Name)) then Continue;
           FSym[n] := FOwnSyms[i][j];
           FSym[n].Up := FOwnSyms[i][j].Up + pinUp;
           FSym[n].Reg := '';
@@ -45288,6 +45248,7 @@ begin
     FSym[n].Reg := '';
     Inc(n);
   end;
+  SetLength(FSym, n);
   loc1 := slot;
   sysw := (Pr.Body <> nil) and (Pr.Body^.Kind = skBlock) and
     (Length(Pr.Body^.Stmts) = 1) and (Pr.Body^.Stmts[0] <> nil) and
@@ -45319,7 +45280,6 @@ begin
   FAddrNames := nil;
   ScanAddrS(Pr.Body);
   FNestNames := nil;
-  FNameSink := 0;
   for i := 0 to High(FProgProcs) do
   begin
     ps := FProgProcs[i].ParentSym;
@@ -57739,15 +57699,25 @@ begin
   FAsyncOK := False;
   FInMain := False;
   FNestNames := nil;
-  FRoutTab := nil;
-  FRoutTabN := 0;
-  FRoutTabOn := False;
-  FNameSink := 0;
+  FScopeNames := nil;
+  FGlobalUses := nil;
+  FGlobalAsm := False;
   FAddrNames := nil;
   FAddrKept := nil;
   FLocAddr := nil;
+  if not Prog.IsUnit then New(FGlobalUses);
   for i := 0 to High(Prog.Procs) do
-    ScanAddrS(Prog.Procs[i].Body);
+    if Prog.Procs[i].Body <> nil then
+    begin
+      if not Prog.IsUnit then
+      begin
+        BindRoutineScope(i);
+        if HasAsm(Prog.Procs[i].Body) then FGlobalAsm := True;
+        NameScanS(Prog.Procs[i].Body);
+      end;
+      ScanAddrS(Prog.Procs[i].Body);
+    end;
+  FScopeNames := nil;
   ScanAddrS(Prog.Body);
   ScanAddrS(Prog.InitBody);
   ScanAddrS(Prog.FiniBody);
