@@ -284,3 +284,68 @@ Paslang, 53.50 ms in Go and 21.82 ms in Rust for
 0.165 ms in Paslang and 0.054 ms in Go. NODE16
 uses a different session topology, adds 10,000 waiters and measures
 30 minutes of session turnover. That acceptance run remains open.
+
+## Distributing remembered pages in a young collection (P710)
+
+On 2026-12-02, a Ryzen 7 4800H ran seven young collections in each
+of five fresh processes per setting. One slot per 8 KiB page in an
+old array of pointers received a new parent and child. Each cycle
+checked both objects in all 6,000 slots. The control added only the
+per-worker page counters to P709. The table gives medians over the
+35 cycles, on four physical cores with either one or four mark workers
+allowed. Mark time covers all marking in the cycle.
+
+| Collector | Worker limit | Workers scanning pages (median) | Most pages on one worker (median) | Mark (ms) | Pause (ms) |
+|---|---:|---:|---:|---:|---:|
+| P709 control | 1 | 1 | 6,001 | 6.78 | 6.99 |
+| P710 | 1 | 1 | 6,001 | 7.74 | 7.92 |
+| P709 control | 4 | 1 | 6,001 | 7.35 | 7.51 |
+| P710 | 4 | 4 | 1,536 | 4.39 | 4.53 |
+
+One worker handled every page in all 35 control cycles at a limit of
+four. P710 used all four page readers in every cycle of this series.
+At a limit of one, the same work took longer. The young mark still
+stops the program while it traces the pages.
+
+The `cards` programs time the writes and memory management together.
+Each version allocates and replaces the same 6,000 pairs, reads both
+fields after timing and checks their values. Across five interleaved
+processes per binary, seven cycles each, medians were 7.85 ms for the
+P709 control, 5.37 ms for P710, 7.14 ms for Go 1.27.4 and 0.17 ms
+for Rust 1.100.0. Paslang requests a young collection, Go requests
+a full collection, and Rust releases each displaced pair through its
+owning `Box` when the slot is overwritten. Only Paslang has a remembered-page reader count.
+
+```sh
+(
+set -e
+out=$(mktemp -d)
+trap 'rm -rf -- "$out"' EXIT
+src=scripts/bench/gc
+paslangc -cpu native -o "$out/cards-paslang" "$src/cards.paslang"
+GOAMD64=v3 go build -o "$out/cards-go" "$src/cards.go"
+rustc -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/cards-rust" "$src/cards.rs"
+for workers in 1 4; do
+    PASLANG_MAXPROCS=4 PASLANG_GCWORKERS="$workers" taskset -c 0,2,4,6 "$out/cards-paslang"
+done
+GOMAXPROCS=4 taskset -c 0,2,4,6 "$out/cards-go"
+taskset -c 0,2,4,6 "$out/cards-rust"
+)
+```
+
+The NODE7 TLS fixture held 100,000 sessions, completed 504,000
+scheduled requests and verified 1,024 held connections per run. Each
+binary was run twice with the same driver. The full-stop column is
+the longest stop in the full collection forced before the request load.
+
+| Run | Held KiB/seat above baseline | Full live bytes | Longest forced full stop (ms) | Request p99 (ms) |
+|---|---:|---:|---:|---:|
+| P709, first | 28.08 | 860,325,528 | 0.154 | 8.34 |
+| P710, first | 28.52 | 860,338,944 | 0.246 | 16.72 |
+| P709, repeat | 28.48 | 860,325,088 | 0.230 | 18.27 |
+| P710, repeat | 27.25 | 860,317,640 | 0.317 | 10.03 |
+
+Both binaries exceeded the 10 ms request target in at least one held
+run. Service request latency therefore remains an open measurement.
+The separate NODE16 workload adds 10,000 waiters and replaces
+512 sessions per second for 30 minutes.

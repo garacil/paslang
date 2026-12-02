@@ -15388,6 +15388,12 @@ A mark made with the world stopped is part of its cycle's pause; the
 mark of a full collection that runs beside the program is not, and
 `MarkLastNs` is then longer than `PauseLastNs`.
 
+A young collection distributes remembered old pages among its mark
+workers. `GcProbeCardWork(Workers, Busiest)` reads two integers from
+the last young collection. The first counts workers that scanned at
+least one dirty page. The second gives the most pages scanned by one
+worker. Both are zero until a young collection has scanned pages.
+
 An integer store through a pointer, `p^ := n` or `StoreLE64(p, n)`, is
 one machine store, as Go and Rust compile theirs. The collector follows
 a pointer that is stored as a pointer: a field, an element or a variable

@@ -789,9 +789,16 @@ The span's allocation bitmap identifies its previous occupants. New
 objects in its holes start young. The next young collection traces the
 new objects, preserves the old occupants and returns dead slots to the
 allocator. During concurrent marking, allocations use fresh spans until
-the snapshot has been traced. A young collection marks from the stacks, the global roots and the
-remembered pages of the old spans, and sweeps the young spans alone. A
-full collection is due when the bytes that survived have grown past the
+the snapshot has been traced.
+
+A young collection marks from stacks, globals and remembered pages.
+At the cut it copies the nonempty words of the dirty-page bitmap. Each
+mark worker can claim a word from the root job queue and scan its set
+bits, up to 64 pages per job. With enough jobs the collector wakes its
+full worker budget. `GcProbeCardWork(Workers, Busiest)` reports how
+many workers scanned remembered pages in the last minor and the largest
+number of pages scanned by one worker. The young collection then sweeps
+the spans containing young objects. A full collection is due when the bytes that survived have grown past the
 goal since the last full one, or after two minutes, as Go bounds the
 wait with `forcegcperiod`; `GcCollect` always runs a full one.
 

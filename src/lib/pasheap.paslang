@@ -113,6 +113,7 @@ function GcProbeMarkActive: Boolean;
 procedure GcProbeReleaseMarker;
 procedure GcProbeRootWork(out Scanned, Skipped: Integer);
 procedure GcProbeWork(out ScanBytes, DirtyPages, SweptSpans, OldBytes: Integer);
+procedure GcProbeCardWork(out Workers, Busiest: Integer);
 function GcProbeCheck: Integer;
 
 function PasJournalIdentity(Env: Pointer; out Device, Inode: QWord): Boolean;
@@ -338,6 +339,7 @@ const
   { the bytes it scanned this cycle: words of blocks, frames, ranges }
   WScan = 296;
   WRoots = 304;
+  WCards = 312;
 
   { The tables block: the spans with free slots of each span class
     (the central lists), the free page runs by length (bucket 0 for 128
@@ -507,6 +509,9 @@ var
   OldPartial: array[0..MCacheEntries - 1] of Integer;
   OldCapacity: Integer;
   DirtyScans, SweepVisits: Integer;
+  { Upper word: workers that read pages in the last minor. Lower word:
+    pages read by its busiest worker. Publish both measurements together. }
+  CardWorkerReport: Integer;
   GcProbeReads, GcProbeDeferred: Integer;
   ConcurrentProbe, ProbeContinue: Integer;
   ProbeAllocYield, ProbeSteady, BackgroundPolicy: Boolean;
@@ -554,9 +559,15 @@ var
   ProbeValueRoots: Boolean;
   ProbeForceRoots, ProbeForceCards, ProbeForceSweepStop: Boolean;
   ProbeFindEdge: Boolean;
-  ProbeLossCount, ProbeDiagN, ProbeEdgeReports: Integer;
+  ProbeLossCount, ProbeEdgeReports: Integer;
   ProbeLossLo, ProbeLossHi: array [0..127] of Integer;
-  ProbeDiagCards: array [0..32767] of Integer;
+  { Nonempty bitmap words of the remembered set at the minor cut, in
+    page order. Only entries below CardWordCount belong to this cycle. }
+  CardWords: array [0..GenLeafWords - 1] of record
+    FirstPage: Integer;
+    Bits: QWord;
+  end;
+  CardWordCount: Integer;
   ProbeStackIndex, StackIndexReady: Boolean;
   ProbeIndexEntries, ProbeIndexMisses, ProbeSeenIndexMisses: Integer;
   StackPageIndex: array [0..524287] of Integer;
@@ -2897,8 +2908,12 @@ begin
       end;
       wantCard := (Slot - MBase) div PageSize;
       found := 0;
-      for j := 0 to ProbeDiagN - 1 do
-        if ProbeDiagCards[j] = wantCard then found := 1;
+      for j := 0 to CardWordCount - 1 do
+        if CardWords[j].FirstPage = (wantCard and -64) then
+        begin
+          found := Integer((CardWords[j].Bits shr (wantCard and 63)) and 1);
+          Break;
+        end;
       ProbeLogHex('edge from slot ', Slot);
       ProbeLogHex('object base ', first);
       ProbeLogHex('object size ', size);
@@ -3806,14 +3821,15 @@ begin
   end;
 end;
 
-{ Stop all producers before consuming the dirty pages. Unchanged
-  regions contribute only the fixed top words. A major clears the
-  recorded pages without treating them as roots. }
-procedure ConsumeDirtyCards(H0, W: Integer);
-var
-  t, s, l, card: Integer;
-  topBits, summaryBits, leafBits: QWord;
+{ Producers are stopped at the cut. Detach each nonempty bitmap word
+  from the live remembered set before resuming them. A major only clears
+  the set. Like Go's runtime/mgcmark.go span roots, each minor job scans
+  a bounded range of pages, independently of other workers. }
+procedure CaptureDirtyCards(Keep: Boolean);
+var t, s, l: Integer;
+    topBits, summaryBits: QWord;
 begin
+  CardWordCount := 0;
   for t := 0 to GenTopWords - 1 do
   begin
     topBits := QWord(GenTop[t]);
@@ -3828,28 +3844,32 @@ begin
       begin
         l := 64 * s + TrailingZeros(summaryBits);
         summaryBits := summaryBits and (summaryBits - 1);
-        leafBits := QWord(GenLeaf[l]);
-        GenLeaf[l] := 0;
-        while (W <> 0) and (leafBits <> 0) do
+        if Keep then
         begin
-          card := 64 * l + TrailingZeros(leafBits);
-          leafBits := leafBits and (leafBits - 1);
-          DirtyScans := DirtyScans + 1;
-          if ProbeDiagN < Length(ProbeDiagCards) then
-          begin
-            ProbeDiagCards[ProbeDiagN] := card;
-            ProbeDiagN := ProbeDiagN + 1;
-          end;
-          MarkOldCard(H0, W, card);
+          CardWords[CardWordCount].FirstPage := 64 * l;
+          CardWords[CardWordCount].Bits := QWord(GenLeaf[l]);
+          Inc(CardWordCount);
         end;
+        GenLeaf[l] := 0;
       end;
     end;
   end;
 end;
 
-{ Root job J: 0 the globals by their types, 1 the Ms, 2 the persistent
-  heap, then every routine record that has not finished, whole, and its
-  stack (ScanStack). }
+procedure MarkCardWord(H0, W, Job: Integer);
+var bits: QWord; first: Integer;
+begin
+  bits := CardWords[Job].Bits;
+  first := CardWords[Job].FirstPage;
+  PInt(W + WCards)^ := PInt(W + WCards)^ + PopBits(Integer(bits));
+  while bits <> 0 do
+  begin
+    MarkOldCard(H0, W, first + TrailingZeros(bits));
+    bits := bits and (bits - 1);
+  end;
+end;
+
+{ Mark each live routine record and its stack (ScanStack). }
 procedure MarkG(W, G: Integer);
 begin
   if (G = 0) or ((RdW(G + GStatus) and 4294967295) = GDead) then Exit;
@@ -3858,6 +3878,8 @@ begin
   ScanStack(W, G, RdW(G + GStackLo), RdW(G + GStackHi));
 end;
 
+{ Jobs 0 through 3 scan fixed roots. A minor distributes remembered
+  bitmap words next. The remaining jobs scan the selected routines. }
 procedure MarkJob(H0, W, J: Integer);
 var
   r, e, g, allm, c, hp, st: Integer;
@@ -3912,14 +3934,16 @@ begin
   begin
     if GenMinor then
     begin
-      ConsumeDirtyCards(H0, W);
       if ProbeForceCards then CheckOldCards(H0, W, False);
       if CapturedValues > 0 then
         ScanRange(W, Integer(@ExternalValues[0]), Integer(@ExternalValues[0]) + CapturedValues * 8);
     end;
   end
+  else if GenMinor and (J - 4 < CardWordCount) then
+    MarkCardWord(H0, W, J - 4)
   else
   begin
+    if GenMinor then J := J - CardWordCount;
     if SubsetRoots then
       g := RootList[J - 4]
     else
@@ -4101,6 +4125,23 @@ begin
   MVerifyN := 0;
 end;
 
+procedure CountCardWorkers(H0: Integer);
+var i, pages, total, workers, busiest: Integer;
+begin
+  total := 0;
+  workers := 0;
+  busiest := 0;
+  for i := 0 to MCount(H0) - 1 do
+  begin
+    pages := RdW(MWorkers + i * WorkerSize + WCards);
+    total := total + pages;
+    if pages > 0 then Inc(workers);
+    if pages > busiest then busiest := pages;
+  end;
+  DirtyScans := total;
+  AtomicStore(CardWorkerReport, (workers shl 32) or busiest);
+end;
+
 { The marking of a cycle (P95d): the jobs, the counts, the shared stack
   empty; open; a new phase that the Ms waiting for this cycle look for,
   an idle one on its own futex word and a stopped one on HGcGen; this
@@ -4124,6 +4165,7 @@ begin
     MNJobs := 4 + RootListN
   else
     MNJobs := 4 + RdW(H0 + HNAllGs);
+  if GenMinor then MNJobs := MNJobs + CardWordCount;
   MMarkJob := 0;
   MMarkWait := 0;
   MMarkJoined := 1;
@@ -4138,6 +4180,7 @@ begin
     PInt(MWorkers + i * WorkerSize + WPops)^ := 0;
     PInt(MWorkers + i * WorkerSize + WScan)^ := 0;
     PInt(MWorkers + i * WorkerSize + WRoots)^ := 0;
+    WrW(MWorkers + i * WorkerSize + WCards, 0);
   end;
   MParallel := 0;
   if (RdW(H0 + HGcWant) > 1) and ((RdW(H0 + HRtCaps) and 2) <> 0) and (MMaxWorkers <> 1) then
@@ -4148,6 +4191,7 @@ begin
   begin
     MMarkBudget := RdW(H0 + HGcWant);
     want := MLastScan div MarkPerWorker + 1;
+    if GenMinor and (CardWordCount >= MMarkBudget) then want := MMarkBudget;
     if want > MMarkBudget then
       want := MMarkBudget;
   end;
@@ -4194,6 +4238,7 @@ begin
   if SubsetRoots then
     RootsSkipped := RdW(H0 + HNAllGs) - RootsScanned;
   MLastWorkers := w;
+  if GenMinor then CountCardWorkers(H0);
 end;
 
 { PASLANG_GCVERIFY: every routine moves its stack at its next check, so
@@ -5611,6 +5656,14 @@ begin
   Skipped := RootsSkipped;
 end;
 
+procedure GcProbeCardWork(out Workers, Busiest: Integer);
+var report: Integer;
+begin
+  report := AtomicLoad(CardWorkerReport);
+  Workers := report shr 32;
+  Busiest := report and 4294967295;
+end;
+
 procedure GcProbeWork(out ScanBytes, DirtyPages, SweptSpans, OldBytes: Integer);
 begin
   ScanBytes := MLastScan;
@@ -6152,6 +6205,7 @@ begin
   begin
     WrW(MWorkers + j * WorkerSize + WScan, 0);
     WrW(MWorkers + j * WorkerSize + WRoots, 0);
+    WrW(MWorkers + j * WorkerSize + WCards, 0);
     WrW(MWorkers + j * WorkerSize + WMarked, 0);
     WrW(MWorkers + j * WorkerSize + WPops, 0);
   end;
@@ -6161,6 +6215,7 @@ begin
     jobs := 4 + RootListN
   else
     jobs := 4 + RdW(H0 + HNAllGs);
+  if GenMinor then jobs := jobs + CardWordCount;
   parked := ProbeParkedStacks and not GenMinor and (ProbeBatchLimit > 0);
   ProbeParkedStacks := False;
   visitedParked := False;
@@ -6339,6 +6394,7 @@ begin
   for j := 0 to MCount(H0) - 1 do
     MLastScan := MLastScan + RdW(MWorkers + j * WorkerSize + WScan);
   MLastWorkers := AtomicLoad(HelpPeak);
+  if GenMinor then CountCardWorkers(H0);
   RootsScanned := RdW(w + WRoots);
   RootsSkipped := RdW(H0 + HNAllGs) - RootsScanned;
 end;
@@ -6530,7 +6586,7 @@ begin
     SubsetGlobals := False;
   end;
   DirtyScans := 0;
-  ProbeDiagN := 0;
+  if GenMinor then CaptureDirtyCards(True);
   SweepVisits := 0;
   if not GenMinor then
     CollectOldSpans(h0);
@@ -6555,7 +6611,7 @@ begin
     VerifyStacks(h0, MWorkers + ((RdW(RdW(h0 + HGcG) + GM) - RdW(h0 + HAllM)) div MRecSize) * WorkerSize);
   WrW(h0 + HMapMiss, RdW(h0 + HMapMiss) + MMapMiss);
   MMapMiss := 0;
-  if not GenMinor then ConsumeDirtyCards(h0, 0);
+  if not GenMinor then CaptureDirtyCards(False);
   t1 := Nanotime;
   before := RdW(h0 + HAllocated);
   PrepareSweep(h0);
