@@ -3,7 +3,14 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later. See COPYING.
 
-"""Force the Argon2d lane schedule from P455 on both architectures."""
+"""Force the Argon2d lane schedule from P455 on both architectures.
+
+The call that brings Argon2's waitgroup to zero is held until the next
+slice waits on it. Argon2 names its waitgroup first: the runtime has
+waitgroups of its own, and since 1.3.117 each collection ends with a
+Done on the one its heap inspectors wait on, which nobody waits on here
+(P725: the first waitgroup to reach zero was that one, and the call
+held for a waiter held the collector for ever)."""
 
 import os
 from pathlib import Path
@@ -24,7 +31,9 @@ def delayed_wake(source):
     last = implementation.index('procedure PasWaitGroupDone(', first)
     wake = implementation[first:last]
     wake = replace_once(wake, '  g, n: Integer;', '  g, n: Integer;\n  firstZero: Boolean;')
-    wake = replace_once(wake, '  SpinLock(@W.Spin);', '''  firstZero := AtomicCas(@Argon2Barrier, 0, 1);
+    wake = replace_once(wake, '  SpinLock(@W.Spin);', '''  firstZero := False;
+  if Pointer(@W) = Argon2Group then
+    firstZero := AtomicCas(@Argon2Barrier, 0, 1);
   if firstZero then
     while AtomicAdd(@W.Head, 0) = 0 do
       Yield;
@@ -36,11 +45,18 @@ def delayed_wake(source):
     wake = replace_once(wake, '  SpinUnlock(@W.Spin);', '''  SpinUnlock(@W.Spin);
   if firstZero then
     AtomicExchange(Argon2Barrier, 2);''')
-    probe = '''var Argon2Barrier: Integer;
+    probe = '''var
+  Argon2Barrier: Integer;
+  Argon2Group: Pointer;
 
 function Argon2BarrierObserved: Boolean;
 begin
   Result := AtomicAdd(@Argon2Barrier, 0) = 2;
+end;
+
+procedure Argon2BarrierGroup(W: Pointer);
+begin
+  Argon2Group := W;
 end;
 
 '''
@@ -64,8 +80,23 @@ begin
   end;
 end;
 
+procedure Argon2BarrierGroup(W: Pointer);
+begin
+  asm amd64 (W: in rdi)
+    call p_f.11_pasroutines18_argon2barriergroup
+  end;
+  asm arm64 (W: in x0)
+    bl p_f.11_pasroutines18_argon2barriergroup
+  end;
+end;
+
 '''
     source = replace_once(source, segment, probe + segment)
+    lanes = '''  for n := 0 to Time - 1 do
+    for slice := 0 to SyncPoints - 1 do
+    begin
+      a.Wg.Add(Lanes);'''
+    source = replace_once(source, lanes, '  Argon2BarrierGroup(@a.Wg);\n' + lanes)
     source = replace_once(source, '  indep: Boolean;\nbegin\n  for i := 0 to 127 do', '''  indep: Boolean;
 begin
   if (N = 0) and (Slice = 1) and (Lane = 0) then
