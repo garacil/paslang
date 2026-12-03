@@ -529,8 +529,10 @@ sampling every CPU's instruction pointer (`perf_event_open`) and fixed as Go doe
 `HeapStat(15)` how many may, 16 to 18 the last cycle's stop, mark and
 sweep. `GcCollect` runs one cycle now, its call clearing the scratch
 registers first, which are dead at any call (rt_gccollectcall, P423); `HeapCheck` counts inconsistent
-heap spans (0 is sound) and `HeapMaskOf(p)` is the pointer bitmap of
-the block holding `p` (its first 64 words, -1 off the heap): the words
+heap spans (0 is sound). It waits for an active collection and stops
+other heap writers for the walk. Inspection alone leaves the collection
+count unchanged. `HeapMaskOf(p)` returns the pointer bitmap of the block
+holding `p` (its first 64 words, -1 off the heap): the words
 of `--help runtime` that a test uses to look at the collector. Since P91 the Ms have threads only when there is work for them,
 so a cycle's winner first starts as many as it may mark with (heap
 state +536, `rt_gcms`); `parmark` checks on both machines that a graph marked so

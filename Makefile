@@ -6296,6 +6296,10 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for percent in 50 off; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY PASLANG_MAXPROCS=4 PASLANG_GC=$$percent timeout 60 $$runner $$p $$percent; \
 	  done; \
+	  p=$(BUILDDIR)/gcheapcheck-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcheapcheck.paslang; \
+	  env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
+	  env -u PASLANG_GCSTRESS PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_MAXPROCS=4 timeout 60 $$runner $$p diagnostics; \
 	  p=$(BUILDDIR)/gcspanreuse-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcspanreuse.paslang; \
 	  for modes in "" PASLANG_GCPOISON=1; do \

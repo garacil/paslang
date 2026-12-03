@@ -54842,10 +54842,12 @@ begin
   Line('  movq %rbp, 56(%r14)');
   Line('  movq $0, 48(%r14)');
   Line('  incl 184(%r14)');
+  Line('.gcc_claim:');
   Line('  xorq %rax, %rax');
   Line('  movq $1, %rcx');
   Line('  lock cmpxchgq %rcx, rt_heapstate+224(%rip)');
   Line('  jne .gcc_lose');
+  Line('  movq $1, rt_heapwait(%rip)');
   Line('  call rt_gcms');
   Line('  movq %r14, %r12');
   Line('  movq rt_heapstate+232(%rip), %rax');
@@ -54880,6 +54882,8 @@ begin
   Line('  xorl %ecx, %ecx');
   Line('  call rt_passys');
   Line('.gcc_nocoord:');
+  Line('  leaq rt_heapwait(%rip), %rdi');
+  Line('  call p_f.11_pasroutines16_paswaitgroupdone');
   Line('  popq %r12');
   Line('  popq %r12');
   Line('  movq %r12, %r14');
@@ -54891,10 +54895,11 @@ begin
   { Another M claimed the cycle: once it stops the world, stop here, a
     safe point, every register on this stack. }
   Line('.gcc_lose:');
+  Line('  movq %rax, %r15');
   Line('  movq 32(%r14), %r13');
   Line('.gcc_lw:');
   Line('  cmpq $0, rt_heapstate+224(%rip)');
-  Line('  je .gcc_out');
+  Line('  je .gcc_joined');
   Line('  cmpq $0, rt_heapstate+200(%rip)');
   Line('  jne .gcc_stop');
   Line('  pause');
@@ -54907,6 +54912,10 @@ begin
   Line('  movq 32(%r13), %rsp');
   Line('  call rt_gcstopm');
   Line('  movq 40(%r14), %rsp');
+  Line('.gcc_joined:');
+  { An inspection satisfied no collection request. }
+  Line('  cmpq $2, %r15');
+  Line('  je .gcc_claim');
   Line('.gcc_out:');
   Line('  decl 184(%r14)');
   Line('  jnz .gcc_on');
@@ -55519,8 +55528,8 @@ begin
     runs from an entry's free slots in word 24 (1.0.68, bit 2), the
     words at 552 to 576 name a stop's vector block (P342, bit 4), and
     those at 584 and 592 the M that polls and its eventfd (P337,
-    bit 5). }
-  Line('  movq $63, 504(%rdi)');
+    bit 5). HeapCheck stops other writers from its M's stack (bit 6). }
+  Line('  movq $127, 504(%rdi)');
   { The word at +512 said whether XXH3's long path took AVX2 (1.0.63)
     and rt_haspopcnt whether PopCount had popcnt (1.0.126); since P111
     -cpu decides both when the program is compiled, and rt_cpufeat
@@ -55628,13 +55637,56 @@ begin
   Line('  popq %rcx');
   Line('  popq %rax');
   Line('  ret');
-  { HeapCheck and HeapMaskOf (tests): into pasheap with the state. }
-  { Through rt_gocall, preemption off: no cycle moves the heap while
-    they look at it (P95b). }
+  { Wait on the user's G so another routine can use its P throughout
+    the mark or sweep. Only the walk itself uses the system stack. }
   Line('rt_heapcheck:');
+  Line('  subq $8, %rsp');
+  Line('.hc_try:');
   Line('  leaq rt_heapstate(%rip), %rdi');
-  Line('  leaq p_f.7_pasheap12_pasheapcheck(%rip), %rax');
-  Line('  jmp rt_gocall');
+  Line('  leaq .hc_inspect(%rip), %rax');
+  Line('  call rt_gocallm');
+  Line('  testq %rax, %rax');
+  Line('  jns .hc_done');
+  Line('  leaq rt_heapwait(%rip), %rdi');
+  Line('  call p_f.11_pasroutines16_paswaitgroupwait');
+  Line('  jmp .hc_try');
+  Line('.hc_done:');
+  Line('  addq $8, %rsp');
+  Line('  ret');
+  { Go runtime/proc.go stopTheWorldGC takes the collection lease before
+    stopping other writers. On the M stack, nominate this M for the
+    usual Pascal stop and restart. These entries also exist in earlier
+    compiled core units. A losing inspector parks on the user's G. }
+  Line('.hc_inspect:');
+  Line('  pushq %rbx');
+  Line('  movq %rdi, %rbx');
+  Line('  leaq 224(%rbx), %rdi');
+  Line('  xorl %esi, %esi');
+  Line('  movl $2, %edx');
+  Line('  call rt_cas');
+  Line('  testl %eax, %eax');
+  Line('  jz .hc_busy');
+  Line('  movq $1, rt_heapwait(%rip)');
+  Line('  movq 32(%r14), %rcx');
+  Line('  movq 232(%rbx), %rax');
+  Line('  movq %rcx, 32(%rax)');
+  Line('  movq %rbx, %rdi');
+  Line('  call p_f.7_pasheap12_stoptheworld');
+  Line('  movq %rbx, %rdi');
+  Line('  call p_f.7_pasheap12_pasheapcheck');
+  Line('  movq %rbx, %rdi');
+  Line('  movq %rax, %rbx');
+  Line('  call p_f.7_pasheap13_starttheworld');
+  Line('  leaq rt_heapwait(%rip), %rdi');
+  Line('  call p_f.11_pasroutines16_paswaitgroupdone');
+  Line('  movq $0, rt_heapstate+224(%rip)');
+  Line('  movq %rbx, %rax');
+  Line('  popq %rbx');
+  Line('  ret');
+  Line('.hc_busy:');
+  Line('  movq $-1, %rax');
+  Line('  popq %rbx');
+  Line('  ret');
   Line('rt_heapmask:');
   Line('  movq %rdi, %rsi');
   Line('  leaq rt_heapstate(%rip), %rdi');
@@ -58899,6 +58951,11 @@ begin
       counts the Ms asleep after their final look for work, the high half
       how many times one woke; rt_npollwait the routines parked on the
       poller (rt_pollpark). }
+    { Heap inspectors park in the ordinary Pascal waitgroup while the
+      current owner is collecting or inspecting. Only the owner writes
+      its count of one and calls Done before releasing HGcBusy. }
+    Line('rt_heapwait:');
+    Line('  .zero 24');
     Line('rt_msleep:');
     Line('  .quad 0');
     { A private futex with one sleeper, the system monitor. }
@@ -69822,6 +69879,7 @@ begin
   Line('  ldr w16, [x28, #184]');
   Line('  add w16, w16, #1');
   Line('  str w16, [x28, #184]');
+  Line('.agc_claim:');
   LeaS('rt_heapstate', 'x16');
   Line('  add x16, x16, #224');
   Line('.agc_cas:');
@@ -69830,6 +69888,8 @@ begin
   Line('  mov x17, #1');
   Line('  stlxr w15, x17, [x16]');
   Line('  cbnz w15, .agc_cas');
+  LeaS('rt_heapwait', 'x16');
+  Line('  stlr x17, [x16]');
   Line('  bl rt_gcms');
   Line('  mov x19, x28');
   LeaS('rt_heapstate', 'x16');
@@ -69853,6 +69913,8 @@ begin
   Line('  mov x3, xzr');
   Line('  bl rt_passys');
   Line('.agc_nocoord:');
+  LeaS('rt_heapwait', 'x0');
+  Line('  bl p_f.11_pasroutines16_paswaitgroupdone');
   Line('  ldr x19, [sp], #16');
   Line('  mov x28, x19');
   Line('  ldr x16, [x28, #40]');
@@ -69863,12 +69925,13 @@ begin
   Line('  stlr xzr, [x16]');
   Line('  b .agc_out');
   Line('.agc_lose0:');
+  Line('  mov x20, x17');
   Line('  clrex');
   Line('  ldr x21, [x28, #32]');
   Line('.agc_lw:');
   LeaS('rt_heapstate', 'x16');
   Line('  ldr x17, [x16, #224]');
-  Line('  cbz x17, .agc_out');
+  Line('  cbz x17, .agc_joined');
   Line('  ldr x17, [x16, #200]');
   Line('  cbnz x17, .agc_stop');
   Line('  yield');
@@ -69880,6 +69943,9 @@ begin
   Line('  bl rt_gcstopm');
   Line('  ldr x9, [x28, #40]');
   Line('  mov sp, x9');
+  Line('.agc_joined:');
+  Line('  cmp x20, #2');
+  Line('  b.eq .agc_claim');
   Line('.agc_out:');
   Line('  ldr w16, [x28, #184]');
   Line('  sub w16, w16, #1');
@@ -70466,7 +70532,7 @@ begin
   Line('  str x9, [x0, #584]');
   LeaS('rt_evfd', 'x9');
   Line('  str x9, [x0, #592]');
-  Line('  mov x9, #63');
+  Line('  mov x9, #127');
   Line('  str x9, [x0, #504]');
   LeaS('rt_allm', 'x9');
   Line('  str x9, [x0, #184]');
@@ -70569,11 +70635,55 @@ begin
   Line('  ldp x0, x1, [sp], #16');
   Line('  ldp x29, x30, [sp], #16');
   Line('  ret');
-  { Through rt_gocall, as on amd64 (P95b). }
+  { Heap inspection runs on the M. Retry on the caller's G, as on amd64. }
   Line('rt_heapcheck:');
+  Line('  str x30, [sp, #-16]!');
+  Line('.hc_try:');
   LeaS('rt_heapstate', 'x0');
-  LeaS('p_f.7_pasheap12_pasheapcheck', 'x17');
-  Line('  b rt_gocall');
+  Line('  adr x17, .hc_inspect');
+  Line('  bl rt_gocallm');
+  Line('  tbz x0, #63, .hc_done');
+  LeaS('rt_heapwait', 'x0');
+  Line('  bl p_f.11_pasroutines16_paswaitgroupwait');
+  Line('  b .hc_try');
+  Line('.hc_done:');
+  Line('  ldr x30, [sp], #16');
+  Line('  ret');
+  { The same inspection lease and Pascal stop, walk and restart. }
+  Line('.hc_inspect:');
+  Line('  stp x19, x30, [sp, #-16]!');
+  Line('  mov x19, x0');
+  Line('  add x0, x19, #224');
+  Line('  mov x1, xzr');
+  Line('  mov x2, #2');
+  Line('  bl rt_cas');
+  Line('  cbz w0, .hc_busy');
+  LeaS('rt_heapwait', 'x16');
+  Line('  mov x9, #1');
+  Line('  stlr x9, [x16]');
+  Line('  ldr x9, [x28, #32]');
+  Line('  ldr x10, [x19, #232]');
+  Line('  str x9, [x10, #32]');
+  Line('  mov x0, x19');
+  Line('  bl p_f.7_pasheap12_stoptheworld');
+  Line('  mov x0, x19');
+  Line('  bl p_f.7_pasheap12_pasheapcheck');
+  Line('  mov x9, x0');
+  Line('  mov x0, x19');
+  Line('  mov x19, x9');
+  Line('  bl p_f.7_pasheap13_starttheworld');
+  LeaS('rt_heapwait', 'x0');
+  Line('  bl p_f.11_pasroutines16_paswaitgroupdone');
+  LeaS('rt_heapstate', 'x16');
+  Line('  add x16, x16, #224');
+  Line('  stlr xzr, [x16]');
+  Line('  mov x0, x19');
+  Line('  ldp x19, x30, [sp], #16');
+  Line('  ret');
+  Line('.hc_busy:');
+  Line('  mov x0, #-1');
+  Line('  ldp x19, x30, [sp], #16');
+  Line('  ret');
   Line('rt_heapmask:');
   Line('  mov x1, x0');
   LeaS('rt_heapstate', 'x0');

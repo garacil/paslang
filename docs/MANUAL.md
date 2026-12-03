@@ -15442,7 +15442,7 @@ and DWARF line numbers are always emitted:
 | `Breakpoint` | parks the current routine and records it and the address its call returns to; one routine is recorded, the last |
 | `BreakCount`, `BreakPC` | how many `Breakpoint`s have run, and that address of the last one |
 | `ContinueBreak` | from another routine: readies the routine the last `Breakpoint` parked; nothing when none has |
-| `HeapCheck` | walks the heap and counts what does not hold (a span, a page's entry, a block's class or bits, the collector's lists): 0 is a sound heap |
+| `HeapCheck` | waits for the current collection, pauses other routines and checks spans, pages, blocks, caches and collector lists. Returns the number of inconsistencies. Zero means the heap is sound |
 | `HeapMaskOf(p)` | the pointer bits the heap keeps for the block that holds `p`, bit i for word i of its first 64: what the collector scans; -1 when `p` is in no heap block |
 
 ```

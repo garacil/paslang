@@ -219,7 +219,7 @@ const
   { The collector (1.0.58), when HGcOn is 1. The runtime reads HGcOn to
     HGcG itself: HGcWaiting while a cycle stops the world, HStopWait
     the Ms it still waits for, HGcGen the cycles ended (a stopped M
-    sleeps on it), HGcBusy while a cycle is claimed. }
+    sleeps on it), HGcBusy is 1 for a collection or 2 for heap inspection. }
   HGcOn = 192;
   HGcWaiting = 200;
   HStopWait = 208;
@@ -5703,11 +5703,9 @@ begin
   OldBytes := OldLive;
 end;
 
-{ The current heap checker expects a single list. Connect both lists
-  for the duration of this check in the otherwise idle test program. }
 function GcProbeCheck: Integer;
 begin
-  Result := PasHeapCheck(Pointer(GcHeapState));
+  Result := HeapCheck;
 end;
 
 function RootHintSlot(G: Integer): Integer;
@@ -7243,13 +7241,11 @@ end;
   the table, its objects inside it, its class and size agreeing, its
   bits where they belong; every mcache entry inside its span; the roots
   (CheckRoots); and the collector's lists (CheckGc). 0 is a sound heap.
-  It runs with preemption off (rt_heapcheck goes through rt_gocall), so
-  no cycle moves the heap under it. }
-function PasHeapCheck(H: Pointer): Integer;
+  The caller owns a stopped heap. }
+function WalkHeap(H0: Integer): Integer;
 var
-  h0, sp, bad, base, np, i, t, cls, sc, esz, n, mc, p, e, cur, lim, span: Integer;
+  sp, bad, base, np, i, t, cls, sc, esz, n, mc, p, e, cur, lim, span: Integer;
 begin
-  h0 := Integer(H);
   bad := 0;
   n := 0;
   sp := OldHead;
@@ -7306,6 +7302,21 @@ begin
   if RdW(h0 + HGcOn) <> 0 then
     bad := bad + CheckGc(h0);
   Result := bad;
+end;
+
+function PasHeapCheck(H: Pointer): Integer;
+var h0, g: Integer;
+begin
+  h0 := Integer(H);
+  if (h0 = GcHeapState) and ((RdW(h0 + HRtCaps) and 64) <> 0) then
+  begin
+    { Public Pascal callers enter through the scheduler. Its inspector
+      calls back on the owning M's system stack with the world stopped. }
+    g := ProbeCurrentRoutine;
+    if (RdW(g + GStatus) and 4294967295) <> 5 then Exit(HeapCheck);
+  end;
+  { A bootstrap emitter also enters here with its own checker ABI. }
+  Result := WalkHeap(h0);
 end;
 
 { Read the policy and last completed cycle together, like Go's

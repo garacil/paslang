@@ -1,0 +1,103 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcheapcheck;
+uses pasheap;
+
+type PCount = ^Integer;
+var
+  Entered, Finished: WaitGroup;
+  Root: array of Byte;
+  Before, I, Stage: Integer;
+  Count: PCount;
+
+procedure Inspect;
+var Bad: Integer;
+begin
+  if Stage = 1 then
+    while not GcProbeMarkActive do Yield
+  else
+    while not GcProbeIsSweeping do Yield;
+  Entered.Done;
+  Bad := HeapCheck;
+  if (Bad <> 0) or GcProbeMarkActive or GcProbeIsSweeping then Halt(2);
+  Finished.Done;
+end;
+
+procedure ReleaseCollector;
+begin
+  Entered.Wait;
+  Sleep(5);
+  if Stage = 1 then GcProbeReleaseMarker
+  else GcProbeSweepContinue;
+  Finished.Done;
+end;
+
+procedure Allocate(Id: Integer);
+var j: Integer; buf: array of Byte;
+begin
+  for j := 1 to 96 do
+  begin
+    SetLength(buf, 32776 + (j mod 8) * 8);
+    buf[High(buf)] := Byte(j + Id);
+    Yield;
+    if buf[High(buf)] <> Byte(j + Id) then Halt(3);
+    buf := nil;
+  end;
+  Finished.Done;
+end;
+
+procedure CheckOften;
+var j: Integer;
+begin
+  for j := 1 to 24 do
+    if GcProbeCheck <> 0 then Halt(4);
+  Finished.Done;
+end;
+
+procedure CollectOften;
+var j, cycles: Integer;
+begin
+  for j := 1 to 12 do
+  begin
+    cycles := HeapStat(0);
+    if (GcCollect <> 1) or (HeapStat(0) <= cycles) then Halt(5);
+  end;
+  Finished.Done;
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  SetLength(Root, 512);
+  Root[High(Root)] := 69;
+  GcCollect;
+  GcProbeMode(False);
+  if (HeapStat(22) > 1) and (ParamCount = 0) then
+    for Stage := 1 to 2 do
+    begin
+      if Stage = 1 then GcProbeConcurrent
+      else GcProbeSweep;
+      Entered.Add(2);
+      Finished.Add(3);
+      pas ReleaseCollector;
+      pas Inspect;
+      pas Inspect;
+      GcCollect;
+      Finished.Wait;
+    end;
+  Finished.Add(7);
+  for I := 1 to 4 do pas Allocate(I);
+  pas CheckOften;
+  pas CheckOften;
+  pas CollectOften;
+  Finished.Wait;
+  Before := HeapStat(0);
+  if (HeapCheck <> 0) or (PasHeapCheck(Pointer(GcHeapState)) <> 0) then Halt(6);
+  { A deliberately inconsistent span count in the now idle test heap
+    must still be detected. Restore it before the next inspection. }
+  Count := PCount(Pointer(GcHeapState + 72));
+  Inc(Count^);
+  if HeapCheck = 0 then Halt(7);
+  Dec(Count^);
+  if (HeapCheck <> 0) or (HeapStat(0) <> Before) or (Root[High(Root)] <> 69) then Halt(8);
+  WriteLn('heap inspection ok');
+end.
