@@ -30,7 +30,7 @@ uses
 const
   { Only units that emit this generation's complete write barriers may
     enable the generational collector together (driver linker script). }
-  GcUnitSection = 'pasgcunits2';
+  GcUnitSection = 'pasgcunits3';
 
 function EmitAmd64(const Prog: TProgram): string;
 function EmitArm64(const Prog: TProgram): string;
@@ -5828,69 +5828,58 @@ end;
 { E's value copied into a new box of type T; the box in rax / x0. }
 procedure TEmitter.EmitBox(E: PExpr; T: LongInt);
 var
-  smap, l: string;
+  smap, l, typ: string;
+  slot: LongInt;
+  tracked: Boolean;
 begin
   EmitExpr(E);
   if IsFat(T) then
   begin
     if IsStr(T) then
       ShareStrOf(E);
+    { Snapshot all words before allocation. The stack map keeps the
+      managed words live until the typed copy publishes them in the box. }
+    slot := ScratchT(TSize(T), T);
     if FArm then
     begin
-      if IsDyn(T) then
-        PshK('x3', VCls(T, 2));
-      PshK('x2', VCls(T, 1));
-      PshK('x0', VCls(T, 0));
-      Imm('x0', TSize(T));
-      GcArg(GcWord(T), 'x1');
-      Line('  bl rt_alloc');
-      Ppop('x1');
-      Line('  str x1, [x0]');
-      Ppop('x1');
-      Line('  str x1, [x0, #8]');
-      if IsDyn(T) then
-      begin
-        Ppop('x1');
-        Line('  str x1, [x0, #16]');
-      end;
+      StFP('x0', slot);
+      StFP('x2', slot + 8);
+      if IsDyn(T) then StFP('x3', slot + 16);
+      AddFP('x0', slot);
     end
     else
     begin
-      if IsDyn(T) then
-        PushK('r8', VCls(T, 2));
-      PushK('rdx', VCls(T, 1));
-      PushK('rax', VCls(T, 0));
-      Line('  movq $' + IntToStr(TSize(T)) + ', %rdi');
-      GcArg(GcWord(T), 'rsi');
-      Line('  call rt_alloc');
-      Line('  popq %rcx');
-      Line('  movq %rcx, (%rax)');
-      Line('  popq %rcx');
-      Line('  movq %rcx, 8(%rax)');
-      if IsDyn(T) then
-      begin
-        Line('  popq %rcx');
-        Line('  movq %rcx, 16(%rax)');
-      end;
+      Line('  movq %rax, ' + IntToStr(slot) + '(%rbp)');
+      Line('  movq %rdx, ' + IntToStr(slot + 8) + '(%rbp)');
+      if IsDyn(T) then Line('  movq %r8, ' + IntToStr(slot + 16) + '(%rbp)');
+      Line('  leaq ' + IntToStr(slot) + '(%rbp), %rax');
     end;
-    Exit;
-  end;
-  { A record or an array: its address; 0 is the zero value, which the
-    new box already is. }
-  smap := StrMap(T);
+    smap := '';
+  end
+  else
+    smap := StrMap(T);
+  typ := GcWord(T);
+  tracked := FStoreBarriers and (typ <> '0');
   l := '.bxz' + IntToStr(FLab);
   Inc(FLab);
   if FArm then
   begin
     PshK('x0', 2);
     Imm('x0', TSize(T));
-    GcArg(GcWord(T), 'x1');
+    GcArg(typ, 'x1');
     Line('  bl rt_alloc');
     Ppop('x1');
     PshK('x0', 1);
-    Line('  cbz x1, ' + l);
+    if not IsFat(T) then Line('  cbz x1, ' + l);
     Imm('x2', TSize(T));
-    Line('  bl rt_memcpy');
+    if tracked then
+    begin
+      Line('  mov x0, x1');
+      Line('  ldr x1, [sp]');
+      Line('  bl p_f.7_pasheap16_gcprobemovevalue');
+    end
+    else
+      Line('  bl rt_memcpy');
     if smap <> '' then
     begin
       Line('  ldr x0, [sp]');
@@ -5904,15 +5893,28 @@ begin
   begin
     PushK('rax', 2);
     Line('  movq $' + IntToStr(TSize(T)) + ', %rdi');
-    GcArg(GcWord(T), 'rsi');
+    GcArg(typ, 'rsi');
     Line('  call rt_alloc');
     Line('  popq %rsi');
     PushK('rax', 1);
-    Line('  testq %rsi, %rsi');
-    Line('  jz ' + l);
-    Line('  movq %rax, %rdi');
-    Line('  movq $' + IntToStr(TSize(T)) + ', %rcx');
-    Line('  call rt_memcpy');
+    if not IsFat(T) then
+    begin
+      Line('  testq %rsi, %rsi');
+      Line('  jz ' + l);
+    end;
+    if tracked then
+    begin
+      Line('  movq %rsi, %rdi');
+      Line('  movq %rax, %rsi');
+      Line('  movq $' + IntToStr(TSize(T)) + ', %rdx');
+      Line('  call p_f.7_pasheap16_gcprobemovevalue');
+    end
+    else
+    begin
+      Line('  movq %rax, %rdi');
+      Line('  movq $' + IntToStr(TSize(T)) + ', %rcx');
+      Line('  call rt_memcpy');
+    end;
     if smap <> '' then
     begin
       Line('  movq (%rsp), %rdi');
@@ -49642,15 +49644,8 @@ begin
     Line('rt_gcchshade:');
     Line('  cmpq $0, v_pasheap.gcpchannelmark(%rip)');
     Line('  je .gcchret');
-    Line('  pushq %rdi');
-    Line('  leaq v_pasheap.gcpchanneln(%rip), %rdi');
-    Line('  movl $1, %esi');
-    Line('  call rt_xadd');
-    Line('  popq %rdi');
-    Line('  cmpq $65536, %rax');
-    Line('  ja .gcchret');
-    Line('  leaq v_pasheap.gcpchannellog(%rip), %rcx');
-    Line('  movq %rdi, -8(%rcx,%rax,8)');
+    Line('  leaq p_f.7_pasheap17_pasgcchannelshade(%rip), %rax');
+    Line('  jmp rt_gocallm');
     Line('.gcchret:');
     Line('  ret');
   end;
@@ -67325,19 +67320,11 @@ begin
   if FStoreBarriers then
   begin
     Line('rt_gcchshade:');
-    LdS('v_pasheap.gcpchannelmark', 'x9');
+    LeaS('v_pasheap.gcpchannelmark', 'x9');
+    Line('  ldar x9, [x9]');
     Line('  cbz x9, .gcchret');
-    Line('  stp x0, x30, [sp, #-16]!');
-    LeaS('v_pasheap.gcpchanneln', 'x0');
-    Line('  mov x1, #1');
-    Line('  bl rt_xadd');
-    Line('  mov x9, x0');
-    Line('  ldp x0, x30, [sp], #16');
-    Line('  cmp x9, #16, lsl #12');
-    Line('  b.hi .gcchret');
-    Line('  sub x9, x9, #1');
-    LeaS('v_pasheap.gcpchannellog', 'x10');
-    Line('  str x0, [x10, x9, lsl #3]');
+    LeaS('p_f.7_pasheap17_pasgcchannelshade', 'x17');
+    Line('  b rt_gocallm');
     Line('.gcchret:');
     Line('  ret');
   end;

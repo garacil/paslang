@@ -1,0 +1,182 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcyoungmark;
+uses pasheap;
+
+const Pages = 512; WordsPerPage = 1024; Sleepers = 96;
+type
+  PCell = ^TCell;
+  TCell = record Stamp: Integer; Next: PCell; end;
+  TReply = record Text: string; Link: PCell; end;
+var
+  Slots: array of PCell;
+  Transfer, Handoff: chan of PCell;
+  Texts: chan of string;
+  Replies: chan of TReply;
+  ProducerReady, StartSend, Sent: WaitGroup;
+  Arrived, Received, Resume, Finished, Mutated: WaitGroup;
+  Ended, Observed, Bad, I, Stops, Longest, Claimed, Remaining: Integer;
+  Scanned, Cards, Spans, Alive: Integer;
+
+procedure Park(N: Integer);
+var P: PCell;
+begin
+  New(P);
+  P^.Stamp := N;
+  Arrived.Done;
+  Resume.Wait;
+  if P^.Stamp <> N then AtomicAdd(@Bad, 1);
+  Finished.Done;
+end;
+
+procedure Receiver;
+var P: PCell;
+begin
+  Arrived.Done;
+  P := Recv(Handoff);
+  Received.Done;
+  Resume.Wait;
+  if (P^.Stamp <> -1) or (P^.Next^.Stamp <> -2) then AtomicAdd(@Bad, 1);
+  Finished.Done;
+end;
+
+{ Move pre-cut strings and records into new channel boxes. The sending
+  frame exits before the young mark finishes; only the queued copies
+  have to survive until the receiver inspects them. }
+procedure ProduceReplies;
+var j: Integer; items: array[0..63] of TReply;
+begin
+  for j := 0 to High(items) do
+  begin
+    SetLength(items[j].Text, j + 1);
+    items[j].Text[j + 1] := Chr(65 + j);
+    New(items[j].Link);
+    items[j].Link^.Stamp := j + 1000;
+  end;
+  ProducerReady.Done;
+  StartSend.Wait;
+  for j := 0 to High(items) do
+  begin
+    Send(Texts, items[j].Text);
+    Send(Replies, items[j]);
+  end;
+  Sent.Done;
+end;
+
+procedure CheckReplies;
+var j: Integer; text: string; reply: TReply;
+begin
+  for j := 0 to 63 do
+  begin
+    text := Recv(Texts);
+    reply := Recv(Replies);
+    if (Length(text) <> j + 1) or (text[j + 1] <> Chr(65 + j)) or
+       (reply.Text <> text) or (reply.Link^.Stamp <> j + 1000) then Halt(6);
+  end;
+end;
+
+procedure FillPages;
+var J: Integer; P: PCell;
+begin
+  for J := 0 to Pages - 1 do
+  begin
+    New(P);
+    P^.Stamp := J;
+    Slots[J * WordsPerPage] := P;
+  end;
+  New(P);
+  P^.Stamp := -1;
+  New(P^.Next);
+  P^.Next^.Stamp := -2;
+  Slots[High(Slots)] := P;
+end;
+
+procedure ChangeDuringMark;
+var J: Integer; Before, Fresh: PCell;
+begin
+  while not GcProbeMarkActive do
+  begin
+    if AtomicLoad(Ended) <> 0 then
+    begin
+      Mutated.Done;
+      Exit;
+    end;
+    Yield;
+  end;
+  Observed := 1;
+  StartSend.Done;
+  Sent.Wait;
+  for J := 0 to Pages - 1 do
+  begin
+    Before := Slots[J * WordsPerPage];
+    Slots[J * WordsPerPage] := nil;
+    New(Fresh);
+    Fresh^.Stamp := J + Pages;
+    Fresh^.Next := Before;
+    Slots[J * WordsPerPage] := Fresh;
+  end;
+  { Transfer the same heap root enough times to exhaust the old fixed
+    channel log. The marker is held at the end of its first stop. }
+  Before := Slots[0];
+  for J := 1 to 70000 do
+  begin
+    Send(Transfer, Before);
+    Before := Recv(Transfer);
+  end;
+  if Before^.Next^.Stamp <> 0 then AtomicAdd(@Bad, 1);
+  { Move a young pair off its remembered page and onto a receiver's
+    stack. The receiver runs and keeps its root across termination. }
+  Before := Slots[High(Slots)];
+  Slots[High(Slots)] := nil;
+  Send(Handoff, Before);
+  Before := nil;
+  Received.Wait;
+  GcProbeReleaseMarker;
+  Mutated.Done;
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  SetLength(Slots, Pages * WordsPerPage);
+  Transfer := MakeChan(1);
+  Handoff := MakeChan(0);
+  Texts := MakeChan(64);
+  Replies := MakeChan(64);
+  GcCollect;
+  GcProbeMode(True);
+  FillPages;
+  Arrived.Add(Sleepers + 1);
+  Finished.Add(Sleepers + 1);
+  Received.Add(1);
+  Resume.Add(1);
+  for I := 1 to Sleepers do pas Park(I);
+  pas Receiver;
+  ProducerReady.Add(1);
+  StartSend.Add(1);
+  Sent.Add(1);
+  pas ProduceReplies;
+  ProducerReady.Wait;
+  Arrived.Wait;
+  GcProbeGateFirstStop;
+  Mutated.Add(1);
+  pas ChangeDuringMark;
+  GcCollect;
+  AtomicStore(Ended, 1);
+  Mutated.Wait;
+  if Observed <> 1 then Halt(2);
+  CheckReplies;
+  GcProbeStops(Stops, Longest);
+  GcProbeParkWork(Claimed, Remaining);
+  GcProbeWork(Scanned, Cards, Spans, Alive);
+  if (Stops < 2) or (Longest <= 0) or (Claimed < Sleepers div 2) or (Cards < Pages) then Halt(3);
+  Resume.Done;
+  Finished.Wait;
+  GcCollect;
+  for I := 0 to Pages - 1 do
+    if (Slots[I * WordsPerPage]^.Stamp <> I + Pages) or
+       (Slots[I * WordsPerPage]^.Next^.Stamp <> I) then Halt(4);
+  GcProbeMode(False);
+  GcCollect;
+  if (Bad <> 0) or (HeapCheck <> 0) then Halt(5);
+  WriteLn('young marking and channel handoff ok');
+end.

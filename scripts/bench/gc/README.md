@@ -373,3 +373,50 @@ scoped OS thread per call and waits for each batch. Run the programs
 with four cores, `PASLANG_MAXPROCS=4` and `GOMAXPROCS=4`. Compile
 Paslang with `-cpu native`, Go with `GOAMD64=v3`, and Rust with
 `-C opt-level=3 -C target-cpu=x86-64-v3`.
+
+## Concurrent young marking (P711)
+
+On 2026-12-03, the four-core runs on AMD Ryzen 7 4800H with Radeon Graphics used the same
+6,000-page workload and launch commands as P710. Each row covers five
+processes and seven cycles per process. Elapsed time includes replacing
+the objects and requesting a collection. The mark and aggregate pause
+columns give medians. The last column gives the longest individual stop
+across all 35 cycles. On P716 each young collection had one stop.
+
+| Runtime | Worker limit | Elapsed (ms) | Mark (ms) | Aggregate pause (ms) | Longest stop (ms) |
+|---|---:|---:|---:|---:|---:|
+| P716 | 1 | 7.842 | 7.123 | 7.268 | 13.617 |
+| P711 | 1 | 8.074 | 6.616 | 0.125 | 0.182 |
+| P716 | 4 | 5.078 | 4.374 | 4.515 | 5.503 |
+| P711 | 4 | 5.969 | 4.471 | 0.133 | 0.141 |
+
+Go 1.27.4-X:nodwarf5 took 7.036 ms and Rust 1.100.0 took
+0.165 ms at the median for the same replacements
+and read-back. Go requests a full collection. Rust's owning slots drop
+the displaced boxes at each assignment. In the Rust executable the
+replacement loop calls the cell destructor directly. Paslang's page
+worker calls the typed scanner for each remembered array page. Moving
+that scan outside the pause allows other routines to run while the
+collection continues.
+
+`changedstacks.paslang` parks 100,000 routines, wakes 30,000 to
+allocate private objects, requests a young collection and validates the
+objects after resumption. With four cores and four workers, P716 stopped
+for 12.387, 11.101, 8.955 ms in three fresh processes. P711's
+longest young stops were 0.317, 0.326, 0.332 ms. Its
+preceding full collections had longest stops of 0.081, 0.264, 0.089 ms.
+
+With the `overflow` argument, 70,000 routines wake after marking
+starts. All three runs exceeded the scheduler log capacity, validated
+their private objects, and returned to scanning only changed roots two
+cycles later. The longest young stops were
+0.106, 0.289, 0.084 ms.
+
+The NODE7 TLS run held 100,000 sessions, completed 504,000 requests
+and checked 1,024 held connections. It measured 28.30 KiB
+per seat above the parked baseline, 860,332,664 live bytes after
+the forced full collection, a longest forced full stop of
+0.199 ms and request p99 of 8.802 ms.
+The paired P716 control recorded 27.93 KiB per seat,
+860,342,640 live bytes, 0.204 ms for the longest
+forced full stop and 8.262 ms request p99.

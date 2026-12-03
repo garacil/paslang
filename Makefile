@@ -6301,6 +6301,10 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for modes in "" PASLANG_GCPOISON=1; do \
 	    env $$modes PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
 	  done; \
+	  p=$(BUILDDIR)/gcyoungmark-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcyoungmark.paslang; \
+	  env PASLANG_MAXPROCS=4 timeout 90 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcyoungmark.out $$p.got; \
 	  p=$(BUILDDIR)/gccardwork-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gccardwork.paslang; \
 	  for workers in 1 4; do \
@@ -6364,9 +6368,12 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for check in gcquietstore/300 gcsnapshot/600; do \
 	    name=$${check%/*}; limit=$${check#*/}; p=$(BUILDDIR)/$$name-$$target-$$cpu; \
 	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/$$name.paslang; \
+	    extra=; if [ "$$name" = gcsnapshot ]; then extra=repark; fi; \
 	    for modes in "" PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=50 "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3"; do \
-	      env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS $$modes PASLANG_MAXPROCS=4 timeout $$limit $$runner $$p > $$p.got || { cat $$p.got; echo "$$name $$profile $$modes"; exit 1; }; \
-	      diff -u testdata/$$name.out $$p.got; \
+	      for arg in "" $$extra; do \
+	        env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS $$modes PASLANG_MAXPROCS=4 timeout $$limit $$runner $$p $$arg > $$p.got || { cat $$p.got; echo "$$name $$arg $$profile $$modes"; exit 1; }; \
+	        diff -u testdata/$$name.out $$p.got; \
+	      done; \
 	    done; \
 	  done; \
 	  : a pointer a string and a slice stored into a variable a closure took go through the collector P698; \

@@ -29,16 +29,17 @@
   on every run, whether or not its memory was used again; without the
   audit the routines would read another token's stamp only when it was.
   With one processor a full collection stops the world and there is
-  nothing to audit. }
+  nothing to audit. In the repark case, more routines than processors
+  repeatedly sleep and resume during forced young marks. The full
+  reachability oracle checks each cut, including routines that were
+  inspected once and then saved new registers on another thread. }
 program gcsnapshot;
 
 uses sysutils, pastime, pasheap;
 
 const
-  Routines = 4;
-  Cells = 2048;
+  MaxRoutines = 24;
   Kept = 32;
-  Rounds = 60000;
 
 type
   PToken = ^TToken;
@@ -57,7 +58,9 @@ type
   TShelf = array of TCell;
 
 var
-  Shelves: array[0..Routines - 1] of TShelf;
+  Shelves: array[0..MaxRoutines - 1] of TShelf;
+  Routines, Cells, Rounds: Integer;
+  Repark: Boolean;
   Workers: waitgroup;
   Failures, Finished: Integer;
 
@@ -119,6 +122,7 @@ begin
   seed := 987654321 + 7919 * Who;
   for r := 1 to Rounds do
   begin
+    if Repark and ((r and 63) = 0) then Sleep(1);
     seed := (seed * 6364136223846793005 + 1442695040888963407) and $7FFFFFFFFFFFFFFF;
     i := (seed shr 20) and (Cells - 1);
     j := (seed shr 40) and (Cells - 1);
@@ -171,9 +175,19 @@ begin
 end;
 
 var
-  w, i, majors, minors, checked: Integer;
+  w, i, majors, minors, checked, stops, longest: Integer;
 
 begin
+  Repark := ParamStr(1) = 'repark';
+  Routines := 4;
+  Cells := 2048;
+  Rounds := 60000;
+  if Repark then
+  begin
+    Routines := MaxRoutines;
+    Cells := 256;
+    Rounds := 16000;
+  end;
   if not GcConfigure(-1, 1048576) then
     Halt(1);
   GcProbeAuditMinors;
@@ -187,7 +201,8 @@ begin
   { a full collection ages the shelves }
   if GcCollect <> 1 then
     Halt(1);
-  if not GcConfigure(50, 1048576) then
+  if Repark then GcProbeMode(True)
+  else if not GcConfigure(50, 1048576) then
     Halt(1);
   Workers.Add(Routines);
   for w := 0 to Routines - 1 do
@@ -201,6 +216,16 @@ begin
     Sleep(1);
   end;
   Workers.Wait;
+  if Repark then
+  begin
+    { Under GCSTRESS another allocator can start a new cycle before
+      the caller can read its stop counters. Read a completed young
+      cycle with the workers retired. }
+    if GcCollect <> 1 then Halt(1);
+    GcProbeStops(stops, longest);
+    if (stops < 2) or (longest <= 0) then Halt(2);
+    GcProbeMode(False);
+  end;
   if GcCollect <> 1 then
     Halt(1);
   for w := 0 to Routines - 1 do
@@ -212,7 +237,8 @@ begin
     WriteLn('gcsnapshot: ', Failures, ' cells read back wrong');
     Halt(1);
   end;
-  if (HeapStat(22) > 1) and (GcProbeAudited < 3) then
+  if Repark and (checked < 3) then Halt(3);
+  if not Repark and (HeapStat(22) > 1) and (GcProbeAudited < 3) then
   begin
     WriteLn('gcsnapshot: ', GcProbeAudited, ' full collections audited of ', checked, ', 3 at least');
     Halt(1);

@@ -749,11 +749,16 @@ receiver and arguments of a `pas` call. Publishing the parent link and
 pinned cells into a closure also uses the pointer barrier. The next
 argument may run a collection after an earlier cell has been allocated.
 
+When sending a string, slice or record through a channel, the compiler
+keeps the managed words live in the sending frame while allocating the
+box. The typed copy into that box publishes its pointers to the marker.
+The channel can retain the value after the sending routine returns.
+
 Each unit carries one byte in the current write-barrier section. The
 linker counts those bytes across all linked units. `PasGcStart` enables
 generations when every unit uses the current barriers. A program
-linked with an older unit uses full collections. The stress, poison and verify modes use the same
-barriers, young collections and concurrent full mark. With verify or
+linked with an older unit uses full collections. Stress, poison and
+verify use the same barriers and concurrent marking. With verify or
 poison enabled, sweeping finishes before the program runs again. Stress
 can promote a span with only a few occupied slots on each refill. It
 charges the full size of each span promoted by a young collection.
@@ -776,7 +781,7 @@ assembly of the two machines.
 Otherwise the store takes the heap's lock. A place in an old object
 remembers its page: one bit for each 8 KiB page of the heap, under two
 levels of summary words, so a collection finds the written pages without
-reading the table. While a full mark runs, the store also gives the
+reading the table. While a concurrent mark runs, the store also gives the
 collector the pointer it overwrites and the pointer it writes, both
 ends, as Go's hybrid barrier does (`runtime/mbarrier.go`).
 
@@ -803,22 +808,34 @@ bits, up to 64 pages per job. With enough jobs the collector wakes its
 full worker budget. `GcProbeCardWork(Workers, Busiest)` reports how
 many workers scanned remembered pages in the last minor and the largest
 number of pages scanned by one worker. The young collection then sweeps
-the spans containing young objects. A full collection is due when the bytes that survived have grown past the
-goal since the last full one, or after two minutes, as Go bounds the
-wait with `forcegcperiod`; `GcCollect` always runs a full one.
+the spans containing young objects. A full collection is due when the
+bytes that survived have grown past the goal since the last full one,
+or after two minutes, as Go bounds the wait with `forcegcperiod`.
+An explicit `GcCollect` requests a full collection.
 
 The first full collection is the one of section 2. After it, on a
-machine with more than one processor, a full collection stops the
-world to start, then marks with the program running: the roots in
-batches of 8,192 records under a budget of half a millisecond a stop,
-the stacks of parked routines claimed one by one while their routines
-sleep, and the heap by this collection's M and by the Ms that have
-nothing to run. Those join the marking as they do when the world is
-stopped (2.5, P95d and P219: a worker gives half of what it holds to
-the shared stack and asks for one more worker as the work grows) and
-leave it when a routine wants them, giving every block they hold to
-the others; the M that polls helps for 64 looks of its drain between
-two looks at the network and the timers. Go's concurrent mark is
+machine with more than one processor, both kinds of collection stop
+the world to start and then mark with the program running. A young
+collection detaches the dirty pages and the changed stack list. The
+collector claims the selected parked stacks one at a time. Idle workers
+and the collector share the page jobs. A write that erases or installs
+a pointer shades that value. Channel transfers shade it on the system
+stack before the receiver can run. Allocations made during the trace
+survive that cycle. Before termination the collector follows scheduler
+events since the cut, including routines that ran and parked again.
+It rereads their saved registers and stacks. It claims parked routines
+outside the stop for a long list and checks the remaining routines in
+short stopped visits. If the scheduler log overflows, it checks all
+routines this way and rebuilds the root set at the next cut. It drains
+pending writes and resumes the program for any further tracing before
+it tries to finish again.
+
+For stacks that could not be claimed, each stop visits up to 8,192
+records under a half-millisecond budget. Idle Ms join the collector
+to trace the heap. A worker puts half its pending blocks on the shared
+stack and asks for help as its work grows (section 2.5). When a routine
+needs its M, the worker hands its blocks to the other markers. The polling M helps for 64 drain iterations
+between checks of the network and timers. Go's concurrent mark is
 helped the same way by the Ps that are idle: `gcDrain` with
 `gcDrainIdle` returns when `pollWork` finds something to run
 (`runtime/mgcmark.go`, `runtime/proc.go`). The collection stops the
@@ -826,8 +843,8 @@ world once more to finish, and sweeps with the program running.
 `HeapStat(14)` gives the most workers the mark had at once.
 
 The write barrier uses a page index to recognize destinations outside
-the stacks of routines that have stayed asleep. A full mark updates the
-index while it owns each parked stack. It indexes the remaining stacks
+the stacks of routines that have stayed asleep. A concurrent mark updates the
+index while it owns each selected parked stack. It indexes the remaining stacks
 during their stopped root visits. Until the collector publishes the
 completed index, a store to an unclassified destination records the
 incoming value or requests a full root scan. If a routine runs or

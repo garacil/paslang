@@ -1,0 +1,97 @@
+{ This file is part of paslang's benchmarks.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  GPL version 3 or later. See COPYING. }
+
+{ Keep 100,000 routines parked. Wake 30,000 to allocate a private
+  object, then time a young collection and read every object back. With
+  the overflow argument, wake 70,000 after the young mark starts to fill
+  the scheduler log while the collector owns its snapshot. }
+program changedstacks;
+uses pasheap, pastime;
+
+const Total = 100000;
+var Ready, Warm, Done, WorkerDone: WaitGroup;
+  Hot, Events: Integer;
+  Overflow: Boolean;
+  WakeHot, Finish: chan of Integer;
+  I, Bad, Claimed, Left, Seen, Skipped, Stops, Longest: Integer;
+procedure Waiter(Id: Integer);
+var P: ^Integer; N: Integer;
+begin
+  Ready.Done;
+  if Id <= Hot then
+  begin
+    N := Recv(WakeHot);
+    New(P);
+    P^ := Id;
+    Warm.Done;
+    N := Recv(Finish);
+    if P^ <> Id then AtomicAdd(@Bad, 1);
+  end
+  else N := Recv(Finish);
+  Done.Done;
+end;
+
+procedure WakeDuringMark;
+begin
+  while not GcProbeMarkActive do Yield;
+  Close(WakeHot);
+  Warm.Wait;
+  Events := AtomicLoad(GcRootN);
+  GcProbeReleaseMarker;
+  WorkerDone.Done;
+end;
+
+begin
+  Overflow := ParamStr(1) = 'overflow';
+  Hot := 30000;
+  if Overflow then Hot := 70000;
+  if not GcConfigure(-1, 4194304) then Halt(1);
+  WakeHot := MakeChan();
+  Finish := MakeChan();
+  Ready.Add(Total);
+  Warm.Add(Hot);
+  Done.Add(Total);
+  for I := 1 to Total do pas Waiter(I);
+  Ready.Wait;
+  Sleep(30);
+  GcCollect;
+  GcCollect;
+  GcProbeStops(Stops, Longest);
+  WriteLn('full ',Stops,' longest ',Longest,' pause ',HeapStat(9));
+  GcProbeMode(True);
+  if Overflow then
+  begin
+    GcProbeGateFirstStop;
+    WorkerDone.Add(1);
+    pas WakeDuringMark;
+  end
+  else
+  begin
+    Close(WakeHot);
+    Warm.Wait;
+    Sleep(30);
+  end;
+  GcCollect;
+  if Overflow then WorkerDone.Wait;
+  GcProbeRootWork(Seen, Skipped);
+  GcProbeParkWork(Claimed, Left);
+  GcProbeStops(Stops, Longest);
+  WriteLn('young roots ',Seen,' skipped ',Skipped,' claimed ',Claimed,' remaining ',Left,
+     ' stops ',Stops,' longest ',Longest,' pause ',HeapStat(9),' mark ',HeapStat(17));
+  if Overflow then
+  begin
+    WriteLn('scheduler events ', Events);
+    if Events <= Length(GcRootLog) then Halt(4);
+    GcCollect;
+    GcProbeRootWork(Seen, Skipped);
+    if Seen < Total then Halt(5);
+    GcCollect;
+    GcProbeRootWork(Seen, Skipped);
+    if Skipped < Total - 100 then Halt(6);
+  end
+  else if Seen < Hot then Halt(2);
+  Close(Finish);
+  Done.Wait;
+  if Bad <> 0 then Halt(3);
+end.
