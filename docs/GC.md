@@ -744,10 +744,15 @@ fresh, `s := s + c` appended in place) read the assignment they always
 read. The destination is read before the call, so a store through nil
 faults at the statement, as Go checks nil before its barrier.
 
-An object file whose stores are tracked adds a byte to a section,
-`pasgcunits`, and the link compares the section's size with the number
-of object files: generations are on when every one of the program's has
-it (`PasGcStart`). The stress, poison and verify modes use the same
+The compiler applies the ordinary managed stores when it captures the
+receiver and arguments of a `pas` call. Publishing the parent link and
+pinned cells into a closure also uses the pointer barrier. The next
+argument may run a collection after an earlier cell has been allocated.
+
+Each unit carries one byte in the current write-barrier section. The
+linker counts those bytes across all linked units. `PasGcStart` enables
+generations when every unit uses the current barriers. A program
+linked with an older unit uses full collections. The stress, poison and verify modes use the same
 barriers, young collections and concurrent full mark. With verify or
 poison enabled, sweeping finishes before the program runs again. Stress
 can promote a span with only a few occupied slots on each refill. It

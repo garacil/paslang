@@ -6281,6 +6281,7 @@ check-routine-ids: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.
 check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@python3 -I scripts/check_gc_unit_abi.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@set -e; \
 	for profile in amd64/base amd64/native arm64/base arm64/max; do \
 	  target=$${profile%/*}; cpu=$${profile#*/}; \

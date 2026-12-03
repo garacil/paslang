@@ -27,6 +27,11 @@ interface
 uses
   pasast;
 
+const
+  { Only units that emit this generation's complete write barriers may
+    enable the generational collector together (driver linker script). }
+  GcUnitSection = 'pasgcunits2';
+
 function EmitAmd64(const Prog: TProgram): string;
 function EmitArm64(const Prog: TProgram): string;
 
@@ -28066,6 +28071,9 @@ begin
     end;
     Exit;
   end;
+  { A fresh scope can be allocated black while its pinned cells still
+    await marking. Publish each edge through the ordinary pointer store
+    (Go runtime/mbarrier.go, insertion barrier). }
   k := Length(pr.Pins);
   if FArm then
   begin
@@ -28076,15 +28084,24 @@ begin
     if pr.Nest > 1 then
     begin
       EmitLink(pr.Nest - 1);
-      Line('  ldr x0, [sp]');
-      Line('  str x27, [x0]');
+      Line('  ldr x1, [sp]');
+      if FStoreBarriers then
+      begin
+        Line('  mov x0, x27');
+        Line('  bl rt_gcstorep');
+      end
+      else
+        Line('  str x27, [x1]');
     end;
     for i := 0 to k - 1 do
     begin
       LoadVar(pr.Pins[i]);
       Line('  ldr x9, [sp]');
-      Imm('x10', 8 + 8 * i);
-      Line('  str x0, [x9, x10]');
+      AddImmArmT('x1', 'x9', 8 + 8 * i, 'x10');
+      if FStoreBarriers then
+        Line('  bl rt_gcstorep')
+      else
+        Line('  str x0, [x1]');
     end;
     Ppop('x2');
     Line('  add x2, x2, #8');
@@ -28098,14 +28115,27 @@ begin
   if pr.Nest > 1 then
   begin
     EmitLink(pr.Nest - 1);
-    Line('  movq (%rsp), %rax');
-    Line('  movq %r10, (%rax)');
+    Line('  movq (%rsp), %rsi');
+    if FStoreBarriers then
+    begin
+      Line('  movq %r10, %rdi');
+      Line('  call rt_gcstorep');
+    end
+    else
+      Line('  movq %r10, (%rsi)');
   end;
   for i := 0 to k - 1 do
   begin
     LoadVar(pr.Pins[i]);
     Line('  movq (%rsp), %rcx');
-    Line('  movq %rax, ' + IntToStr(8 + 8 * i) + '(%rcx)');
+    if FStoreBarriers then
+    begin
+      Line('  movq %rax, %rdi');
+      Line('  leaq ' + IntToStr(8 + 8 * i) + '(%rcx), %rsi');
+      Line('  call rt_gcstorep');
+    end
+    else
+      Line('  movq %rax, ' + IntToStr(8 + 8 * i) + '(%rcx)');
   end;
   Line('  popq %rdx');
   Line('  leaq 8(%rdx), %rdx');
@@ -59064,7 +59094,7 @@ begin
     end;
   if Prog.IsUnit then
   begin
-    Line('.section pasgcunits,"a"');
+    Line('.section ' + GcUnitSection + ',"a"');
     Line('  .byte 1');
   end;
   { The globals that hold a pointer, for the collector (P95b): address,

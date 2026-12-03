@@ -349,3 +349,27 @@ Both binaries exceeded the 10 ms request target in at least one held
 run. Service request latency therefore remains an open measurement.
 The separate NODE16 workload adds 10,000 waiters and replaces
 512 sessions per second for 30 minutes.
+
+## Captured arguments of a spawned call (P716)
+
+The three `spawnargs` programs send 8,192 replies in batches of 32.
+Each worker receives an integer and a record containing a string by
+value. All four executables produced the checksum 33,710,080. On
+2026-12-03, eight interleaved runs on four physical cores of the
+Ryzen 7 4800H gave the following median process times, including
+startup and exit. Other validation jobs shared the host.
+
+| Implementation | Elapsed (ms) |
+|---|---:|
+| P710 | 11.260 |
+| P716 | 12.067 |
+| Go 1.27.4 | 21.091 |
+| Rust 1.100.0 | 311.340 |
+
+The Paslang disassembly has a store barrier for each captured cell
+pointer in the closure. Go passes one environment to `runtime.newproc`
+and emits a conditional write barrier. The Rust benchmark creates a
+scoped OS thread per call and waits for each batch. Run the programs
+with four cores, `PASLANG_MAXPROCS=4` and `GOMAXPROCS=4`. Compile
+Paslang with `-cpu native`, Go with `GOAMD64=v3`, and Rust with
+`-C opt-level=3 -C target-cpu=x86-64-v3`.
