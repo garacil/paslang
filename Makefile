@@ -6324,6 +6324,8 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # routine's own frame is not tracked at all; a full collection that
 # marks beside the program is given every pointer a store erases; and a
 # store into a closure's box or of a record from any source is tracked.
+# P718: a read of the runtime gives the kernel a buffer in the stack its
+# routine has then, wherever that stack moved before the system call.
 .PHONY: check-gc-stores
 check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@set -e; \
@@ -6396,8 +6398,16 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$q > $$q.got; \
 	    diff -u testdata/gcblockstore.out $$q.got; \
 	  done; \
+	  : four routines find the sums of the arrays they dropped beside the reads of the background collections P718; \
+	  p=$(BUILDDIR)/gcstackread-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcstackread.paslang; \
+	  for modes in "" PASLANG_GCVERIFY=1 "PASLANG_GCVERIFY=1 PASLANG_ASYNCPREEMPTOFF=1"; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS -u PASLANG_ASYNCPREEMPTOFF $$modes PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got || { cat $$p.got; echo "gcstackread $$profile $$modes"; exit 1; }; \
+	    diff -u testdata/gcstackread.out $$p.got; \
+	  done; \
 	  echo "ok gcstores $$profile"; \
 	done
+	@python3 -I scripts/check_stackread.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
 	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/pasheap.s
 	@python3 -I scripts/check_quietstore.py $(A64DIR)/pasheap.s --arm
 	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/gcquietstore-amd64-base.s --runtime

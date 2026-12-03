@@ -1,0 +1,148 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P718: the routine that runs the background full collections reads its
+  eventfd into a local of its frame. A stack that moves must take that
+  buffer with it: the kernel wrote the count into the stack the routine
+  had left, eight bytes at the place where a routine that took that
+  stack keeps the length of a slice.
+
+  Four routines hold four slices each in their frames, the last one's
+  length at that place, and add up the last byte of every array they
+  drop; a fifth changes the goal so that full collections stay due and
+  the reader keeps reading. The program checks the sums.
+
+  With the argument slow one routine does the same a millisecond at a
+  time until eight more full collections have run: under gdb,
+  scripts/check_stackread.py moves the reader's stack at each of its
+  checks and looks at every buffer it gives the kernel, and a reader
+  that the debugger holds at each check is not there asked to stop for
+  a collection every time, as the four routines ask. }
+program gcstackread;
+uses pasheap;
+
+const
+  Workers = 4;
+  Rounds = 512;
+
+var
+  Group: WaitGroup;
+  Totals: array[0..Workers - 1] of Integer;
+  J, Wrong: Integer;
+
+{ Held is the first local: its last slice's length is the word a stale
+  read of the reader overwrote. }
+procedure Allocate(Id: Integer);
+var
+  Held: array[0..3] of array of Byte;
+  I, Slot, Sum: Integer;
+begin
+  Sum := 0;
+  for I := 1 to Rounds do
+  begin
+    Slot := I mod 4;
+    if I > 4 then
+      Sum := Sum + Held[Slot][High(Held[Slot])];
+    Held[Slot] := nil;
+    SetLength(Held[Slot], 65536 + 8 * ((I + Id) mod 10));
+    Held[Slot][High(Held[Slot])] := Byte((I + Id) mod 127);
+    if I mod 7 = 0 then
+      Yield;
+  end;
+  for I := 0 to 3 do
+    Sum := Sum + Held[I][High(Held[I])];
+  Totals[Id] := Sum;
+  Group.Done;
+end;
+
+function Goal(I: Integer): Integer;
+begin
+  case I mod 4 of
+    0: Result := 0;
+    1: Result := 131072;
+    2: Result := 524288;
+  else
+    Result := High(Integer);
+  end;
+end;
+
+procedure Tune;
+var
+  I: Integer;
+begin
+  for I := 1 to 750 do
+  begin
+    if not GcConfigure(0, Goal(I)) then
+      Halt(1);
+    Yield;
+  end;
+  if not GcConfigure(0, 262144) then
+    Halt(2);
+  Group.Done;
+end;
+
+procedure Slow;
+const
+  Fulls = 8;
+var
+  Held: array[0..3] of array of Byte;
+  I, Young, First, Full: Integer;
+begin
+  GcProbeGenerationStages(Young, First);
+  I := 0;
+  repeat
+    Inc(I);
+    if not GcConfigure(0, Goal(I)) then
+      Halt(1);
+    Held[I mod 4] := nil;
+    SetLength(Held[I mod 4], 65536 + 8 * (I mod 10));
+    Held[I mod 4][High(Held[I mod 4])] := Byte(I mod 127);
+    Sleep(1);
+    GcProbeGenerationStages(Young, Full);
+  until (Full - First >= Fulls) or (I = 60000);
+  if Full - First < Fulls then
+    Halt(7);
+  for I := 0 to 3 do
+    if Length(Held[I]) < 65536 then
+      Halt(8);
+  if HeapCheck <> 0 then
+    Halt(6);
+  WriteLn('ok ', Fulls, ' full collections');
+end;
+
+function Expected(Id: Integer): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 1 to Rounds do
+    Inc(Result, (I + Id) mod 127);
+end;
+
+begin
+  if not GcConfigure(100, 8 * 1048576) then
+    Halt(3);
+  if GcCollect <> 1 then
+    Halt(4);
+  if ParamStr(1) = 'slow' then
+  begin
+    Slow;
+    Exit;
+  end;
+  Group.Add(Workers + 1);
+  for J := 0 to Workers - 1 do
+    pas Allocate(J);
+  pas Tune;
+  Group.Wait;
+  Wrong := 0;
+  for J := 0 to Workers - 1 do
+    if Totals[J] <> Expected(J) then
+    begin
+      WriteLn('routine ', J, ' added ', Totals[J], ', not ', Expected(J));
+      Inc(Wrong);
+    end;
+  if Wrong <> 0 then
+    Halt(5);
+  if HeapCheck <> 0 then
+    Halt(6);
+  WriteLn('ok ', Workers, ' sums');
+end.

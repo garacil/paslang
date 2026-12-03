@@ -414,6 +414,28 @@ raise after the stack grew twice in a try read an unmapped stack
 first return past it went back to the old stack and every allocation
 after that went to the persistent heap, never collected (`growgc`).
 
+A move adjusts the words the maps call pointers and leaves a number
+alone, as Go's collector does not update a `uintptr` (`unsafe.Pointer`:
+"a uintptr is an integer, not a reference"). The routine of the
+background collections read its eventfd into a local and handed the
+address down as an `Integer`, kept in a register and a frame word
+across the check of the read's loop. A stack moved at that check, as
+every stack is after each cycle under `PASLANG_GCVERIFY`, left the
+number on the old stack; the kernel wrote the count, 1, into the eight
+bytes 56 below the top of it, and the old stack was already the first
+one the spare cache gave out. Four routines that summed the last bytes
+of their arrays found a slice of length 1 there, once in some hundreds
+of runs. `BootRead` takes a `Pointer` now and makes it a number only as
+an argument of the routine that makes the system call, whose prologue
+moves the argument registers with the stack and which checks nothing
+after it; Go's `runtime.read` takes `unsafe.Pointer` and is `NOSPLIT`
+(`stubs2.go`, `sys_linux_amd64.s`, `sys_linux_arm64.s`), and
+`netpoll_epoll.go` reads its eventfd into a local so. `gcstackread`
+checks the sums, and under gdb `scripts/check_stackread.py` moves the
+reader's stack at each check of that path, on both machines, and looks
+at the buffer of every read, an interrupted one repeated too (P718,
+1.3.118).
+
 A frame's locals are read by the map only where they hold something
 (P284, 1.1.138). The prologue used to clear every local with a pointer
 word, since each call's map counted it from the routine's start, the

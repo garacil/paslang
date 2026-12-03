@@ -15407,6 +15407,17 @@ that carries a pointer through an `Integer` variable or an untyped
 `Pointer` and then stores it through an integer type hides it from the
 collector, as `*(*uintptr)(unsafe.Pointer(&x))` does in Go; it stores
 the pointer through a pointer type instead (`PPointer(a)^ := p`).
+A number does not follow a stack either. A routine's stack moves when
+it grows: the pointers that its frames hold into it are adjusted, and
+an `Integer` that held the address of a local still names the stack
+the routine has left, which another routine may have taken. The
+address of a local stays a pointer up to the call that takes it,
+`Syscall(nr, fd, @buf, 512)`, as Go asks that the conversion of a
+pointer to `uintptr` stand in the system call's own argument list
+(`unsafe.Pointer`, rule 4). The runtime's read of the collector's
+eventfd kept its buffer as a number across a loop until 1.3.118: after
+a move there the kernel wrote the count into the old stack, over the
+length of a slice that another routine kept in it.
 `PASLANG_GCAUDIT=1` finds such code: it checks every minor collection
 against a full trace and stops the program at the first young object
 that a store did not report, with the slot that names it. It also
