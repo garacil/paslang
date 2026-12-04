@@ -822,6 +822,7 @@ type
     function RotInPlaceMem(S: PStmt): Boolean;
     procedure EmitRotMem(E: PExpr);
     procedure EmitAppend(E: PExpr);
+    function HoldsPointer(Typ: LongInt): Boolean;
     procedure BoxSetup(const Pr: TProc);
     procedure EmitClosure(E: PExpr);
     function RotInPlace(S: PStmt): Boolean;
@@ -27908,11 +27909,53 @@ end;
   field's address and the routine reaches it as it reaches a var
   parameter's, so no other code changes. Its nested routines get the
   box as their link (EmitLink), and see the variable at its field. The
-  collector scans the block conservatively. }
+  collector scans the block conservatively.
+
+  The link and a parameter go into the box as the language assigns a
+  value of their type to a place of the heap (P746, 1.3.123): the
+  collector's store of a pointer (rt_gcstorep), of a string
+  (GcProbeStringAssign, which marks its characters shared as any
+  assignment does), of a slice (GcProbeSliceAssign), of a block
+  (GcProbeMove, or GcProbeMoveValue and rt_strshare for one that holds
+  strings), the routines BlockAssign and BoxVarTrack write for the
+  assignments of the body. They were machine moves, and two things
+  followed. A block made while a collection marks beside the program
+  lies in a span of that mark, which the mark neither marks nor reads,
+  and once the copy is made the parameter's slot holds the field's
+  address: an argument that nothing but the call named, in a routine
+  whose stack the mark read at a later stop, was named by nothing the
+  mark reads and was freed under the closure, and so was the box of
+  the parent that only the link named. And a const string copied word
+  by word kept the caller's characters without the mark that makes a
+  write copy them first, so the closure saw what the caller wrote
+  afterwards. Go moves a parameter that a closure takes to the heap
+  with the typed move of its prologue (paramsToHeap in
+  golang/src/cmd/compile/internal/ssagen/ssa.go: newHeapaddr, then
+  s.move), and its compiler leaves the barrier out of a store into an
+  object just allocated only when what is stored cannot be a heap
+  pointer (needwb in cmd/compile/internal/ssacompile/writebarrier.go:
+  "Lastly, check if the values we're writing might be heap pointers.
+  If they aren't, we don't need a write barrier"). So a word whose
+  type holds no pointer (HoldsPointer) is moved as before. Each of
+  these stores is a call, after which the box is read again from its
+  slot; the frame is complete by then (MapBegin) and the parameter is
+  still in its slot, where a collection that stops the routine inside
+  the call finds it. pasheap itself is compiled with no such calls
+  (FStoreBarriers). testdata/gcboxparam, testdata/boxconst. }
+function TEmitter.HoldsPointer(Typ: LongInt): Boolean;
+var
+  w: TGcBits;
+begin
+  w := nil;
+  GcMark(Typ, 0, w, 0);
+  Result := GcAny(w);
+end;
+
 procedure TEmitter.BoxSetup(const Pr: TProc);
 var
   i, j, off, box: LongInt;
-  isPar, byAddr: Boolean;
+  isPar, byAddr, tracked: Boolean;
+  smap: string;
   offs: array of LongInt;
   idx: array of SizeInt;
 begin
@@ -27945,26 +27988,40 @@ begin
     Imm('x0', off + 8);
     GcArg('1', 'x1');
     Line('  bl rt_alloc');
-    if Pr.Nest > 0 then
+    if (Pr.Nest > 0) and not FStoreBarriers then
     begin
       LinkInto('x9');
       Line('  str x9, [x0]');
     end;
     Line('  add x0, x0, #8');
     StFP('x0', box);
+    if (Pr.Nest > 0) and FStoreBarriers then
+    begin
+      Line('  sub x1, x0, #8');
+      LinkInto('x0');
+      Line('  bl rt_gcstorep');
+      LdFP('x0', box);
+    end;
   end
   else
   begin
     Line('  movq $' + IntToStr(off + 8) + ', %rdi');
     GcArg('1', 'rsi');
     Line('  call rt_alloc');
-    if Pr.Nest > 0 then
+    if (Pr.Nest > 0) and not FStoreBarriers then
     begin
       LinkInto('rcx');
       Line('  movq %rcx, (%rax)');
     end;
     Line('  leaq 8(%rax), %rax');
     Line('  movq %rax, ' + IntToStr(box) + '(%rbp)');
+    if (Pr.Nest > 0) and FStoreBarriers then
+    begin
+      Line('  leaq -8(%rax), %rsi');
+      LinkInto('rdi');
+      Line('  call rt_gcstorep');
+      Line('  movq ' + IntToStr(box) + '(%rbp), %rax');
+    end;
   end;
   for i := 0 to High(idx) do
   begin
@@ -27979,9 +28036,41 @@ begin
           holds its value, not the address (P445) }
         byAddr := FSym[j].ByRef and (not Pr.Params[off].ByRef);
       end;
+    { Self and a parameter by reference are addresses; a value is told
+      to the collector when its type holds a pointer }
+    tracked := FStoreBarriers and isPar and
+      (HoldsPointer(FSym[j].Typ) or ((not byAddr) and (FSym[j].ByRef or SameSym(FSym[j].Name, 'self'))));
+    smap := '';
+    if tracked and byAddr and (not IsStr(FSym[j].Typ)) and (not IsDyn(FSym[j].Typ)) then
+      smap := StrMap(FSym[j].Typ);
     if FArm then
     begin
-      if isPar and byAddr then
+      if tracked then
+      begin
+        { the place, then the value or the address the value arrived at }
+        AddImmArmT('x1', 'x0', offs[i], 'x10');
+        LdFP('x0', FSym[j].Off);
+        if not byAddr then
+          Line('  bl rt_gcstorep')
+        else if IsStr(FSym[j].Typ) then
+          Line('  bl p_f.7_pasheap19_gcprobestringassign')
+        else if IsDyn(FSym[j].Typ) then
+          Line('  bl p_f.7_pasheap18_gcprobesliceassign')
+        else
+        begin
+          Imm('x2', SlotSize(FSym[j].Typ));
+          if smap = '' then
+            Line('  bl p_f.7_pasheap11_gcprobemove')
+          else
+          begin
+            Line('  bl p_f.7_pasheap16_gcprobemovevalue');
+            LeaS(smap, 'x1');
+            Line('  bl rt_strshare');
+          end;
+        end;
+        LdFP('x0', box);
+      end
+      else if isPar and byAddr then
       begin
         Inc(FLab);
         LdFP('x9', FSym[j].Off);
@@ -28004,7 +28093,32 @@ begin
     end
     else
     begin
-      if isPar and byAddr then
+      if tracked then
+      begin
+        Line('  movq ' + IntToStr(FSym[j].Off) + '(%rbp), %rdi');
+        Line('  leaq ' + IntToStr(offs[i]) + '(%rax), %rsi');
+        if not byAddr then
+          Line('  call rt_gcstorep')
+        else if IsStr(FSym[j].Typ) then
+          Line('  call p_f.7_pasheap19_gcprobestringassign')
+        else if IsDyn(FSym[j].Typ) then
+          Line('  call p_f.7_pasheap18_gcprobesliceassign')
+        else
+        begin
+          Line('  movl $' + IntToStr(SlotSize(FSym[j].Typ)) + ', %edx');
+          if smap = '' then
+            Line('  call p_f.7_pasheap11_gcprobemove')
+          else
+          begin
+            Line('  call p_f.7_pasheap16_gcprobemovevalue');
+            Line('  movq %rax, %rdi');
+            Line('  leaq ' + smap + '(%rip), %rsi');
+            Line('  call rt_strshare');
+          end;
+        end;
+        Line('  movq ' + IntToStr(box) + '(%rbp), %rax');
+      end
+      else if isPar and byAddr then
       begin
         Line('  movq ' + IntToStr(FSym[j].Off) + '(%rbp), %rsi');
         Line('  leaq ' + IntToStr(offs[i]) + '(%rax), %rdi');

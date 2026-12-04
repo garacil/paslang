@@ -374,6 +374,40 @@ with four cores, `PASLANG_MAXPROCS=4` and `GOMAXPROCS=4`. Compile
 Paslang with `-cpu native`, Go with `GOAMD64=v3`, and Rust with
 `-C opt-level=3 -C target-cpu=x86-64-v3`.
 
+## Closures that keep their routine's parameters (P746)
+
+The three `closures` programs make 8,000,000 closures. Each keeps a
+pointer, a string (a `const` parameter in Paslang) and a number of the
+routine that makes it and goes into one of 64 places of an array, and
+one of the others is called each time. The cells and the strings are
+made before the loop; Rust shares them with `Rc` and frees a closure
+when its place is overwritten. All four executables printed
+31,999,926,751,128. On 2026-12-04, 31 runs of each in turn on four
+physical cores of the Ryzen 7 4800H gave these median process times,
+startup and exit included.
+
+| Implementation | Elapsed (ms) | A closure (ns) |
+|---|---:|---:|
+| Paslang 1.3.122 | 616.00 | 77.0 |
+| Paslang 1.3.123 | 672.93 | 84.1 |
+| Go 1.27.4 | 183.28 | 22.9 |
+| Rust 1.100.0 | 91.75 | 11.5 |
+
+1.3.123 stores the pointer and the string into the closure's block
+through the collector. 1.3.122 moved them with the machine and lost
+them to a collection that marked meanwhile. The pointer costs 4 ns and
+the string 4.5 ns.
+
+Paslang takes 3.7 times as long as Go here, and 3.4 times before the
+change: a closure that keeps only the number takes 536 ms in 1.3.122.
+A sampler gave 55 to 60% of the process to the store of the routine
+value into the array and 13% to the allocation of the block. A routine value is two words, and its
+store takes the collector's locked move of a block where a pointer
+takes a short stub. Go's function value is one word, stored after one
+test of `runtime.writeBarrier`. P748 tracks the store of a routine
+value, the allocation of the block and its string. Build and pin the
+three programs as for `spawnargs` above.
+
 ## Concurrent young marking (P711)
 
 On 2026-12-03, the four-core runs on AMD Ryzen 7 4800H with Radeon Graphics used the same

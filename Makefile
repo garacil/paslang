@@ -987,6 +987,10 @@ GOLDEN_A64 += cstring
 GOLDEN += ptrchunk
 GOLDEN_A64 += ptrchunk
 
+# P746: a closure that keeps a const parameter keeps its value.
+GOLDEN += boxconst
+GOLDEN_A64 += boxconst
+
 # The core units are part of the language: every program links pasmap
 # (map[K] of V) and sees pasroutines (mutex, waitgroup, ...) without a
 # uses clause. They are compiled by paslangc itself, once per target.
@@ -6406,6 +6410,14 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for modes in "" PASLANG_GCPOISON=1 PASLANG_GCSTRESS=50 "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3"; do \
 	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS $$modes PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got || { cat $$p.got; echo "gcnewroutine $$profile $$modes"; exit 1; }; \
 	    diff -u testdata/gcnewroutine.out $$p.got; \
+	  done; \
+	  : the box of a routine takes its link and its parameters as an assignment does while a full collection marks beside the program P746; \
+	  p=$(BUILDDIR)/gcboxparam-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcboxparam.paslang; \
+	  python3 -I scripts/check_boxparam.py $$p.s $$arm; \
+	  for modes in "" PASLANG_GCPOISON=1 PASLANG_GCSTRESS=50 "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3"; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS $$modes PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got || { cat $$p.got; echo "gcboxparam $$profile $$modes"; exit 1; }; \
+	    diff -u testdata/gcboxparam.out $$p.got; \
 	  done; \
 	  : a pointer a string and a slice stored into a variable a closure took go through the collector P698; \
 	  p=$(BUILDDIR)/gcboxstore-$$target-$$cpu; \

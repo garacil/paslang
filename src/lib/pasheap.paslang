@@ -83,6 +83,7 @@ procedure GcProbeAuditMinors;
 procedure GcProbeAuditMajors;
 function GcProbeAudited: Integer;
 function GcProbeAuditedRoutines: Integer;
+function GcProbeAuditedBlocks: Integer;
 function GcProbeFullCollect: Integer;
 procedure GcProbeStringAssign(const Value: string; var Destination: string);
 procedure GcProbeStringMove(const Value: string; var Destination: string);
@@ -599,6 +600,7 @@ var
   { the routines not yet started that the audit found when a full mark
     ended (ProbeNewRoutineCheck) }
   AuditRoutines: Integer;
+  AuditBlocks: Integer;
   GlobalWrites, CapturedGlobals: Integer;
   DirtyGlobals: array [0..1, 0..4095] of Integer;
   GenLeaf: array [0..GenLeafWords - 1] of Integer;
@@ -6567,6 +6569,99 @@ begin
   end;
 end;
 
+{ The audit of a full collection, at its third end (P746): the blocks
+  made while the mark ran. They lie in the spans of the mark (GenNew),
+  which the mark neither marks nor reads (MarkPtr; MergeProbeSpans marks
+  them whole afterwards), so nothing follows what they hold: when the
+  mark ends, every pointer in such a block must name a marked block or
+  another block of the mark. One that does not was copied into the block
+  from a frame or a register by a store the collector was not told of,
+  and the sweep frees it under the block. Go allocates black during a
+  mark in the same way and for that reason keeps the barrier on a store
+  into an object just allocated when what is stored may be a heap
+  pointer (needwb, golang/src/cmd/compile/internal/ssacompile/
+  writebarrier.go).
+
+  The words read are those ScanObj would read: the words a descriptor
+  marks, tiled, every word of a block that may hold a pointer anywhere,
+  the words the span's bits mark; nothing of a span whose class holds no
+  pointer. The caches are flushed first, so SFreeIndex bounds the blocks
+  of each span, which were handed out one after another. A word that is
+  a number and happens to be the address of a block this collection
+  frees would stop the program too: the audit is a test's tool. }
+procedure AuditNewWord(Slot: Integer);
+var v: Integer;
+begin
+  v := RdW(Slot);
+  if AuditUnmarked(v) then
+  begin
+    ProbeLogHex('collector audit: the word at ', Slot);
+    ProbeLogHex('of a block made during the mark names the block at ', v);
+    Die('paslang: collector audit: a full collection did not mark what a block made while it marked holds: the block was filled with a store the collector was not told of');
+  end;
+end;
+
+procedure AuditNewTiled(A, NWords, Typ, J0: Integer);
+var ew, i, j: Integer;
+begin
+  if Typ = 0 then Exit;
+  if Typ = 1 then
+  begin
+    for i := 0 to NWords - 1 do AuditNewWord(A + i * 8);
+    Exit;
+  end;
+  ew := PInt(Typ)^ div 8;
+  if ew <= 0 then Exit;
+  j := J0 mod ew;
+  for i := 0 to NWords - 1 do
+  begin
+    if ((PInt(Typ + 16 + (j shr 6) * 8)^ shr (j and 63)) and 1) = 1 then AuditNewWord(A + i * 8);
+    j := j + 1;
+    if j = ew then j := 0;
+  end;
+end;
+
+procedure ProbeNewBlockCheck(H0: Integer);
+var span, base, esz, hb, used, idx, obj, i, k, bit0: Integer;
+begin
+  span := RdW(H0 + HSpans);
+  while span <> 0 do
+  begin
+    if ((RdW(span + SGen) and GenNew) <> 0) and ((RdW(span + SClass) and 1) = 0) then
+    begin
+      base := RdW(span + SBase);
+      if RdW(span + SState) = StLarge then
+      begin
+        AuditBlocks := AuditBlocks + 1;
+        AuditNewTiled(base, (RdW(span + SNPages) * PageSize) div 8, RdW(span + SLargeType), 0);
+      end
+      else if RdW(span + SState) = StSmall then
+      begin
+        esz := RdW(span + SElemSize);
+        hb := RdW(span + SHeapBits);
+        used := RdW(span + SFreeIndex);
+        for idx := 0 to used - 1 do
+        begin
+          obj := base + idx * esz;
+          AuditBlocks := AuditBlocks + 1;
+          if hb = 0 then
+            AuditNewTiled(obj + 8, (esz - 8) shr 3, RdW(obj), 0)
+          else
+          begin
+            bit0 := (obj - base) shr 3;
+            for i := 0 to (esz shr 3) - 1 do
+            begin
+              k := bit0 + i;
+              if ((RdW(hb + (k shr 6) * 8) shr (k and 63)) and 1) = 1 then AuditNewWord(obj + i * 8);
+            end;
+          end;
+        end;
+      end;
+    end;
+    span := RdW(span + SAll);
+  end;
+end;
+
 procedure RunProbeMark(H0: Integer; IndexDuringMark: Boolean; var Start, FirstPause: Integer);
 var
   allm, me, w, jobs, j, tables, snapshot, originalCount, untilNs: Integer;
@@ -6792,6 +6887,7 @@ begin
   if AtomicLoad(GcProbeReads) <> 0 then
     Die('probe: raw kernel output during concurrent trace');
   FlushCaches(H0);
+  if AuditMajors and not GenMinor then ProbeNewBlockCheck(H0);
   MergeProbeSpans(H0, snapshot, originalCount);
   MMarkNs := traced + Nanotime - termination;
   MLastScan := 0;
@@ -6824,6 +6920,13 @@ end;
 function GcProbeAuditedRoutines: Integer;
 begin
   Result := AuditRoutines;
+end;
+
+{ The blocks made while one of those collections marked, each found
+  with what it holds marked (P746). }
+function GcProbeAuditedBlocks: Integer;
+begin
+  Result := AuditBlocks;
 end;
 
 { In a stopped minor, preserve its marks before a full reachability

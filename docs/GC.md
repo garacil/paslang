@@ -908,7 +908,23 @@ for that reason leaves out the goroutines made after it listed the
 stacks: "they begin life without any roots" (`gcMarkRootPrepare`,
 `runtime/mgcmark.go`). Before 1.3.122 the sweep could free the block of
 a `pas` statement's arguments while the routine waited in a queue, and
-the routine started with what another allocation put there. Allocations
+the routine started with what another allocation put there. A routine
+whose nested routines use its variables keeps them in a block made at
+each call, and copies into it its parent's link and each parameter they
+use. A block made while a mark runs is one that mark never reads, so
+each of those copies is a store the collector hears of (1.3.123): the
+stub of a pointer's store for a pointer, `Self` and the link, the
+assignment of a string and of a dynamic array, the move of a record,
+with the marks of its strings. Go moves a parameter a closure takes to
+the heap with a typed move (`paramsToHeap`,
+`cmd/compile/internal/ssagen/ssa.go`) and keeps the barrier of a store
+into an object it has just allocated when what it stores may be a heap
+pointer (`needwb`, `cmd/compile/internal/ssacompile/writebarrier.go`).
+Before 1.3.123 the copies were machine moves: the sweep could free what
+the call alone named while the closure held it, and a closure that kept
+a `const` string shared its caller's characters with no mark of it, so
+what the caller wrote into its variable afterwards showed through the
+closure. Allocations
 made during the trace survive that cycle. Before termination the
 collector follows scheduler events since the cut, including routines
 that ran and parked again.
@@ -991,6 +1007,24 @@ every run at that word. 1.3.121, which has no such audit, fails the
 test where a routine reads a cell after something else was written in
 its block: in the first rounds of every run with `PASLANG_GCPOISON=1`
 and of most runs without.
+
+And it reads the blocks made while the mark ran, which the mark does
+not: when it ends, every pointer in such a block must name a marked
+block or another block of the mark. `GcProbeAuditedBlocks` counts
+them. In `testdata/gcboxparam` three makers hold in their frames
+cells, objects, strings and records that nothing else names, spin until
+a full mark runs beside them, and then give each one to a routine that
+keeps it in a closure, as a pointer parameter, as `Self`, as a `const`
+string, as a `const` record of two pointers or of a string and a
+pointer, or behind the link of a routine made inside another, and clear
+the place it came from. With any one of those stores made by the
+machine again, or all of them, the audit stops every run on both
+machines, and `scripts/check_boxparam.py` refuses the assembly.
+1.3.122, which has no such audit, fails every run of the test, plain
+and with `PASLANG_GCPOISON=1`: a closure finds what another allocation
+put where its cell was, or the program dies reading it.
+`testdata/boxconst` holds the value of a kept `const` parameter against
+the caller's later writes.
 
 ### 3.4 What it gave, and what is open
 

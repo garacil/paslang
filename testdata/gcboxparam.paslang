@@ -1,0 +1,335 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcboxparam;
+uses sysutils, pastime, pasheap;
+
+{ P746. What the box of a routine with a closure inside takes from its
+  parameters and from its link, while a full collection marks beside
+  the program.
+
+  A routine whose nested routines use its variables keeps them in a
+  block of the heap, made at each call: the parent's link, then a field
+  for each variable, and a parameter is copied into its field before
+  the body runs. A block made while a collection marks is in a span of
+  that mark, which the mark neither marks nor reads, and after the copy
+  the parameter's slot holds the field's address. So the copy is the
+  last the mark can hear of an argument that only the call named: 1.3.122
+  made it with machine moves, the sweep freed the argument, and the
+  closure read what another allocation put there. Now the link and each
+  parameter are stored as the language assigns a value of their type to
+  a place of the heap, as Go moves a parameter a closure takes to the
+  heap with a typed move (paramsToHeap, cmd/compile/internal/ssagen/
+  ssa.go) and keeps the barrier of a store into an object just made when
+  what is stored may be a pointer (needwb, cmd/compile/internal/
+  ssacompile/writebarrier.go).
+
+  Three makers each fill arrays in their frame with what nothing else
+  names, say they are ready and spin. The main routine then runs a full
+  collection, whose first stop finds the makers spinning, so their
+  stacks are read at a later stop. While the mark runs beside them they
+  give each thing to a routine that keeps it in a closure and clear the
+  place it came from, six ways:
+
+    0  a pointer parameter;
+    1  Self, the object of a method;
+    2  a const string, which arrives as an address: its characters;
+    3  a const record of two pointers, which arrives as an address;
+    4  a const record of a string and a pointer;
+    5  the link: a routine value made before the mark, whose parent's
+       box nothing else names, makes its own box when it is called.
+
+  The closures stay in the maker's frame. Every full collection is
+  audited (GcProbeAuditMajors): when its mark ends, every pointer in a
+  block made while it ran must name a marked block, or the program
+  stops there. After the collection each maker fills the heap again and
+  runs its closures, and each says whether what it kept is what it was
+  given. A shelf of cells the globals name gives every mark something
+  to read while the makers work. With one processor a full collection
+  stops the program and nothing is given beside a mark. The argument
+  measure prints the counts. }
+
+const
+  Makers = 3;
+  Batch = 24;
+  Rounds = 24;
+  Kinds = 6;
+  MakerShift = 40;
+  Total = Makers * Rounds * Kinds * Batch;
+  ShelfCells = 60000;
+
+type
+  PCell = ^TCell;
+  TCell = record
+    Value, Tag: Integer;
+  end;
+  TPair = record
+    A, B: PCell;
+    N: Integer;
+  end;
+  TNamed = record
+    Name: string;
+    C: PCell;
+  end;
+  TCheck = procedure;
+  TMake = function(D: PCell): TCheck;
+  THolder = class
+    V, W: Integer;
+    function Keeper(Id: Integer): TCheck;
+  end;
+
+var
+  Ready, Released, Good, Bad, Beside, Finished: Integer;
+  { the first closure that did not find what it was given: its number
+    and its kind, plus one }
+  BadWhich: Integer;
+  Nothing: TCheck;
+  NoMake: TMake;
+  Shelf: array of PCell;
+
+function NewCell(Id: Integer): PCell;
+begin
+  New(Result);
+  Result^.Value := Id;
+  Result^.Tag := Id * 3 + 7;
+end;
+
+function Whole(C: PCell; Id: Integer): Boolean;
+begin
+  Result := (C <> nil) and (C^.Value = Id) and (C^.Tag = Id * 3 + 7);
+end;
+
+function NameOf(Id: Integer): string;
+begin
+  Result := 'the name of number ' + IntToStr(Id);
+end;
+
+procedure Told(Id, Kind: Integer; Ok: Boolean);
+begin
+  if Ok then
+    AtomicAdd(@Good, 1)
+  else if AtomicAdd(@Bad, 1) = 1 then
+    AtomicStore(BadWhich, Id * 8 + Kind + 1);
+end;
+
+function KeepCell(Id: Integer; C: PCell): TCheck;
+begin
+  Result := procedure begin Told(Id, 0, Whole(C, Id)) end;
+end;
+
+function THolder.Keeper(Id: Integer): TCheck;
+begin
+  Result := procedure begin Told(Id, 1, (V = Id) and (W = Id * 3 + 7)) end;
+end;
+
+function KeepName(Id: Integer; const S: string): TCheck;
+begin
+  Result := procedure begin Told(Id, 2, S = NameOf(Id)) end;
+end;
+
+function KeepPair(Id: Integer; const P: TPair): TCheck;
+begin
+  Result := procedure begin Told(Id, 3, Whole(P.A, Id) and Whole(P.B, Id) and (P.N = Id)) end;
+end;
+
+function KeepNamed(Id: Integer; const R: TNamed): TCheck;
+begin
+  Result := procedure begin Told(Id, 4, (R.Name = NameOf(Id)) and Whole(R.C, Id)) end;
+end;
+
+{ the routine value Outer returns has Outer's box as its link, and its
+  own box when it is called takes that link as its first word }
+function Outer(Id: Integer; C: PCell): TMake;
+begin
+  Result := function(D: PCell): TCheck
+    begin
+      Result := procedure begin Told(Id, 5, Whole(C, Id) and Whole(D, Id)) end;
+    end;
+end;
+
+procedure NoCheck;
+begin
+end;
+
+function NoOuter(D: PCell): TCheck;
+begin
+  Result := Nothing;
+end;
+
+procedure Maker(M: Integer);
+var
+  cells, seconds: array[0..Batch - 1] of PCell;
+  holders: array[0..Batch - 1] of THolder;
+  names: array[0..Batch - 1] of string;
+  pairs: array[0..Batch - 1] of TPair;
+  nameds: array[0..Batch - 1] of TNamed;
+  makes: array[0..Batch - 1] of TMake;
+  checks: array[0..Kinds * Batch - 1] of TCheck;
+  run: TCheck;
+  filler: PCell;
+  r, i, k, n, id, given: Integer;
+begin
+  id := M shl MakerShift;
+  for r := 1 to Rounds do
+  begin
+    for i := 0 to Batch - 1 do
+    begin
+      k := id + Kinds * i;
+      cells[i] := NewCell(k);
+      holders[i] := THolder.Create;
+      holders[i].V := k + 1;
+      holders[i].W := (k + 1) * 3 + 7;
+      names[i] := NameOf(k + 2);
+      pairs[i].A := NewCell(k + 3);
+      pairs[i].B := NewCell(k + 3);
+      pairs[i].N := k + 3;
+      nameds[i].Name := NameOf(k + 4);
+      nameds[i].C := NewCell(k + 4);
+      makes[i] := Outer(k + 5, NewCell(k + 5));
+      seconds[i] := NewCell(k + 5);
+    end;
+    AtomicAdd(@Ready, 1);
+    { running, not asleep: a mark reads a sleeping routine's stack as it
+      begins, and a running one's at a later stop }
+    while (AtomicLoad(Released) < r) and not GcProbeMarkActive do ;
+    given := 0;
+    for i := 0 to Batch - 1 do
+    begin
+      k := id + Kinds * i;
+      n := Kinds * i;
+      checks[n] := KeepCell(k, cells[i]);
+      cells[i] := nil;
+      checks[n + 1] := holders[i].Keeper(k + 1);
+      holders[i] := nil;
+      checks[n + 2] := KeepName(k + 2, names[i]);
+      names[i] := '';
+      checks[n + 3] := KeepPair(k + 3, pairs[i]);
+      pairs[i].A := nil;
+      pairs[i].B := nil;
+      checks[n + 4] := KeepNamed(k + 4, nameds[i]);
+      nameds[i].Name := '';
+      nameds[i].C := nil;
+      checks[n + 5] := makes[i](seconds[i]);
+      makes[i] := NoMake;
+      seconds[i] := nil;
+      if GcProbeMarkActive then given := given + Kinds;
+    end;
+    AtomicAdd(@Beside, given);
+    while AtomicLoad(Released) < r do ;
+    { what the collection freed is taken again and written }
+    for i := 1 to 8 * Kinds * Batch do
+    begin
+      filler := NewCell(-i);
+      if filler^.Value <> -i then AtomicAdd(@Bad, 1);
+      if Length(NameOf(-i)) = 0 then AtomicAdd(@Bad, 1);
+    end;
+    filler := nil;
+    for n := 0 to Kinds * Batch - 1 do
+    begin
+      run := checks[n];
+      checks[n] := Nothing;
+      run;
+    end;
+    run := Nothing;
+    id := id + Kinds * Batch;
+  end;
+  AtomicAdd(@Finished, 1);
+end;
+
+procedure Fail(const What: string);
+begin
+  WriteLn('gcboxparam: ', What, ': ', AtomicLoad(Good), ' closures of ', Total,
+    ' found what they were given, ', AtomicLoad(Bad), ' did not');
+  if AtomicLoad(BadWhich) <> 0 then
+    WriteLn('gcboxparam: the first was of kind ', (BadWhich - 1) and 7,
+      ' (0 a pointer, 1 Self, 2 a const string, 3 a const record, 4 one with a string, 5 the link), number ',
+      ((BadWhich - 1) shr 3) and ((1 shl MakerShift) - 1), ' of maker ', (BadWhich - 1) shr (MakerShift + 3));
+  Halt(1);
+end;
+
+procedure Checked;
+begin
+  if AtomicLoad(Bad) <> 0 then
+    Fail('a closure kept what the collector freed');
+end;
+
+{ The main routine's wait of a millisecond; when no closure has run for
+  a minute the program says so and ends. }
+var
+  Watched, WatchedSince: Integer;
+
+procedure Tick;
+var
+  t: Integer;
+begin
+  Sleep(1);
+  Checked;
+  t := NowNanos;
+  if AtomicLoad(Good) <> Watched then
+  begin
+    Watched := AtomicLoad(Good);
+    WatchedSince := t;
+  end
+  else if t - WatchedSince > 60000000000 then
+    Fail('no closure has run for a minute');
+end;
+
+var
+  m, r, minors, majors: Integer;
+  measure: Boolean;
+
+begin
+  measure := ParamStr(1) = 'measure';
+  Nothing := @NoCheck;
+  NoMake := @NoOuter;
+  if not GcConfigure(50, 1048576) then Halt(1);
+  SetLength(Shelf, ShelfCells);
+  for m := 0 to ShelfCells - 1 do Shelf[m] := NewCell(m);
+  GcProbeAuditMajors;
+  { the first full collection stops the program; the next ones mark
+    beside it }
+  if GcProbeFullCollect <> 1 then Halt(1);
+  WatchedSince := NowNanos;
+  for m := 0 to Makers - 1 do pas Maker(m);
+  for r := 1 to Rounds do
+  begin
+    while AtomicLoad(Ready) < r * Makers do Tick;
+    if GcProbeFullCollect <> 1 then Halt(1);
+    AtomicStore(Released, r);
+    Checked;
+  end;
+  while AtomicLoad(Finished) < Makers do Tick;
+  if GcProbeFullCollect <> 1 then Halt(1);
+  GcProbeGenerationStages(minors, majors);
+  if measure then
+    WriteLn('closures ', Good, ' given beside a mark ', Beside, ' of ', Total,
+      ' full collections audited ', GcProbeAudited, ' blocks audited ', GcProbeAuditedBlocks,
+      ' young ', minors, ' full ', majors);
+  Checked;
+  if Good <> Total then
+    Fail('not every closure ran');
+  for m := 0 to ShelfCells - 1 do
+    if not Whole(Shelf[m], m) then
+    begin
+      WriteLn('gcboxparam: the cell ', m, ' of the shelf is not whole');
+      Halt(1);
+    end;
+  if HeapCheck <> 0 then
+  begin
+    WriteLn('gcboxparam: the heap is not whole');
+    Halt(1);
+  end;
+  if HeapStat(22) > 1 then
+  begin
+    if GcProbeAudited < 3 then
+    begin
+      WriteLn('gcboxparam: ', GcProbeAudited, ' full collections audited, 3 at least');
+      Halt(1);
+    end;
+    if (GcProbeAuditedBlocks = 0) or (Beside = 0) then
+    begin
+      WriteLn('gcboxparam: nothing was given beside a full mark');
+      Halt(1);
+    end;
+  end;
+  WriteLn('ok gcboxparam');
+end.
