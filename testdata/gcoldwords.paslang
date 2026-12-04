@@ -1,0 +1,278 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcoldwords;
+uses pasheap;
+
+{ P726. A young collection reads the dirty pages of the old objects. A
+  word that points into a span that is all old is sent away where it is
+  read, and a loop over a range keeps the bounds of the last such span.
+  Here every young cell is stored once, right after an old cell: the old
+  cell nearest below it by address, the one nearest above, a cell of the
+  lowest span that is all old or a cell of the highest one. Wrong bounds,
+  or bounds kept for a span that young cells share with old ones, lose
+  the young cell. The places are an array of pointers, an array of
+  records and a block of GetMem, which hold the same pair; a small old
+  record; two globals in a row; and the frame of the routine that
+  collects. The old cells lie in three stretches: the first and the last
+  have holes, which the allocator fills with young cells, and the middle
+  one stays all old.
+
+  The audit of the young collections marks everything again and stops
+  the program when a young cell that can be reached was not marked; the
+  program reads every cell back as well. With the argument beside, every
+  other young mark runs beside the program, and a second routine stores
+  cells made during that mark the same way before it lets the mark go
+  on. }
+
+const
+  Cells = 24576;
+  Stretch = 8192;
+  SpanCells = 512;
+  Count = 16384;
+  NodeCount = 4096;
+  GlobalCount = 128;
+  Rounds = 12;
+  Young = 720;
+
+type
+  PCell = ^TCell;
+  TCell = record Value, Tag: Integer; end;
+  PNode = ^TNode;
+  TNode = record Left, Right: PCell; end;
+  TPair = record Key: Integer; First, Second: PCell; end;
+  TWords = array [0..Count - 1] of PCell;
+  PWords = ^TWords;
+
+var
+  Kept: array of PCell;
+  Slots: array of PCell;
+  Pairs: array of TPair;
+  Raw: PWords;
+  Nodes: array of PNode;
+  Globals: array [0..GlobalCount - 1] of PCell;
+  WantSlot, WantNode: array of Integer;
+  WantGlobal: array [0..GlobalCount - 1] of Integer;
+  Seq, KeptCount, I, J, K, Gap, Place, NodeAt, GlobalAt, RoundNo: Integer;
+  Bytes, Dirty, Spans, Alive: Integer;
+  T, LowOld, HighOld: PCell;
+  Measure, Beside: Boolean;
+  Stored: WaitGroup;
+
+function NewCell: PCell;
+var C: PCell;
+begin
+  New(C);
+  Seq := Seq + 1;
+  C^.Value := Seq;
+  C^.Tag := Seq * 3 + 7;
+  Result := C;
+end;
+
+procedure Fail(Code: Integer);
+begin
+  WriteLn('gcoldwords: check ', Code, ' failed in round ', RoundNo);
+  Halt(Code);
+end;
+
+procedure CheckCell(C: PCell; Want, Code: Integer);
+begin
+  if Want = 0 then
+  begin
+    if C <> nil then Fail(Code);
+  end
+  else if (C = nil) or (C^.Value <> Want) or (C^.Tag <> Want * 3 + 7) then
+    Fail(Code);
+end;
+
+procedure CheckAll;
+var N: Integer;
+begin
+  for N := 0 to Count - 1 do
+  begin
+    CheckCell(Slots[N], WantSlot[N], 10);
+    CheckCell(Raw^[N], WantSlot[N], 11);
+    if Odd(N) then
+      CheckCell(Pairs[N div 2].Second, WantSlot[N], 12)
+    else
+      CheckCell(Pairs[N div 2].First, WantSlot[N], 13);
+  end;
+  for N := 0 to NodeCount - 1 do CheckCell(Nodes[N]^.Right, WantNode[N], 14);
+  for N := 0 to GlobalCount - 1 do CheckCell(Globals[N], WantGlobal[N], 15);
+  for N := 0 to KeptCount - 1 do
+    if Kept[N]^.Tag <> Kept[N]^.Value * 3 + 7 then Fail(16);
+end;
+
+{ The index of the first kept cell above Address, KeptCount when none. }
+function FirstAbove(Address: Integer): Integer;
+var Lo, Hi, Mid: Integer;
+begin
+  Lo := 0;
+  Hi := KeptCount;
+  while Lo < Hi do
+  begin
+    Mid := (Lo + Hi) div 2;
+    if Integer(Kept[Mid]) > Address then Hi := Mid else Lo := Mid + 1;
+  end;
+  Result := Lo;
+end;
+
+{ The old cell that goes before Fresh: 0 the nearest below, 1 the nearest
+  above, 2 one of the lowest span that is all old, 3 one of the highest. }
+function OldBeside(Fresh: PCell; Kind: Integer): PCell;
+var N: Integer;
+begin
+  N := FirstAbove(Integer(Fresh));
+  if Kind = 0 then
+  begin
+    if N > 0 then Result := Kept[N - 1] else Result := Kept[0];
+  end
+  else if Kind = 1 then
+  begin
+    if N < KeptCount then Result := Kept[N] else Result := Kept[KeptCount - 1];
+  end
+  else if Kind = 2 then
+    Result := LowOld
+  else
+    Result := HighOld;
+end;
+
+{ A new cell, stored once, right after an old one. }
+procedure StoreOne(N: Integer);
+var Near, Fresh: PCell; Home: Integer;
+begin
+  Fresh := NewCell;
+  Home := N mod 6;
+  Near := OldBeside(Fresh, Home and 3);
+  if Home < 4 then
+  begin
+    { the same two words in the three ranges, at the even places of a
+      page in turn; the record's integer is the young cell's address }
+    Place := (Place + 2 * (3 + RoundNo)) mod (Count - 2);
+    Slots[Place] := Near;
+    Slots[Place + 1] := Fresh;
+    Raw^[Place] := Near;
+    Raw^[Place + 1] := Fresh;
+    Pairs[Place div 2].Key := Integer(Fresh);
+    Pairs[Place div 2].First := Near;
+    Pairs[Place div 2].Second := Fresh;
+    WantSlot[Place] := Near^.Value;
+    WantSlot[Place + 1] := Fresh^.Value;
+  end
+  else if Home = 4 then
+  begin
+    NodeAt := (NodeAt + 7) mod NodeCount;
+    Nodes[NodeAt]^.Left := Near;
+    Nodes[NodeAt]^.Right := Fresh;
+    WantNode[NodeAt] := Fresh^.Value;
+  end
+  else
+  begin
+    GlobalAt := (GlobalAt + 2) mod GlobalCount;
+    Globals[GlobalAt] := Near;
+    Globals[GlobalAt + 1] := Fresh;
+    WantGlobal[GlobalAt] := Near^.Value;
+    WantGlobal[GlobalAt + 1] := Fresh^.Value;
+  end;
+end;
+
+{ The mark waits after its first stop: store beside it, then let it go. }
+procedure StoreBeside;
+var N: Integer;
+begin
+  while not GcProbeMarkActive do Yield;
+  for N := 1 to Young div 4 do StoreOne(N);
+  GcProbeReleaseMarker;
+  Stored.Done;
+end;
+
+{ A young collection while this frame alone holds a young cell, between
+  the old cells nearest to it. }
+procedure CollectHolding;
+var Below, Fresh, Above: PCell; Want: Integer;
+begin
+  Fresh := NewCell;
+  Want := Fresh^.Value;
+  Below := OldBeside(Fresh, 0);
+  Above := OldBeside(Fresh, 1);
+  if Beside and not Odd(RoundNo) then
+  begin
+    Stored.Add(1);
+    pas StoreBeside;
+    GcProbeConcurrent;
+    GcCollect;
+    Stored.Wait;
+  end
+  else
+    GcCollect;
+  CheckCell(Fresh, Want, 17);
+  if (Below^.Tag <> Below^.Value * 3 + 7) or (Above^.Tag <> Above^.Value * 3 + 7) then Fail(18);
+end;
+
+begin
+  Measure := (ParamStr(1) = 'measure') or (ParamStr(2) = 'measure');
+  Beside := ParamStr(1) = 'beside';
+  if not GcConfigure(-1, 0) then Halt(1);
+  GcProbeMode(False);
+  SetLength(Kept, Cells);
+  SetLength(Slots, Count);
+  SetLength(Pairs, Count div 2);
+  SetLength(Nodes, NodeCount);
+  SetLength(WantSlot, Count);
+  SetLength(WantNode, NodeCount);
+  GetMem(Raw, Count * 8);
+  for I := 0 to NodeCount - 1 do New(Nodes[I]);
+  for I := 0 to Cells - 1 do Kept[I] := NewCell;
+  { by address }
+  Gap := Cells div 2;
+  while Gap > 0 do
+  begin
+    for I := Gap to Cells - 1 do
+    begin
+      T := Kept[I];
+      J := I;
+      while (J >= Gap) and (Integer(Kept[J - Gap]) > Integer(T)) do
+      begin
+        Kept[J] := Kept[J - Gap];
+        J := J - Gap;
+      end;
+      Kept[J] := T;
+    end;
+    Gap := Gap div 2;
+  end;
+  { Whatever part of a span the middle stretch starts in, the cell a
+    span's worth after its first one is in the lowest span that holds
+    only cells of that stretch, and likewise at its end. }
+  LowOld := Kept[Stretch + SpanCells - 1];
+  HighOld := Kept[2 * Stretch - SpanCells];
+  { holes in the first and the last stretch }
+  KeptCount := 0;
+  for I := 0 to Cells - 1 do
+    if ((I >= Stretch) and (I < 2 * Stretch)) or ((I and 3) <> 1) then
+    begin
+      Kept[KeptCount] := Kept[I];
+      KeptCount := KeptCount + 1;
+    end;
+  for I := KeptCount to Cells - 1 do Kept[I] := nil;
+  T := nil;
+  GcCollect;
+  GcCollect;
+  if HeapCheck <> 0 then Halt(2);
+  GcProbeMode(True);
+  GcProbeAuditMinors;
+  for RoundNo := 1 to Rounds do
+  begin
+    for K := 1 to Young do StoreOne(K);
+    CollectHolding;
+    GcProbeWork(Bytes, Dirty, Spans, Alive);
+    if Measure then
+      WriteLn('round ', RoundNo, ' pages ', Dirty, ' scan_bytes ', Bytes, ' mark_ns ', HeapStat(17));
+    { a young collection read the pages the stores dirtied }
+    if Dirty < 3 then Fail(3);
+    CheckAll;
+  end;
+  GcProbeMode(False);
+  GcCollect;
+  CheckAll;
+  if HeapCheck <> 0 then Fail(4);
+  WriteLn('ok gcoldwords');
+end.

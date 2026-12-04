@@ -1639,9 +1639,9 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	grep -q 'call rt_strappend$$' $(BUILDDIR)/strappend.s || { echo "strappend.s does not append a string through rt_strappend"; exit 1; }; \
 	echo ok inline; \
 	echo "==== dead code ===="; \
-	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698; \
+	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698. It was 220000 up to 1.3.120, 219678 measured, and the word of a remembered page tested where a young collection reads it added 3386 P726; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 220000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
+	[ "$$sz" -lt 230000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
 	grep -q '^\.section pasgcmaps\.p_f[.]7_pastree10_pastreeget,"awo"' $(BUILDDIR)/pastree.s || { echo "pastree.s has no map section per routine"; exit 1; }; \
 	echo ok deadcode; \
@@ -6284,6 +6284,8 @@ check-routine-ids: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # P698: runtime policy, completed-cycle statistics and concurrent readers.
 check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_gc_unit_abi.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
+	@: a word is looked up, and sent away when it points to an old span, where it is read, P726
+	@python3 -I scripts/check_gc_mark_inplace.py $(BUILDDIR)/pasheap.s $(A64DIR)/pasheap.s
 	@set -e; \
 	for profile in amd64/base amd64/native arm64/base arm64/max; do \
 	  target=$${profile%/*}; cpu=$${profile#*/}; \
@@ -6306,6 +6308,12 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcyoungtrigger.paslang; \
 	  for procs in 1 4; do \
 	    env -u PASLANG_GCSTRESS PASLANG_MAXPROCS=$$procs timeout 90 $$runner $$p; \
+	  done; \
+	  p=$(BUILDDIR)/gcoldwords-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcoldwords.paslang; \
+	  for modes in "" "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1"; do \
+	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=1 timeout 90 $$runner $$p; \
+	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=4 timeout 90 $$runner $$p beside; \
 	  done; \
 	  p=$(BUILDDIR)/gcspanreuse-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcspanreuse.paslang; \

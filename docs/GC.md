@@ -871,6 +871,15 @@ bytes that survived have grown past the goal since the last full one,
 or after two minutes, as Go bounds the wait with `forcegcperiod`.
 An explicit `GcCollect` requests a full collection.
 
+Most words of a remembered page point to old objects. The reader finds
+the span of each word and tests its generation where it reads the word,
+without a call, and only a pointer into a span that holds young objects
+reaches the marking routine. A loop over one range also keeps the bounds
+of the last span it found all old. A word that points inside them takes
+two comparisons. No span stops being all old while a mark reads: the
+allocator lends holes of old spans only between marks, and the sweep
+runs after the mark.
+
 Programs can replace the young allocation goal with a byte budget by
 calling `GcSetYoungTrigger(Bytes)`. `GcYoungTrigger` reads the setting.
 The default of zero follows the ordinary goal. Refills compare bytes

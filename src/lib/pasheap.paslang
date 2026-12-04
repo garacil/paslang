@@ -2016,14 +2016,24 @@ begin
   end;
 end;
 
-function TraceSpan(P: Integer): Integer;
+{ The span of the page P is in, 0 when no span has it. It goes in place
+  where a word is read, as Go keeps spanOf under its inlining budget
+  (runtime/mheap.go), so it has no Exit: a body with one stays a call
+  (P726). }
+function TraceSpan(P: Integer): Integer; inline;
 var page, leaf: Integer;
 begin
   page := (P - MBase) shr PageShift;
-  if not SnapshotActive then Exit(RdW(MTable + page * 8));
-  leaf := SpanIndex[page shr 13];
-  if leaf = 0 then Exit(0);
-  Result := RdW(leaf + (page and 8191) * 8);
+  if not SnapshotActive then
+    Result := RdW(MTable + page * 8)
+  else
+  begin
+    leaf := SpanIndex[page shr 13];
+    if leaf = 0 then
+      Result := 0
+    else
+      Result := RdW(leaf + (page and 8191) * 8);
+  end;
 end;
 
 function NewSpan(H0, NPages, ElemSize, SC: Integer): Integer;
@@ -2859,19 +2869,14 @@ begin
     FillWords(Obj, PInt(Sp + SElemSize)^, PoisonWord);
 end;
 
-{ P is inside the heap: mark the block that holds it, if a block is
-  allocated there, and queue it when it holds pointers. A slot is taken
-  when it is below its span's FreeIndex or its alloc bit is set. }
-procedure MarkPtr(W, P: Integer);
+{ P is inside the span Sp, whose generation word read Age and which this
+  collection marks: mark the block that holds P, if a block is allocated
+  there, and queue it when it holds pointers. A slot is taken when it is
+  below its span's FreeIndex or its alloc bit is set. }
+procedure MarkIn(W, P, Sp, Age: Integer);
 var
-  sp, st, idx, off, mb, bit, v, age: Integer;
+  st, idx, off, mb, bit, v: Integer;
 begin
-  sp := TraceSpan(P);
-  if sp = 0 then
-    Exit;
-  age := RdW(sp + SGen);
-  if ((age and GenNew) <> 0) or (GenMinor and (age = GenOld)) then
-    Exit;
   st := PInt(sp + SState)^;
   if st = StSmall then
   begin
@@ -2927,6 +2932,68 @@ begin
   end;
 end;
 
+{ P is inside the heap: mark the block that holds it (MarkIn), unless no
+  span has its page, the span was made during this mark, or the
+  collection is a young one and the span is all old. These tests go in
+  place, where the word was read (P726): a young collection reads the
+  dirty pages of the old objects, and nearly every word there points to
+  an old object. In scripts/bench/gc/nodes, 1.3.120 spent 650 us of each
+  young collection calling MarkPtr and TraceSpan for the 97000 slots of
+  95 dirty pages to find 1000 young cells. Go's scanObject filters a
+  word before it looks its object up, and Go's tryDeferToSpanScan tests
+  one bit of the page first (runtime/mgcmark_nogreenteagc.go,
+  mgcmark_greenteagc.go). }
+procedure MarkPtr(W, P: Integer); inline;
+var
+  sp, age: Integer;
+begin
+  sp := TraceSpan(P);
+  if sp <> 0 then
+  begin
+    age := RdW(sp + SGen);
+    if (age and GenNew) = 0 then
+      if not (GenMinor and (age = GenOld)) then
+        MarkIn(W, P, sp, age);
+  end;
+end;
+
+{ MarkPtr for a loop that reads the words of one range: OldLo and OldHi,
+  both 0 before the first word, bound the last span that a young
+  collection found all old, and a word that points into it is done with
+  after two comparisons. Objects made one after another lie one after
+  another, so the slots of an array made in a loop point into the same
+  span 512 at a time for a cell of 16 bytes. Go has nothing like it: its
+  collector has no generations.
+
+  The bounds hold for the loop that keeps them, because a span does not
+  stop being all old while a mark reads: TakeSmallSpan lends an old span
+  to a P, which makes it GenMixed, only while no mark runs beside the
+  program (ProbeMarking), a mark with the program stopped changes no
+  span, and the sweep, which frees or ages a span, runs after the mark.
+  A large span grows where it is during such a mark only when the mark
+  made it (PasHeapGrowLarge), and more pages would only leave the bounds
+  short. }
+procedure MarkWord(W, P: Integer; var OldLo, OldHi: Integer); inline;
+var
+  sp, age: Integer;
+begin
+  if (P < OldLo) or (P >= OldHi) then
+  begin
+    sp := TraceSpan(P);
+    if sp <> 0 then
+    begin
+      age := RdW(sp + SGen);
+      if GenMinor and (age = GenOld) then
+      begin
+        OldLo := RdW(sp + SBase);
+        OldHi := OldLo + RdW(sp + SNPages) * PageSize;
+      end
+      else if (age and GenNew) = 0 then
+        MarkIn(W, P, sp, age);
+    end;
+  end;
+end;
+
 procedure ProbeOldEdge(Value, Slot: Integer);
 var i, j, sp, first, size, typ, wantCard, found: Integer;
 begin
@@ -2970,10 +3037,12 @@ end;
   routine or M record, a block of GetMem. }
 procedure ScanRange(W, Lo, Hi: Integer);
 var
-  a, v, b, e: Integer;
+  a, v, b, e, oldLo, oldHi: Integer;
 begin
   b := MBase;
   e := MEnd;
+  oldLo := 0;
+  oldHi := 0;
   a := (Lo + 7) and (-8);
   if Hi > a then
     PInt(W + WScan)^ := PInt(W + WScan)^ + (Hi - a);
@@ -2983,7 +3052,7 @@ begin
     if (v >= b) and (v < e) then
     begin
       if ProbeFindEdge then ProbeOldEdge(v, a);
-      MarkPtr(W, v);
+      MarkWord(W, v, oldLo, oldHi);
     end;
     a := a + 8;
   end;
@@ -3284,7 +3353,7 @@ end;
   words the descriptor's element marks, the element repeated. }
 procedure ScanTiled(W, A, NWords, Typ, J0: Integer);
 var
-  ew, i, j, v, b, e: Integer;
+  ew, i, j, v, b, e, oldLo, oldHi: Integer;
 begin
   if Typ = 0 then
     Exit;
@@ -3301,6 +3370,8 @@ begin
   PInt(W + WScan)^ := PInt(W + WScan)^ + NWords * 8;
   { J0 is the word of the element at A: an oblet starts inside one. }
   j := J0 mod ew;
+  oldLo := 0;
+  oldHi := 0;
   for i := 0 to NWords - 1 do
   begin
     if ((PInt(Typ + 16 + (j shr 6) * 8)^ shr (j and 63)) and 1) = 1 then
@@ -3309,7 +3380,7 @@ begin
       if (v >= b) and (v < e) then
       begin
         if ProbeFindEdge then ProbeOldEdge(v, A + i * 8);
-        MarkPtr(W, v);
+        MarkWord(W, v, oldLo, oldHi);
       end;
     end;
     j := j + 1;

@@ -443,3 +443,56 @@ Paslang and Go trace the surviving heap. The Rust loop allocates a
 owning slot. The Paslang budget comparison runs on an allocator
 refill. Individual allocations from the current cache keep their
 existing path. Build and pin the three programs as for `nodes` above.
+
+## Words of remembered pages tested where they are read (P726)
+
+On 2026-12-04 the three `nodes` programs ran nine times in turn after
+one warm-up on four physical cores of the Ryzen 7 4800H, whose clock
+source is the HPET. Each run replaces 2,097,152 cells among 100,000
+retained slots and checks the sum 9,654,973,596,576.
+
+| Implementation | Timed replacement work (ms) | Collections | Median batch of 8,192 (us) |
+|---|---:|---:|---:|
+| Paslang 1.3.120 | 37.98 | 20 | 87.3 |
+| Paslang 1.3.121 | 29.56 | 20 | 87.6 |
+| Go 1.27.4 | 51.31 | 24 | 110.1 |
+| Rust 1.100.0 | 21.18 | 0 | 81.9 |
+
+With sixteen times as many batches the timed work took 585.4, 479.3,
+804.1 and 341.1 ms in the same order.
+
+In 1.3.120 a young collection of this workload took about 790 us, 698
+of them marking. The 1,000 slots in use lie 776 bytes apart, so about
+95 of the array's 8 KiB pages are remembered at each collection, and
+the mark read their 97,000 words through a call to `MarkPtr` and one to
+`TraceSpan` each to find 1,000 young cells. 1.3.121 finds the span of a
+word and tests its generation where it reads the word, and keeps the
+bounds of the last all-old span while it reads a range. The mark takes
+about 250 us.
+
+The test in place adds 3,386 bytes to the text of a program: `hello`,
+which links the runtime and the collector alone, went from 219,678 to
+223,064 bytes.
+
+A batch without a collection takes 7% longer than in Rust. The rest of
+the difference is the twenty collections, about 355 us each: Rust frees
+a cell when its slot is overwritten and collects nothing. A sampler
+gave these shares of each process with sixteen times the batches,
+529 ms of wall time in Paslang and 364 ms in Rust.
+
+| Paslang 1.3.121 | Share | Rust 1.100.0 | Share |
+|---|---:|---|---:|
+| Program loop and `MakeCell` | 44.1% | Program loop | 63.9% |
+| Allocation, with clearing a span at refill (10.5%) | 17.3% | `malloc` and its wrappers | 14.9% |
+| Pointer store | 13.0% | `free` and its wrappers | 16.3% |
+| Reading remembered pages | 8.7% | | |
+| Rest of the collections | 9.6% | | |
+| Kernel, mostly the program's clock reads | 7.3% | Kernel | 4.6% |
+
+The two loops take the same time, 233 ms. Paslang's allocation and
+store take 160 ms against 113 ms for Rust's `malloc` and `free`, and
+its collections 97 ms. One thread took 99.9% of Paslang's samples. Go
+spread its marking over four threads. P701 and P736 to P740 track the
+store, the page reader, the clearing, the allocation call, the thread
+that collects and the fixed work of a collection. Build and pin the
+three programs as for `nodes` above.
