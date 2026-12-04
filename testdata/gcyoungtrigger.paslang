@@ -1,0 +1,145 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcyoungtrigger;
+uses pasheap;
+
+const MiB = 1048576;
+var
+  Workers: waitgroup;
+  Root, Growth: array of Byte;
+  I, BeforeMajor, BeforeMinor, Minor, Major, Small, Large, DefaultCount: Integer;
+  Stats: TGcStats;
+
+procedure Require(Value: Boolean; const Why: string);
+begin
+  if not Value then
+  begin
+    WriteLn('gcyoungtrigger: ', Why);
+    Halt(1);
+  end;
+end;
+
+procedure Allocate;
+var Buffer: array of Byte;
+begin
+  SetLength(Buffer, MiB div 4);
+  Buffer[High(Buffer)] := 37;
+  Require(Buffer[High(Buffer)] = 37, 'allocated value');
+end;
+
+function YoungCycles(Budget: Integer): Integer;
+var J, Start, Finish, FullBefore, FullAfter: Integer;
+begin
+  Require(GcCollect = 1, 'full before allocation series');
+  Require(GcSetYoungTrigger(Budget), 'set budget');
+  GcProbeGenerationStages(Start, FullBefore);
+  for J := 1 to 128 do Allocate;
+  GcProbeGenerationStages(Finish, FullAfter);
+  Require(FullBefore = FullAfter, 'full cycle during stable allocation series');
+  Result := Finish - Start;
+end;
+
+procedure WriteBudget;
+var J: Integer;
+begin
+  for J := 1 to 250 do
+  begin
+    Require(GcSetYoungTrigger(4294967297), 'wide trigger');
+    Yield;
+    Require(GcSetYoungTrigger(High(Integer)), 'maximum trigger');
+    Require(not GcSetYoungTrigger(-1), 'negative trigger');
+    Yield;
+  end;
+  Workers.Done;
+end;
+
+procedure ReadBudget;
+var J, N: Integer;
+begin
+  for J := 1 to 500 do
+  begin
+    N := GcYoungTrigger;
+    Require((N = 4294967297) or (N = High(Integer)), 'concurrent read');
+    Yield;
+  end;
+  Workers.Done;
+end;
+
+{ First measure the retained growth with a young collection. On the next
+  allocation the major policy is due. With the smaller young budget the
+  request can arrive below the ordinary allocation goal. }
+procedure CheckMajor(Budget, Bytes: Integer);
+var J, StartMinor, StartMajor, M, F: Integer;
+begin
+  Require(GcConfigure(100, 64 * MiB), 'initial major floor');
+  Growth := nil;
+  Require(GcCollect = 1, 'establish small full baseline');
+  Require(GcSetYoungTrigger(MiB), 'measure retained growth');
+  SetLength(Growth, Bytes);
+  Growth[High(Growth)] := 23;
+  Allocate;
+  Require(HeapStat(1) >= Bytes, 'young collection measured retained growth');
+  Require(GcSetYoungTrigger(Budget), 'choose budget for due major');
+  GcProbeGenerationStages(StartMinor, StartMajor);
+  Require(GcConfigure(100, 4 * MiB), 'make major due');
+  for J := 1 to 256 do
+  begin
+    Allocate;
+    Yield;
+    GcProbeGenerationStages(M, F);
+    if F > StartMajor then Break;
+  end;
+  Require((F > StartMajor) and (M = StartMinor), 'due major on its own policy');
+  Require(Growth[High(Growth)] = 23, 'major retained growth');
+end;
+
+begin
+  Require(GcYoungTrigger = 0, 'default');
+  Require(GcSetYoungTrigger(1), 'smallest positive setting');
+  Require(not GcSetYoungTrigger(Low(Integer)), 'reject smallest integer');
+  Require(GcYoungTrigger = 1, 'rejection preserves budget');
+  Require(GcConfigure(100, 64 * MiB), 'startup floor');
+  Require(GcSetYoungTrigger(MiB), 'startup budget');
+  SetLength(Root, 128);
+  Root[0] := 91;
+  for I := 1 to 12 do Allocate;
+  GcProbeGenerationStages(Minor, Major);
+  Require((Major > 0) and (Minor > 0), 'initial full and natural young below ordinary goal');
+
+  Require(GcConfigure(100, 4 * MiB), 'ordinary goal');
+  Small := YoungCycles(MiB);
+  Large := YoungCycles(8 * MiB);
+  DefaultCount := YoungCycles(0);
+  Require((Small > DefaultCount) and (DefaultCount > Large) and (Large > 0), 'natural young frequency');
+  Require(YoungCycles(High(Integer)) = 0, 'maximum budget does not wrap');
+  Require(not GcSetYoungTrigger(-1), 'reject negative');
+  Require(GcYoungTrigger = High(Integer), 'maximum survives rejection');
+
+  CheckMajor(High(Integer), 8 * MiB);
+  CheckMajor(MiB div 4, 12 * MiB);
+
+  Require(GcConfigure(-1, 0), 'disable automatic collections');
+  Require(GcSetYoungTrigger(1), 'budget while automatic collection is off');
+  GcProbeGenerationStages(BeforeMinor, BeforeMajor);
+  for I := 1 to 32 do Allocate;
+  GcProbeGenerationStages(Minor, Major);
+  Require((BeforeMinor = Minor) and (BeforeMajor = Major), 'disabled policy');
+  Require(GcCollect = 1, 'explicit collection');
+  GcProbeGenerationStages(Minor, Major);
+  Require((BeforeMinor = Minor) and (BeforeMajor + 1 = Major), 'explicit full');
+
+  Require(GcSetYoungTrigger(High(Integer)), 'initial concurrent budget');
+  Workers.Add(3);
+  pas WriteBudget;
+  pas WriteBudget;
+  pas ReadBudget;
+  for I := 1 to 8 do Require(GcCollect = 1, 'collect while setting budget');
+  Workers.Wait;
+  Require(GcSetYoungTrigger(0) and (GcYoungTrigger = 0), 'return to automatic budget');
+  GcReadStats(Stats);
+  Require((Stats.Percent = -1) and (Stats.MinHeapBytes = 0), 'independent policy');
+  Require((Root[0] = 91) and (HeapCheck = 0), 'live data');
+  if ParamStr(1) = 'measure' then
+    WriteLn('young cycles at 1 MiB, default and 8 MiB: ', Small, ' ', DefaultCount, ' ', Large);
+  WriteLn('ok gcyoungtrigger');
+end.

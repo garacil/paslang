@@ -15355,11 +15355,12 @@ Verification and poisoning finish while the world is stopped.
 when nothing points to it any more. An `Integer` holding an address
 does not keep a block alive, as in Go; keep the pointer too.
 
-With `uses pasheap`, programs can set the growth percentage and minimum
-heap goal in bytes and read a snapshot of the policy and completed cycles.
+With `uses pasheap`, programs can set the growth percentage, minimum
+heap goal and young allocation budget, and read collection statistics.
 
 ```pascal
 if not GcConfigure(50, 64 * 1024 * 1024) then Halt(1);
+if not GcSetYoungTrigger(8 * 1024 * 1024) then Halt(1);
 GcReadStats(Stats);  { Stats: TGcStats }
 WriteLn(Stats.Cycles, ' cycles, longest pause ', Stats.PauseMaxNs, ' ns');
 ```
@@ -15370,6 +15371,17 @@ collection and `GcCollect` still works. The function returns `False`
 for a percentage below `-1` or a negative minimum. A collection
 already requested can complete after a policy change. With zero growth and a
 zero floor, each cycle allows fresh allocation before the next automatic cycle.
+
+`GcSetYoungTrigger(Bytes)` sets the number of newly allocated bytes
+between young collections. The allocator checks it when refilling a
+cache or requesting a large object. `GcYoungTrigger` reads the setting.
+Zero is the default and restores pacing by the ordinary heap goal.
+Any positive `Integer` is accepted. A negative value returns `False`
+and preserves the setting. Both calls are safe during startup and from
+concurrent routines. A due full collection can still run at the ordinary
+goal. Executables linked for full-only collection use their ordinary
+goal throughout. `GcConfigure(-1, ...)` disables automatic collections
+at either threshold.
 
 `GcReadStats` fills a `TGcStats` without allocating. `Percent`,
 `MinHeapBytes` and `GoalBytes` describe the current policy and goal.

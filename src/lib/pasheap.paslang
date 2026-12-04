@@ -57,6 +57,8 @@ type
   end;
 
 function GcConfigure(Percent, MinHeapBytes: Integer): Boolean;
+function GcSetYoungTrigger(Bytes: Integer): Boolean;
+function GcYoungTrigger: Integer;
 procedure GcReadStats(out Stats: TGcStats);
 
 { Explicit barrier and controls for the private generational experiment. }
@@ -502,7 +504,7 @@ var
   { The last cycle's parts in nanoseconds: stopping the world and
     taking the mcaches back, marking, sweeping (HeapStat 16 to 18). }
   MStopNs, MMarkNs, MSweepNs: Integer;
-  GcMinHeapBytes: Integer;
+  GcMinHeapBytes, YoungTriggerBytes: Integer;
   MPauseMaxNs, MMarkMaxNs: Integer;
   GenWantMinor, GenMinor: Boolean;
   GenAutoInterval, GenAutoRemaining, GenAutoMinors, GenAutoMajors, GenAutoForce: Integer;
@@ -2250,9 +2252,33 @@ begin
   Result := AtomicLoad(PInt(H0 + HLive)^) > target;
 end;
 
+{ The allocated count starts each cycle at the surviving bytes. A
+  fixed young budget measures growth from that point, like the distance
+  from heapMarked in Go runtime/mgcpacer.go. The ordinary goal still
+  admits a due major, including the first cycle on either budget. }
+function AllocationDue(H0: Integer; out Full: Boolean): Boolean;
+var allocated, live, budget: Integer;
+    ordinary: Boolean;
+begin
+  Full := False;
+  allocated := AtomicLoad(PInt(H0 + HAllocated)^);
+  live := AtomicLoad(PInt(H0 + HLive)^);
+  if allocated <= live then Exit(False);
+  ordinary := allocated >= AtomicLoad(PInt(H0 + HGoal)^);
+  if GenAutoInterval = 0 then Exit(ordinary);
+  budget := AtomicLoad(YoungTriggerBytes);
+  if budget = 0 then Result := ordinary
+  else Result := allocated - live >= budget;
+  if not (ordinary or Result) then Exit;
+  if AtomicLoad(GenAutoMajors) = 0 then Exit(True);
+  Full := MajorDue(H0);
+  Result := Result or Full;
+end;
+
 function GcDue(H0: Integer): Boolean;
 var
   left, allocated, goal, allowance: Integer;
+  full: Boolean;
 begin
   Result := False;
   if AtomicLoad(GcProbeReads) <> 0 then Exit;
@@ -2287,13 +2313,12 @@ begin
   end;
   if AtomicLoad(PInt(H0 + HGcPercent)^) < 0 then
     Exit;
-  allocated := AtomicLoad(PInt(H0 + HAllocated)^);
-  Result := (allocated >= AtomicLoad(PInt(H0 + HGoal)^)) and (allocated > RdW(H0 + HLive));
+  Result := AllocationDue(H0, full);
   { A full collection that is due goes to the routine of the background
     collections when there is one. When there is none yet this routine
     runs it, and says that one was wanted: rt_gccollect makes it after
     that cycle (PasGcCoordinatorDue). }
-  if Result and (AtomicLoad(GenAutoMajors) > 0) and MajorDue(H0) then
+  if full then
   begin
     if AtomicLoad(CoordinatorFdPlusOne) > 0 then
       Result := not RequestMajor(AtomicLoad(CoordinatorFdPlusOne) - 1)
@@ -4533,6 +4558,19 @@ begin
   Result := True;
 end;
 
+{ Zero selects the ordinary goal. Updating the setting never starts a
+  cycle in the caller, including from unit initialization. }
+function GcSetYoungTrigger(Bytes: Integer): Boolean;
+begin
+  Result := Bytes >= 0;
+  if Result then AtomicStore(YoungTriggerBytes, Bytes);
+end;
+
+function GcYoungTrigger: Integer;
+begin
+  Result := AtomicLoad(YoungTriggerBytes);
+end;
+
 { Called only during a stopped cycle. Join the two lists in constant
   time when a major collection needs to revisit old spans. }
 procedure CollectOldSpans(H0: Integer);
@@ -4581,6 +4619,7 @@ end;
   (scripts/check_bootstrap.sh). }
 procedure PasGcCoordinator(Fd: Integer);
 var n, token, h0: Integer;
+    full: Boolean;
 begin
   AtomicStore(CoordinatorFdPlusOne, Fd + 1);
   h0 := GcHeapState;
@@ -4596,8 +4635,7 @@ begin
     end;
     if n <> 8 then Break;
     if (AtomicLoad(PInt(h0 + HGcPercent)^) >= 0) and
-       (AtomicLoad(PInt(h0 + HAllocated)^) >= AtomicLoad(PInt(h0 + HGoal)^)) and
-       MajorDue(h0) then n := GcCollect;
+       AllocationDue(h0, full) and full then n := GcCollect;
     AtomicStore(CoordinatorPending, 0);
   end;
   AtomicStore(CoordinatorFdPlusOne, 0);

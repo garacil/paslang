@@ -6302,6 +6302,11 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcheapcheck.paslang; \
 	  env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
 	  env -u PASLANG_GCSTRESS PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_MAXPROCS=4 timeout 60 $$runner $$p diagnostics; \
+	  p=$(BUILDDIR)/gcyoungtrigger-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcyoungtrigger.paslang; \
+	  for procs in 1 4; do \
+	    env -u PASLANG_GCSTRESS PASLANG_MAXPROCS=$$procs timeout 90 $$runner $$p; \
+	  done; \
 	  p=$(BUILDDIR)/gcspanreuse-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcspanreuse.paslang; \
 	  for modes in "" PASLANG_GCPOISON=1; do \

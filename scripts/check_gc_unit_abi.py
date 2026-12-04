@@ -2,6 +2,7 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check generation selection for current and mixed object files."""
+import os
 import re
 import subprocess
 import sys
@@ -33,8 +34,24 @@ end;
 end.
 """)
         source = root / "mixed.paslang"
-        source.write_text("program mixed; uses captureunit, pasheap;\n"
-                          "begin Work; WriteLn(Ord(GenEnabled)); end.\n")
+        source.write_text("""program mixed;
+uses captureunit, pasheap;
+var buffer: array of Byte; cycles, i: Integer;
+begin
+  Work;
+  if not GcConfigure(100, High(Integer)) then Halt(1);
+  if GcCollect <> 1 then Halt(2);
+  cycles := HeapStat(0);
+  if not GcSetYoungTrigger(8192) then Halt(3);
+  for i := 1 to 12 do
+  begin
+    SetLength(buffer, 65536 + i * 8192);
+    buffer := nil;
+  end;
+  if (HeapStat(0) > cycles) <> GenEnabled then Halt(4);
+  WriteLn(Ord(GenEnabled));
+end.
+""")
         for arch in ("amd64", "arm64"):
             units = build if arch == "amd64" else build / "a64"
             driver = [compiler, "-target", arch, "-cpu", "base", "-Fu", units]
@@ -53,7 +70,9 @@ end.
                 program = root / name
                 subprocess.run([*driver, "-Fu", root, "-o", program, source],
                                cwd=root, check=True)
-                output = subprocess.check_output([*runner, program], cwd=root, timeout=30)
+                # Count cycles due to the byte budget at the ordinary allocation pace.
+                env = {**os.environ, "PASLANG_GCSTRESS": "0"}
+                output = subprocess.check_output([*runner, program], cwd=root, env=env, timeout=30)
                 if output != expected:
                     raise RuntimeError(f"{arch} {name} selected {output!r}, expected {expected!r}")
             print(f"ok {arch} current and mixed GC unit markers")

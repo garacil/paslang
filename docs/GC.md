@@ -871,6 +871,16 @@ bytes that survived have grown past the goal since the last full one,
 or after two minutes, as Go bounds the wait with `forcegcperiod`.
 An explicit `GcCollect` requests a full collection.
 
+Programs can replace the young allocation goal with a byte budget by
+calling `GcSetYoungTrigger(Bytes)`. `GcYoungTrigger` reads the setting.
+The default of zero follows the ordinary goal. Refills compare bytes
+handed out since the last collection with a positive budget. The first
+full collection starts when either budget is reached. Subsequent full
+collections keep their retained-growth and elapsed-time tests, checked
+at either threshold. A full-only executable keeps its ordinary goal.
+The setting can be changed while other routines allocate. Negative
+values are rejected and leave the previous setting in effect.
+
 The first full collection is the one of section 2. After it, on a
 machine with more than one processor, both kinds of collection stop
 the world to start and then mark with the program running. A young

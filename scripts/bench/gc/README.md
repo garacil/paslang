@@ -420,3 +420,26 @@ the forced full collection, a longest forced full stop of
 The paired P716 control recorded 27.93 KiB per seat,
 860,342,640 live bytes, 0.204 ms for the longest
 forced full stop and 8.262 ms request p99.
+
+## Young allocation budget (P712)
+
+The optional argument to `nodes.paslang` is the young allocation
+budget in bytes. Each run replaces 2,097,152 cells among 100,000
+retained slots and checks the final sum of 9,654,973,596,576. On
+2026-12-03, nine interleaved runs on four physical cores of the
+Ryzen 7 4800H produced these medians after one warm-up per setting.
+
+| Runtime and budget | Timed replacement work (ms) | Collections |
+|---|---:|---:|
+| P711, default | 46.69 | 20 |
+| P712, default | 46.61 | 20 |
+| P712, 1 MiB | 56.10 | 31 |
+| P712, 8 MiB | 38.49 | 3 |
+| Go 1.27.4 | 59.76 | 24 |
+| Rust 1.100.0 | 23.82 | 0 |
+
+Paslang and Go trace the surviving heap. The Rust loop allocates a
+16-byte box and calls its deallocator directly when replacing the
+owning slot. The Paslang budget comparison runs on an allocator
+refill. Individual allocations from the current cache keep their
+existing path. Build and pin the three programs as for `nodes` above.
