@@ -1,0 +1,80 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program echo;
+uses pasnet;
+
+{ 64 pairs of connected Unix sockets. At one end of each a routine
+  sends back what it reads, each read into a new string. At the other a
+  routine sends 2,000 messages of 64 bytes and reads each reply into a
+  new string. A read that finds nothing parks its routine on the
+  poller, and whoever sees the socket readable readies it. Prints the
+  sum of the first and last bytes of every reply. }
+const Pairs = 64; Messages = 2000; MsgLen = 64;
+var Finished: WaitGroup; Sums: array[0..Pairs - 1] of Integer; A, B, I, Total: Integer;
+
+procedure SendAll(Fd: Integer; const Data: string);
+var sent, n: Integer;
+begin
+  sent := TcpWrite(Fd, Data);
+  if sent <= 0 then Halt(2);
+  while sent < Length(Data) do
+  begin
+    n := TcpWrite(Fd, Copy(Data, sent + 1, Length(Data) - sent));
+    if n <= 0 then Halt(2);
+    sent := sent + n;
+  end;
+end;
+
+function ReadAll(Fd, Count: Integer): string;
+var part: string;
+begin
+  Result := TcpRead(Fd, Count);
+  while Length(Result) < Count do
+  begin
+    part := TcpRead(Fd, Count - Length(Result));
+    if part = '' then Halt(3);
+    Result := Result + part;
+  end;
+end;
+
+procedure Server(Fd: Integer);
+var s: string;
+begin
+  repeat
+    s := TcpRead(Fd, MsgLen);
+    if s <> '' then SendAll(Fd, s);
+  until s = '';
+  TcpClose(Fd);
+end;
+
+procedure Client(Fd, Id: Integer);
+var msg, reply: string; n, sum: Integer;
+begin
+  SetLength(msg, MsgLen);
+  for n := 1 to MsgLen do msg[n] := Char((Id * 7 + n) and 255);
+  sum := 0;
+  for n := 0 to Messages - 1 do
+  begin
+    msg[1] := Char(n and 255);
+    msg[MsgLen] := Char(n shr 8);
+    SendAll(Fd, msg);
+    reply := ReadAll(Fd, MsgLen);
+    sum := sum + Ord(reply[1]) + Ord(reply[MsgLen]);
+  end;
+  TcpClose(Fd);
+  Sums[Id] := sum;
+  Finished.Done;
+end;
+
+begin
+  Finished.Add(Pairs);
+  for I := 0 to Pairs - 1 do
+  begin
+    if not UnixPair(A, B) then Halt(1);
+    pas Server(A);
+    pas Client(B, I);
+  end;
+  Finished.Wait;
+  for I := 0 to Pairs - 1 do Total := Total + Sums[I];
+  WriteLn(Total);
+end.

@@ -530,3 +530,52 @@ spread its marking over four threads. P701 and P736 to P740 track the
 store, the page reader, the clearing, the allocation call, the thread
 that collects and the fixed work of a collection. Build and pin the
 three programs as for `nodes` above.
+
+## Readying a routine while a collection reads its list (P747)
+
+Whoever makes a routine, readies one or gives one a thread notes it in
+the list a young collection reads again. 1.3.124 changes how the
+collector reads that list: it waits for a place that was taken and is
+not yet written, and clears what it reads. The scheduler's side is the
+same code as before. On 2026-12-04 the programs below ran 21 times in
+turn after two warm-ups on four physical cores of the Ryzen 7 4800H,
+whose clock source is the HPET. The times are whole processes, with
+startup and exit.
+
+| Program | Paslang 1.3.123 | Paslang 1.3.124 | Go 1.27.4 | Rust 1.100.0 |
+|---|---:|---:|---:|---:|
+| `echo` (ms) | 241.60 | 240.06 | 283.79 | 309.87 |
+| `spawnargs` (ms) | 7.92 | 7.90 | 12.70 | 162.35 |
+| `../b4chan` (ms) | 79.67 | 79.66 | 1,080.06 | |
+| `../b16net unix` (ms) | 526.06 | 524.65 | 254.52 | |
+
+The three `echo` programs open 64 pairs of connected Unix sockets. One
+routine of each pair sends back what it reads; the other sends 2,000
+messages of 64 bytes and reads each reply into a new buffer. Every read
+that finds nothing waits for the poller, which readies its routine. All
+of them print 16,437,760. Rust has a thread where the others have a
+routine. `b4chan` passes a number a million times between two routines
+through two channels. `b16net unix` moves 1 GiB through a pair of
+sockets in 64 KiB writes; each read of the Paslang program returns a
+new string, and P244 tracks that difference with Go.
+
+`changedstacks.paslang` reports the stops of a young collection after
+30,000 of 100,000 parked routines ran, and with `overflow` after 70,000
+ran beside the mark, more than the list holds.
+
+| Longest stop of the young collection (us), median and best of 21 | Paslang 1.3.123 | Paslang 1.3.124 |
+|---|---:|---:|
+| 30,000 routines noted | 385.5, 252.4 | 447.0, 294.7 |
+| List filled beside the mark | 82.1, 70.1 | 189.4, 160.6 |
+
+Other processors wrote the places of the list, and reading 30,000 of
+them took 1.3.123 about 200 us of that stop. 1.3.124 also clears each
+place it reads, so that a place taken again reads empty until it is
+written: about 2 ns for each routine noted. When the list fills,
+1.3.123 put its count back to zero; 1.3.124 reads and clears its 65,536
+places first. P749 tracks taking the list without reading it in the
+stop.
+
+Build the programs as for `nodes` above, `echo.rs` with
+`--edition 2021`, and run them with four cores, `PASLANG_MAXPROCS=4`
+and `GOMAXPROCS=4`.

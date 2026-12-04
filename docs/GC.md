@@ -928,6 +928,41 @@ closure. Allocations
 made during the trace survive that cycle. Before termination the
 collector follows scheduler events since the cut, including routines
 that ran and parked again.
+
+Those events are a list the scheduler writes. Whoever makes a routine,
+readies one or gives one a thread notes it there: a place is taken with
+one atomic add and the routine is written in it afterwards. A thread
+that runs routines is never stopped between the two. The thread that
+polls while it is idle, a thread that takes a last look before it
+sleeps and the monitor are not stopped at all, and they ready the
+routines the descriptors wake: Go's own do the same, and `injectglist`
+"can run concurrently with GC" (`runtime/proc.go`). So the collector
+reads the list as Go's `spanSet` is read (`runtime/mspanset.go`, whose
+`pop` loads a place again until its `push` has stored it, and clears
+it): a place that was taken and is still empty is waited for, a place
+that was read is cleared, the collector's own entries take their places
+with the same add, and the count goes back to zero only when every
+place taken has been read, with a compare-and-swap (1.3.124). Before
+1.3.124 the collector read the count and the places as if nothing wrote
+them while the world was stopped, and wrote its own entries at a count
+it had read: a note between the two took the same place or left the
+next one empty for good. A young mark that found a place never written
+died of it, a nil pointer dereference in the unit of the heap, about
+once in ninety runs of `examples/proxy -selftest 2000`; one that found
+a place written in an earlier cycle read that routine and ended without
+the one being noted. `testdata/gcrootnote` parks a routine on a
+descriptor and makes it readable beside a young mark it holds open, or
+just before a collection; under a debugger, on both machines,
+`scripts/check_rootnote.py` holds the thread that readies the routine
+between its add and its write, the monitor or the one that polls, and
+lets it go when the collector waits for the place: after the last stop
+of the mark for a place never used, in that stop for one used before,
+at the first stop of the collection, and in the last stop of a mark
+beside which 70,000 routines were readied, more than the list holds.
+`scripts/check_rootlog.py` reads the assembly of the unit on both
+machines: the count is loaded atomically and changes only by an atomic
+add or a compare-and-swap. Clearing the places costs a stop about 2 ns
+for each routine noted (`scripts/bench/gc/README.md`).
 It rereads their saved registers and stacks. It claims parked routines
 outside the stop for a long list and checks the remaining routines in
 short stopped visits. If the scheduler log overflows, it checks all

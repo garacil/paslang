@@ -1,0 +1,245 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcrootnote;
+uses pasheap;
+
+{ The collector reads the note of a routine only once it is written
+  (P747, scripts/check_rootnote.py).
+
+  Whoever makes a routine, readies one or gives one a thread notes it in
+  the collector's list of the routines to read again: a place of the
+  list is taken with one atomic add and the routine is written in it
+  afterwards. A thread that runs routines is never stopped between the
+  two. The thread that polls while it is idle and the monitor thread
+  are not stopped at all: a collection counts the first as stopped and
+  never counts the second, and both ready the routines the descriptors
+  wake. So the collector can find a place taken and not yet written.
+
+  Here a routine waits on a descriptor. A young collection is held open
+  after its first stop, and beside it another routine makes the
+  descriptor readable, so that one of those two threads readies the
+  waiting routine: on two processors, both busy then, the monitor.
+
+  The first argument says where the collector meets that note. With
+  "fresh" or "used" the mark ends with a stop in which it reads the
+  list. With "fresh" the place was never written before: 200 routines
+  made beside the mark carry the list past every place it has used, and
+  the piece is set aside and read after the stop. With "used" they are
+  made before the first collection, which leaves them in the list's
+  first places. With "cut" the descriptor becomes readable before the
+  collection begins, while nothing else runs: the thread that polls
+  while it is idle readies the routine, or the monitor if it looks
+  first, and the first stop of the collection takes the whole list.
+  With "full" 70,000 routines that wait are readied beside the mark,
+  more than the list holds: its count says that it is not whole, the
+  collector takes what it holds and reads every stack instead. Each of
+  those routines then makes a cell that only its stack names, which the
+  two collections after it must find.
+
+  Alone, the program only has to end well. With "held" after the place,
+  the debugger of the check holds the thread that readies the routine
+  between its add and its write, and writes Caught. The collector must
+  wait for the place before it reads it; the debugger lets the thread
+  go when it does and writes Released, and a collection that ends
+  without it read the list with a place nobody had written. }
+const
+  Fillers = 200;
+  Flood = 70000;
+  Cells = 4096;
+type
+  PCell = ^TCell;
+  TCell = record Stamp: Integer; Next: PCell; end;
+var
+  Caught, Released, Parked, Ended, Seen, Bad, Events: Integer;
+  Fd, Mode, Crowd: Integer;
+  Held: Boolean;
+  Kept: array of PCell;
+  Woken, Stay, Made, Hold, Gone: WaitGroup;
+
+procedure Reader;
+begin
+  AtomicStore(Parked, 1);
+  if WaitFd(Fd) <> 0 then Halt(3);
+  Woken.Done;
+end;
+
+procedure Filler(Id: Integer);
+var cell: PCell;
+begin
+  Made.Done;
+  Stay.Wait;
+  if Mode <> 4 then Exit;
+  New(cell);
+  cell^.Stamp := Id;
+  cell^.Next := nil;
+  Made.Done;
+  Hold.Wait;
+  if cell^.Stamp <> Id then AtomicAdd(@Bad, 1);
+  Gone.Done;
+end;
+
+{ The descriptor becomes readable: an event for the poller. The check's
+  debugger waits for this routine before it watches the notes, so it
+  must stay a routine of its own: one with a local array is not put in
+  place where it is called.
+
+  With "cut" a thread waits in the poller, and the debugger's stop here
+  takes it out: epoll_wait fails with EINTR after a stop, and the
+  thread looks for work for a moment, as a thread that a collection
+  waits for, before it polls again. It must be back in the poller when
+  the descriptor becomes readable, so this routine gives it time, in a
+  loop that calls nothing that could yield. }
+procedure Announce;
+var
+  count: array[0..0] of Integer;
+  nr: Integer;
+begin
+  if Mode = 3 then
+  begin
+    nr := Nanotime + 20000000;
+    while Nanotime < nr do ;
+  end;
+  count[0] := 1;
+  nr := 64;
+  if Amd64 = 1 then nr := 1;
+  if Syscall(nr, Fd, Integer(@count[0]), 8) <> 8 then Halt(4);
+end;
+
+procedure MakeFillers;
+var i: Integer;
+begin
+  Made.Add(Crowd);
+  for i := 1 to Crowd do pas Filler(i);
+  Made.Wait;
+end;
+
+procedure Beside;
+var quiet: Integer;
+begin
+  while not GcProbeMarkActive do
+  begin
+    if AtomicLoad(Ended) <> 0 then Exit;
+    Yield;
+  end;
+  AtomicStore(Seen, 1);
+  if Mode = 1 then MakeFillers;
+  { the threads that ran them go back to sleep, one of them polling }
+  quiet := Nanotime + 30000000;
+  while Nanotime < quiet do ;
+  Announce;
+  if Held then
+    while AtomicLoad(Caught) = 0 do ;
+  if Mode = 4 then
+  begin
+    { each ready is a note: more of them than the list holds }
+    Made.Add(Crowd);
+    Stay.Done;
+    AtomicStore(Events, AtomicLoad(GcRootN));
+  end;
+  GcProbeReleaseMarker;
+end;
+
+var nr, visited, skipped: Integer;
+begin
+  if ParamStr(1) = 'fresh' then Mode := 1
+  else if ParamStr(1) = 'used' then Mode := 2
+  else if ParamStr(1) = 'cut' then Mode := 3
+  else if ParamStr(1) = 'full' then Mode := 4;
+  Held := ParamStr(2) = 'held';
+  Crowd := Fillers;
+  if Mode = 4 then Crowd := Flood;
+  if not GcConfigure(-1, 0) then Halt(1);
+  { something for the first collection to make old: a young one follows }
+  SetLength(Kept, Cells);
+  for nr := 0 to Cells - 1 do
+  begin
+    New(Kept[nr]);
+    Kept[nr]^.Stamp := nr;
+  end;
+  { eventfd2(0, EFD_NONBLOCK or EFD_CLOEXEC) }
+  nr := 19;
+  if Amd64 = 1 then nr := 290;
+  Fd := Syscall(nr, 0, 526336);
+  if Fd < 0 then Halt(2);
+  Woken.Add(1);
+  Stay.Add(1);
+  pas Reader;
+  while AtomicLoad(Parked) = 0 do Yield;
+  Sleep(20);
+  if (Mode = 2) or (Mode = 4) then MakeFillers;
+  { the first collection makes what it finds old, and its sweep says so:
+    the one after it is then a young one, which marks beside the
+    program and reads the list of the routines when it ends }
+  GcCollect;
+  while GcProbeIsSweeping do Yield;
+  GcProbeMode(True);
+  if Mode = 3 then
+  begin
+    { nothing else runs: the other thread waits in the poller }
+    Announce;
+    nr := Nanotime + 4000000000;
+    while Held and (AtomicLoad(Caught) = 0) do
+      if Nanotime > nr then
+      begin
+        WriteLn('gcrootnote: no thread was held inside its note');
+        Halt(8);
+      end;
+    GcCollect;
+  end
+  else
+  begin
+    if Mode = 4 then
+    begin
+      Hold.Add(1);
+      Gone.Add(Crowd);
+    end;
+    GcProbeGateFirstStop;
+    pas Beside;
+    GcCollect;
+    AtomicStore(Ended, 1);
+    if AtomicLoad(Seen) = 0 then
+    begin
+      WriteLn('gcrootnote: the young collection did not mark beside the program');
+      Halt(6);
+    end;
+  end;
+  if Held and (AtomicLoad(Released) = 0) then
+  begin
+    WriteLn('gcrootnote: a collection ended while the note of a routine was being written');
+    Halt(1);
+  end;
+  if Mode = 4 then
+  begin
+    if AtomicLoad(Events) <= Length(GcRootLog) then
+    begin
+      WriteLn('gcrootnote: the list of routines did not fill beside the mark: ', AtomicLoad(Events));
+      Halt(9);
+    end;
+    { the list was not whole: the collection after it reads every stack,
+      and with the one after that finds the cell each routine made }
+    Made.Wait;
+    GcCollect;
+    GcProbeRootWork(visited, skipped);
+    if visited < Crowd then
+    begin
+      WriteLn('gcrootnote: the collection after the list filled read ', visited, ' stacks');
+      Halt(10);
+    end;
+    GcCollect;
+    Hold.Done;
+    Gone.Wait;
+    if AtomicLoad(Bad) <> 0 then
+    begin
+      WriteLn('gcrootnote: ', AtomicLoad(Bad), ' routines lost the cell their stack named');
+      Halt(11);
+    end;
+  end;
+  Woken.Wait;
+  if Mode <> 4 then Stay.Done;
+  GcProbeMode(False);
+  GcCollect;
+  for nr := 0 to Cells - 1 do
+    if Kept[nr]^.Stamp <> nr then Halt(7);
+  if HeapCheck <> 0 then Halt(5);
+  WriteLn('ok gcrootnote');
+end.
