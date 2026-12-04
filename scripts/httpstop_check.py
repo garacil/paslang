@@ -49,6 +49,13 @@ WAIT = 20
 # The poller and the monitor both sleep while every worker is idle.
 SWITCHES = 4
 TICKS = 20
+# A server that tries again every few milliseconds is not idle: each try wakes the threads that look for work,
+# and every look reads the clock and polls (P730). On 2026-12-04, on a Ryzen 7 4800H whose clock source is the
+# HPET (a clock read is a system call of 1.5 us), a second of the server out of descriptors cost 1.3.118 100 to
+# 112 ms of CPU natively (strace -c: 140 clock_gettime and 46 epoll_wait for each accept4) and 20 to 24 ticks
+# under QEMU 11.1.1, where TICKS failed five runs of five. What these two cases look for is a thread that
+# spins, and one costs 100 ticks a second by itself.
+RETRY_TICKS = 60
 # the descriptors the program may have open when it is made to run out of them
 FILES = 40
 # Connections one after another, each taken by an acceptor that waited for it: 200 take 0.01 s here; with a pause
@@ -222,19 +229,19 @@ def cost(pid):
     return cs, int(f[11]) + int(f[12])
 
 
-def quiet(p, what, switches):
-    """a second of p costs at most switches context switches (None: any number) and TICKS of CPU; the best of
-    three seconds counts, so that a busy machine does not fail it"""
+def quiet(p, what, switches, ticks=TICKS):
+    """a second of p costs at most switches context switches (None: any number) and ticks of CPU; the best of
+    three seconds counts, so that a busy machine does not fail it, and its cost is the result"""
     seen = []
     for k in range(3):
         a = cost(p.pid)
         time.sleep(1)
         b = cost(p.pid)
         seen.append((b[0] - a[0], b[1] - a[1]))
-        if (switches is None or seen[-1][0] <= switches) and seen[-1][1] <= TICKS:
-            return
+        if (switches is None or seen[-1][0] <= switches) and seen[-1][1] <= ticks:
+            return seen[-1]
     abort(p, what, 'a second cost %s (context switches, ticks of CPU); at most %s and %d'
-         % (' '.join('%d,%d' % x for x in seen), 'any number' if switches is None else switches, TICKS))
+         % (' '.join('%d,%d' % x for x in seen), 'any number' if switches is None else switches, ticks))
 
 
 def idle(what):
@@ -316,7 +323,7 @@ def exhausted(what):
         abort(p, what, 'only %d connections were taken into the queue' % len(held))
     time.sleep(0.5)
     # it tries again every few milliseconds (any number of switches) and must not spin
-    quiet(p, what, None)
+    spent = quiet(p, what, None, RETRY_TICKS)
     if p.poll() is not None:
         fail(what, 'the program ended, status %d' % p.returncode)
     for c in held:
@@ -325,7 +332,7 @@ def exhausted(what):
     ask(p, socket.AF_UNIX, path, what)
     stop(p, what)
     os.rmdir(d)
-    print('ok', what)
+    print('ok %s (a second of trying again cost %d ticks of CPU of %d)' % (what, spent[1], RETRY_TICKS))
 
 
 def nopoller(what):
@@ -350,10 +357,10 @@ def nopoller(what):
     time.sleep(0.3)
     if max(int(x) for x in os.listdir('/proc/%d/fd' % p.pid)) >= top:
         abort(p, what, 'the server has its descriptor %d all the same' % top)
-    quiet(p, what, None)
+    spent = quiet(p, what, None, RETRY_TICKS)
     stop(p, what)
     os.rmdir(d)
-    print('ok', what)
+    print('ok %s (a second of trying again cost %d ticks of CPU of %d)' % (what, spent[1], RETRY_TICKS))
 
 
 def quick(what):
