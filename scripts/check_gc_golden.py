@@ -16,10 +16,21 @@ import time
 # Source 1.3.39, Ryzen 7 4800H with concurrent work. The longest ordinary
 # runs were about 44 s on amd64 and 95 s under QEMU. The same run measured
 # store1 at about 79 s and 323 s, and mapsmall at 156 s under QEMU.
+#
+# Source 1.3.119, the same machine, 2026-12-04: stackpool took 245, 251 and
+# 302 s under QEMU alone on sixteen processors, and 275 s to more than 300
+# in the complete suite. A young mark ends by reading again, with the
+# program stopped, the stack of every routine that ran during it, eight
+# stacks a stop. The workers of stackpool are up to 30000 frames deep:
+# eight of them take longer than a stop is given, and every start puts the
+# running ones back on the list, so the mark lasts until they end. One run
+# spent 240 of its 245 s in 29 such marks, the longest 85.9 s in 8083
+# stops (P733). The search for each frame's map is 46 % of the processor
+# time of the run on amd64 (P734). Its limit is three times that time.
 LIMITS = {"amd64": 120, "arm64": 300}
 LONG_CASES = {
     "amd64": {"store1": 300},
-    "arm64": {"mapsmall": 600, "store1": 1200},
+    "arm64": {"mapsmall": 600, "stackpool": 900, "store1": 1200},
 }
 TAIL_BYTES = 16 * 1024
 
@@ -111,7 +122,7 @@ def main():
     os.environ.update(PASLANG_GCVERIFY="1", PASLANG_GCSTRESS="3", PASLANG_GCPOISON="1")
     prefix = [args.qemu] if args.qemu else []
     suffix = "-arm" if args.qemu else ""
-    slowest = (0, "")
+    times = []
     for case in args.cases:
         if interrupted:
             return 128 + interrupted[0]
@@ -125,8 +136,10 @@ def main():
             return status
         if output.read_bytes() != expected.read_bytes():
             return subprocess.run(["diff", "-u", expected, output]).returncode
-        slowest = max(slowest, (elapsed, case))
-    print(f"GC stress {args.arch}: slowest {slowest[1]} in {slowest[0]:.2f} seconds", flush=True)
+        times.append((elapsed, case, limit))
+    # The log of every run keeps how near its slowest cases came to their limits.
+    slowest = ", ".join(f"{case} {elapsed:.2f} s of {limit:g}" for elapsed, case, limit in sorted(times, reverse=True)[:5])
+    print(f"GC stress {args.arch}: slowest {slowest}", flush=True)
     return 0
 
 
