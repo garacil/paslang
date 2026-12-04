@@ -897,9 +897,21 @@ collection detaches the dirty pages and the changed stack list. The
 collector claims the selected parked stacks one at a time. Idle workers
 and the collector share the page jobs. A write that erases or installs
 a pointer shades that value. Channel transfers shade it on the system
-stack before the receiver can run. Allocations made during the trace
-survive that cycle. Before termination the collector follows scheduler
-events since the cut, including routines that ran and parked again.
+stack before the receiver can run. A `pas` statement gives the new
+routine a link and two words, and `rt_pas` shades them while a mark
+runs (1.3.122): a full mark reads each routine once, and a routine whose
+record was dead or not yet made when the mark listed the routines it
+never reads, so what its maker gave it and no longer holds would be
+named by nothing the mark reads. Go stores a new goroutine's closure
+through its write barrier (`gostartcall`, `runtime/sys_x86.go`) and
+for that reason leaves out the goroutines made after it listed the
+stacks: "they begin life without any roots" (`gcMarkRootPrepare`,
+`runtime/mgcmark.go`). Before 1.3.122 the sweep could free the block of
+a `pas` statement's arguments while the routine waited in a queue, and
+the routine started with what another allocation put there. Allocations
+made during the trace survive that cycle. Before termination the
+collector follows scheduler events since the cut, including routines
+that ran and parked again.
 It rereads their saved registers and stacks. It claims parked routines
 outside the stop for a long list and checks the remaining routines in
 short stopped visits. If the scheduler log overflows, it checks all
@@ -964,6 +976,21 @@ shelves to their frames and erase them six ways while full collections
 run one after another; with the erased pointer withheld from the
 collector in the store of one value, in a block copy or in the
 compiler's `Default`, the audit stops all ten runs of ten.
+
+The same audit reads the routines that have not started when the mark
+ends, which the trace from the globals cannot see: a routine cannot
+drop what it has not taken, so its link and its two words must name
+marked blocks. `GcProbeAuditedRoutines` counts them. In
+`testdata/gcnewroutine` three makers fill arrays in their frames with
+cells and closures that nothing else names and spin until a full mark
+runs beside them, then hand each one to a new routine, as its first
+word, as its second or as its link, and spin on until the mark has
+ended, so that the routines wait to start. With the shade of all three
+words taken out of `rt_pas`, or of any one of them, the audit stops
+every run at that word. 1.3.121, which has no such audit, fails the
+test where a routine reads a cell after something else was written in
+its block: in the first rounds of every run with `PASLANG_GCPOISON=1`
+and of most runs without.
 
 ### 3.4 What it gave, and what is open
 

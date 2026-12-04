@@ -82,6 +82,7 @@ procedure GcProbeTrackGlobals;
 procedure GcProbeAuditMinors;
 procedure GcProbeAuditMajors;
 function GcProbeAudited: Integer;
+function GcProbeAuditedRoutines: Integer;
 function GcProbeFullCollect: Integer;
 procedure GcProbeStringAssign(const Value: string; var Destination: string);
 procedure GcProbeStringMove(const Value: string; var Destination: string);
@@ -402,6 +403,9 @@ const
   GSavedSP = 40;
   GSavedPC = 48;
   GSavedBP = 56;
+  { the two words rt_pas gives a new routine, which rt_gstart takes }
+  GWord1 = 136;
+  GWord2 = 144;
   GStatus = 152;
   GTry = 224;
   GLink = 248;
@@ -410,6 +414,7 @@ const
     1.1.3: G+272 the object being raised, G+280 where (P122) }
   GRecSize = 288;
   GDead = 4;
+  GRunnable = 3;
   GParked = 2;
   GScanParked = 32770;
   { An M record, and what the collector knows of it in MState: running,
@@ -591,6 +596,9 @@ var
     and the oracle's trace running, which reads the globals alone. }
   AuditMajors, OracleGlobals: Boolean;
   AuditSaved, AuditBytes, AuditChecked: Integer;
+  { the routines not yet started that the audit found when a full mark
+    ended (ProbeNewRoutineCheck) }
+  AuditRoutines: Integer;
   GlobalWrites, CapturedGlobals: Integer;
   DirtyGlobals: array [0..1, 0..4095] of Integer;
   GenLeaf: array [0..GenLeafWords - 1] of Integer;
@@ -6483,6 +6491,82 @@ begin
   Late.Count := 0;
 end;
 
+{ The audit of a full collection, for the routines made while it marked
+  (P745).
+
+  A full mark that runs beside the program reads a routine once, and
+  one whose record was dead or not yet made when the mark listed the
+  routines it never reads: such a routine begins with nothing but what
+  rt_pas gave it, its link and its two words, which rt_pas shades while
+  a mark runs (as Go's newproc1 stores the closure of a new goroutine
+  through the write barrier, and its mark leaves the new goroutines out:
+  gcMarkRootPrepare in runtime/mgcmark.go). The oracle of the globals
+  cannot see a loss there, since only a stack named what was given.
+
+  This reads it off every routine that has not started when the mark
+  ends: it is runnable and its saved stack pointer is where rt_pas left
+  it, two words under the top of the stack, with no frame. A routine
+  cannot drop what it has not taken, so each of the three words that
+  points to a block of a span this mark read names a marked block: a
+  mark that read the record marked it, word by word as ScanRange reads
+  it, and rt_pas shaded it for a mark that did not. One that is not
+  marked would be freed by the sweep and the routine would start with
+  what another allocation put there. }
+function AuditUnmarked(P: Integer): Boolean;
+var sp, st, off, idx: Integer;
+begin
+  Result := False;
+  if (P < MBase) or (P >= MEnd) then Exit;
+  sp := TraceSpan(P);
+  if (sp = 0) or ((RdW(sp + SGen) and GenNew) <> 0) then Exit;
+  st := RdW(sp + SState);
+  if st = StSmall then
+  begin
+    { as MarkIn finds the block and whether it is taken }
+    if P >= RdW(sp + SLimit) then Exit;
+    off := P - RdW(sp + SBase);
+    if off < 0 then Exit;
+    idx := (off * RdW(sp + SDivMul)) shr 32;
+    if idx >= RdW(sp + SFreeIndex) then
+      if ((RdW(RdW(sp + SAllocBits) + (idx shr 6) * 8) shr (idx and 63)) and 1) = 0 then Exit;
+    Result := ((RdW(RdW(sp + SMarkBits) + (idx shr 6) * 8) shr (idx and 63)) and 1) = 0;
+  end
+  else if st = StLarge then
+  begin
+    off := P - RdW(sp + SBase);
+    if (off < 0) or (off >= RdW(sp + SNPages) * PageSize) then Exit;
+    Result := (RdW(RdW(sp + SMarkBits)) and 1) = 0;
+  end;
+end;
+
+procedure ProbeNewRoutineCheck(H0: Integer);
+var i, k, g, v, slot: Integer;
+begin
+  for i := 0 to RdW(H0 + HNAllGs) - 1 do
+  begin
+    g := RdW(RdW(H0 + HAllGs) + i * 8);
+    if (g <> 0) and ((RdW(g + GStatus) and 4294967295) = GRunnable) and
+       (RdW(g + GSavedSP) = RdW(g + GStackHi) - 16) and (RdW(g + GSavedBP) = 0) then
+    begin
+      AuditRoutines := AuditRoutines + 1;
+      for k := 0 to 2 do
+      begin
+        slot := GLink;
+        if k = 1 then slot := GWord1
+        else if k = 2 then slot := GWord2;
+        v := RdW(g + slot);
+        if AuditUnmarked(v) then
+        begin
+          ProbeLogHex('collector audit: routine record ', g);
+          ProbeLogHex('its word at ', slot);
+          ProbeLogHex('names the block at ', v);
+          Die('paslang: collector audit: a full collection did not mark what a routine that has not started was made with: its maker gave it while the collection marked and the collector was not told');
+        end;
+      end;
+    end;
+  end;
+end;
+
 procedure RunProbeMark(H0: Integer; IndexDuringMark: Boolean; var Start, FirstPause: Integer);
 var
   allm, me, w, jobs, j, tables, snapshot, originalCount, untilNs: Integer;
@@ -6698,6 +6782,7 @@ begin
     end;
   until not more;
   if late.Pending <> 0 then SysMunmap(late.Pending, late.Capacity * 8);
+  if AuditMajors and not GenMinor then ProbeNewRoutineCheck(H0);
   if AuditSaved <> 0 then ProbeSnapshotCheck(snapshot);
   termination := Nanotime;
   ProbeBatchLimit := 0;
@@ -6732,6 +6817,13 @@ end;
 function GcProbeAudited: Integer;
 begin
   Result := AuditChecked;
+end;
+
+{ The routines that had not started when one of those collections
+  ended, each found with what it was made with marked (P745). }
+function GcProbeAuditedRoutines: Integer;
+begin
+  Result := AuditRoutines;
 end;
 
 { In a stopped minor, preserve its marks before a full reachability

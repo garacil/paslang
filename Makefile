@@ -6341,6 +6341,9 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # store into a closure's box or of a record from any source is tracked.
 # P718: a read of the runtime gives the kernel a buffer in the stack its
 # routine has then, wherever that stack moved before the system call.
+# P745: what a pas statement gives a new routine while a full collection
+# marks beside the program is marked, though that mark never reads the
+# routine.
 .PHONY: check-gc-stores
 check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@set -e; \
@@ -6396,6 +6399,13 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	        diff -u testdata/$$name.out $$p.got; \
 	      done; \
 	    done; \
+	  done; \
+	  : what a routine is made with while a full collection marks beside the program is marked whichever word carries it P745; \
+	  p=$(BUILDDIR)/gcnewroutine-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcnewroutine.paslang; \
+	  for modes in "" PASLANG_GCPOISON=1 PASLANG_GCSTRESS=50 "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3"; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS $$modes PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got || { cat $$p.got; echo "gcnewroutine $$profile $$modes"; exit 1; }; \
+	    diff -u testdata/gcnewroutine.out $$p.got; \
 	  done; \
 	  : a pointer a string and a slice stored into a variable a closure took go through the collector P698; \
 	  p=$(BUILDDIR)/gcboxstore-$$target-$$cpu; \
