@@ -46434,8 +46434,20 @@ begin
     copied yet (a queue index and the index 256 later share a slot), so
     two Ms ran one routine (P98). The batch goes straight to our tail:
     we steal only with an empty local queue. With an empty victim queue
-    and the last spin round on (M+72), the victim's runnext is taken
-    after a short wait. }
+    and leave to (M+72, the look rt_mloop takes once it has given up its
+    spinning count), the victim's runnext is taken, and only a routine
+    that stayed there through the wait. Go's runqgrab reads runnext,
+    sleeps 3 us so that a P about to run that routine does, takes it
+    with a CAS against what it read, and starts over when the CAS
+    fails. The wait here is ten looks 20 pauses apart and the first
+    change ends it (P727): with one look at the end, two routines that
+    pass a value to each other through one runnext were taken in the
+    middle of it whenever the first was there again (b17conc pipe took
+    1.01 of the time of 1.3.118, and 0.92 with the ten looks). After a
+    change the batch is tried again, as Go starts over: a P that makes
+    one routine after another changes its runnext at every one, and
+    the routine that left it is in the queue. Until P727 an exchange
+    took whatever was there. }
   Line('rt_runqsteal:');
   Line('  pushq %rbx');
   Line('  pushq %r12');
@@ -46494,19 +46506,31 @@ begin
   Line('.qs_next:');
   Line('  cmpq $0, 72(%r13)');
   Line('  je .qs_fail');
-  Line('  cmpq $0, 24(%r12)');
-  Line('  je .qs_fail');
-  Line('  movl $200, %ecx');
+  Line('  movq 24(%r12), %rax');
+  Line('  testq %rax, %rax');
+  Line('  jz .qs_fail');
+  Line('  movl $10, %edx');
+  Line('.qs_w0:');
+  Line('  movl $20, %ecx');
   Line('.qs_w:');
   Line('  pause');
   Line('  decl %ecx');
   Line('  jnz .qs_w');
-  Line('  xorq %rax, %rax');
-  Line('  xchgq %rax, 24(%r12)');
+  Line('  cmpq %rax, 24(%r12)');
+  Line('  jne .qs_chg');
+  Line('  decl %edx');
+  Line('  jnz .qs_w0');
+  Line('  xorl %ecx, %ecx');
+  Line('  lock cmpxchgq %rcx, 24(%r12)');
+  Line('  jne .qs_chg');
   Line('  leave');
   Line('  popq %r12');
   Line('  popq %rbx');
   Line('  ret');
+  Line('.qs_chg:');
+  Line('  movl 16(%r12), %eax');
+  Line('  cmpl 20(%r12), %eax');
+  Line('  jne .qs_retry');
   Line('.qs_fail:');
   Line('  xorq %rax, %rax');
   Line('  leave');
@@ -46783,6 +46807,34 @@ begin
     idle M is the poller, blocked in epoll_wait with the timer deadline
     (rt_pollerm); the others push themselves on rt_midle and wait on
     their own futex word (M+48). rt_wakep pops one when no M is spinning.
+
+    A routine readied as a P's runnext is in none of the queues those
+    looks read, and at two moments of this loop it was left to its own
+    P: a time slice, or a whole cycle when that P's M was the one
+    collecting (P727; testdata/gcyoungmark died of it under load).
+    First, an M that had taken its last spinning look was still counted,
+    so the producer woke nobody, and the look after the count was
+    dropped did not see a runnext. That look has leave to take one now
+    (M+72, rt_runqsteal), where the last spinning look had it: Go's
+    recheck sees runnext too (checkRunqsNoP asks runqempty). Second, an
+    M between that look and its count as idle is neither spinning nor
+    idle, and with every M started the producer had nobody to wake. It
+    now leaves a mark, rt_needspin, Go's sched.needspinning: an M reads
+    it once it is counted idle, before it polls or pushes itself on
+    rt_midle, and with the mark set it spins again instead of sleeping.
+    An M that becomes spinning clears the mark, as Go's becomeSpinning
+    does.
+
+    Go's recheck does not take what it sees: its M spins again and
+    steals a runnext on the last of its rounds. Measured here on the
+    runtime of 1.3.118 (scripts/bench, 16 and 4 Ps), an M that spins
+    again for a runnext it only saw spins for as long as two routines
+    pass a value to each other: b4chan took 1.06 of the time and 1.19
+    of the processor time. One look with leave, after the count is
+    dropped, took 1.00 and 0.96; with the last spinning look's leave
+    kept as well, the lock test of b18sync took 1.02 to 1.06 against
+    0.92 to 0.97.
+
     Never RET to rt_g from here: park pops the resume PC into g+48, so a
     RET from saved SP skips it. Resume only via rt_execute. }
   Line('rt_mloop:');
@@ -46801,17 +46853,19 @@ begin
   Line('  jae .ml_idle');
   Line('  lock incq rt_nspinning(%rip)');
   Line('  movq $1, 56(%r13)');
+  Line('  movq $0, rt_needspin(%rip)');
   { rbx counts the rounds: rt_findrunnable keeps its own loop counters
     in r12 and r15, so those would be overwritten (two Ms spun for ever
     in the idle test and the program burned two cores while it waited). }
   Line('.ml_spin:');
   Line('  movq $32, %rbx');
   Line('.ml_sp:');
-  Line('  cmpq $1, %rbx');
-  Line('  jne .ml_sp1');
-  Line('  movq $1, 72(%r13)');
-  Line('.ml_sp1:');
   Line('  call rt_findrunnable');
+  { No look of this loop has leave any more, so this store, which was
+    here before, writes what is already there. It stays for its eight
+    bytes: without them every routine after this one sits eight bytes
+    earlier, and b17conc fanin took 1.05 of the time on 2 processors
+    (the amd64 runtime's routines are not aligned: P731). }
   Line('  movq $0, 72(%r13)');
   Line('  testq %rax, %rax');
   Line('  jnz .ml_run');
@@ -46823,11 +46877,14 @@ begin
   Line('  jnz .ml_sp');
   Line('  movq $0, 56(%r13)');
   Line('  lock decq rt_nspinning(%rip)');
+  Line('  movq $1, 72(%r13)');
   Line('  call rt_findrunnable');
+  Line('  movq $0, 72(%r13)');
   Line('  testq %rax, %rax');
   Line('  jz .ml_idle');
   Line('  lock incq rt_nspinning(%rip)');
   Line('  movq $1, 56(%r13)');
+  Line('  movq $0, rt_needspin(%rip)');
   Line('.ml_run:');
   Line('  cmpq $0, 56(%r13)');
   Line('  je .ml_go');
@@ -46855,6 +46912,10 @@ begin
   Line('  movq %r13, %rcx');
   Line('  lock cmpxchgq %rcx, rt_pollerm(%rip)');
   Line('  jne .ml_sleep');
+  { the mark of a producer that could wake nobody, read once this M
+    holds rt_pollerm (P727) }
+  Line('  cmpq $0, rt_needspin(%rip)');
+  Line('  jne .ml_pneed');
   { The M that polls helps a marking that runs beside the program in
     turns between its looks (P698, pasheap's HelperWanted): it joins
     here when it was picked or left with work to come back to. With
@@ -46874,6 +46935,9 @@ begin
   Line('  movl $0, 48(%r13)');
   Line('  leaq rt_glock(%rip), %rdi');
   Line('  call rt_lock');
+  { the mark, under the lock a producer sets it under (P727) }
+  Line('  cmpq $0, rt_needspin(%rip)');
+  Line('  jne .ml_need');
   Line('  movq rt_midle(%rip), %rax');
   Line('  movq %rax, 64(%r13)');
   Line('  movq %r13, rt_midle(%rip)');
@@ -46904,6 +46968,28 @@ begin
   Line('  popq %rax');
   Line('  lock decq rt_nidle(%rip)');
   Line('  jmp .ml_run');
+  { An M that finds the mark spins again (P727). It counts itself
+    spinning first, so that a producer sees it from then on, then
+    clears the mark, and only then leaves the idle count: the order of
+    Go's becomeSpinning. .ml_need holds rt_glock and is not on
+    rt_midle yet; .ml_pneed holds rt_pollerm. }
+  Line('.ml_need:');
+  Line('  lock incq rt_nspinning(%rip)');
+  Line('  movq $1, 56(%r13)');
+  Line('  movq $0, rt_needspin(%rip)');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_unlock');
+  Line('  call rt_gcidle');
+  Line('  lock decq rt_nidle(%rip)');
+  Line('  jmp .ml_spin');
+  Line('.ml_pneed:');
+  Line('  lock incq rt_nspinning(%rip)');
+  Line('  movq $1, 56(%r13)');
+  Line('  movq $0, rt_needspin(%rip)');
+  Line('  call rt_gcidle');
+  Line('  movq $0, rt_pollerm(%rip)');
+  Line('  lock decq rt_nidle(%rip)');
+  Line('  jmp .ml_spin');
   Line('');
   { Take this M off rt_midle if a waker has not already. }
   Line('rt_munidle:');
@@ -47065,7 +47151,24 @@ begin
     spinning M will find the work by itself. The waker claims the spin
     count for the M it wakes and marks it (M+56), so a second producer
     does not wake a second M. With no sleeper on the list, the idle M is
-    the poller: poke it out of epoll_wait (P90). }
+    the poller: poke it out of epoll_wait (P90).
+
+    A producer that can wake nobody leaves the mark rt_needspin for the
+    next M about to sleep (P727, rt_mloop), where Go's wakep finds no
+    idle P and its pidlegetSpinning sets sched.needspinning. Go sets it
+    under sched.lock, which its wakep takes whenever no M spins. Here a
+    producer with no M idle and every M started takes no lock, as
+    before: it sets the mark and then reads the idle count again, and
+    an M counts itself idle and then reads the mark, so one of the two
+    sees the other (the xchg and the locked increment are full
+    barriers). With the mark already set it only reads it. The producer
+    that claimed the spin count and found no sleeper sets the mark
+    under rt_glock before it gives the count back: an M that takes the
+    lock to sleep reads the mark there, and the M that became the
+    poller reads it after it took rt_pollerm, which this producer reads
+    after the mark. A P handed over in a system call leaves the mark
+    as it is, where Go's handoffp clears it: a mark left set costs the
+    next M about to sleep one more round of looks. }
   Line('rt_wakep:');
   Line('  cmpq $0, rt_nspinning(%rip)');
   Line('  jne .wp_done');
@@ -47073,7 +47176,7 @@ begin
   Line('  jne .wp_try');
   Line('  movq rt_mstarted(%rip), %rax');
   Line('  cmpq rt_nproc(%rip), %rax');
-  Line('  jae .wp_done');
+  Line('  jae .wp_none');
   Line('.wp_try:');
   Line('  xorq %rax, %rax');
   Line('  movq $1, %rcx');
@@ -47122,6 +47225,7 @@ begin
   Line('  popq %rbx');
   Line('  ret');
   Line('.wp_nonew:');
+  Line('  movq $1, rt_needspin(%rip)');
   Line('  leaq rt_glock(%rip), %rdi');
   Line('  call rt_unlock');
   Line('  lock decq rt_nspinning(%rip)');
@@ -47131,6 +47235,14 @@ begin
   Line('.wp_nop:');
   Line('  popq %rbx');
   Line('.wp_done:');
+  Line('  ret');
+  Line('.wp_none:');
+  Line('  cmpq $0, rt_needspin(%rip)');
+  Line('  jne .wp_done');
+  Line('  movl $1, %eax');
+  Line('  xchgq %rax, rt_needspin(%rip)');
+  Line('  cmpq $0, rt_nidle(%rip)');
+  Line('  jne .wp_try');
   Line('  ret');
   Line('');
   { A routine record comes from the P of the spawner without a lock:
@@ -58982,6 +59094,9 @@ begin
       futex (linked through M+64), and the one M blocked in epoll_wait. }
     Line('rt_nspinning:');
     Line('  .quad 0');
+    { the mark of a producer that could wake nobody (P727, rt_wakep) }
+    Line('rt_needspin:');
+    Line('  .quad 0');
     Line('rt_midle:');
     Line('  .quad 0');
     Line('rt_pollerm:');
@@ -64841,9 +64956,9 @@ begin
   Line('  mov x0, x4');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
-  { runnext is swapped atomically, as amd64's xchg does: a spinning M
-    may take it (rt_runqsteal, last round), so a plain load and store
-    here could hand the same routine to two Ms (P90). }
+  { runnext is swapped atomically, as amd64's xchg does: another M
+    may take it (rt_runqsteal), so a plain load and store here could
+    hand the same routine to two Ms (P90). }
   Line('rt_runqput:');
   Line('  add x9, x0, #24');
   Line('.qp_x:');
@@ -65040,8 +65155,11 @@ begin
   Line('.qg_empty:');
   Line('  mov x0, xzr');
   Line('  ret');
-  { As on amd64: n - n/2, and the victim's runnext on the last spin
-    round (M+72) after a short wait (P90). }
+  { As on amd64: n - n/2, and with leave to (M+72) the victim's runnext,
+    if the same routine stayed there through ten looks 20 yields apart;
+    the last step is the CAS of Go's runqgrab against the routine read,
+    and after a change the batch is tried again when the queue is no
+    longer empty (P90, P727). }
   { As on amd64: the batch is copied first and the victim's head moves
     after, with a CAS; head and tail are read with acquire and our tail
     is stored with release, as Go's runqgrab and runqput do (P98). }
@@ -65107,22 +65225,40 @@ begin
   Line('.qs_next:');
   Line('  ldr x9, [x21, #72]');
   Line('  cbz x9, .qs_fail');
-  Line('  ldr x9, [x20, #24]');
-  Line('  cbz x9, .qs_fail');
-  Line('  mov w9, #200');
+  Line('  ldr x0, [x20, #24]');
+  Line('  cbz x0, .qs_fail');
+  Line('  mov w11, #10');
+  Line('.qs_w0:');
+  Line('  mov w10, #20');
   Line('.qs_w:');
   Line('  yield');
-  Line('  sub w9, w9, #1');
-  Line('  cbnz w9, .qs_w');
+  Line('  sub w10, w10, #1');
+  Line('  cbnz w10, .qs_w');
+  Line('  ldr x12, [x20, #24]');
+  Line('  cmp x12, x0');
+  Line('  b.ne .qs_chg');
+  Line('  subs w11, w11, #1');
+  Line('  b.ne .qs_w0');
   Line('  add x9, x20, #24');
   Line('.qs_rn:');
-  Line('  ldaxr x0, [x9]');
+  Line('  ldaxr x12, [x9]');
+  Line('  cmp x12, x0');
+  Line('  b.ne .qs_rnc');
   Line('  stlxr w10, xzr, [x9]');
   Line('  cbnz w10, .qs_rn');
   Line('  add sp, sp, #1024');
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
+  Line('.qs_rnc:');
+  Line('  clrex');
+  Line('.qs_chg:');
+  Line('  add x9, x20, #16');
+  Line('  ldar w3, [x9]');
+  Line('  add x9, x20, #20');
+  Line('  ldar w4, [x9]');
+  Line('  cmp w3, w4');
+  Line('  b.ne .qs_retry');
   Line('.qs_fail:');
   Line('  mov x0, xzr');
   Line('  add sp, sp, #1024');
@@ -65428,10 +65564,18 @@ begin
   Line('  b rt_exit');
   { The scheduler loop, as on amd64 (P90): x21 is the M, x28 is 0 on g0.
     Spin (M+56, rt_nspinning, at most two), drop the count and look once
-    more, then sleep: one M polls (rt_pollerm), the rest push themselves
-    on rt_midle (M+64) and wait on their futex word (M+48). x19 counts
-    the spin rounds; rt_findrunnable keeps its own counters in x20 and
-    x22. }
+    more, with leave to take a P's runnext (M+72, P727), then sleep: one
+    M polls (rt_pollerm), the rest push themselves on rt_midle (M+64)
+    and wait on their futex word (M+48). An M counted idle reads the
+    mark of a producer that could wake nobody (rt_needspin, P727) before
+    it polls or pushes itself, and spins again when it is set. The mark
+    is stored with release and read with acquire, the forms of Go's
+    atomic Store and Load on this machine (STLR, LDAR): where a load
+    with acquire follows a store with release, here the idle count's
+    or rt_pollerm's, the store is seen first (Arm ARM DDI 0487 M.c,
+    B2.6.10; a store exclusive has release only when it succeeds). x19
+    counts the spin rounds; rt_findrunnable keeps its own counters in
+    x20 and x22. }
   Line('rt_mloop:');
   Line('  mov x28, xzr');
   Line('  ldr x9, [x21, #32]');
@@ -65452,13 +65596,7 @@ begin
   Line('.ml_spin:');
   Line('  mov x19, #32');
   Line('.ml_sp:');
-  Line('  cmp x19, #1');
-  Line('  b.ne .ml_sp1');
-  Line('  mov x9, #1');
-  Line('  str x9, [x21, #72]');
-  Line('.ml_sp1:');
   Line('  bl rt_findrunnable');
-  Line('  str xzr, [x21, #72]');
   Line('  cbnz x0, .ml_run');
   Line('  yield');
   Line('  yield');
@@ -65468,7 +65606,10 @@ begin
   Line('  cbnz x19, .ml_sp');
   Line('  bl rt_spindown');
   Line('  dmb ish');
+  Line('  mov x9, #1');
+  Line('  str x9, [x21, #72]');
   Line('  bl rt_findrunnable');
+  Line('  str xzr, [x21, #72]');
   Line('  cbz x0, .ml_idle');
   Line('  bl rt_spinup');
   Line('.ml_run:');
@@ -65504,6 +65645,10 @@ begin
   Line('  cbnz x10, .ml_pclr');
   Line('  stlxr w11, x21, [x9]');
   Line('  cbnz w11, .ml_pcas');
+  { the mark, read once this M holds rt_pollerm, as on amd64 (P727) }
+  LeaS('rt_needspin', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbnz x9, .ml_pneed');
   { the M that polls joins a marking beside the program in turns, as
     on amd64 (P698) }
   Line('  bl rt_gcwork');
@@ -65521,6 +65666,10 @@ begin
   Line('  str wzr, [x21, #48]');
   LeaS('rt_glock', 'x0');
   Line('  bl rt_lock');
+  { the mark, under the lock, as on amd64 (P727) }
+  LeaS('rt_needspin', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbnz x9, .ml_need');
   LdS('rt_midle', 'x9');
   Line('  str x9, [x21, #64]');
   StS('x21', 'rt_midle');
@@ -65554,6 +65703,24 @@ begin
   Line('  bl rt_idledec');
   Line('  mov x0, x19');
   Line('  b .ml_run');
+  { An M that finds the mark spins again, as on amd64 (P727): counted
+    spinning and the mark cleared (rt_spinup) before it leaves the idle
+    count. }
+  Line('.ml_need:');
+  Line('  bl rt_spinup');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_unlock');
+  Line('  bl rt_gcidle');
+  Line('  bl rt_idledec');
+  Line('  b .ml_spin');
+  Line('.ml_pneed:');
+  Line('  bl rt_spinup');
+  Line('  bl rt_gcidle');
+  Line('  bl rt_pollerclear');
+  Line('  bl rt_idledec');
+  Line('  b .ml_spin');
+  { Go's becomeSpinning: the count, the M's own word, and the mark
+    cleared (P727). x0 is kept. }
   Line('rt_spinup:');
   LeaS('rt_nspinning', 'x9');
   Line('.su_l:');
@@ -65563,6 +65730,8 @@ begin
   Line('  cbnz w11, .su_l');
   Line('  mov x9, #1');
   Line('  str x9, [x21, #56]');
+  LeaS('rt_needspin', 'x9');
+  Line('  stlr xzr, [x9]');
   Line('  ret');
   Line('rt_spindown:');
   Line('  str xzr, [x21, #56]');
@@ -65753,7 +65922,10 @@ begin
   Line('  mov x0, xzr');
   Line('  b rt_exit');
   { Wake one sleeping M when none spins and one is idle; the waker
-    claims the spin count for it. With no sleeper, poke the poller. }
+    claims the spin count for it. With no sleeper, poke the poller. A
+    producer that can wake nobody leaves the mark rt_needspin, as on
+    amd64 (P727): stored with release, and the idle count or
+    rt_pollerm read after it with acquire. }
   Line('rt_wakep:');
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
@@ -65764,7 +65936,7 @@ begin
   LdS('rt_mstarted', 'x9');
   LdS('rt_nproc', 'x10');
   Line('  cmp x9, x10');
-  Line('  b.hs .wp_done');
+  Line('  b.hs .wp_none');
   Line('.wp_try:');
   LeaS('rt_nspinning', 'x9');
   Line('.wp_cas:');
@@ -65811,6 +65983,9 @@ begin
   Line('  bl rt_newm');
   Line('  b .wp_done');
   Line('.wp_nonew:');
+  LeaS('rt_needspin', 'x9');
+  Line('  mov x10, #1');
+  Line('  stlr x10, [x9]');
   LeaS('rt_glock', 'x0');
   Line('  bl rt_unlock');
   LeaS('rt_nspinning', 'x9');
@@ -65819,9 +65994,20 @@ begin
   Line('  sub x10, x10, #1');
   Line('  stlxr w11, x10, [x9]');
   Line('  cbnz w11, .wp_dec');
-  LdS('rt_pollerm', 'x9');
+  LeaS('rt_pollerm', 'x9');
+  Line('  ldar x9, [x9]');
   Line('  cbz x9, .wp_done');
   Line('  bl rt_poke');
+  Line('  b .wp_done');
+  Line('.wp_none:');
+  LeaS('rt_needspin', 'x9');
+  Line('  ldar x10, [x9]');
+  Line('  cbnz x10, .wp_done');
+  Line('  mov x10, #1');
+  Line('  stlr x10, [x9]');
+  LeaS('rt_nidle', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbnz x9, .wp_try');
   Line('  b .wp_done');
   Line('.wp_clr:');
   Line('  clrex');

@@ -436,6 +436,40 @@ reader's stack at each check of that path, on both machines, and looks
 at the buffer of every read, an interrupted one repeated too (P718,
 1.3.118).
 
+A collection runs on the thread of the routine that asked for it, on
+the collector's stack, and that thread keeps its P for the whole cycle
+without scheduling: the routines that P holds are run by the other
+threads, which take them. A routine made or readied goes to its
+maker's `runnext` and wakes a thread only when none is spinning and
+one is idle. Two moments in the life of a thread with nothing to run
+fell between those tests. A thread that had taken the last of its
+spinning looks was still counted as spinning, so the maker woke
+nobody, and the looks it took after it gave up the count did not see a
+`runnext`. And a thread that had given up the count and had not yet
+counted itself idle was neither, so with every thread started the
+maker again woke nobody. The routine then waited for its own P: a time
+slice, or the whole cycle when its maker's thread went on into a
+collection. That sequence fits the failure of `gcyoungmark` in a
+complete suite on a loaded machine (`probe: mutator did not run during
+mark`): its marker waits after its first stop for such a routine.
+
+The look a thread takes right after it gives up the spinning count now
+has leave to take another P's `runnext`, where the last spinning look
+had it, as Go's recheck sees one (`checkRunqsNoP` asks `runqempty`,
+`runtime/proc.go`). A maker that can wake nobody leaves a mark,
+`rt_needspin`, Go's `sched.needspinning`: a thread reads it once it is
+counted idle, before it polls or sleeps on its futex, and spins again
+when it is set; a thread that becomes spinning clears it. A `runnext`
+is taken only when the same routine stayed there through ten looks,
+and after a change the thief tries the queue again, as Go's `runqgrab`
+starts over when its CAS fails: two routines that pass a value to each
+other are no longer taken from their P in the middle of it.
+`testdata/runnext` makes a routine and waits for it in a loop that
+calls nothing, so its thread schedules no more than one that collects,
+and under gdb `scripts/check_runnext.py` holds the only other thread
+at each of the two moments while the routine is made, on both
+machines: the routine must run (P727, 1.3.119).
+
 A frame's locals are read by the map only where they hold something
 (P284, 1.1.138). The prologue used to clear every local with a pointer
 word, since each call's map counted it from the routine's start, the
