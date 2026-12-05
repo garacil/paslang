@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6283,6 +6283,27 @@ check-routine-ids: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  PASLANG_MAXPROCS=8 timeout 60 $$runner $$p > $$p.got; \
 	  diff -u testdata/routineids.out $$p.got; \
 	  echo "ok routineids $$profile"; \
+	done
+
+# P751: a statement that folds to nothing, in every place a statement
+# stands, with each flag that changes the way of a loop.
+.PHONY: check-foldaway
+check-foldaway: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    units=$(A64DIR); runner="$(QEMU_A64) -cpu $$model"; \
+	  fi; \
+	  for mode in plain inline0 debug checkptr; do \
+	    case $$mode in plain) flags=;; inline0) flags='-inline 0';; debug) flags=-debug;; checkptr) flags=-checkptr;; esac; \
+	    p=$(BUILDDIR)/foldaway-$$target-$$cpu-$$mode; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -o $$p testdata/foldaway.paslang; \
+	    timeout 60 $$runner $$p > $$p.got; \
+	    diff -u testdata/foldaway.out $$p.got; \
+	  done; \
+	  echo "ok foldaway $$profile"; \
 	done
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.
