@@ -296,7 +296,9 @@ one; `+` is the union, `*` the intersection, `-` the difference, `=`
 and `<>` compare, `<=` and `>=` test a subset and a superset, `x in s`
 tests one element, `Include(s, x)` and `Exclude(s, x)` set and clear
 one in the variable, and `for x in s do` walks the members from the
-lowest. An element out of the set's range is in no set: `x in s` is
+lowest, into an `x` of the set's kind that holds every one of them (a
+`ShortInt` does not hold those of a `set of Byte`). An element out of
+the set's range is in no set: `x in s` is
 false, and a list's element known only at run time, or `Include`'s,
 stops the program (`paslang: set element 300 out of range [0..255] at
 line L`); a constant one is a compile error. On a processor with AVX2

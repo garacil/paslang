@@ -699,6 +699,10 @@ type
     function MapOpAssign(Place: PExpr; const Op: string; R: PExpr): PStmt;
     function PlaceOpAssign(Place: PExpr; const Op: string; R: PExpr): PStmt;
     function HoistMapIn(St: PStmt): PStmt;
+    procedure CheckForCounter(const AName, At: string);
+    function ATyp(T: LongInt): string;
+    procedure SetMemberFits(M: PExpr; VT: LongInt);
+    procedure SetVarHolds(E: PExpr; VT: LongInt);
     procedure CheckForInMap(MT: LongInt; const KName, VName: string);
     procedure CheckTryGetVar(M, V: PExpr);
     function InternArray(Elem: LongInt; Lo, Hi: Int64): LongInt;
@@ -4642,16 +4646,88 @@ begin
   Result := (T = TyChar) or ((TypeOf(T).Kind = tykSubrange) and (TypeOf(T).Elem = TyChar));
 end;
 
+{ The type T in a message with its article (P754): a Char, an Integer,
+  and a pointer or an enumeration as TypName calls them already. "x is
+  a Integer" was written so. }
+function TParser.ATyp(T: LongInt): string;
+begin
+  Result := TypName(T);
+  if (Length(Result) > 2) and (((Result[1] = 'a') and (Result[2] = ' ')) or
+    ((Result[1] = 'a') and (Result[2] = 'n') and (Result[3] = ' '))) then
+    Exit;
+  if (Result <> '') and (Result[1] in ['A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u']) then
+    Result := 'an ' + Result
+  else
+    Result := 'a ' + Result;
+end;
+
+{ A member M of a list in brackets goes into the integer variable of
+  for x in [...] (P754): a constant fits it, any other integer's type
+  widens into it, as for an assignment (CoerceInt). }
+procedure TParser.SetMemberFits(M: PExpr; VT: LongInt);
+var
+  v: Int64;
+  t: LongInt;
+  s: string;
+begin
+  if M = nil then
+    Exit;
+  if ConstFold(M, v, t, s) then
+  begin
+    if not FitsInt(v, VT) then
+      Refuse('constant ' + IntToStr(v) + ' does not fit ' + TypName(VT) + PosOf(M));
+    Exit;
+  end;
+  if IsIntId(M^.Typ) and (not IntWidens(M^.Typ, VT)) then
+    Refuse(TypName(M^.Typ) + ' needs a conversion to ' + TypName(VT) + PosOf(M));
+end;
+
+{ The integer variable of for x in E holds every member of the set E
+  (P754): a list in brackets member by member, a set by the bounds of
+  its elements. Of the integer types only the eight signed bits of a
+  ShortInt are too few for 0..255: it took the member 200 as -56. }
+procedure TParser.SetVarHolds(E: PExpr; VT: LongInt);
+var
+  i: SizeInt;
+begin
+  if E^.Kind = ekSet then
+  begin
+    for i := 0 to High(E^.Args) do
+      if E^.Args[i]^.Kind = ekRange then
+      begin
+        SetMemberFits(E^.Args[i]^.L, VT);
+        SetMemberFits(E^.Args[i]^.R, VT);
+      end
+      else
+        SetMemberFits(E^.Args[i], VT);
+    Exit;
+  end;
+  if (TypeOf(E^.Typ).Lo < IntLo(VT)) or (TypeOf(E^.Typ).Hi > IntHi(VT)) then
+    Refuse('for x in ' + TypName(E^.Typ) + ': x is ' + ATyp(VT) +
+      ', which does not hold its elements ' + IntToStr(TypeOf(E^.Typ).Lo) + '..' +
+      IntToStr(TypeOf(E^.Typ).Hi) + PosOf(E));
+end;
+
 { for x in E, E a set (P126): a list is of x's kind, and x holds the
-  set's elements. }
+  set's elements. x is of an ordinal type, and an integer x holds every
+  member (P754): SetFamily gives the integers' family for whatever is
+  no Char, Boolean or enumeration, so a Double, a string, a record and
+  a pointer went for a set of Byte. }
 function TParser.SetForVar(E: PExpr; VT: LongInt): PExpr;
+var
+  lo, hi: Int64;
 begin
   Result := E;
+  if not OrdBounds(VT, lo, hi) then
+    Refuse('for x in ' + TypName(E^.Typ) + ': x is ' + ATyp(VT) +
+      ', not an element of it' + PosOf(E));
   if (E^.Kind = ekSet) and ((VT = TyByte) or (SetFamily(VT) <> 0)) then
     Result := SetLitTo(E, InternSet(VT));
   if SetFamily(TypeOf(Result^.Typ).Elem) <> SetFamily(VT) then
-    Refuse('for x in ' + TypName(Result^.Typ) + ': x is a ' + TypName(VT) +
+    Refuse('for x in ' + TypName(Result^.Typ) + ': x is ' + ATyp(VT) +
       ', not an element of it' + PosOf(E));
+  if IsIntId(VT) then
+    SetVarHolds(Result, VT);
 end;
 
 function TParser.IsSetTyp(Id: LongInt): Boolean;
@@ -18807,7 +18883,7 @@ var
   lno: LongInt;
   args: TExprArray;
   shared: Boolean;
-  ck, word0: string;
+  ck, word0, ctrAt: string;
   fi: SizeInt;
   fl: PExpr;
 begin
@@ -19237,6 +19313,7 @@ begin
         name := FTok.Lexeme;
         if not IsVarName(name) then
           Refuse('unknown identifier ' + name + HerePos);
+        ctrAt := HerePos;
         FTok := FLex.Next;
         if FTok.Kind = tkComma then
         begin
@@ -19361,6 +19438,8 @@ begin
         begin
           st := NewStmt(skFor);
           st^.Name := name;
+          { the counter is of an ordinal type (P754) }
+          CheckForCounter(name, ctrAt);
           Eat(tkAssign);
           st^.E := ParseExpr;
           if FTok.Kind = tkDownto then
@@ -19374,17 +19453,19 @@ begin
             Eat(tkTo);
           end;
           st^.E2 := ParseExpr;
-          { An ordinal counter takes no real end (1.0.136); a real one
-            walks reals (P101). }
-          if (TypeOf(VarTyp(name)).Kind <> tykReal) and (TypeOf(VarTyp(name)).Kind <> tykQuad) then
-          begin
-            NoReal(st^.E, TypName(VarTyp(name)));
-            NoReal(st^.E2, TypName(VarTyp(name)));
-          end;
+          { The counter, an ordinal, takes no real end (1.0.136). }
+          NoReal(st^.E, TypName(VarTyp(name)));
+          NoReal(st^.E2, TypName(VarTyp(name)));
           { The counter's type is the context of both ends (P99); a
-            character is a Char's end, of '0'..'9' too (P135). }
-          st^.E := CoerceInt(StrArg(VarTyp(name), st^.E), VarTyp(name));
-          st^.E2 := CoerceInt(StrArg(VarTyp(name), st^.E2), VarTyp(name));
+            character is a Char's end, of '0'..'9' too (P135). Each end
+            goes into the counter as a value goes into a variable (P754;
+            ISO 7185 6.8.3.9: "assignment-compatible with the type
+            possessed by the control-variable"): the ends went through
+            StrArg and CoerceInt alone, so an Integer counter took a
+            string, a set or a record, a Boolean one took 0 and 1, and
+            for r := 'a' to 'e', r a Rune, never ran. }
+          st^.E := ValArg(VarTyp(name), st^.E);
+          st^.E2 := ValArg(VarTyp(name), st^.E2);
           Eat(tkDo);
           pk0 := Length(FProg.Procs);
           nst := Self.ParseStmt;
@@ -23138,8 +23219,20 @@ begin
     Result := True;
     ModAt(S^.Dest);
   end
-  else if ((S^.Kind = skReadLn) or (S^.Kind = skForIn)) and SameId(S^.Name, N) then
-    Result := True
+  { the counter of a for too (P754): a const parameter as a counter
+    reached the emitter, which ended with "not an address", and a
+    routine nested in the parameter's changed it in silence; its place
+    is that of the for's ends }
+  else if ((S^.Kind = skReadLn) or (S^.Kind = skForIn) or (S^.Kind = skFor)) and
+    SameId(S^.Name, N) then
+  begin
+    Result := True;
+    if S^.Kind = skFor then
+    begin
+      ModAt(S^.E);
+      ModAt(S^.E2);
+    end;
+  end
   else if S^.Kind = skCall then
   begin
     for i := 0 to High(S^.Args) do
@@ -25086,6 +25179,33 @@ begin
   Result := NewStmt(skBlock);
   AppendStmt(Result, asg);
   AppendStmt(Result, St);
+end;
+
+{ The counter of for x := a to b is of an ordinal type (P754): an
+  integer of any width, a Char, a Boolean, an enumeration or a
+  subrange, the types whose values follow one another (OrdBounds), as
+  ISO 7185 6.8.3.9 asks ("the control-variable shall possess an
+  ordinal-type") and FPC does (its reference, 13.2.4: "no other types
+  can be used as counters in a loop"). The loop took any variable and
+  stepped its first word by one: a Double walked every real between its
+  ends, a Single and a string never ran, a Currency counted ten
+  thousandths, a pointer bytes, a record and an array their first word,
+  and a set ended the program. At is the place of the name. }
+procedure TParser.CheckForCounter(const AName, At: string);
+var
+  t: LongInt;
+  k: TTypeKind;
+  lo, hi: Int64;
+begin
+  t := VarTyp(AName);
+  if OrdBounds(t, lo, hi) then
+    Exit;
+  k := TypeOf(t).Kind;
+  if (k = tykReal) or (k = tykQuad) or (k = tykCurrency) then
+    Refuse('the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: ' +
+      AName + ' is ' + ATyp(t) + '; count with an integer and work ' + AName + ' out of it' + At);
+  Refuse('the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: ' +
+    AName + ' is ' + ATyp(t) + At);
 end;
 
 { The variables of for k in m and for k, v in m against the map's types

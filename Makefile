@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6304,6 +6304,83 @@ check-foldaway: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    diff -u testdata/foldaway.out $$p.got; \
 	  done; \
 	  echo "ok foldaway $$profile"; \
+	done
+
+# P754: the variable of a for. What the statement refuses, each with its
+# words, for both machines; and every kind of counter, of end and of set
+# variable it takes, with each flag that changes the way of a loop.
+.PHONY: check-forvar
+check-forvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for f in \
+	  'ctr_double:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a Real; count with an integer and work x out of it at 10:7' \
+	  'ctr_single:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a Single; count with an integer and work x out of it at 10:7' \
+	  'ctr_quad:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a Quad; count with an integer and work x out of it at 10:7' \
+	  'ctr_currency:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a Currency; count with an integer and work x out of it at 10:7' \
+	  'ctr_pbyte:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a pointer at 13:7' \
+	  'ctr_pint:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: p is a pointer at 13:7' \
+	  'ctr_pointer:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a Pointer at 10:7' \
+	  'ctr_string:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a string at 10:7' \
+	  'ctr_record:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a record at 10:7' \
+	  'ctr_array:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is an array[0..1] of Integer at 10:7' \
+	  'ctr_slice:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is an array of Integer at 10:7' \
+	  'ctr_set:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a set of Byte at 10:7' \
+	  'ctr_class:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a TObject at 10:7' \
+	  'ctr_routine:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a routine at 10:7' \
+	  'ctr_chan:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a channel at 10:7' \
+	  'ctr_map:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a map[string] of Integer at 10:7' \
+	  'end_strlit:string does not go into Integer; x as T sees its bytes at 10:12' \
+	  'end_strvar:string does not go into Integer; x as T sees its bytes at 12:12' \
+	  'end_strlimit:string does not go into Integer; x as T sees its bytes at 12:17' \
+	  'end_set:a set does not go into Integer at 10:12' \
+	  'end_setlimit:a set does not go into Integer at 10:17' \
+	  'end_record:a record does not go into Integer; x as T sees its bytes at 11:12' \
+	  'end_char2:string does not go into Char; x as T sees its bytes at 10:12' \
+	  'end_boolint:Integer does not go into Boolean: Boolean(x) is x <> 0 at 10:12' \
+	  'end_runechar:string does not go into Integer; x as T sees its bytes at 10:12' \
+	  'end_currency:a Currency does not go into Integer: Trunc or Round says how at 12:17' \
+	  'end_real:a real does not go into Integer: Trunc or Round says how at 10:17' \
+	  'end_class:TObject does not go into Integer at 12:12' \
+	  'end_wide:Integer needs a conversion to Byte at 12:17' \
+	  'end_big:constant 300 does not fit Byte at 10:17' \
+	  'in_short:for x in set of Byte: x is an Int8, which does not hold its elements 0..255 at 12:12' \
+	  'in_shortlist:constant 200 does not fit Int8 at 10:16' \
+	  'in_shortrange:constant 130 does not fit Int8 at 10:24' \
+	  'in_shortvar:Integer needs a conversion to Int8 at 12:16' \
+	  'in_double:for x in set of Byte: x is a Real, not an element of it at 12:12' \
+	  'in_record:for x in set of Byte: x is a TR, not an element of it at 14:12' \
+	  'in_string:for x in set of Byte: x is a string, not an element of it at 12:12' \
+	  'in_pointer:for x in set of Byte: x is a pointer, not an element of it at 12:12' \
+	  'in_listdouble:for x in set of 0..255: x is a Real, not an element of it at 10:12' \
+	  'in_integerchar:for x in set of Char: x is an Integer, not an element of it at 12:12' \
+	  'const_param:k is a const parameter: the routine may not change it or pass it as var; copy it into a variable first at 10:12' \
+	  'const_nested:k is a const parameter: a routine nested in this one changes it at 20:4' \
+	  'const_down:k is a const parameter: the routine may not change it or pass it as var; copy it into a variable first at 7:12' \
+	  'const_limit:k is a const parameter: the routine may not change it or pass it as var; copy it into a variable first at 7:12'; do \
+	  n=$${f%%:*}; w=$${f#*:}; \
+	  for target in amd64 arm64; do \
+	    units=$(BUILDDIR); if [ "$$target" = arm64 ]; then units=$(A64DIR); fi; \
+	    if $(OUTDIR)/paslangc -target $$target -Fu $$units -o $(BUILDDIR)/forbad_$$n testdata/forbad/$$n.paslang >$(BUILDDIR)/forbad_$$n.err 2>&1; then \
+	      echo "forbad $$n should fail for $$target"; exit 1; \
+	    fi; \
+	    grep -qF -e "paslangc: $$w in testdata/forbad/$$n.paslang" $(BUILDDIR)/forbad_$$n.err || { cat $(BUILDDIR)/forbad_$$n.err; exit 1; }; \
+	  done; \
+	done; \
+	echo "ok forbad"; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    units=$(A64DIR); runner="$(QEMU_A64) -cpu $$model"; \
+	  fi; \
+	  for mode in plain inline0 debug checkptr; do \
+	    case $$mode in plain) flags=;; inline0) flags='-inline 0';; debug) flags=-debug;; checkptr) flags=-checkptr;; esac; \
+	    p=$(BUILDDIR)/forvar-$$target-$$cpu-$$mode; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -o $$p testdata/forvar.paslang; \
+	    timeout 60 $$runner $$p > $$p.got; \
+	    diff -u testdata/forvar.out $$p.got; \
+	  done; \
+	  echo "ok forvar $$profile"; \
 	done
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.

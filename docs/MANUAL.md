@@ -2530,7 +2530,15 @@ pass: a body that changes the variables of the limit does not change
 the loop. The counter stops on the limit and never passes it, so
 `for i := 1 to High(Integer)` ends; after a loop that ran to its end
 the counter holds the limit, and a loop that does not run leaves it as
-it was, as in FPC. The counter may be a `var` parameter or a variable
+it was, as in FPC. The counter is of an ordinal type, an integer of any
+width, a `Char`, a `Boolean`, an enumeration or a subrange, and each
+end goes into it as a value goes into a variable, as ISO 7185 and FPC
+ask (1.3.128): `for x := 1.0 to 5.0`, `x` a `Double`, walked every real
+between its ends and `for i := 'a' to 'e'`, `i` an `Integer`, never
+ran; both are compile errors now, and so is a `const` parameter for a
+counter. The variable of `for x in s`, `s` a set, is an ordinal that
+holds every member: a `ShortInt` took the member 200 of a `set of Byte`
+as -56 and is refused. The counter may be a `var` parameter or a variable
 a closure shares, and so may the variable of `for x in` (1.0.135; the
 loop wrote over the address it holds). No loop tests for preemption at
 its passes (1.1.147): a signal stops a routine that runs too long
