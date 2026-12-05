@@ -348,6 +348,18 @@ const
   WScan = 296;
   WRoots = 304;
   WCards = 312;
+  { The return addresses it looked up last and their descriptors (MapOf):
+    WMapPairs pairs, the newest first, the state of the choice of the
+    pair a new one displaces, and the searches of the table it made
+    (HeapStat 74). }
+  WMaps = 320;
+  WMapPairs = 8;
+  WMapRand = 448;
+  WMapFinds = 456;
+  { ScanStack asks for the words of the frame WalkAhead periods of two
+    frames above, when two frames take WalkSpan bytes or more. }
+  WalkAhead = 8;
+  WalkSpan = 256;
 
   { The tables block: the spans with free slots of each span class
     (the central lists), the free page runs by length (bucket 0 for 128
@@ -1524,6 +1536,45 @@ begin
     else
       r := m - 1;
   end;
+end;
+
+{ The descriptor of return address Pc, or 0, for worker W, which keeps
+  the last pairs it was given (P734). The search of MapFind was 46 % of
+  the processor time of a collection over deep stacks, for an answer the
+  walk had just had: a deep recursion is a few return addresses over and
+  over, and the routines of a server are parked at the same calls. Go
+  keeps such pairs in each M, sixteen in two rows chosen by the pc, puts
+  a new one first and moves the first over one chosen at random, so that
+  a cycle of calls a little longer than a row does not miss every time
+  (pcvalueCache and pcvalue in runtime/symtab.go, cheaprand and
+  cheaprandn in runtime/rand.go). Here it is one row of eight, the room
+  the worker's record has, and a return address with no map keeps its 0
+  too. Go counts the uses of its pairs because its signal handler walks
+  stacks on the same M; only a collector's walk comes here, each thread
+  with its own record, and no signal handler of paslang walks a stack.
+  The descriptors never move or change, so a pair is good for ever; an
+  empty pair has address 0, which no walk asks for. }
+function MapOf(W, Pc: Integer): Integer;
+var
+  e, i: Integer;
+  v, p: QWord;
+begin
+  e := W + WMaps;
+  for i := 0 to WMapPairs - 1 do
+    if PInt(e + i * 16)^ = Pc then
+      Exit(PInt(e + i * 16 + 8)^);
+  Result := MapFind(Pc);
+  PInt(W + WMapFinds)^ := PInt(W + WMapFinds)^ + 1;
+  { wyrand on 32 bits and the product in place of a remainder, as Go's
+    cheaprand and cheaprandn }
+  v := (QWord(PInt(W + WMapRand)^) + $53c5ca59) and $ffffffff;
+  PInt(W + WMapRand)^ := Integer(v);
+  p := v * (v xor $74743c1b);
+  i := Integer((((p shr 32) xor p) and $ffffffff) * WMapPairs shr 32);
+  PInt(e + i * 16)^ := PInt(e)^;
+  PInt(e + i * 16 + 8)^ := PInt(e + 8)^;
+  PInt(e)^ := Pc;
+  PInt(e + 8)^ := Result;
 end;
 
 { Msg, the hexadecimal digits of V and a line feed on standard error,
@@ -3073,10 +3124,17 @@ begin
   end;
 end;
 
-{ A frame by its map D: the n words under Fp whose bit is set. }
-procedure ScanFrame(W, D, Fp, N: Integer);
+{ A frame by its map D: the n words under Fp whose bit is set, from one
+  set bit to the next (P734): a frame of 48 numbers and two pointers
+  took 53 steps and takes two. Go's scanblock skips a byte of the map
+  that is zero and reads the others bit by bit (runtime/mgcmark.go).
+  Ahead, when it is not zero, is how far above the same words of a
+  later frame of the same recursion are: they are asked for now
+  (ScanStack). }
+procedure ScanFrame(W, D, Fp, N, Ahead: Integer);
 var
-  i, j, bits, v, b, e: Integer;
+  i, j, a, v, b, e: Integer;
+  bits: QWord;
 begin
   b := MBase;
   e := MEnd;
@@ -3084,20 +3142,17 @@ begin
   j := 0;
   while j * 64 < N do
   begin
-    bits := PInt(D + 8 + j * 8)^;
+    bits := QWord(PInt(D + 8 + j * 8)^);
     i := j * 64;
     while bits <> 0 do
     begin
-      if (bits and 1) = 1 then
-      begin
-        v := PInt(Fp - 8 * (i + 1))^;
-        if (v >= b) and (v < e) then
-          MarkPtr(W, v);
-      end;
-      bits := bits shr 1;
-      if bits < 0 then
-        bits := bits and 9223372036854775807;
-      i := i + 1;
+      a := Fp - 8 * (i + TrailingZeros(bits) + 1);
+      if Ahead <> 0 then
+        Prefetch(PInt(a + Ahead));
+      v := PInt(a)^;
+      if (v >= b) and (v < e) then
+        MarkPtr(W, v);
+      bits := bits and (bits - 1);
     end;
     j := j + 1;
   end;
@@ -3127,7 +3182,7 @@ end;
   reads gp.xRegs (runtime/preempt_xreg.go). }
 procedure ScanStack(W, G, Lo, Hi: Integer);
 var
-  sp, fp, pc, d, n, st, nfp, b: Integer;
+  sp, fp, pc, d, n, st, nfp, b, lpc, ld, lpc2, ld2, fp1, fp2, ahead: Integer;
 begin
   sp := RdW(G + GSavedSP);
   if (sp < Lo) or (sp > Hi) then
@@ -3159,11 +3214,34 @@ begin
     ScanRange(W, sp, sp + MPkSize);
     sp := sp + MPkSize;
   end;
+  { The descriptors of the last two return addresses stay at hand, as
+    the last one does in PasStackAdjust: a recursion through one
+    function or through two in turn asks nothing. Another address goes
+    through the worker's pairs (P734). }
+  lpc := 0;
+  ld := 0;
+  lpc2 := 0;
+  ld2 := 0;
+  fp1 := 0;
+  fp2 := 0;
   while True do
   begin
     d := 0;
     if pc <> 0 then
-      d := MapFind(pc);
+    begin
+      if pc = lpc then
+        d := ld
+      else if pc = lpc2 then
+        d := ld2
+      else
+      begin
+        d := MapOf(W, pc);
+        lpc2 := lpc;
+        ld2 := ld;
+        lpc := pc;
+        ld := d;
+      end;
+    end;
     if (d <> 0) and ((RdW(d) and 255) = 1) then
     begin
       pc := RdW(sp);
@@ -3177,11 +3255,32 @@ begin
         MapMiss('paslang: stack map: no frame pointer to follow at pc 0x', pc);
       Exit;
     end;
+    { With the search gone the walk takes some 15 ns a frame and then
+      waits for memory: frames wider than the lines the processor
+      fetches ahead by itself cost it a miss each, some 180 ns a frame
+      of 448 bytes, and some 30 with its words asked for. A recursion
+      through one function or through two in turn puts the same frame
+      every two frames, the same distance apart: the link of the frame
+      WalkAhead such distances above is asked for here, and the words
+      its map names in ScanFrame, while they are inside this stack.
+      Frames that follow no pattern ask for words nobody reads, which
+      costs nothing but the instruction; frames narrower than 128 bytes
+      ask nothing, for there it cost more than it gave. Go's scan of a
+      stack asks nothing ahead (scanframeworker in runtime/mgcmark.go). }
+    ahead := 0;
+    if (fp2 <> 0) and (fp - fp2 >= WalkSpan) then
+    begin
+      ahead := (fp - fp2) * WalkAhead;
+      if fp + ahead + 16 > Hi then
+        ahead := 0
+      else
+        Prefetch(PInt(fp + ahead));
+    end;
     if d <> 0 then
     begin
       n := RdW(d) shr 8;
       if fp - 8 * n = sp then
-        ScanFrame(W, d, fp, n)
+        ScanFrame(W, d, fp, n, ahead)
       else
       begin
         ScanRange(W, sp, fp);
@@ -3203,6 +3302,8 @@ begin
       ScanRange(W, sp, Hi);
       Exit;
     end;
+    fp2 := fp1;
+    fp1 := fp;
     fp := nfp;
   end;
 end;
@@ -3231,22 +3332,22 @@ begin
   end;
 end;
 
-{ A frame by its map: the words its bits name. }
+{ A frame by its map: the words its bits name, from one set bit to
+  the next as in ScanFrame. }
 procedure AdjFrame(D, Fp, N, OldLo, OldHi, Delta: Integer);
 var
-  i, j, bits: Integer;
+  i, j: Integer;
+  bits: QWord;
 begin
   j := 0;
   while j * 64 < N do
   begin
-    bits := PInt(D + 8 + j * 8)^;
+    bits := QWord(PInt(D + 8 + j * 8)^);
     i := j * 64;
     while bits <> 0 do
     begin
-      if (bits and 1) = 1 then
-        AdjWord(Fp - 8 * (i + 1), OldLo, OldHi, Delta);
-      bits := bits shr 1;
-      i := i + 1;
+      AdjWord(Fp - 8 * (i + TrailingZeros(bits) + 1), OldLo, OldHi, Delta);
+      bits := bits and (bits - 1);
     end;
     j := j + 1;
   end;
@@ -3267,7 +3368,7 @@ end;
   its own (rt_nsadjust), and allocates nothing. }
 function PasStackAdjust(G: Pointer; OldLo, OldHi: Integer): Integer;
 var
-  g0, hi, delta, sp, sp0, fp, pc, d, n, nfp, i, lpc, ld: Integer;
+  g0, hi, delta, sp, sp0, fp, pc, d, n, nfp, i, lpc, ld, lpc2, ld2: Integer;
 begin
   Result := 0;
   AtomicAdd(@MMoves, 1);
@@ -3299,10 +3400,13 @@ begin
     end
     else
       pc := RdW(g0 + 240);
-    { the descriptor of the last return address is kept: a deep recursion
-      is one return address over and over (P256) }
+    { the descriptors of the last two return addresses are kept: a deep
+      recursion is one return address over and over (P256), or two in
+      turn when two functions call each other (P734) }
     lpc := 0;
     ld := 0;
+    lpc2 := 0;
+    ld2 := 0;
     while True do
     begin
       d := 0;
@@ -3310,9 +3414,13 @@ begin
       begin
         if pc = lpc then
           d := ld
+        else if pc = lpc2 then
+          d := ld2
         else
         begin
           d := MapFind(pc);
+          lpc2 := lpc;
+          ld2 := ld;
           lpc := pc;
           ld := d;
         end;
@@ -7934,7 +8042,8 @@ end;
   of PASLANG_GCVERIFY, 14 the workers that marked in the last cycle, 15
   how many may mark one (the Ps, PASLANG_GCWORKERS or PasDefaultGcWorkers), 16
   to 18 the last cycle's stop, mark and sweep in nanoseconds; 20 allocated
-  M slots, 21 syscall Ms whose P was retaken, 22 Ps. Scheduler figures
+  M slots, 21 syscall Ms whose P was retaken, 22 Ps; 74 the searches of
+  the table of frame maps the stack walks made (MapOf). Scheduler figures
   work with GC off too and are live observations, not a joint snapshot. }
 function PasHeapStat(H: Pointer; K: Integer): Integer;
 var
@@ -8014,6 +8123,11 @@ begin
     Result := MMoves
   else if K = 14 then
     Result := MLastWorkers
+  else if K = 74 then
+  begin
+    for i := 0 to MCount(h0) - 1 do
+      Result := Result + RdW(MWorkers + i * WorkerSize + WMapFinds);
+  end
   else if K = 16 then
     Result := MStopNs
   else if K = 17 then

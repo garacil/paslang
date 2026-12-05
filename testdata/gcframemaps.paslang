@@ -1,0 +1,315 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcframemaps;
+uses pasheap, pastime;
+
+{ P734. The walk of a stack keeps the descriptors of the return
+  addresses it looked up last: the last two at hand, and eight pairs in
+  the record of the worker that walks; it reads the map of a frame from
+  one set bit to the next, and asks ahead for the words of the frames
+  of a recursion that are wide. The walk of a stack that moved keeps
+  the last two descriptors and reads its maps the same way.
+
+  Ten functions with ten layouts of two cells, three numbers and a
+  pointer to one of the numbers call one another in a ring through a
+  step that chooses the next, so a ring of n functions has 2n return
+  addresses: a ring of 1 is the two at hand, rings of 2 and 4 fit the
+  pairs, rings of 5 and 10 do not and their addresses displace one
+  another. Two of the ten keep seventy numbers between their pointers,
+  so their maps are two words long. Every frame holds two cells that
+  nothing else names.
+
+  The stacks grow as the ring goes down, and move each time. With the
+  ring at its deepest a young collection and a full one run, first from
+  the routine itself and then with routines parked there, and garbage
+  takes the place of whatever each one freed; then every frame checks
+  its cells, its numbers and its pointer on the way back. A frame read
+  by the map of another loses a cell, and one moved by the map of
+  another keeps a pointer into the stack it left.
+
+  A ring that fits is walked with a handful of searches of the table of
+  descriptors (HeapStat(74)); the walk searched once a frame before. A
+  ring of five asks for fewer than the ring of ten, whose twenty
+  addresses miss nearly every time. The argument measure prints the
+  counts. }
+
+const
+  Depth = 3000;
+  Sleepers = 4;
+  Far = 1000003;
+  Aged = 4096;
+  Wide = 70;
+
+type
+  PCell = ^TCell;
+  TCell = record Value, Tag: Integer; end;
+  PNumber = ^Integer;
+
+var
+  Ways, Phase, Bad, Searches, Total, Pass, I: Integer;
+  Seen: array [1..10] of Integer;
+  Kept: array of PCell;
+  Sums: array [0..Sleepers - 1] of Integer;
+  Arrived, Ended: WaitGroup;
+  Gate: chan of Integer;
+  Measure: Boolean;
+
+function NewCell(N: Integer): PCell;
+var C: PCell;
+begin
+  New(C);
+  C^.Value := N;
+  C^.Tag := N * 3 + 7;
+  Result := C;
+end;
+
+procedure Fail(Code: Integer);
+begin
+  WriteLn('gcframemaps: check ', Code, ' failed with a ring of ', Ways, ', phase ', Phase, ': searches ', Searches,
+    ' bad ', AtomicLoad(Bad));
+  Halt(Code);
+end;
+
+{ Cells of the size of the frames' own, dropped at once: they take the
+  slots a collection freed. }
+procedure Garbage(Count: Integer);
+var N: Integer; C: PCell;
+begin
+  for N := 1 to Count do
+  begin
+    C := NewCell(-N);
+    if C^.Tag <> -N * 3 + 7 then AtomicAdd(@Bad, 1);
+  end;
+end;
+
+{ A young collection and a full one over Stacks stacks at their deepest,
+  and the searches they made. }
+procedure Collections(Stacks: Integer);
+var Before, Frames: Integer;
+begin
+  Before := HeapStat(74);
+  GcProbeMode(True);
+  if GcCollect <> 1 then Fail(2);
+  Garbage(Stacks * Depth * 4);
+  GcProbeMode(False);
+  if GcCollect <> 1 then Fail(2);
+  Garbage(Stacks * Depth * 4);
+  Searches := HeapStat(74) - Before;
+  Total := Total + Searches;
+  Seen[Ways] := Seen[Ways] + Searches;
+  { two frames for each step of a ring, in each of two collections; the
+    young one may read a stack once more in the stop that ends it }
+  Frames := Stacks * Depth * 4;
+  if Measure then
+    WriteLn('ring ', Ways, ' phase ', Phase, ' stacks ', Stacks, ' frames ', Frames, ' searches ', Searches);
+  if (Ways <= 4) and (Searches * 16 > Frames) then Fail(3);
+end;
+
+procedure Bottom;
+begin
+  if Phase = 0 then
+    Collections(1)
+  else
+  begin
+    Arrived.Done;
+    if Recv(Gate) <> 0 then AtomicAdd(@Bad, 1);
+  end;
+end;
+
+procedure Check(P, Q: PCell; Left, A, B, C: Integer; R, Own: PNumber);
+begin
+  if (P^.Value <> Left) or (P^.Tag <> Left * 3 + 7) or (Q^.Value <> Left + Far) or (Q^.Tag <> (Left + Far) * 3 + 7) or
+     (A <> Left) or (B <> Left + 1) or (C <> Left + 2) or (R <> Own) or (R^ <> Left) then
+    AtomicAdd(@Bad, 1);
+end;
+
+function Step(Which, Left: Integer): Integer; forward;
+
+function F0(Left: Integer): Integer;
+var P, Q: PCell; A, B, C: Integer; R: PNumber;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(1, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+function F1(Left: Integer): Integer;
+var P: PCell; A: Integer; Q: PCell; R: PNumber; B, C: Integer;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(2, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+function F2(Left: Integer): Integer;
+var R: PNumber; P: PCell; A, B: Integer; Q: PCell; C: Integer;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(3, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+{ two words of map: a cell under seventy numbers and the rest above }
+function F3(Left: Integer): Integer;
+var P: PCell; Pad: array [0..Wide - 1] of Integer; A, B, C: Integer; Q: PCell; R: PNumber; K: Integer;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  for K := 0 to Wide - 1 do Pad[K] := Left + K;
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(4, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+  for K := 0 to Wide - 1 do
+    if Pad[K] <> Left + K then AtomicAdd(@Bad, 1);
+end;
+
+function F4(Left: Integer): Integer;
+var A: Integer; P, Q: PCell; B, C: Integer; R: PNumber;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(5, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+function F5(Left: Integer): Integer;
+var A: Integer; P: PCell; B: Integer; R: PNumber; Q: PCell; C: Integer;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(6, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+function F6(Left: Integer): Integer;
+var A: Integer; R: PNumber; P: PCell; B, C: Integer; Q: PCell;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(7, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+function F7(Left: Integer): Integer;
+var A, B: Integer; P, Q: PCell; C: Integer; R: PNumber;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(8, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+{ two words of map: the pointers on both sides of seventy numbers }
+function F8(Left: Integer): Integer;
+var A, B: Integer; R: PNumber; P: PCell; Pad: array [0..Wide - 1] of Integer; C: Integer; Q: PCell; K: Integer;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  for K := 0 to Wide - 1 do Pad[K] := Left - K;
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(9, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+  for K := 0 to Wide - 1 do
+    if Pad[K] <> Left - K then AtomicAdd(@Bad, 1);
+end;
+
+function F9(Left: Integer): Integer;
+var A, B, C: Integer; P, Q: PCell; R: PNumber;
+begin
+  P := NewCell(Left); Q := NewCell(Left + Far);
+  A := Left; B := Left + 1; C := Left + 2; R := @A;
+  Result := Step(10, Left - 1) + 1;
+  Check(P, Q, Left, A, B, C, R, @A);
+end;
+
+function Step(Which, Left: Integer): Integer;
+begin
+  Result := 0;
+  if Left = 0 then
+  begin
+    Bottom;
+    Exit;
+  end;
+  case Which mod Ways of
+    0: Result := F0(Left);
+    1: Result := F1(Left);
+    2: Result := F2(Left);
+    3: Result := F3(Left);
+    4: Result := F4(Left);
+    5: Result := F5(Left);
+    6: Result := F6(Left);
+    7: Result := F7(Left);
+    8: Result := F8(Left);
+    9: Result := F9(Left);
+  end;
+end;
+
+procedure Sleeper(Id: Integer);
+begin
+  Sums[Id] := Step(Id, Depth);
+  Ended.Done;
+end;
+
+{ A routine of its own goes down the ring, so that its stack starts
+  small and moves as it grows, and runs the collections at the bottom. }
+procedure Alone(Id: Integer);
+begin
+  Sums[Id] := Step(0, Depth);
+  Ended.Done;
+end;
+
+procedure Ring(N: Integer);
+begin
+  Ways := N;
+  Phase := 0;
+  Ended.Add(1);
+  pas Alone(0);
+  Ended.Wait;
+  if Sums[0] <> Depth then Fail(6);
+  if AtomicLoad(Bad) <> 0 then Fail(7);
+  Phase := 1;
+  Arrived.Add(Sleepers);
+  Ended.Add(Sleepers);
+  for I := 0 to Sleepers - 1 do pas Sleeper(I);
+  Arrived.Wait;
+  Collections(Sleepers);
+  for I := 1 to Sleepers do Send(Gate, 0);
+  Ended.Wait;
+  for I := 0 to Sleepers - 1 do
+    if Sums[I] <> Depth then Fail(8);
+  if AtomicLoad(Bad) <> 0 then Fail(9);
+end;
+
+begin
+  Measure := ParamStr(1) = 'measure';
+  if not GcConfigure(-1, 0) then Halt(1);
+  Gate := MakeChan();
+  { something old, so that the collections asked young are young }
+  GcProbeMode(False);
+  SetLength(Kept, Aged);
+  for I := 0 to Aged - 1 do Kept[I] := NewCell(I);
+  if GcCollect <> 1 then Halt(1);
+  for Pass := 1 to 2 do
+  begin
+    Ring(1);
+    Ring(2);
+    Ring(4);
+    Ring(5);
+    Ring(10);
+  end;
+  Ways := 0;
+  if Total <= 0 then Fail(10);
+  if Measure then
+    WriteLn('searches by ring: 1 ', Seen[1], ', 2 ', Seen[2], ', 4 ', Seen[4], ', 5 ', Seen[5], ', 10 ', Seen[10]);
+  { the pairs keep part of ten addresses and nearly none of twenty }
+  if Seen[5] * 4 > Seen[10] * 3 then Fail(4);
+  { every frame that has a map was read by a map that fits it }
+  if HeapStat(12) <> 0 then Fail(14);
+  GcProbeMode(False);
+  if GcCollect <> 1 then Fail(11);
+  if HeapCheck <> 0 then Fail(12);
+  for I := 0 to Aged - 1 do
+    if (Kept[I]^.Value <> I) or (Kept[I]^.Tag <> I * 3 + 7) then Fail(13);
+  WriteLn('ok gcframemaps');
+end.

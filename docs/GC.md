@@ -414,6 +414,39 @@ raise after the stack grew twice in a try read an unmapped stack
 first return past it went back to the old stack and every allocation
 after that went to the persistent heap, never collected (`growgc`).
 
+The walk finds the descriptor of a frame by its return address, in a
+table of every call of the program that `MapFind` searches by halves.
+Up to 1.3.125 the collector's walk searched it for each frame, half
+the time of a walk of narrow frames. Since 1.3.126 it keeps the
+descriptors of the last two return addresses at hand, which is all a
+recursion through one function or through two in turn asks for, and
+the last eight in the record of the worker that walks (`MapOf`), so
+the routines of a server, parked at the same calls, share what the
+first one found. Go keeps such pairs in each M, sixteen in two rows
+chosen by the address, and puts a new one in the place of one chosen
+at random, so that a cycle of calls a little longer than a row does
+not miss every time (`pcvalueCache` and `pcvalue` in
+`runtime/symtab.go`); paslang's row is eight, the room the worker's
+record has, with the same replacement. The walk of a stack that moved
+keeps the last two as well.
+
+A frame's map is read from one set bit to the next, where it was read
+bit by bit: a frame of 48 numbers and two pointers took 53 steps. With
+the search gone the walk takes some 15 ns a frame and then waits for
+memory, since frames wider than the lines the processor fetches ahead
+by itself cost it a miss each: 182 ns a frame of 448 bytes. A
+recursion puts the same frame every two frames, the same distance
+apart, so the walk asks for the link of the frame eight such distances
+above and for the words its map names (`Prefetch`), while they are
+inside the stack and the two frames take 256 bytes or more: 34 ns a
+frame. Narrower frames ask nothing; there it cost more than it gave.
+Go's scan of a stack asks for nothing ahead. `testdata/gcframemaps`
+walks rings of one to ten functions with ten frame layouts, two of them
+with maps of two words, grown and moved, under young and full
+collections, and bounds the searches of the table;
+`scripts/check_gc_walk.py` reads the unit's assembly on both machines
+(`scripts/bench/gc/README.md` has the numbers).
+
 A move adjusts the words the maps call pointers and leaves a number
 alone, as Go's collector does not update a `uintptr` (`unsafe.Pointer`:
 "a uintptr is an integer, not a reference"). The routine of the

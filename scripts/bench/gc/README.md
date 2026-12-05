@@ -641,3 +641,117 @@ on four cores with four workers, 21 fresh processes of each in turn:
 `testdata/stackpool` under the collector stress of `make check` took
 5.1, 4.5, 5.1 s natively in 1.3.124 and 3.6, 3.1, 2.3 s in 1.3.125, and
 under QEMU for arm64 255.3 s and 54.2, 120.3, 131.5 s.
+
+## The walk of a deep stack (P734)
+
+On 2026-12-05 the three `stackscan` programs ran on the Ryzen 7 4800H.
+Sixteen routines go deep in recursion and park there, every frame with
+a pointer to its routine's one cell; the program then forces 21
+collections and prints the median time of one. `narrow` is 30,000
+frames of 48 bytes through one function, `two` the same through two
+functions in turn, `wide` 6,000 frames of 448 bytes, forty-eight
+numbers beside the pointer. The table gives the median of five
+processes, in milliseconds a collection, on one processor and on
+sixteen.
+
+| Implementation | narrow, 1 | narrow, 16 | two, 1 | two, 16 | wide, 1 | wide, 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Paslang 1.3.125 | 14.05 | 14.16 | 13.77 | 13.83 | 27.12 | 26.89 |
+| Paslang 1.3.126 | 7.88 | 8.26 | 8.01 | 8.30 | 3.27 | 3.06 |
+| Go 1.27.4 | 28.78 | 4.79 | 29.02 | 4.42 | 6.15 | 1.33 |
+
+Rust has no collector: its threads are given their whole stack at the
+start and nothing reads it.
+
+1.3.125 searched the table of frame descriptors by halves for the
+return address of every frame. 1.3.126 keeps the descriptors of the
+last two return addresses at hand and the last eight in the record of
+the worker that walks, reads a frame's map from one set bit to the
+next, and asks ahead for the words it will read sixteen frames above
+when the frames are 128 bytes or wider. One part at a time, on one
+processor, in nanoseconds a frame:
+
+| Heap unit | narrow | two | wide |
+|---|---:|---:|---:|
+| 1.3.125 | 29.3 | 28.7 | 282.5 |
+| descriptors kept | 14.9 | 15.0 | 253.1 |
+| and maps read by their set bits | 15.3 | 15.7 | 182.2 |
+| and the frames above asked for, 1.3.126 | 16.4 | 16.7 | 34.1 |
+| Go 1.27.4 | 60.0 | 60.5 | 64.1 |
+
+The descriptors kept take away the search, half of a walk of narrow
+frames. The map of a wide frame names two words of 54, and bit by bit
+it took 53 steps to read. What was left was the wait for memory, a
+miss a frame, which the words asked for ahead take away. Narrow frames
+ask nothing and pay 1.1 ns a frame for the test.
+
+On one processor Paslang walks the stacks in 27 to 53 % of Go's
+time. On sixteen, Go's workers read the sixteen stacks at once, and
+Paslang's collection, which marks beside the program, reads the stacks
+that sleep on its own thread: it takes what it takes on one processor,
+1.7 to 2.3 times Go's time. P750 tracks it.
+
+The same programs print the time the routines take to get that deep,
+their stacks moving as they grow, in milliseconds:
+
+| Implementation | narrow, 1 | narrow, 16 | two, 1 | two, 16 | wide, 1 | wide, 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Paslang 1.3.125 | 26.6 | 16.3 | 33.6 | 15.5 | 52.6 | 30.0 |
+| Paslang 1.3.126 | 26.7 | 15.5 | 27.0 | 15.0 | 40.6 | 27.0 |
+| Go 1.27.4 | 52.8 | 22.8 | 52.9 | 23.4 | 50.5 | 27.9 |
+| Rust 1.100.0 | 13.7 | 4.3 | 13.9 | 4.5 | 24.2 | 7.8 |
+
+Rust's threads are the system's and no variable limits them: on one
+processor they are held to it with `taskset`. The walk of a stack that
+moved keeps two descriptors where it kept one, and reads its maps by
+their set bits. Paslang is ahead of Go in every case and takes
+1.7 to 3.6 times Rust's time: a Rust thread is given its whole stack
+at the start and never moves it. P752 tracks that difference.
+
+Under QEMU for arm64, an emulator with no cache to miss, three
+processes of five collections each, in milliseconds a collection:
+
+| Implementation | narrow, 1 | narrow, 16 | two, 1 | two, 16 | wide, 1 | wide, 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Paslang 1.3.125 | 143.3 | 144.2 | 138.9 | 139.0 | 74.6 | 75.6 |
+| Paslang 1.3.126 | 83.1 | 82.7 | 82.3 | 84.8 | 42.7 | 43.4 |
+| Go 1.27.4 | 298.3 | 38.7 | 306.7 | 45.0 | 62.9 | 10.0 |
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/gc
+paslangc -cpu v3 -o "$out/scan-paslang" "$src/stackscan.paslang"
+GOAMD64=v3 go build -o "$out/scan-go" "$src/stackscan.go"
+rustc -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/scan-rust" "$src/stackscan.rs"
+for name in paslang go rust; do
+    for procs in 1 16; do
+        hold=
+        # no variable limits Rust's threads
+        if [ $name = rust ] && [ $procs = 1 ]; then hold="taskset -c 2"; fi
+        PASLANG_MAXPROCS=$procs GOMAXPROCS=$procs $hold "$out/scan-$name" 16 30000 21 1
+        PASLANG_MAXPROCS=$procs GOMAXPROCS=$procs $hold "$out/scan-$name" 16 30000 21 2
+        PASLANG_MAXPROCS=$procs GOMAXPROCS=$procs $hold "$out/scan-$name" 16 6000 21 3
+    done
+done
+```
+
+Each prints its checksum, its collections, the nanoseconds it was
+stopped, the nanoseconds the routines took to get deep and the median
+nanoseconds of a collection. The arguments are the routines, the
+frames, the collections and the kind of recursion: one function, two in
+turn, or one with wide frames.
+
+The young collection of `changedstacks`, 100,000 routines parked with
+shallow stacks, is what it was, on four cores with four workers, 21
+fresh processes of each in turn:
+
+| Median and best of 21 (us) | Paslang 1.3.125 | Paslang 1.3.126 |
+|---|---:|---:|
+| Longest stop, 30,000 routines noted | 323.6, 256.2 | 334.8, 205.3 |
+| Mark, 30,000 routines noted | 16747.5, 13042.8 | 16700.7, 13765.6 |
+| Longest stop, list filled beside the mark | 181.8, 157.2 | 178.1, 164.1 |
+| Mark, list filled beside the mark | 42829.0, 34059.0 | 40641.2, 39544.6 |
+
+`testdata/stackpool` under the collector stress of `make check` took
+7.0, 6.5, 6.3 s natively in 1.3.125 and 1.7, 4.2, 4.2 s in 1.3.126, and
+under QEMU for arm64 133.0, 141.8, 134.4 s and 62.1, 76.9, 66.7 s.

@@ -25,17 +25,23 @@ import time
 # eight of them took longer than a stop is given, and every start put the
 # running ones back on the list, so the mark lasted until they ended. One
 # run spent 240 of its 245 s in 29 such marks, the longest 85.9 s in 8083
-# stops. The search for each frame's map is 46 % of the processor time of
-# the run on amd64 (P734).
+# stops. The search for each frame's map was 46 % of the processor time
+# of the run on amd64.
 #
 # Source 1.3.125, the same machine, 2026-12-05: the stacks that run are
 # read in the one stop that ends the mark (P733), and stackpool took
 # 54, 120 and 131 s under QEMU alone on sixteen processors, where
-# 1.3.124 took 255. Its limit is three times the longest.
+# 1.3.124 took 255. Its limit was 400 s, three times the longest.
+#
+# Source 1.3.126, the same day: the walk of a stack keeps the
+# descriptors it looked up (P734), and stackpool took 62, 77 and 67 s
+# under QEMU, where 1.3.125 took 133, 142 and 134. It has no limit of
+# its own any more: the one of every program is more than three times
+# the longest.
 LIMITS = {"amd64": 120, "arm64": 300}
 LONG_CASES = {
     "amd64": {"store1": 300},
-    "arm64": {"mapsmall": 600, "stackpool": 400, "store1": 1200},
+    "arm64": {"mapsmall": 600, "store1": 1200},
 }
 TAIL_BYTES = 16 * 1024
 

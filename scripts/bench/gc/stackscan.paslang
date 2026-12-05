@@ -1,0 +1,141 @@
+{ This file is part of paslang's benchmarks.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  GPL version 3 or later. See COPYING. }
+
+{ Routines parked deep in recursion while collections are forced: what a
+  collection pays to read stacks. Every frame holds a pointer to the one
+  cell of its routine, so the heap behind the stacks is a cell a routine.
+  With ways 2 the recursion goes through two functions in turn and the
+  return addresses alternate; with ways 3 every frame keeps forty-eight
+  numbers beside its pointer. It prints the time the routines took to
+  get there, their stacks growing on the way, and the median time of a
+  forced collection. Arguments: routines, frames, collections, ways. }
+program stackscan;
+uses pasheap, pastime;
+
+const
+  MaxRoutines = 64;
+  MaxRounds = 1024;
+
+type
+  PCell = ^TCell;
+  TCell = record Value, Tag: Integer; end;
+
+var
+  Routines, Frames, Rounds, Ways, Code, I, J, T0, DiveNs, Total, Bad: Integer;
+  Sums: array [0..MaxRoutines - 1] of Integer;
+  Times: array [0..MaxRounds - 1] of Integer;
+  Deep, Ended: WaitGroup;
+  Gate: chan of Integer;
+  Before, After: TGcStats;
+
+function Rest(Own: PCell): Integer;
+begin
+  Deep.Done;
+  Result := Recv(Gate) + Own^.Value;
+end;
+
+function Other(Left: Integer; Own: PCell): Integer; forward;
+
+function Dive(Left: Integer; Own: PCell): Integer;
+begin
+  if Left = 0 then
+    Result := Rest(Own)
+  else if Ways = 2 then
+    Result := Other(Left - 1, Own)
+  else
+    Result := Dive(Left - 1, Own);
+  if Own^.Tag <> Own^.Value * 3 + 7 then AtomicAdd(@Bad, 1);
+end;
+
+function Other(Left: Integer; Own: PCell): Integer;
+begin
+  if Left = 0 then
+    Result := Rest(Own)
+  else
+    Result := Dive(Left - 1, Own);
+  if Own^.Tag <> Own^.Value * 3 + 7 then AtomicAdd(@Bad, 1);
+end;
+
+function Broad(Left: Integer; Own: PCell): Integer;
+var
+  Pad: array [0..47] of Integer;
+  K: Integer;
+  Mine: PCell;
+begin
+  for K := 0 to 47 do Pad[K] := Left + K;
+  Mine := Own;
+  if Left = 0 then
+    Result := Rest(Own)
+  else
+    Result := Broad(Left - 1, Own);
+  if Mine^.Tag <> Mine^.Value * 3 + 7 then AtomicAdd(@Bad, 1);
+  if Pad[Left mod 48] <> Left + Left mod 48 then AtomicAdd(@Bad, 1);
+end;
+
+procedure Run(Id: Integer);
+var Own: PCell;
+begin
+  New(Own);
+  Own^.Value := Id;
+  Own^.Tag := Id * 3 + 7;
+  if Ways = 3 then
+    Sums[Id] := Broad(Frames, Own)
+  else
+    Sums[Id] := Dive(Frames, Own);
+  Ended.Done;
+end;
+
+function Argument(N, Fallback: Integer): Integer;
+begin
+  Result := Fallback;
+  if ParamCount >= N then
+  begin
+    Val(ParamStr(N), Result, Code);
+    if (Code <> 0) or (Result <= 0) then Halt(1);
+  end;
+end;
+
+begin
+  Routines := Argument(1, 16);
+  Frames := Argument(2, 30000);
+  Rounds := Argument(3, 21);
+  Ways := Argument(4, 1);
+  if (Routines > MaxRoutines) or (Rounds > MaxRounds) or (Ways > 3) then Halt(1);
+  if not GcConfigure(-1, 0) then Halt(1);
+  Gate := MakeChan();
+  Deep.Add(Routines);
+  Ended.Add(Routines);
+  T0 := Monotonic;
+  for I := 0 to Routines - 1 do pas Run(I);
+  Deep.Wait;
+  DiveNs := Monotonic - T0;
+  Sleep(20);
+  if GcCollect <> 1 then Halt(3);
+  GcReadStats(Before);
+  for I := 0 to Rounds - 1 do
+  begin
+    T0 := Monotonic;
+    if GcCollect <> 1 then Halt(3);
+    Times[I] := Monotonic - T0;
+  end;
+  GcReadStats(After);
+  for I := 1 to Routines do Send(Gate, 0);
+  Ended.Wait;
+  Total := 0;
+  for I := 0 to Routines - 1 do Total := Total + Sums[I];
+  if Bad <> 0 then Halt(2);
+  for I := 0 to Rounds - 2 do
+    for J := I + 1 to Rounds - 1 do
+      if Times[J] < Times[I] then
+      begin
+        T0 := Times[I];
+        Times[I] := Times[J];
+        Times[J] := T0;
+      end;
+  WriteLn('checksum ', Total);
+  WriteLn('cycles ', After.Cycles - Before.Cycles);
+  WriteLn('paused_ns ', After.PauseTotalNs - Before.PauseTotalNs);
+  WriteLn('dive_ns ', DiveNs);
+  WriteLn('collect_ns ', Times[Rounds div 2]);
+end.

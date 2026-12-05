@@ -6290,6 +6290,8 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_gc_unit_abi.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@: a word is looked up, and sent away when it points to an old span, where it is read, P726
 	@python3 -I scripts/check_gc_mark_inplace.py $(BUILDDIR)/pasheap.s $(A64DIR)/pasheap.s
+	@: the walk of a stack keeps the descriptors it looked up and asks ahead for the frames of a recursion, P734
+	@python3 -I scripts/check_gc_walk.py $(BUILDDIR)/pasheap.s $(A64DIR)/pasheap.s
 	@set -e; \
 	for profile in amd64/base amd64/native arm64/base arm64/max; do \
 	  target=$${profile%/*}; cpu=$${profile#*/}; \
@@ -6324,6 +6326,12 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcdeepstacks.paslang; \
 	  for modes in "" "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1"; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=18 timeout 300 $$runner $$p; \
+	  done; \
+	  : rings of functions deep in recursion, their maps kept by the walks, P734; \
+	  p=$(BUILDDIR)/gcframemaps-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcframemaps.paslang; \
+	  for modes in "" "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1"; do \
+	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=4 timeout 300 $$runner $$p; \
 	  done; \
 	  p=$(BUILDDIR)/gcspanreuse-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcspanreuse.paslang; \
