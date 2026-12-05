@@ -2540,7 +2540,17 @@ counter. The variable of `for x in s`, `s` a set, is an ordinal that
 holds every member: a `ShortInt` took the member 200 of a `set of Byte`
 as -56 and is refused. The counter may be a `var` parameter or a variable
 a closure shares, and so may the variable of `for x in` (1.0.135; the
-loop wrote over the address it holds). No loop tests for preemption at
+loop wrote over the address it holds). A `for` whose body is nothing,
+an empty statement or statements the compiler folded away (an `if`
+under a false constant, the call of an empty procedure), is no loop
+(1.3.129), with `-debug` too: its ends are worked out as in any other,
+the limit first, and the counter takes the limit at once when the
+first value does not pass it. 2,000,000,001 such passes took half a
+second, as they do in Go and in Rust, which keep the loop
+(`scripts/bench/emptyfor`); a program that counted to pass the time
+gets no delay now and calls `Sleep`. A `for x in` with no body, a
+`while` and a `repeat` stay loops: the last two work their condition
+out at every pass and may never end. No loop tests for preemption at
 its passes (1.1.147): a signal stops a routine that runs too long
 wherever it is (§19). A `for` whose body calls nothing and holds no
 other loop still runs in runs of 1024 passes, where the indexes it

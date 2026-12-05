@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6381,6 +6381,37 @@ check-forvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    diff -u testdata/forvar.out $$p.got; \
 	  done; \
 	  echo "ok forvar $$profile"; \
+	done
+
+# P753: a for whose body is nothing is no loop. What such a for leaves
+# in every kind of counter and with every kind of end, on four
+# processors of the two machines with each flag that changes the way of
+# a loop; the assembly of a routine of such loops alone has no branch
+# back, where that of a loop with a body has one; and the loop that
+# scripts/bench/emptyfor measures against Go and Rust is gone.
+.PHONY: check-forgone
+check-forgone: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; arm=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    units=$(A64DIR); runner="$(QEMU_A64) -cpu $$model"; arm=--arm; \
+	  fi; \
+	  for mode in plain inline0 debug checkptr; do \
+	    case $$mode in plain) flags=;; inline0) flags='-inline 0';; debug) flags=-debug;; checkptr) flags=-checkptr;; esac; \
+	    p=$(BUILDDIR)/forgone-$$target-$$cpu-$$mode; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -o $$p testdata/forgone.paslang; \
+	    timeout 60 $$runner $$p > $$p.got; \
+	    diff -u testdata/forgone.out $$p.got; \
+	    python3 -I scripts/check_forgone.py $$p.s $$arm none=gone some=stays > $$p.asm; \
+	  done; \
+	  p=$(BUILDDIR)/emptyfor-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p scripts/bench/emptyfor/empty.paslang; \
+	  python3 -I scripts/check_forgone.py $$p.s $$arm none=main > $$p.asm; \
+	  timeout 60 $$runner $$p > $$p.got; \
+	  grep -q '^counter 2000000000 ns [0-9]*$$' $$p.got; \
+	  echo "ok forgone $$profile"; \
 	done
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.

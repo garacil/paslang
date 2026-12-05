@@ -46,6 +46,49 @@ median wall time for reserving 24 million IDs across all workers.
 | 1 | 99.655 | 100.340 | 99.976 |
 | 8 | 204.759 | 205.007 | 214.321 |
 
+## A `for` loop with no body (P753)
+
+`emptyfor/` holds one loop in the three languages: 2,000,000,001 passes
+of a `for` whose body is a line under a false constant, its limit read
+at run time and its counter printed after it. Go and Rust keep the
+loop, an increment and a test a pass, and so did paslang 1.3.128, in
+runs of 1,023 passes. Since 1.3.129 a `for` whose body folded to
+nothing is no loop: the counter takes the limit when the first value
+does not pass it, and what is timed is the two readings of the clock
+around the statement.
+
+Build the five programs and run them on one logical CPU of a Linux
+amd64 host; `compare.py` fails when paslang is behind any of the others.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/emptyfor
+paslangc -cpu native -o "$out/paslang" "$src/empty.paslang"
+go build -o "$out/go" "$src/empty.go"
+GOAMD64=v3 go build -o "$out/go-v3" "$src/empty.go"
+rustc --edition=2021 -O -C target-cpu=native -o "$out/rust" "$src/empty.rs"
+rustc --edition=2021 -O -C target-cpu=native -o "$out/rust-while" "$src/empty_while.rs"
+python3 -I "$src/compare.py" "$out" --cpu 2 --rounds 9
+```
+
+On 2026-12-05 the Ryzen 7 4800H (its clock source the HPET) ran it with
+Go 1.27.4-X:nodwarf5 and Rust 1.100.0. Each entry is the median of nine
+rounds, in milliseconds.
+
+| paslangc | Paslang | Go | Go, `GOAMD64=v3` | Rust, `0..=n` | Rust, `while` |
+|---|---:|---:|---:|---:|---:|
+| 1.3.128 | 510.443 | 945.815 | 474.108 | 470.764 | 472.695 |
+| 1.3.129 | 0.002 | | | | |
+
+The other four programs are the same binaries in both rows. Go's loop
+is the same four instructions in its two builds (`inc`, a `nop`, `cmp`,
+`jle`). As Go ships, the loop lies across a 64-byte boundary of the
+code (0x49a578 to 0x49a585) and takes twice the time of the build for
+`v3`, where it does not (0x499ad8 to 0x499ae5); nothing else differs
+between them. `make check` reads the assembly paslangc writes for
+`empty.paslang` on both machines (`check-forgone`,
+`scripts/check_forgone.py`): its main block has no branch back.
+
 ## Collector comparison (P698)
 
 The [collector benchmarks](gc/README.md) measure object replacement in Paslang,
