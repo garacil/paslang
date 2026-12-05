@@ -112,6 +112,7 @@ procedure GcProbeHoldParked(G: Integer);
 procedure GcProbeAfterParkGate;
 function GcProbeParkHeld: Boolean;
 procedure GcProbeStops(out StopCount, LongestNs: Integer);
+procedure GcProbeLateStacks(out Stops, Waiting, Running: Integer);
 function GcProbeTraceBytes: Integer;
 function GcProbeGlobalBytes: Integer;
 function GcProbeMarkActive: Boolean;
@@ -540,6 +541,10 @@ var
   MajorBaseline, StressPromotedBytes, MajorCompletedAt, DebtWaits: Integer;
   ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
   ProbeBatchLimit, ProbeStopCount, ProbeLongest: Integer;
+  { Of the last young mark that ran beside the program: the stops of its
+    last loop, and the stacks read again there, of routines that did not
+    run then and of routines that did (GcProbeLateStacks). }
+  LateRounds, LateWaiting, LateRunning: Integer;
   ProbeBudgetNs: Integer = 500000;
   { One leaf per 64 MiB of heap address space. Only allocated spans
     are visible through this index. It is immutable during a major
@@ -5804,6 +5809,17 @@ begin
   Result := AtomicLoad(ProbeMarking) <> 0;
 end;
 
+{ The end of the last young mark that ran beside the program: the stops
+  of its last loop, and the stacks read again there: of routines that
+  did not run then, under the budget of a stop or claimed while they
+  slept, and of routines that ran, in the stop that found no others. }
+procedure GcProbeLateStacks(out Stops, Waiting, Running: Integer);
+begin
+  Stops := LateRounds;
+  Waiting := LateWaiting;
+  Running := LateRunning;
+end;
+
 procedure GcProbeReleaseMarker;
 begin
   AtomicStore(ProbeContinue, 1);
@@ -6551,15 +6567,93 @@ type
     ReadAt, List, Count, Pending, Capacity, Remaining: Integer;
   end;
 
+var
+  { The routines the Ms run, for the stop that asks (RunsNow). }
+  RunSet: array [0..1023] of Integer;
+  RunSetWide: Boolean;
+
+{ The routine of every M: the ones a start gives back to the program
+  with no dispatch, which NoteRunningStacks puts on the log again. The
+  set is the Ms' own word and not the M a routine names: not every path
+  that gives a routine to an M writes that link. }
+procedure NoteRunSet(H0: Integer);
+var allm, i, n, g, slot: Integer;
+begin
+  n := MCount(H0);
+  RunSetWide := n > Length(RunSet) div 2;
+  if RunSetWide then Exit;
+  ZeroMem(Integer(@RunSet[0]), SizeOf(RunSet));
+  allm := RdW(H0 + HAllM);
+  for i := 0 to n - 1 do
+  begin
+    g := RdW(allm + i * MRecSize + MCurG);
+    if g <> 0 then
+    begin
+      slot := RootHintSlot(g) and (Length(RunSet) - 1);
+      while (RunSet[slot] <> 0) and (RunSet[slot] <> g) do slot := (slot + 1) and (Length(RunSet) - 1);
+      RunSet[slot] := g;
+    end;
+  end;
+end;
+
+{ Whether an M is running G, by the set NoteRunSet made in this stop. }
+function RunsNow(H0, G: Integer): Boolean;
+var allm, i, slot: Integer;
+begin
+  if RunSetWide then
+  begin
+    allm := RdW(H0 + HAllM);
+    for i := 0 to MCount(H0) - 1 do
+      if RdW(allm + i * MRecSize + MCurG) = G then Exit(True);
+    Exit(False);
+  end;
+  slot := RootHintSlot(G) and (Length(RunSet) - 1);
+  while RunSet[slot] <> 0 do
+  begin
+    if RunSet[slot] = G then Exit(True);
+    slot := (slot + 1) and (Length(RunSet) - 1);
+  end;
+  Result := False;
+end;
+
 { A prologue can spill pointers into its routine record or a frame
   without a map after its first stack visit. Follow the scheduler log
   through termination, including routines that ran and parked again.
   Clearing a consumed hint lets a later dispatch append a new visit.
   Keep the entries for the next generation's cut. A long log or a lost
-  entry starts another round of parked stack claims outside the stop. }
+  entry starts another round of parked stack claims outside the stop.
+
+  A routine that an M is running is not read with the others (P733).
+  Every start puts it back on the log (NoteRunningStacks), so a stop
+  that read eight of them under its budget found eight more at the next
+  one, and the list was as long at the end as at the beginning: in
+  scripts/bench/gc/deepstacks sixteen routines 30,000 frames deep took
+  8,508 ms for 20,000 replacements each in 1.3.124, 8,461 of them
+  stopped in their one young mark. Reading one of them is of use only
+  in the stop that ends the mark. So the stops read, under their
+  budget, the routines that do not run, which stay read until the
+  scheduler logs them again; the stop that finds none of those left
+  reads the stack of every routine that runs, all of them in that stop,
+  for a start would bring them all back. That stop is as long as the
+  stacks that run are deep, once, where the mark was held for as long
+  as they ran. When it finds work, the program runs while that is
+  traced and the stop is tried again, as before, and as Go's
+  gcMarkDone starts the world again when its stop finds work left
+  (runtime/mgc.go); what is not yet marked of the heap the mark began
+  with only shrinks, so the tries end.
+
+  Go reads no stack a second time: its barrier gives the collector
+  every pointer a store erases, and every pointer stored while the
+  routine's own stack is not yet read, so a stack that was read hides
+  nothing (runtime/mbarrier.go, which names the proposal that ended
+  Go's own second reading, 17503). Here the compiler's own code keeps
+  the temporaries of the main block in globals and stores them with no
+  barrier, and a prologue spills where no map says, so the stacks that
+  ran are read once more. }
 function VisitLateStacks(H0, W, Start: Integer; var Late: TLateStacks): Boolean;
-var g, slot, count, roots, noted, i: Integer;
+var g, slot, count, roots, noted, i, allm: Integer;
 begin
+  Inc(LateRounds);
   { one read of the count for this visit; what is noted while it runs
     is for the next, which the result asks for }
   noted := AtomicLoad(GcRootN);
@@ -6590,6 +6684,7 @@ begin
   end;
   roots := RdW(W + WRoots);
   count := 0;
+  NoteRunSet(H0);
   while (Late.Remaining > 0) or (Late.ReadAt < noted) do
   begin
     if Late.Remaining > 0 then
@@ -6604,12 +6699,29 @@ begin
       slot := RootHintSlot(g);
       if GcRootNoted[slot] = g then GcRootNoted[slot] := 0;
     end;
-    MarkG(W, g);
-    Inc(count);
-    if ((count and 7) = 0) and (Nanotime - Start >= ProbeBudgetNs) then Break;
+    if not RunsNow(H0, g) then
+    begin
+      MarkG(W, g);
+      Inc(count);
+      if ((count and 7) = 0) and (Nanotime - Start >= ProbeBudgetNs) then Break;
+    end;
+  end;
+  LateWaiting := LateWaiting + count;
+  Result := (Late.Remaining > 0) or (Late.ReadAt < AtomicLoad(GcRootN));
+  if not Result then
+  begin
+    allm := RdW(H0 + HAllM);
+    for i := 0 to MCount(H0) - 1 do
+    begin
+      g := RdW(allm + i * MRecSize + MCurG);
+      if g <> 0 then
+      begin
+        MarkG(W, g);
+        Inc(LateRunning);
+      end;
+    end;
   end;
   WrW(W + WRoots, roots);
-  Result := (Late.Remaining > 0) or (Late.ReadAt < AtomicLoad(GcRootN));
 end;
 
 { Claim sleeping stacks with the program running. Only the routines
@@ -6637,6 +6749,7 @@ begin
   claimed := 0;
   ProbeMarkParked(H0, W, Late.List, Late.Count, Late.Pending, False,
     entries, claimed, Late.Remaining);
+  LateWaiting := LateWaiting + claimed;
   WrW(W + WRoots, roots);
   Late.Count := 0;
 end;
@@ -6985,6 +7098,9 @@ begin
     Move the resulting graph work outside the stop before retrying. }
   channelRead := 0;
   FillChar(late, SizeOf(late), 0);
+  LateRounds := 0;
+  LateWaiting := 0;
+  LateRunning := 0;
   if GenMinor and not TrackRoots then late.Count := RdW(H0 + HNAllGs);
   repeat
     { The globals once more with the world stopped, as a stack is read

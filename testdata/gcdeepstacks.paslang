@@ -1,0 +1,235 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcdeepstacks;
+uses pasheap, pastime;
+
+{ P733. Young marks beside sixteen routines that never park, each deep in
+  recursion with a cell in every frame and a ring of young cells in the
+  last one. A routine that runs while a mark traces is read again before
+  the mark can end, and one that an M is running when a stop ends goes
+  back on the list. The collector read such stacks eight a stop under
+  the budget of the stop: with eight or more running the list never got
+  shorter, and the mark lasted until they parked. The first marks here
+  give a stop one nanosecond, so eight stacks always use it up, whatever
+  the machine and the depth; the rest have the ordinary budget.
+
+  Every mark must end while all sixteen run, in few stops, with the
+  stacks of the sixteen read again in the stop that ends it. A routine
+  of its own ends the test when the marks take too long: before 1.3.125
+  the first mark does not end while the sixteen run, or ends after
+  thousands of stops. Each young collection is checked against a full
+  trace, each routine checks the cell it replaces, and each frame its
+  own on the way back.
+
+  The routines take a quota of cells for each mark and then spin, so the
+  heap stays small with the automatic collections off. Their turns are
+  counted while the marks run and again with no collection. A mark here
+  is little more than its stops, two readings of sixteen deep stacks,
+  so the routines keep a few parts in a thousand of their work while it
+  lasts: the test holds that they advanced beside the marks, on average
+  every routine in every mark, and measure prints the share with each
+  mark's figures. The first argument, when it is a number, is the limit
+  in milliseconds. }
+
+const
+  Routines = 16;
+  Depth = 1200;
+  Ring = 32;
+  Quota = 4096;
+  Marks = 12;
+  Tight = 6;
+  Aged = 4096;
+  { Of one mark: its stops, the stops of its last loop, and the stacks
+    of running routines it reads again, at most three times those of
+    the sixteen, the collector's own and the main routine's. }
+  MaxStops = 32;
+  MaxRounds = 8;
+  MaxRunning = 3 * (Routines + 2);
+  { A routine publishes its turns every Step of them. }
+  Step = 64;
+
+type
+  PCell = ^TCell;
+  TCell = record Value, Tag: Integer; end;
+
+var
+  Halted, Epoch, Bad, MarksDone: Integer;
+  Turns: array [0..Routines - 1] of Integer;
+  Kept: array of PCell;
+  Deep, Ended: WaitGroup;
+  LimitMs, Code, I, M, MarkNo: Integer;
+  Stops, Longest, Rounds, Waiting, Running: Integer;
+  T0, T1, Before, After, MarkNs, MarkTurns, QuietNs, QuietTurns, Share: Integer;
+  Measure: Boolean;
+
+function NewCell(N: Integer): PCell;
+var C: PCell;
+begin
+  New(C);
+  C^.Value := N;
+  C^.Tag := N * 3 + 7;
+  Result := C;
+end;
+
+procedure Fail(Code: Integer);
+begin
+  WriteLn('gcdeepstacks: check ', Code, ' failed at mark ', MarkNo, ': stops ', Stops, ' rounds ', Rounds,
+    ' waiting ', Waiting, ' running ', Running);
+  Halt(Code);
+end;
+
+function TurnsNow: Integer;
+var N: Integer;
+begin
+  Result := 0;
+  for N := 0 to Routines - 1 do Result := Result + AtomicLoad(Turns[N]);
+end;
+
+{ The last frame. Its ring holds young cells nothing else names; one is
+  replaced a turn while the quota of the mark lasts. }
+function Churn(Id: Integer): Integer;
+var
+  Cells: array [0..Ring - 1] of PCell;
+  At, Made, Seen, Owed, Spins, Cur: Integer;
+begin
+  for At := 0 to Ring - 1 do Cells[At] := NewCell(At);
+  Made := Ring;
+  Seen := 0;
+  Owed := 0;
+  Spins := 0;
+  Deep.Done;
+  while AtomicLoad(Halted) = 0 do
+  begin
+    Cur := AtomicLoad(Epoch);
+    if Cur <> Seen then
+    begin
+      Seen := Cur;
+      Owed := Quota;
+    end;
+    if Owed > 0 then
+    begin
+      At := Made mod Ring;
+      if (Cells[At]^.Value <> Made - Ring) or (Cells[At]^.Tag <> (Made - Ring) * 3 + 7) then
+        AtomicAdd(@Bad, 1);
+      Cells[At] := NewCell(Made);
+      Made := Made + 1;
+      Owed := Owed - 1;
+    end;
+    Spins := Spins + 1;
+    if (Spins and (Step - 1)) = 0 then AtomicStore(Turns[Id], Spins);
+  end;
+  for At := 0 to Ring - 1 do
+    if Cells[At]^.Tag <> Cells[At]^.Value * 3 + 7 then AtomicAdd(@Bad, 1);
+  Result := Made;
+end;
+
+function Dive(Frames, Id: Integer): Integer;
+var Keep: PCell;
+begin
+  Keep := NewCell(Frames);
+  if Frames = 0 then
+    Result := Churn(Id)
+  else
+    Result := Dive(Frames - 1, Id);
+  if (Keep^.Value <> Frames) or (Keep^.Tag <> Frames * 3 + 7) then AtomicAdd(@Bad, 1);
+end;
+
+procedure Run(Id: Integer);
+begin
+  if Dive(Depth + 16 * Id, Id) < Ring then AtomicAdd(@Bad, 1);
+  Ended.Done;
+end;
+
+procedure Watch;
+var Waited: Integer;
+begin
+  Waited := 0;
+  while (AtomicLoad(MarksDone) = 0) and (Waited < LimitMs) do
+  begin
+    Sleep(20);
+    Waited := Waited + 20;
+  end;
+  if AtomicLoad(MarksDone) = 0 then
+  begin
+    WriteLn('gcdeepstacks: the young marks did not end in ', LimitMs, ' ms beside ', Routines,
+      ' routines that run');
+    Halt(9);
+  end;
+end;
+
+begin
+  LimitMs := 120000;
+  Measure := (ParamStr(1) = 'measure') or (ParamStr(2) = 'measure');
+  if (ParamCount > 0) and (ParamStr(1) <> 'measure') then
+  begin
+    Val(ParamStr(1), LimitMs, Code);
+    if (Code <> 0) or (LimitMs <= 0) then Halt(1);
+  end;
+  if HeapStat(22) < Routines + 2 then
+  begin
+    WriteLn('gcdeepstacks: ', HeapStat(22), ' processors; run it with PASLANG_MAXPROCS=', Routines + 2);
+    Halt(1);
+  end;
+  if not GcConfigure(-1, 0) then Halt(1);
+  GcProbeMode(False);
+  SetLength(Kept, Aged);
+  for I := 0 to Aged - 1 do Kept[I] := NewCell(I);
+  Deep.Add(Routines);
+  Ended.Add(Routines);
+  for I := 0 to Routines - 1 do pas Run(I);
+  Deep.Wait;
+  GcCollect;
+  GcCollect;
+  if HeapCheck <> 0 then Halt(2);
+  pas Watch;
+  GcProbeMode(True);
+  GcProbeAuditMinors;
+  GcProbePauseBudget(1);
+  MarkNs := 0;
+  MarkTurns := 0;
+  for MarkNo := 1 to Marks do
+  begin
+    if MarkNo = Tight + 1 then GcProbePauseBudget(500000);
+    AtomicAdd(@Epoch, 1);
+    Before := TurnsNow;
+    T0 := Monotonic;
+    GcCollect;
+    T1 := Monotonic;
+    After := TurnsNow;
+    GcProbeStops(Stops, Longest);
+    GcProbeLateStacks(Rounds, Waiting, Running);
+    if Measure then
+      WriteLn('mark ', MarkNo, ' stops ', Stops, ' longest_ns ', Longest, ' rounds ', Rounds, ' waiting ', Waiting,
+        ' running ', Running, ' ns ', T1 - T0, ' turns ', After - Before);
+    if (Stops < 2) or (Stops > MaxStops) then Fail(3);
+    if (Rounds < 1) or (Rounds > MaxRounds) then Fail(4);
+    if (Running < Routines) or (Running > MaxRunning) then Fail(5);
+    MarkNs := MarkNs + T1 - T0;
+    MarkTurns := MarkTurns + After - Before;
+  end;
+  AtomicStore(MarksDone, 1);
+  { The same routines with no collection, for the rate they had to
+    themselves. }
+  Before := TurnsNow;
+  T0 := Monotonic;
+  Sleep(20);
+  QuietNs := Monotonic - T0;
+  QuietTurns := TurnsNow - Before;
+  if Measure then
+    WriteLn('marks ', MarkNs, ' ns ', MarkTurns, ' turns; quiet ', QuietNs, ' ns ', QuietTurns, ' turns');
+  MarkNo := 0;
+  if (QuietTurns <= 0) or (MarkTurns <= 0) then Fail(6);
+  { MarkTurns / MarkNs against QuietTurns / QuietNs. }
+  Share := MarkTurns * QuietNs div MarkNs * 1000 div QuietTurns;
+  if Measure then WriteLn('share ', Share, ' per thousand');
+  if MarkTurns < Marks * Routines * Step then Fail(11);
+  AtomicStore(Halted, 1);
+  Ended.Wait;
+  if AtomicLoad(Bad) <> 0 then Fail(7);
+  for I := 0 to Aged - 1 do
+    if (Kept[I]^.Value <> I) or (Kept[I]^.Tag <> I * 3 + 7) then Fail(8);
+  GcProbeMode(False);
+  GcCollect;
+  if HeapCheck <> 0 then Fail(10);
+  WriteLn('ok gcdeepstacks');
+end.

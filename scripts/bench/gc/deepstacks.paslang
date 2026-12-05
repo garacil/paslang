@@ -1,0 +1,105 @@
+{ This file is part of paslang's benchmarks.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  GPL version 3 or later. See COPYING. }
+
+{ Sixteen routines, each 30,000 frames deep with a cell in every frame,
+  replace the cells of a ring in the last frame, 2,000,000 times each,
+  while the collector runs as the allocation asks. The time is the wall
+  time from the moment all are deep until the last one has finished its
+  turns. Arguments: routines, frames, turns. }
+program deepstacks;
+uses pasheap, pastime;
+
+const
+  Ring = 32;
+  MaxRoutines = 64;
+
+type
+  PCell = ^TCell;
+  TCell = record Value, Tag: Integer; end;
+
+var
+  Routines, Frames, Turns, Code, I, Total, Started, Elapsed: Integer;
+  Begun, Bad: Integer;
+  Sums: array [0..MaxRoutines - 1] of Integer;
+  Deep, Ended: WaitGroup;
+  BeforeGC, AfterGC: TGcStats;
+
+function MakeCell(N: Integer): PCell;
+var C: PCell;
+begin
+  New(C);
+  C^.Value := N;
+  C^.Tag := N * 3 + 7;
+  Result := C;
+end;
+
+function Churn(Id: Integer): Integer;
+var
+  Cells: array [0..Ring - 1] of PCell;
+  At, Made, Sum: Integer;
+begin
+  for At := 0 to Ring - 1 do Cells[At] := MakeCell(At);
+  Sum := 0;
+  Deep.Done;
+  while AtomicLoad(Begun) = 0 do Yield;
+  for Made := Ring to Ring + Turns - 1 do
+  begin
+    At := Made mod Ring;
+    Sum := Sum + Cells[At]^.Value + Cells[At]^.Tag;
+    Cells[At] := MakeCell(Made);
+  end;
+  for At := 0 to Ring - 1 do Sum := Sum + Cells[At]^.Value + Cells[At]^.Tag;
+  Result := Sum;
+end;
+
+function Dive(Left, Id: Integer): Integer;
+var Keep: PCell;
+begin
+  Keep := MakeCell(Left);
+  if Left = 0 then
+    Result := Churn(Id)
+  else
+    Result := Dive(Left - 1, Id);
+  if Keep^.Tag <> Left * 3 + 7 then AtomicAdd(@Bad, 1);
+end;
+
+procedure Run(Id: Integer);
+begin
+  Sums[Id] := Dive(Frames, Id);
+  Ended.Done;
+end;
+
+function Argument(N, Fallback: Integer): Integer;
+begin
+  Result := Fallback;
+  if ParamCount >= N then
+  begin
+    Val(ParamStr(N), Result, Code);
+    if (Code <> 0) or (Result <= 0) then Halt(1);
+  end;
+end;
+
+begin
+  Routines := Argument(1, 16);
+  Frames := Argument(2, 30000);
+  Turns := Argument(3, 2000000);
+  if Routines > MaxRoutines then Halt(1);
+  Deep.Add(Routines);
+  Ended.Add(Routines);
+  for I := 0 to Routines - 1 do pas Run(I);
+  Deep.Wait;
+  GcReadStats(BeforeGC);
+  Started := Monotonic;
+  AtomicStore(Begun, 1);
+  Ended.Wait;
+  Elapsed := Monotonic - Started;
+  GcReadStats(AfterGC);
+  Total := 0;
+  for I := 0 to Routines - 1 do Total := Total + Sums[I];
+  if Bad <> 0 then Halt(2);
+  WriteLn('checksum ', Total);
+  WriteLn('cycles ', AfterGC.Cycles - BeforeGC.Cycles);
+  WriteLn('paused_ns ', AfterGC.PauseTotalNs - BeforeGC.PauseTotalNs);
+  WriteLn('elapsed_ns ', Elapsed);
+end.

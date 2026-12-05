@@ -1643,9 +1643,9 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	grep -q 'call rt_strappend$$' $(BUILDDIR)/strappend.s || { echo "strappend.s does not append a string through rt_strappend"; exit 1; }; \
 	echo ok inline; \
 	echo "==== dead code ===="; \
-	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698. It was 220000 up to 1.3.120, 219678 measured, and the word of a remembered page tested where a young collection reads it added 3386 P726; \
+	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698. It was 220000 up to 1.3.120, 219678 measured, and the word of a remembered page tested where a young collection reads it added 3386 P726. It was 230000 up to 1.3.124, 228726 measured, and the running stacks read in the stop that ends a young mark added 1821 P733; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 230000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
+	[ "$$sz" -lt 240000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
 	grep -q '^\.section pasgcmaps\.p_f[.]7_pastree10_pastreeget,"awo"' $(BUILDDIR)/pastree.s || { echo "pastree.s has no map section per routine"; exit 1; }; \
 	echo ok deadcode; \
@@ -6318,6 +6318,12 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for modes in "" "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1"; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=1 timeout 90 $$runner $$p; \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=4 timeout 90 $$runner $$p beside; \
+	  done; \
+	  : sixteen routines deep in recursion run while young marks end, P733; \
+	  p=$(BUILDDIR)/gcdeepstacks-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcdeepstacks.paslang; \
+	  for modes in "" "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1"; do \
+	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON $$modes PASLANG_MAXPROCS=18 timeout 300 $$runner $$p; \
 	  done; \
 	  p=$(BUILDDIR)/gcspanreuse-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcspanreuse.paslang; \

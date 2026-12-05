@@ -970,6 +970,27 @@ routines this way and rebuilds the root set at the next cut. It drains
 pending writes and resumes the program for any further tracing before
 it tries to finish again.
 
+A routine that a thread is running is read in the stop that ends the
+mark, with all the others that run, and in no other (1.3.125). Every
+start puts such a routine back on the list, so the short stops, which
+read eight of them under their budget, found eight more at the next
+one: sixteen routines 30,000 frames deep took 8,508 ms for 20,000
+replacements each in 1.3.124, 8,461 of them stopped in their one young
+mark (`scripts/bench/gc/README.md`). The short stops now read only the
+routines that do not run. The stop that finds none of those left reads
+the stack of every routine that runs, all in that stop; if it found
+work, the program runs while that is traced and the stop is tried
+again, as Go's `gcMarkDone` starts the world again when its stop finds
+work left (`runtime/mgc.go`). That stop is as long as the stacks that
+run are deep. Go reads no stack twice: its barrier tells the collector
+of every pointer that a store erases, and of every pointer stored while
+the routine's own stack is not yet read (`runtime/mbarrier.go`).
+paslang's own code keeps the temporaries of the main block in globals
+with no barrier and a prologue spills where no map says, so the stacks
+that ran are read once more. `testdata/gcdeepstacks` runs sixteen such
+routines beside young marks, with a stop budget of one nanosecond and
+with the ordinary one.
+
 For stacks that could not be claimed, each stop visits up to 8,192
 records under a half-millisecond budget. Idle Ms join the collector
 to trace the heap. A worker puts half its pending blocks on the shared

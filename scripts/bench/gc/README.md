@@ -579,3 +579,65 @@ stop.
 Build the programs as for `nodes` above, `echo.rs` with
 `--edition 2021`, and run them with four cores, `PASLANG_MAXPROCS=4`
 and `GOMAXPROCS=4`.
+
+## The end of a young mark beside routines that run (P733)
+
+On 2026-12-05 the three `deepstacks` programs ran on the sixteen
+processors of the Ryzen 7 4800H. Sixteen routines, each 30,000 frames
+deep with a cell in every frame, replace the cells of a ring of 32 in
+their last frame, 20,000 or 2,000,000 times each; the time runs from
+the moment all are deep. The table gives medians of seven runs, three
+for Paslang 1.3.124 at 20,000 turns and one at 2,000,000.
+
+| Implementation | 20,000 turns (ms) | Collections | Stopped (ms) | 2,000,000 turns (ms) | Collections | Stopped (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Paslang 1.3.124 | 8,508.2 | 1 | 8,461.4 | no end in 300 s | | |
+| Paslang 1.3.125 | 38.7 | 1 | 32.5 | 1,318.2 | 42 | 1,150.6 |
+| Go 1.27.4 | 4.2 | 0 | 0.0 | 191.3 | 18 | 7.0 |
+| Rust 1.100.0 | 16.1 | 0 | 0.0 | 45.9 | 0 | 0.0 |
+
+In 1.3.124 a young mark could not end while eight or more deep routines
+ran. Its last loop reads again the stack of every routine that ran
+since the mark read it, eight to a stop under the half-millisecond
+budget, and every start put the running ones back on its list: the
+single collection of the short run kept the program stopped for
+8,461.4 ms. 1.3.125 reads under the budget only the routines that
+do not run, and reads the stacks of all that run in the one stop that
+finds no others left: the same collection stops the program for
+32.5 ms.
+
+Paslang still takes 6.9 times Go's time on the long run, nearly all
+of it stopped: 27.4 ms a collection, in which one thread reads
+sixteen stacks of 30,000 frames twice. Go reads each stack once, beside
+the program, and its goal gives it a collection every 28 MB of
+cells where Paslang's young budget gives one every 12 MB. Rust frees
+each cell at the store. P734 tracks the search of each frame's map,
+P741 the second reading, P742 the fifteen threads that wait while one
+reads, P743 the frames a routine has not returned into, and P744 the
+budget.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/gc
+paslangc -cpu v3 -o "$out/deep-paslang" "$src/deepstacks.paslang"
+GOAMD64=v3 go build -o "$out/deep-go" "$src/deepstacks.go"
+rustc -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/deep-rust" "$src/deepstacks.rs"
+for name in paslang go rust; do
+    PASLANG_MAXPROCS=16 GOMAXPROCS=16 "$out/deep-$name" 16 30000 2000000
+done
+```
+
+Each prints its checksum, its collections, the nanoseconds it was
+stopped and the nanoseconds of the timed part.
+
+The stops of a young collection in `changedstacks` are what they were,
+on four cores with four workers, 21 fresh processes of each in turn:
+
+| Longest stop of the young collection (us), median and best of 21 | Paslang 1.3.124 | Paslang 1.3.125 |
+|---|---:|---:|
+| 30,000 routines noted | 455.2, 379.7 | 449.9, 339.1 |
+| List filled beside the mark | 189.8, 167.0 | 185.0, 162.0 |
+
+`testdata/stackpool` under the collector stress of `make check` took
+5.1, 4.5, 5.1 s natively in 1.3.124 and 3.6, 3.1, 2.3 s in 1.3.125, and
+under QEMU for arm64 255.3 s and 54.2, 120.3, 131.5 s.

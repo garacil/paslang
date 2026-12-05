@@ -22,15 +22,20 @@ import time
 # in the complete suite. A young mark ends by reading again, with the
 # program stopped, the stack of every routine that ran during it, eight
 # stacks a stop. The workers of stackpool are up to 30000 frames deep:
-# eight of them take longer than a stop is given, and every start puts the
-# running ones back on the list, so the mark lasts until they end. One run
-# spent 240 of its 245 s in 29 such marks, the longest 85.9 s in 8083
-# stops (P733). The search for each frame's map is 46 % of the processor
-# time of the run on amd64 (P734). Its limit is three times that time.
+# eight of them took longer than a stop is given, and every start put the
+# running ones back on the list, so the mark lasted until they ended. One
+# run spent 240 of its 245 s in 29 such marks, the longest 85.9 s in 8083
+# stops. The search for each frame's map is 46 % of the processor time of
+# the run on amd64 (P734).
+#
+# Source 1.3.125, the same machine, 2026-12-05: the stacks that run are
+# read in the one stop that ends the mark (P733), and stackpool took
+# 54, 120 and 131 s under QEMU alone on sixteen processors, where
+# 1.3.124 took 255. Its limit is three times the longest.
 LIMITS = {"amd64": 120, "arm64": 300}
 LONG_CASES = {
     "amd64": {"store1": 300},
-    "arm64": {"mapsmall": 600, "stackpool": 900, "store1": 1200},
+    "arm64": {"mapsmall": 600, "stackpool": 400, "store1": 1200},
 }
 TAIL_BYTES = 16 * 1024
 
