@@ -2540,7 +2540,20 @@ counter. The variable of `for x in s`, `s` a set, is an ordinal that
 holds every member: a `ShortInt` took the member 200 of a `set of Byte`
 as -56 and is refused. The counter may be a `var` parameter or a variable
 a closure shares, and so may the variable of `for x in` (1.0.135; the
-loop wrote over the address it holds). A `for` whose body is nothing,
+loop wrote over the address it holds). The variable a `for`, a
+`for x in`, a `ReadLn` or the `recv` of a `select` names is a variable
+named by itself (1.3.130): a local, a parameter, a variable of a
+routine around, a typed constant of the routine, or a global of the
+program or of a unit, written `ua.Count` too. A unit's global and a
+typed constant ended the compiler with "unknown identifier". A field,
+an element, what a pointer points at, a property and a class variable
+are no such variable, as ISO 7185 asks of a `for` (6.8.3.9 and 6.5.2:
+an entire variable, a variable-identifier) and FPC's reference draws
+it, and the name means there what it means in an expression: a member
+of a `with`'s record or object, or of `Self` in a method, is refused
+where it is named, with what it is. Under a `with` those statements
+took the local of the name while the statements under them read the
+record's field. A `for` whose body is nothing,
 an empty statement or statements the compiler folded away (an `if`
 under a false constant, the call of an empty procedure), is no loop
 (1.3.129), with `-debug` too: its ends are worked out as in any other,
@@ -2652,7 +2665,8 @@ decimals: `WriteLn(i:5, ' ', x:10:3, ' ', s:8)`; `w` and `d` are any
 integer expressions, `x:0:0` rounds to a whole number. `ReadLn(s)` reads a
 line of standard input into a string, without its line feed, and
 `ReadLn(s, fed)` sets the Boolean `fed` to whether a line feed ended it,
-False for a last line that had none. `Eof`, also written `Eof(Input)`
+False for a last line that had none; `s` and `fed` are variables named
+by themselves (§4). `Eof`, also written `Eof(Input)`
 or `Eof()`, is True when standard input has nothing left (1.3.13,
 P665): ReadLn gives `''` for an empty line and at the end alike, and
 Eof tells them apart. It waits for the next octet or the end, as Free
@@ -5255,6 +5269,7 @@ buffered channel, as Go's
 buffer is full and a receive takes the oldest value first. `Close(c)`
 ends a channel: a receive on a closed channel gives what its buffer
 still holds, then the zero value at once. `select` tries its arms, `Recv(c, x):`
+(`x` a variable named by itself, §4)
 or `Send(c, v):`, runs the first one that is ready, and takes the `else`
 when none is; without `else` it parks until one is. `Sleep(ms)` parks
 the routine for that many milliseconds. `Yield` (also `Gosched`) lets

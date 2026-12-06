@@ -820,7 +820,8 @@ type
     function CellCopy(S: PStmt; const N, Cell: string; CT, T: LongInt; Depth: LongInt): PStmt;
     procedure AppendStmt(B, S: PStmt);
     function HiddenNamed(const Base: string; T: LongInt): string;
-    function LowerForIn(St: PStmt; var Loop: PStmt): PStmt;
+    function LowerForIn(St: PStmt; XT: LongInt; var Loop: PStmt): PStmt;
+    function NamedVar(const What: string; var Nm, At: string): string;
     function ParsePas: PStmt;
     procedure MarkBackground(S: PStmt);
     function PasThunk(Call: PStmt; const Typs: array of LongInt): PStmt;
@@ -2016,6 +2017,112 @@ begin
     CheckNarrowE(S^.Sels[i].ValX, S^.Line);
     CheckNarrowS(S^.Sels[i].Body);
   end;
+end;
+
+{ The variable a for, a for x in, a ReadLn or the recv of a select
+  names (P755), read at FTok, which is left after it: the name the code
+  has for it, as an expression has (VarSym). The statement kept the name
+  as written, and the emitter looks a statement's variable up among its
+  symbols: a global of a unit, which is unit.Name there (1.0.76), and a
+  typed constant of a routine, routine.Name, ended the compiler with
+  "unknown identifier Name at line N" for a name the parser had taken.
+
+  The name means what it means in an expression at the same place: a
+  variable of a unit written ua.Count (P138); under a with, a member of
+  the with's record or object, which hides every other name (P165); in
+  a method, a member of Self. And what these statements take is a
+  variable named by itself, a local, a parameter or a global: ISO 7185
+  asks it of a for (6.8.3.9: "control-variable = entire-variable";
+  6.5.2: "entire-variable = variable-identifier") and FPC's reference
+  draws it so (13.2.4: "control variable: variable identifier", and "it
+  is however allowed to use a global variable in a procedure"). A field
+  of Self reached the emitter and its "unknown identifier"; a field of
+  a with's record, a property and a class variable were "unknown
+  identifier" here; and under a with a for, a for x in, a ReadLn and a
+  recv took the local of the name while the statements under them read
+  the record's field. What names the statement in a refusal; Nm is the
+  name as written, with its unit when it was written so, and At its
+  place. }
+function TParser.NamedVar(const What: string; var Nm, At: string): string;
+var
+  wi, i: SizeInt;
+  t, id: LongInt;
+  cv: Int64;
+  pe: TProcEnt;
+  why: string;
+begin
+  Nm := FTok.Lexeme;
+  At := HerePos;
+  FTok := FLex.Next;
+  if (FTok.Kind = tkDot) and IsUsedUnit(Nm) and not IsVarName(Nm) then
+  begin
+    FTok := FLex.Next;
+    if FTok.Kind <> tkIdent then
+      Fail('a name of unit ' + Nm);
+    Nm := ToLower(Nm) + '.' + FTok.Lexeme;
+    FTok := FLex.Next;
+  end;
+  why := '';
+  wi := -1;
+  if Length(FWith) > 0 then
+    wi := WithIdx(Nm);
+  if wi >= 0 then
+  begin
+    t := FWith[wi]^.Typ;
+    why := 'a member of ';
+    for i := 0 to High(FTypes[t].Fields) do
+      if SameId(FTypes[t].Fields[i].Name, Nm) then
+        why := 'a field of ';
+    why := why + TypName(t) + ' under this with';
+  end
+  else if (FHelperTyp <> 0) and (not IsLocalName(Nm)) and HelperHas(FHelperTyp, Nm) then
+    why := 'a member of ' + TypName(TypeOf(FHelperTyp).Elem)
+  else if (FHelperTyp <> 0) and (not IsLocalName(Nm)) and (TypeOf(FHelperTyp).Lo = 1) and
+    IsVarName('self') and (RecFieldIdx(TypeOf(FHelperTyp).Elem, Nm) >= 0) then
+    why := 'a field of ' + TypName(TypeOf(FHelperTyp).Elem)
+  else if FClassTyp <> 0 then
+  begin
+    for i := 0 to High(FTypes[FClassTyp].Fields) do
+      if SameId(FTypes[FClassTyp].Fields[i].Name, Nm) then
+        why := 'a field of ' + TypName(FClassTyp);
+    if (why = '') and not IsLocalName(Nm) then
+    begin
+      if CVarIndex(FClassTyp, Nm) >= 0 then
+        why := 'a class variable of ' + TypName(FClassTyp)
+      else if ClassPropNamed(FClassTyp, Nm) then
+        why := 'a class property of ' + TypName(FClassTyp)
+      else
+      begin
+        for i := 0 to High(FTypes[FClassTyp].Props) do
+          if SameId(FTypes[FClassTyp].Props[i].Name, Nm) then
+            why := 'a property of ' + TypName(FClassTyp);
+        if why = '' then
+          for i := 0 to High(FTypes[FClassTyp].Meths) do
+            if SameId(FTypes[FClassTyp].Meths[i].Name, Nm) then
+              why := 'a method of ' + TypName(FClassTyp);
+      end;
+    end;
+  end;
+  if why <> '' then
+    Refuse(What + ' is a variable named by itself, a local, a parameter or a global: ' + Nm +
+      ' is ' + why + '; use one and give ' + Nm + ' its value' + At);
+  if not IsVarName(Nm) then
+  begin
+    if FindConst(Nm, cv) then
+      why := 'a constant'
+    else if NamedType(Nm, id) then
+      why := 'a type'
+    else if FindProc(Nm, pe) then
+      why := 'a routine'
+    else
+      Refuse('unknown identifier ' + Nm + At);
+    Refuse(What + ' is a variable: ' + Nm + ' is ' + why + At);
+  end;
+  if (FTok.Kind = tkDot) or (FTok.Kind = tkLBrack) or (FTok.Kind = tkCaret) then
+    Refuse(What + ' is a variable named by itself, a local, a parameter or a global: a field, ' +
+      'an element or what a pointer points at is not one; use one and give the part its value' +
+      HerePos);
+  Result := VarSym(Nm);
 end;
 
 { A for loop's limit is worked out once, before the loop, as in every
@@ -16303,7 +16410,7 @@ function TParser.ParseSelect: PStmt;
 var
   st, nst: PStmt;
   n: SizeInt;
-  dest: string;
+  dest, dsym, dat: string;
   ch, v: PExpr;
 begin
   st := NewStmt(skSelect);
@@ -16340,16 +16447,14 @@ begin
       Eat(tkComma);
       if FTok.Kind <> tkIdent then
         Expected('the variable recv receives into');
-      dest := FTok.Lexeme;
-      if not IsVarName(dest) then
-        Refuse('unknown identifier ' + dest);
-      FTok := FLex.Next;
+      { the variable by the name the code has for it (P755) }
+      dsym := NamedVar('the variable a select''s recv receives into', dest, dat);
       Eat(tkRParen);
       Eat(tkColon);
       nst := Self.ParseStmt;
       st^.Sels[n].Kind := selRecv;
       st^.Sels[n].Chan := ch;
-      st^.Sels[n].Dest := dest;
+      st^.Sels[n].Dest := dsym;
       st^.Sels[n].Body := nst;
     end
     else
@@ -18884,6 +18989,7 @@ var
   args: TExprArray;
   shared: Boolean;
   ck, word0, ctrAt: string;
+  csym, vsym, vat: string;
   fi: SizeInt;
   fl: PExpr;
 begin
@@ -19088,16 +19194,14 @@ begin
         Eat(tkLParen);
         if FTok.Kind <> tkIdent then
           Expected('a variable for ReadLn');
-        name := FTok.Lexeme;
-        if not IsVarName(name) then
-          Refuse('unknown identifier ' + name + HerePos);
+        { the variable by the name the code has for it (P755) }
+        csym := NamedVar('the variable of a ReadLn', name, vat);
         { PasReadLn writes a two-word UTF-8 string. Passing an ordinal
           or record silently overwrote storage beyond its actual type. }
         if not IsStrTyp(VarTyp(name)) then
-          Refuse('ReadLn takes a string variable, not ' + TypName(VarTyp(name)) + HerePos);
+          Refuse('ReadLn takes a string variable, not ' + TypName(VarTyp(name)) + vat);
         st := NewStmt(skReadLn);
-        st^.Name := name;
-        FTok := FLex.Next;
+        st^.Name := csym;
         { ReadLn(s, fed): fed says whether a line feed ended the line, so
           a copy gives back a last line that had none (P665) }
         if FTok.Kind = tkComma then
@@ -19105,16 +19209,13 @@ begin
           FTok := FLex.Next;
           if FTok.Kind <> tkIdent then
             Expected('a Boolean variable for ReadLn');
-          vname := FTok.Lexeme;
-          if not IsVarName(vname) then
-            Refuse('unknown identifier ' + vname + HerePos);
+          vsym := NamedVar('the variable of a ReadLn', vname, vat);
           if VarTyp(vname) <> TyBoolean then
-            Refuse('the second argument of ReadLn is a Boolean variable, not ' + TypName(VarTyp(vname)) + HerePos);
-          FTok := FLex.Next;
+            Refuse('the second argument of ReadLn is a Boolean variable, not ' + TypName(VarTyp(vname)) + vat);
           args := nil;
           SetLength(args, 2);
-          args[0] := NewVar(VarSym(name), VarTyp(name));
-          args[1] := NewVar(VarSym(vname), VarTyp(vname));
+          args[0] := NewVar(csym, VarTyp(name));
+          args[1] := NewVar(vsym, VarTyp(vname));
           e := CoreProc('PasReadLnFed', args, 0);
           st := NewStmt(skCall);
           st^.Name := e^.Name;
@@ -19310,25 +19411,19 @@ begin
         FTok := FLex.Next;
         if FTok.Kind <> tkIdent then
           Expected('the for''s variable');
-        name := FTok.Lexeme;
-        if not IsVarName(name) then
-          Refuse('unknown identifier ' + name + HerePos);
-        ctrAt := HerePos;
-        FTok := FLex.Next;
+        { the variable by the name the code has for it (P755) }
+        csym := NamedVar('the variable of a for', name, ctrAt);
         if FTok.Kind = tkComma then
         begin
           { for k, v in m do: key and value of each entry. }
           FTok := FLex.Next;
           if FTok.Kind <> tkIdent then
             Expected('the variable of each value');
-          vname := FTok.Lexeme;
-          if not IsVarName(vname) then
-            Refuse('unknown identifier ' + vname);
-          FTok := FLex.Next;
+          vsym := NamedVar('the variable of a for', vname, vat);
           Eat(tkIn);
           st := NewStmt(skForIn);
-          st^.Name := name;
-          st^.Dest := NewVar(VarSym(vname), VarTyp(vname));
+          st^.Name := csym;
+          st^.Dest := NewVar(vsym, VarTyp(vname));
           st^.E := ParseExpr;
           if FTok.Kind = tkDownto then
           begin
@@ -19368,7 +19463,7 @@ begin
         begin
           FTok := FLex.Next;
           st := NewStmt(skForIn);
-          st^.Name := name;
+          st^.Name := csym;
           st^.E := ParseExpr;
           if FTok.Kind = tkDownto then
           begin
@@ -19419,7 +19514,7 @@ begin
               ' is a Rune or an Integer, not ' + TypName(VarTyp(name)) + BuiltinAt);
           if IsDynTyp(st^.E^.Typ) or (TypeOf(st^.E^.Typ).Kind = tykArray) then
           begin
-            st := LowerForIn(st, est);
+            st := LowerForIn(st, VarTyp(name), est);
             PerIter(est, [name], pk0);
           end
           else if (TypeOf(st^.E^.Typ).Kind = tykMap) or
@@ -19437,7 +19532,7 @@ begin
         else
         begin
           st := NewStmt(skFor);
-          st^.Name := name;
+          st^.Name := csym;
           { the counter is of an ordinal type (P754) }
           CheckForCounter(name, ctrAt);
           Eat(tkAssign);
@@ -24046,7 +24141,7 @@ end;
 procedure TParser.PerIter(St: PStmt; const Counters: array of string; K0: SizeInt);
 var
   i, k, j: SizeInt;
-  c, cell: string;
+  c, cs, cell: string;
   ct, pt: LongInt;
   hit, own: Boolean;
   cellv: PExpr;
@@ -24059,9 +24154,13 @@ begin
     c := Counters[i];
     if c = '' then
       Continue;
+    { the statements have the counter by the name the code has for it
+      (P755): a unit's global is unit.Name there, and a closure that
+      named one was not seen }
+    cs := VarSym(c);
     hit := False;
     for k := K0 to High(FProg.Procs) do
-      if FProg.Procs[k].IsAnon and StmtNames(FProg.Procs[k].Body, c) then
+      if FProg.Procs[k].IsAnon and StmtNames(FProg.Procs[k].Body, cs) then
         hit := True;
     if not hit then
       Continue;
@@ -24089,7 +24188,7 @@ begin
     end;
     cell := VarSym(cell);
     cellv := NewVar(cell, pt);
-    St^.Body := RenameCell(St^.Body, c, cell, pt, ct);
+    St^.Body := RenameCell(St^.Body, cs, cell, pt, ct);
     for k := K0 to High(FProg.Procs) do
     begin
       own := False;
@@ -24100,7 +24199,7 @@ begin
         if SameId(FProg.Procs[k].Locals[j].Name, c) then
           own := True;
       if not own then
-        FProg.Procs[k].Body := RenameCell(FProg.Procs[k].Body, c, cell, pt, ct);
+        FProg.Procs[k].Body := RenameCell(FProg.Procs[k].Body, cs, cell, pt, ct);
     end;
     PinCaptured(cell, K0);
     { the pass: a new cell with the counter's value, the body, and the
@@ -24776,10 +24875,11 @@ end;
   Make once a pass, where Go's range evaluates its expression once
   before the loop (the spec, For statements with range clause); a
   variable or a place that calls nothing is read where it is, so a pass
-  sees what the ones before wrote there. Loop is the for inside. }
-function TParser.LowerForIn(St: PStmt; var Loop: PStmt): PStmt;
+  sees what the ones before wrote there. Loop is the for inside. XT is
+  the type of x. }
+function TParser.LowerForIn(St: PStmt; XT: LongInt; var Loop: PStmt): PStmt;
 var
-  t, et, xt: LongInt;
+  t, et: LongInt;
   cv, iv: string;
   coll, lo, hi: PExpr;
   blk, asg, body: PStmt;
@@ -24787,7 +24887,6 @@ var
 begin
   t := St^.E^.Typ;
   et := TypeOf(t).Elem;
-  xt := VarTyp(St^.Name);
   blk := NewStmt(skBlock);
   if IsDynTyp(t) then
   begin
@@ -24824,8 +24923,9 @@ begin
   iv := HiddenNamed('forin.i', TyInteger);
   body := NewStmt(skBlock);
   asg := NewStmt(skAssign);
-  asg^.Dest := NewVar(VarSym(St^.Name), xt);
-  asg^.E := ValArg(xt, NewIndex(coll, NewVar(iv, TyInteger), et));
+  { St^.Name is the name the code has for x (P755); XT is x's type }
+  asg^.Dest := NewVar(St^.Name, XT);
+  asg^.E := ValArg(XT, NewIndex(coll, NewVar(iv, TyInteger), et));
   AppendStmt(body, asg);
   AppendStmt(body, St^.Body);
   Loop := NewStmt(skFor);

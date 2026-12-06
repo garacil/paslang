@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-unitvar $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6412,6 +6412,55 @@ check-forgone: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  timeout 60 $$runner $$p > $$p.got; \
 	  grep -q '^counter 2000000000 ns [0-9]*$$' $$p.got; \
 	  echo "ok forgone $$profile"; \
+	done
+
+# P755: the variable a for, a for x in, a ReadLn or the recv of a select
+# names. What the four refuse, each with its words, for both machines: a
+# field, a member of a with's record or of Self, a part of a variable
+# and what is no variable. Then a unit whose variables, of the interface
+# and of the implementation, are named by each of them, in a routine, in
+# the initialization and from the program, on four processors of the two
+# machines with each flag that changes the way of a loop; and the
+# programs that found the compiler ending with "unknown identifier".
+.PHONY: check-unitvar
+check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	while IFS= read -r f; do \
+	  n=$${f%%:*}; w=$${f#*:}; \
+	  for target in amd64 arm64; do \
+	    units=$(BUILDDIR); if [ "$$target" = arm64 ]; then units=$(A64DIR); fi; \
+	    if $(OUTDIR)/paslangc -target $$target -Fu $$units -o $(BUILDDIR)/unitvarbad_$$n testdata/unitvar/bad/$$n.paslang >$(BUILDDIR)/unitvarbad_$$n.err 2>&1; then \
+	      echo "unitvar bad $$n should fail for $$target"; exit 1; \
+	    fi; \
+	    grep -qF -e "paslangc: $$w in testdata/unitvar/bad/$$n.paslang" $(BUILDDIR)/unitvarbad_$$n.err || { cat $(BUILDDIR)/unitvarbad_$$n.err; exit 1; }; \
+	  done; \
+	done < testdata/unitvar/bad/words; \
+	test $$(grep -c . testdata/unitvar/bad/words) -eq $$(ls testdata/unitvar/bad/*.paslang | wc -l); \
+	echo "ok unitvar bad"; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    units=$(A64DIR); runner="$(QEMU_A64) -cpu $$model"; \
+	  fi; \
+	  for mode in plain inline0 debug checkptr; do \
+	    case $$mode in plain) flags=;; inline0) flags='-inline 0';; debug) flags=-debug;; checkptr) flags=-checkptr;; esac; \
+	    d=$(BUILDDIR)/unitvar-$$target-$$cpu-$$mode; mkdir -p $$d; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -c -o $$d/uvaru testdata/unitvar/uvaru.paslang; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -Fu $$d -o $$d/uvar testdata/unitvar/uvar.paslang; \
+	    timeout 60 $$runner $$d/uvar < testdata/unitvar/uvar.in > $$d/uvar.got; \
+	    diff -u testdata/unitvar/uvar.out $$d/uvar.got; \
+	  done; \
+	  d=$(BUILDDIR)/unitvar-$$target-$$cpu-evidence; mkdir -p $$d; : > $$d/got; \
+	  for u in u1 u2 u3 u4 u5 u6; do \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -c -o $$d/$$u testdata/unitvar/$$u.paslang; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -Fu $$d -o $$d/m$$u testdata/unitvar/m$$u.paslang; \
+	    timeout 60 $$runner $$d/m$$u < testdata/unitvar/evidence.in >> $$d/got; \
+	  done; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -Fu $$d -o $$d/mp testdata/unitvar/mp.paslang; \
+	  timeout 60 $$runner $$d/mp < testdata/unitvar/evidence.in >> $$d/got; \
+	  diff -u testdata/unitvar/evidence.out $$d/got; \
+	  echo "ok unitvar $$profile"; \
 	done
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.
