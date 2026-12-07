@@ -6642,6 +6642,8 @@ check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@: and the count of that list changes only by an atomic add or a compare-and-swap, P747
 	@python3 -I scripts/check_rootlog.py $(BUILDDIR)/pasheap.s
 	@python3 -I scripts/check_rootlog.py $(A64DIR)/pasheap.s --arm
+	@: every statement that writes a named variable tells the collector where the variable is in the heap, P764
+	@python3 -I scripts/check_namedstore.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
 	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/pasheap.s
 	@python3 -I scripts/check_quietstore.py $(A64DIR)/pasheap.s --arm
 	@python3 -I scripts/check_quietstore.py $(BUILDDIR)/gcquietstore-amd64-base.s --runtime

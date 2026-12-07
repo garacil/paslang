@@ -1326,7 +1326,11 @@ type
     function TrackedCall(S: PStmt): PStmt;
     function OwnFramePlace(E: PExpr): Boolean;
     function TrackedStore(S: PStmt): Boolean;
+    function OuterPlace(E: PExpr): Boolean;
     function BoxVarTrack(S: PStmt): string;
+    function NewTrack(S: PStmt): string;
+    function CopyTold(Dest: PExpr; T: LongInt): Boolean;
+    procedure TellCopy(Dest: PExpr; T: LongInt);
     function StoreTrack(S: PStmt): string;
     function NeedsPairBarrier(Dest: PExpr): Boolean;
     function NeedsBulkBarrier(S: PStmt): Boolean;
@@ -9859,27 +9863,35 @@ end;
   read. A record, an interface and a routine value go there through
   BlockAssign and NeedsPairBarrier already. A variable of an outer
   routine that is not in a box is in that routine's frame, of the same
-  stack, which every collection reads whole: no call. '' for any other
-  statement. testdata/gcboxstore. }
-function TEmitter.BoxVarTrack(S: PStmt): string;
+  stack, which every collection reads whole: no call. But an outer
+  routine's var parameter names a place of its caller's, which may be in
+  the heap (P764): the parser knows the var parameters of the routine it
+  reads and not those of the routines around it, so v := x in a nested
+  routine, v the outer one's var parameter, was a plain store. '' for
+  any other statement. testdata/gcboxstore, scripts/check_namedstore.py. }
+function TEmitter.OuterPlace(E: PExpr): Boolean;
 var
   sy: TSym;
-  inbox: Boolean;
   i: SizeInt;
+begin
+  Result := False;
+  if (not FStoreBarriers) or (E = nil) or (E^.Kind <> ekVar) then
+    Exit;
+  if (not TryFindSym(E^.Name, sy)) or sy.Global then
+    Exit;
+  Result := sy.Boxed or ((sy.Up > 0) and (sy.InBox or sy.ByRef));
+  if (not Result) and (sy.Up = 0) then
+    for i := 0 to High(FBoxNames) do
+      if SameSym(FBoxNames[i], sy.Name) then
+        Result := True;
+end;
+
+function TEmitter.BoxVarTrack(S: PStmt): string;
+var
   k: TTypeKind;
 begin
   Result := '';
-  if (not FStoreBarriers) or (S^.Kind <> skAssign) or (S^.Dest = nil) or (S^.E = nil) or
-    (S^.Dest^.Kind <> ekVar) then
-    Exit;
-  if (not TryFindSym(S^.Dest^.Name, sy)) or sy.Global then
-    Exit;
-  inbox := sy.Boxed or ((sy.Up > 0) and sy.InBox);
-  if (not inbox) and (sy.Up = 0) then
-    for i := 0 to High(FBoxNames) do
-      if SameSym(FBoxNames[i], sy.Name) then
-        inbox := True;
-  if not inbox then
+  if (S^.Kind <> skAssign) or (S^.E = nil) or (not OuterPlace(S^.Dest)) then
     Exit;
   k := TKind(S^.Dest^.Typ);
   if k = tykString then
@@ -9888,6 +9900,97 @@ begin
     Result := 'p_f.7_pasheap18_gcprobesliceassign'
   else if k in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
     Result := 'p_f.7_pasheap13_gcprobeassign';
+end;
+
+{ New(p): the collector's routine that stores the new block's address,
+  the one the parser named, else GcProbeAssign when p is a variable of a
+  box or an outer routine's var parameter (P764); '' for a place of this
+  routine's frame, where the store is a move. }
+function TEmitter.NewTrack(S: PStmt): string;
+begin
+  Result := '';
+  if OwnFramePlace(S^.Dest) then
+    Exit;
+  if (S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
+    (S^.Name = 'p_f.7_pasheap13_gcprobeassign') then
+    Result := S^.Name
+  else if OuterPlace(S^.Dest) then
+    Result := 'p_f.7_pasheap13_gcprobeassign';
+end;
+
+{ A value of type T that the emitter copies into Dest itself, out of a
+  map's or a tree's slot (for k, v in m, TryGet), is told to the
+  collector (P764): it holds a pointer and Dest is not in this routine's
+  frame. The copies were machine moves whatever Dest was, and a young
+  value that only an old place named was freed. }
+function TEmitter.CopyTold(Dest: PExpr; T: LongInt): Boolean;
+begin
+  Result := FStoreBarriers and HoldsPointer(T) and (not OwnFramePlace(Dest));
+end;
+
+{ The copy CopyTold asks for: rdi (x0) the address of the value, rsi
+  (x1) that of Dest, with the collector's routine an assignment of T
+  calls, as BoxSetup chooses them. The strings of the value are then the
+  slot's too and are marked shared: GcProbeStringAssign does it, a block
+  goes through rt_strshare. Every register a call may change changes. }
+procedure TEmitter.TellCopy(Dest: PExpr; T: LongInt);
+var
+  sy: TSym;
+  glob: Boolean;
+  call, smap: string;
+begin
+  glob := (Dest^.Kind = ekVar) and TryFindSym(Dest^.Name, sy) and sy.Global;
+  smap := '';
+  if IsStr(T) then
+  begin
+    call := 'p_f.7_pasheap19_gcprobestringassign';
+    if glob then
+      call := 'p_f.7_pasheap19_gcprobeglobalstring';
+  end
+  else if IsDyn(T) then
+  begin
+    call := 'p_f.7_pasheap18_gcprobesliceassign';
+    if glob then
+      call := 'p_f.7_pasheap18_gcprobeglobalslice';
+  end
+  else if TKind(T) in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
+  begin
+    call := 'rt_gcstorep';
+    if glob then
+      call := 'p_f.7_pasheap19_gcprobeglobalassign';
+    if FArm then
+      Line('  ldr x0, [x0]')
+    else
+      Line('  movq (%rdi), %rdi');
+  end
+  else
+  begin
+    call := 'p_f.7_pasheap16_gcprobemovevalue';
+    smap := StrMap(T);
+    if FArm then
+      Imm('x2', TSize(T))
+    else
+      Line('  movl $' + IntToStr(TSize(T)) + ', %edx');
+  end;
+  if FArm then
+  begin
+    Line('  bl ' + call);
+    if smap <> '' then
+    begin
+      LeaS(smap, 'x1');
+      Line('  bl rt_strshare');
+    end;
+  end
+  else
+  begin
+    Line('  call ' + call);
+    if smap <> '' then
+    begin
+      Line('  movq %rax, %rdi');
+      Line('  leaq ' + smap + '(%rip), %rsi');
+      Line('  call rt_strshare');
+    end;
+  end;
 end;
 
 { The collector's routine that makes the store S: the one the parser
@@ -16126,15 +16229,24 @@ begin
       Line('  cbz x0, ' + a);
       PshK('x0', 1);
       EmitExpr(E^.Args[2]);
-      PshK('x0', 2);
-      Line('  ldr x1, [sp, #16]');
-      Imm('x2', vsz);
-      Line('  bl rt_memcpy');
-      Ppop('x0');
-      if smap <> '' then
+      if CopyTold(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2) then
       begin
-        LeaS(smap, 'x1');
-        Line('  bl rt_strshare');
+        Line('  mov x1, x0');
+        Line('  ldr x0, [sp]');
+        TellCopy(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2);
+      end
+      else
+      begin
+        PshK('x0', 2);
+        Line('  ldr x1, [sp, #16]');
+        Imm('x2', vsz);
+        Line('  bl rt_memcpy');
+        Ppop('x0');
+        if smap <> '' then
+        begin
+          LeaS(smap, 'x1');
+          Line('  bl rt_strshare');
+        end;
       end;
       Line('  add sp, sp, #16');
       Line('  mov x0, #1');
@@ -16155,16 +16267,25 @@ begin
       Line('  jz ' + a);
       PushK('rax', 1);
       EmitExpr(E^.Args[2]);
-      PushK('rax', 2);
-      Line('  movq %rax, %rdi');
-      Line('  movq 8(%rsp), %rsi');
-      Line('  movq $' + IntToStr(vsz) + ', %rcx');
-      Line('  call rt_memcpy');
-      Line('  popq %rdi');
-      if smap <> '' then
+      if CopyTold(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2) then
       begin
-        Line('  leaq ' + smap + '(%rip), %rsi');
-        Line('  call rt_strshare');
+        Line('  movq %rax, %rsi');
+        Line('  movq (%rsp), %rdi');
+        TellCopy(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2);
+      end
+      else
+      begin
+        PushK('rax', 2);
+        Line('  movq %rax, %rdi');
+        Line('  movq 8(%rsp), %rsi');
+        Line('  movq $' + IntToStr(vsz) + ', %rcx');
+        Line('  call rt_memcpy');
+        Line('  popq %rdi');
+        if smap <> '' then
+        begin
+          Line('  leaq ' + smap + '(%rip), %rsi');
+          Line('  call rt_strshare');
+        end;
       end;
       Line('  addq $8, %rsp');
       Line('  movq $1, %rax');
@@ -16289,7 +16410,7 @@ var
   a, b, desc, smap, slow, have, got: string;
   ksz, vsz, vstride, kt, vt, loff, hoff: LongInt;
   base, lo, hi: PExpr;
-  fast: Boolean;
+  fast, told: Boolean;
 begin
   base := S^.E;
   lo := nil;
@@ -16387,11 +16508,21 @@ begin
       Line(got + ':');
     PshK('x0', 1);
     EmitAddr(NewVar(S^.Name, kt));
-    Line('  ldr x1, [sp]');
-    Imm('x2', TSize(kt));
-    Line('  bl rt_memcpy');
+    told := CopyTold(NewVar(S^.Name, kt), kt);
+    if told then
+    begin
+      Line('  mov x1, x0');
+      Line('  ldr x0, [sp]');
+      TellCopy(NewVar(S^.Name, kt), kt);
+    end
+    else
+    begin
+      Line('  ldr x1, [sp]');
+      Imm('x2', TSize(kt));
+      Line('  bl rt_memcpy');
+    end;
     smap := StrMap(kt);
-    if smap <> '' then
+    if (smap <> '') and (not told) then
     begin
       EmitAddr(NewVar(S^.Name, kt));
       LeaS(smap, 'x1');
@@ -16401,11 +16532,21 @@ begin
     begin
       EmitAddr(S^.Dest);
       { the iterator's fourth word, the iterator at sp + 16 after the push }
-      Line('  ldr x1, [sp, #40]');
-      Imm('x2', vsz);
-      Line('  bl rt_memcpy');
+      told := CopyTold(S^.Dest, vt);
+      if told then
+      begin
+        Line('  mov x1, x0');
+        Line('  ldr x0, [sp, #40]');
+        TellCopy(S^.Dest, vt);
+      end
+      else
+      begin
+        Line('  ldr x1, [sp, #40]');
+        Imm('x2', vsz);
+        Line('  bl rt_memcpy');
+      end;
       smap := StrMap(vt);
-      if smap <> '' then
+      if (smap <> '') and (not told) then
       begin
         EmitAddr(S^.Dest);
         LeaS(smap, 'x1');
@@ -16480,12 +16621,22 @@ begin
       Line(got + ':');
     PushK('rax', 1);
     EmitAddr(NewVar(S^.Name, kt));
-    Line('  movq %rax, %rdi');
-    Line('  movq (%rsp), %rsi');
-    Line('  movq $' + IntToStr(TSize(kt)) + ', %rcx');
-    Line('  call rt_memcpy');
+    told := CopyTold(NewVar(S^.Name, kt), kt);
+    if told then
+    begin
+      Line('  movq %rax, %rsi');
+      Line('  movq (%rsp), %rdi');
+      TellCopy(NewVar(S^.Name, kt), kt);
+    end
+    else
+    begin
+      Line('  movq %rax, %rdi');
+      Line('  movq (%rsp), %rsi');
+      Line('  movq $' + IntToStr(TSize(kt)) + ', %rcx');
+      Line('  call rt_memcpy');
+    end;
     smap := StrMap(kt);
-    if smap <> '' then
+    if (smap <> '') and (not told) then
     begin
       EmitAddr(NewVar(S^.Name, kt));
       Line('  movq %rax, %rdi');
@@ -16495,15 +16646,25 @@ begin
     if (S^.Dest <> nil) and (vsz > 0) then
     begin
       EmitAddr(S^.Dest);
-      Line('  movq %rax, %rdi');
+      told := CopyTold(S^.Dest, vt);
       { the value's place is the iterator's fourth word (1.1.1: a leaf
         keeps its values after its keys), the iterator being at 8(%rsp)
         after the key's push }
-      Line('  movq 32(%rsp), %rsi');
-      Line('  movq $' + IntToStr(vsz) + ', %rcx');
-      Line('  call rt_memcpy');
+      if told then
+      begin
+        Line('  movq %rax, %rsi');
+        Line('  movq 32(%rsp), %rdi');
+        TellCopy(S^.Dest, vt);
+      end
+      else
+      begin
+        Line('  movq %rax, %rdi');
+        Line('  movq 32(%rsp), %rsi');
+        Line('  movq $' + IntToStr(vsz) + ', %rcx');
+        Line('  call rt_memcpy');
+      end;
       smap := StrMap(vt);
-      if smap <> '' then
+      if (smap <> '') and (not told) then
       begin
         EmitAddr(S^.Dest);
         Line('  movq %rax, %rdi');
@@ -30456,7 +30617,15 @@ begin
           Line('  cbz x0, ' + a);
           PshK('x0', 1);
           EmitExpr(E^.Args[2]);
-          if StrMap(FTypes[E^.Args[0]^.Typ].Elem2) <> '' then
+          if CopyTold(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2) then
+          begin
+            { v in the heap, or a global: the collector's copy (P764) }
+            Line('  mov x1, x0');
+            Line('  ldr x0, [sp]');
+            TellCopy(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2);
+            Line('  add sp, sp, #16');
+          end
+          else if StrMap(FTypes[E^.Args[0]^.Typ].Elem2) <> '' then
           begin
             { v and the map hold the value's strings now: marked, as
               rt_treetry marks them (P227; a write to v changed the map) }
@@ -31473,7 +31642,15 @@ else if (E^.Name = 'rt_high') and LenPlace(E^.Args[0]) then
           Line('  jz ' + a);
           PushK('rax', 1);
           EmitExpr(E^.Args[2]);
-          if StrMap(FTypes[E^.Args[0]^.Typ].Elem2) <> '' then
+          if CopyTold(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2) then
+          begin
+            { v in the heap, or a global: the collector's copy (P764) }
+            Line('  movq %rax, %rsi');
+            Line('  movq (%rsp), %rdi');
+            TellCopy(E^.Args[2]^.L, FTypes[E^.Args[0]^.Typ].Elem2);
+            Line('  addq $8, %rsp');
+          end
+          else if StrMap(FTypes[E^.Args[0]^.Typ].Elem2) <> '' then
           begin
             { v and the map hold the value's strings now: marked, as
               rt_treetry marks them (P227; a write to v changed the map) }
@@ -32458,6 +32635,8 @@ var
   off, so: LongInt;
   vs: TSym;
   tk: LongInt;
+  kv: PExpr;
+  told: Boolean;
 begin
   if S = nil then
     Exit;
@@ -32768,12 +32947,11 @@ begin
           Line('  bl rt_alloc');
           PshK('x0', 1);
           EmitAddr(S^.Dest);
-          if ((S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
-            (S^.Name = 'p_f.7_pasheap13_gcprobeassign')) and not OwnFramePlace(S^.Dest) then
+          if NewTrack(S) <> '' then
           begin
             Line('  mov x1, x0');
             Ppop('x0');
-            Line('  bl ' + S^.Name);
+            Line('  bl ' + NewTrack(S));
           end
           else
           begin
@@ -33071,10 +33249,19 @@ begin
             PshK('x0', 1);
             vs := FindSym(S^.Name);
             EmitAddr(NewVar(S^.Name, FTypes[S^.E^.Typ].Elem));
-            MapSlotCopyA(TSize(vs.Typ), 0);
+            kv := NewVar(S^.Name, FTypes[S^.E^.Typ].Elem);
+            told := CopyTold(kv, kv^.Typ);
+            if told then
+            begin
+              Line('  mov x1, x0');
+              Line('  ldr x0, [sp]');
+              TellCopy(kv, kv^.Typ);
+            end
+            else
+              MapSlotCopyA(TSize(vs.Typ), 0);
             { The loop's key and value share the map's strings (1.0.82). }
             smap := StrMap(FTypes[S^.E^.Typ].Elem);
-            if smap <> '' then
+            if (smap <> '') and (not told) then
             begin
               EmitAddr(NewVar(S^.Name, FTypes[S^.E^.Typ].Elem));
               LeaS(smap, 'x1');
@@ -33083,12 +33270,23 @@ begin
             if S^.Dest <> nil then
             begin
               EmitAddr(S^.Dest);
-              if IsStr(FTypes[S^.E^.Typ].Elem) then
+              told := CopyTold(S^.Dest, FTypes[S^.E^.Typ].Elem2);
+              if told then
+              begin
+                Line('  mov x1, x0');
+                Line('  ldr x0, [sp]');
+                if IsStr(FTypes[S^.E^.Typ].Elem) then
+                  Line('  add x0, x0, #16')
+                else
+                  Line('  add x0, x0, #8');
+                TellCopy(S^.Dest, FTypes[S^.E^.Typ].Elem2);
+              end
+              else if IsStr(FTypes[S^.E^.Typ].Elem) then
                 MapSlotCopyA(TSize(FTypes[S^.E^.Typ].Elem2), 16)
               else
                 MapSlotCopyA(TSize(FTypes[S^.E^.Typ].Elem2), 8);
               smap := StrMap(FTypes[S^.E^.Typ].Elem2);
-              if smap <> '' then
+              if (smap <> '') and (not told) then
               begin
                 EmitAddr(S^.Dest);
                 LeaS(smap, 'x1');
@@ -33561,12 +33759,11 @@ begin
         Line('  call rt_alloc');
         PushK('rax', 1);
         EmitAddr(S^.Dest);
-        if ((S^.Name = 'p_f.7_pasheap19_gcprobeglobalassign') or
-          (S^.Name = 'p_f.7_pasheap13_gcprobeassign')) and not OwnFramePlace(S^.Dest) then
+        if NewTrack(S) <> '' then
         begin
           Line('  movq %rax, %rsi');
           Line('  popq %rdi');
-          Line('  call ' + S^.Name);
+          Line('  call ' + NewTrack(S));
         end
         else
         begin
@@ -33832,10 +34029,19 @@ begin
           PushK('rax', 1);
           vs := FindSym(S^.Name);
           EmitAddr(NewVar(S^.Name, FTypes[S^.E^.Typ].Elem));
-          MapSlotCopy(TSize(vs.Typ), 0);
+          kv := NewVar(S^.Name, FTypes[S^.E^.Typ].Elem);
+          told := CopyTold(kv, kv^.Typ);
+          if told then
+          begin
+            Line('  movq %rax, %rsi');
+            Line('  movq (%rsp), %rdi');
+            TellCopy(kv, kv^.Typ);
+          end
+          else
+            MapSlotCopy(TSize(vs.Typ), 0);
           { The loop's key and value share the map's strings (1.0.82). }
           smap := StrMap(FTypes[S^.E^.Typ].Elem);
-          if smap <> '' then
+          if (smap <> '') and (not told) then
           begin
             EmitAddr(NewVar(S^.Name, FTypes[S^.E^.Typ].Elem));
             Line('  movq %rax, %rdi');
@@ -33845,12 +34051,23 @@ begin
           if S^.Dest <> nil then
           begin
             EmitAddr(S^.Dest);
-            if IsStr(FTypes[S^.E^.Typ].Elem) then
+            told := CopyTold(S^.Dest, FTypes[S^.E^.Typ].Elem2);
+            if told then
+            begin
+              Line('  movq %rax, %rsi');
+              Line('  movq (%rsp), %rdi');
+              if IsStr(FTypes[S^.E^.Typ].Elem) then
+                Line('  addq $16, %rdi')
+              else
+                Line('  addq $8, %rdi');
+              TellCopy(S^.Dest, FTypes[S^.E^.Typ].Elem2);
+            end
+            else if IsStr(FTypes[S^.E^.Typ].Elem) then
               MapSlotCopy(TSize(FTypes[S^.E^.Typ].Elem2), 16)
             else
               MapSlotCopy(TSize(FTypes[S^.E^.Typ].Elem2), 8);
             smap := StrMap(FTypes[S^.E^.Typ].Elem2);
-            if smap <> '' then
+            if (smap <> '') and (not told) then
             begin
               EmitAddr(S^.Dest);
               Line('  movq %rax, %rdi');

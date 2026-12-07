@@ -817,3 +817,38 @@ python3 "$src/deepparked.py" 7 paslang="$out/parked-paslang" go="$out/parked-go"
 
 For four processors run it with `PASLANG_MAXPROCS=4` under
 `taskset -c 0,2,4,6`: no variable limits Rust's threads.
+
+## Values stored through a reference (P764)
+
+The three `namedstores` programs write 1,024 values a pass through a
+reference to a field of an object of the heap: the element of a loop
+over a slice, the value of a loop over a map, and the value of a look-up
+in a map, a pointer (`get`) and a string (`text`). `local` does the
+first three with a local variable. The object is old before the loop
+begins, as what a service keeps is. On 2026-12-07, 21 runs of each in
+turn on one processor of the Ryzen 7 4800H, 20,000 passes, gave these
+medians, in nanoseconds a value. The four executables printed the same
+sums.
+
+| Mode | Paslang 1.3.131 | Paslang 1.3.132 | Go 1.27.4 | Rust 1.100.1 |
+|---|---:|---:|---:|---:|
+| slice | 1.095 | 3.230 | 0.520 | 0.533 |
+| map | 12.630 | 14.299 | 9.623 | 1.089 |
+| get | 13.364 | 14.607 | 7.497 | 9.795 |
+| text | 16.977 | 20.509 | 7.483 | 10.786 |
+| local | 8.754 | 8.762 | 5.717 | 3.773 |
+
+1.3.131 made these stores with the machine and did not tell the
+collector, which then freed values that only the object named. 1.3.132
+makes the store an assignment makes, 1.2 to 3.5 ns more, and the code of
+a loop over a local variable is the same.
+
+Go tests `runtime.writeBarrier` in the loop and stores. Paslang calls
+`rt_gcstorep` for a pointer, which also asks whether the place is in the
+routine's stack, in a young object or on a page already remembered, and
+`GcProbeStringAssign` for a string. P701 and P700 track the two. The
+look-up itself calls the map's general routine where Go has one for
+64-bit keys (`mapaccess2_fast64`); P605 and P609 track the map.
+
+Build the programs as for `spawnargs` above and run each with a mode and
+a number of passes: `taskset -c 6 namedstores get 20000`.

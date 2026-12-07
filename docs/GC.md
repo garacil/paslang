@@ -828,6 +828,23 @@ a routine or method value, a receive or a map, was copied into its
 place with the runtime's `memcpy`; it goes through the collector's
 copy now (`testdata/gcblockstore`, `scripts/check_blockstore.py`).
 
+Other statements write a named variable and are not assignments in the
+source, or write it where the parser cannot see that it is in the heap.
+Up to 1.3.131 these were machine stores, whatever the variable was:
+the element of a `for x in` over a slice, an array, a list or a json,
+the key and the value of one over a map or a tree, the value of
+`TryGet`, `New(v)` of a variable in a box, any assignment to a loop's
+variable that a closure keeps (it goes to the cell of the pass) and any
+assignment in a nested routine to a `var` parameter of the routine
+around it. A variable of the routine's own frame is a machine store
+still. Anywhere else the value is told (`OuterPlace`, `NewTrack`,
+`CopyTold` in the emitter; the parser passes the assignments it writes
+itself through `TrackStore`, and `RenameCell` does it again for a store
+it moved to a cell). A global is told too: a young collection reads
+every global, but a full one that marks beside the program needs the
+pointer the store erases (3.2). `scripts/check_namedstore.py` writes
+each statement with each kind of value into each such place.
+
 The parser leaves the statement an assignment and names the collector's
 routine in it (`TStmt.Track`); the emitter writes the call. The
 analyses between them (which local needs the heap, which string is
