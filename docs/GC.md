@@ -919,7 +919,9 @@ number of pages scanned by one worker. The young collection then sweeps
 the spans containing young objects. A full collection is due when the
 bytes that survived have grown past the goal since the last full one,
 or after two minutes, as Go bounds the wait with `forcegcperiod`.
-An explicit `GcCollect` requests a full collection.
+An explicit `GcCollect` requests a full collection. It returns after one
+that began after the call has ended, as Go's `runtime.GC`: a collection
+that was running may have marked what the caller dropped just before.
 
 Most words of a remembered page point to old objects. The reader finds
 the span of each word and tests its generation where it reads the word,
@@ -939,6 +941,21 @@ collections keep their retained-growth and elapsed-time tests, checked
 at either threshold. A full-only executable keeps its ordinary goal.
 The setting can be changed while other routines allocate. Negative
 values are rejected and leave the previous setting in effect.
+
+After the first one a full collection that is due is run by a routine
+of the runtime's own, and the routine that allocated goes on. That
+routine needs a thread and a processor, and the program may keep them
+all. So there is a ceiling: the goal and as much again as the goal is
+past what was alive after the last collection. A routine that allocates
+past it waits for the collection that runs or, since 1.3.133, runs the
+one that was asked for. Before 1.3.133 the ceiling was asked only while
+a collection marked or swept: beside four routines that computed, a
+program with a goal of 24 MiB reached 238 before its full collection
+began. Go's goroutine that crosses the trigger starts the cycle itself
+(`mallocgc` and `gcStart`, `runtime/malloc.go` and `runtime/mgc.go`).
+The runtime's routine asks again once it has claimed the cycle, as
+`gcStart` does under its lock, and makes none when the collection has
+been made meanwhile.
 
 The first full collection is the one of section 2. After it, on a
 machine with more than one processor, both kinds of collection stop

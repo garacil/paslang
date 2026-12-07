@@ -6493,6 +6493,14 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  for procs in 1 4; do \
 	    env -u PASLANG_GCSTRESS PASLANG_MAXPROCS=$$procs timeout 90 $$runner $$p; \
 	  done; \
+	  : a full collection that is due has ended at the ceiling, whoever runs it, P767; \
+	  p=$(BUILDDIR)/gcmajorbound-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcmajorbound.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 120 $$runner $$p; \
+	  : GcCollect beside others ends after a full one that began later and leaves no request, P767; \
+	  p=$(BUILDDIR)/gcforced-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcforced.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 120 $$runner $$p; \
 	  p=$(BUILDDIR)/gcoldwords-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcoldwords.paslang; \
 	  for modes in "" "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1"; do \

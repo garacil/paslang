@@ -852,3 +852,30 @@ look-up itself calls the map's general routine where Go has one for
 
 Build the programs as for `spawnargs` above and run each with a mode and
 a number of passes: `taskset -c 6 namedstores get 20000`.
+
+## A cache that fills beside routines that compute (P767)
+
+`latefull.paslang`, `latefull.go` and `latefull.rs` fill a cache to 48 MiB
+with entries of 16 KiB, three of garbage with each, and drop it, round
+after round, beside routines that compute without a pause. The arguments
+are the rounds and the computing routines. The peak is the resident
+memory `wait4` gives. Each program is built for x86-64-v3 and held to the
+same four processors, with `PASLANG_MAXPROCS=4` and `GOMAXPROCS=4`.
+
+2026-12-07, Ryzen 7 4800H, paslang 1.3.132 and 1.3.133, Go 1.27.4, Rust
+1.100.1, twenty rounds, median of fifteen processes each, run in turn:
+
+| | alone, ms | alone, peak MiB | beside four that compute, ms | peak MiB |
+|---|---:|---:|---:|---:|
+| paslang 1.3.132 | 1218 | 222 | 1811 | 240 |
+| paslang 1.3.133 | 1210 | 223 | 1874 | 231 |
+| Go | 1088 | 103 | 1802 | 97 |
+| Rust | 638 | 50 | 805 | 50 |
+
+1.3.133 bounds what a program takes between the moment a full collection
+is due and its end (P767, `testdata/gcmajorbound`); these rounds seldom
+reach that bound and the two versions are alike here. The peak is twice
+Go's for another reason: the goal is twice what was alive after the last
+collection, and after a young one that counts the cache that was dropped,
+which only a full one frees. Every cycle of Go is a full one. P768
+tracks it.

@@ -1,0 +1,89 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ GcCollect beside others that call it. A call that finds a full
+  collection running waits for it, and that one may have begun before
+  the caller dropped what it wants freed: the call ends after a full one
+  that began later, as Go's runtime.GC. And it leaves no request behind:
+  with 1.3.132 a call that joined a full collection left one, and the
+  next young collection, whenever it came, was a full one (P767). }
+program gcforced;
+uses pasheap;
+
+const
+  MiB = 1048576;
+var
+  Workers: waitgroup;
+  Root, Growth: array of Byte;
+  Stop, Pass, I, Minor, Major, M, F: Integer;
+
+procedure Require(Value: Boolean; const Why: string);
+begin
+  if not Value then
+  begin
+    WriteLn('gcforced: pass ', Pass, ': ', Why);
+    Halt(1);
+  end;
+end;
+
+procedure Allocate;
+var Buffer: array of Byte;
+begin
+  SetLength(Buffer, MiB div 4);
+  Buffer[High(Buffer)] := 37;
+  Require(Buffer[High(Buffer)] = 37, 'allocated value');
+end;
+
+procedure CollectOnce;
+begin
+  Require(GcCollect = 1, 'a collection beside others');
+  Workers.Done;
+end;
+
+procedure CollectOn;
+begin
+  while AtomicLoad(Stop) = 0 do Require(GcCollect = 1, 'a collection again');
+  Workers.Done;
+end;
+
+begin
+  Require(GcConfigure(100, 256 * MiB), 'no full one due');
+  SetLength(Root, 128);
+  Root[0] := 91;
+  Require(GcCollect = 1, 'first');
+  { no request is left }
+  for Pass := 1 to 100 do
+  begin
+    Require(GcSetYoungTrigger(High(Integer)), 'no young collections');
+    Workers.Add(3);
+    for I := 1 to 3 do pas CollectOnce;
+    Require(GcCollect = 1, 'the main one');
+    Workers.Wait;
+    GcProbeGenerationStages(Minor, Major);
+    Require(GcSetYoungTrigger(MiB), 'young budget');
+    for I := 1 to 8 do
+    begin
+      Allocate;
+      GcProbeGenerationStages(M, F);
+      if (M > Minor) or (F > Major) then Break;
+    end;
+    Require((M > Minor) and (F = Major), 'the next one is young');
+  end;
+  { what was dropped before the call is gone after it }
+  Require(GcSetYoungTrigger(High(Integer)), 'no young collections');
+  Workers.Add(2);
+  for I := 1 to 2 do pas CollectOn;
+  for Pass := 1 to 100 do
+  begin
+    SetLength(Growth, 12 * MiB);
+    Growth[High(Growth)] := 23;
+    Yield;
+    Require(Growth[High(Growth)] = 23, 'live data');
+    Growth := nil;
+    Require(GcCollect = 1, 'the one that frees it');
+    Require(HeapStat(1) < 6 * MiB, 'what was dropped before the call is freed');
+  end;
+  AtomicStore(Stop, 1);
+  Workers.Wait;
+  Require((Root[0] = 91) and (HeapCheck = 0), 'heap');
+  WriteLn('ok gcforced');
+end.

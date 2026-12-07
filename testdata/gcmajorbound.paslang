@@ -1,0 +1,90 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ A full collection that is due goes to a routine of the runtime's own,
+  and the one that allocates goes on. That routine needs a thread and a
+  processor. Here four others compute without a pause, and the program
+  may still take no more memory than the ceiling, the goal and as much
+  again as the goal is past what was alive, before the collection has
+  ended: at the ceiling the routine that allocates makes it, or waits
+  for the one that runs. With 1.3.132 it went on for as long as the
+  others computed, 64 MiB in most rounds and 238 in the worst where the
+  ceiling leaves 24 (P767). }
+program gcmajorbound;
+uses pasheap;
+
+const
+  MiB = 1048576;
+  Piece = MiB div 4;
+var
+  Workers: waitgroup;
+  Root, Growth: array of Byte;
+  Stop, Turns: Integer;
+  I, Pass, J, Most, Minor, Major, M, F: Integer;
+
+procedure Require(Value: Boolean; const Why: string);
+begin
+  if not Value then
+  begin
+    WriteLn('gcmajorbound: pass ', Pass, ': ', Why);
+    Halt(1);
+  end;
+end;
+
+procedure Allocate;
+var Buffer: array of Byte;
+begin
+  SetLength(Buffer, Piece);
+  Buffer[High(Buffer)] := 37;
+  Require(Buffer[High(Buffer)] = 37, 'allocated value');
+end;
+
+procedure Compute;
+var X: Integer;
+begin
+  X := 1;
+  while AtomicLoad(Stop) = 0 do X := X * 5 + 1;
+  AtomicAdd(@Turns, X and 1);
+  Workers.Done;
+end;
+
+begin
+  Require(GcConfigure(100, 64 * MiB), 'startup floor');
+  Require(GcSetYoungTrigger(MiB), 'startup budget');
+  SetLength(Root, 128);
+  Root[0] := 91;
+  for I := 1 to 12 do Allocate;
+  Workers.Add(4);
+  for I := 1 to 4 do pas Compute;
+  for Pass := 1 to 25 do
+  begin
+    { what testdata/gcyoungtrigger does to make a full one due: a young
+      collection measures 12 MiB of growth }
+    Require(GcConfigure(100, 64 * MiB), 'floor');
+    Growth := nil;
+    Require(GcCollect = 1, 'small baseline');
+    Require(GcSetYoungTrigger(MiB), 'measuring budget');
+    SetLength(Growth, 12 * MiB);
+    Growth[High(Growth)] := 23;
+    Allocate;
+    Require(HeapStat(1) >= 12 * MiB, 'growth measured');
+    Require(GcSetYoungTrigger(High(Integer)), 'no young collections');
+    GcProbeGenerationStages(Minor, Major);
+    Require(GcConfigure(100, 4 * MiB), 'make a full one due');
+    { HeapStat: 1 alive, 2 the goal, 7 handed out. The last piece makes
+      or joins the collection. }
+    Most := (2 * HeapStat(2) - HeapStat(1) - HeapStat(7)) div Piece + 2;
+    for J := 1 to Most do
+    begin
+      Allocate;
+      GcProbeGenerationStages(M, F);
+      if F > Major then Break;
+    end;
+    Require(F > Major, 'the full one ends before the ceiling');
+    Require(GcProbeMinorsBeforeMajor = Minor, 'no young one before it');
+    Require((Growth[High(Growth)] = 23) and (Root[0] = 91), 'live data');
+  end;
+  AtomicStore(Stop, 1);
+  Workers.Wait;
+  Require(HeapCheck = 0, 'heap');
+  WriteLn('ok gcmajorbound');
+end.

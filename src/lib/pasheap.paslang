@@ -68,6 +68,7 @@ procedure PasGcCoordinator(Fd: Integer);
 procedure GcProbeMode(Minor: Boolean);
 procedure GcProbeAutomatic(MinorsBetweenMajors: Integer);
 procedure GcProbeGenerationStages(out Minors, Majors: Integer);
+function GcProbeMinorsBeforeMajor: Integer;
 procedure GcProbeStore(Destination, Value: Pointer);
 function PasGcRead(Nr, Fd: Integer; Dest: Pointer; Bytes: Integer): Integer;
 procedure PasGcInteger(Value: Integer; Dest: Pointer; Width: Integer);
@@ -530,6 +531,13 @@ var
   MPauseMaxNs, MMarkMaxNs: Integer;
   GenWantMinor, GenMinor: Boolean;
   GenAutoInterval, GenAutoRemaining, GenAutoMinors, GenAutoMajors, GenAutoForce: Integer;
+  { How many young collections had ended when the last full one began. }
+  MinorsBeforeMajor: Integer;
+  { The full collections begun; GenAutoMajors counts those that ended.
+    GenAutoForce is the number of the one GcCollect asks for. }
+  MajorsBegun: Integer;
+  { The routine of the background collections. }
+  CoordinatorG: Integer;
   OldHead, OldTail, OldCount, OldLive: Integer;
   { Swept old spans with vacancies, one list per span class. An mcache
     owns a span until exhausted or returned at a stop. }
@@ -2304,6 +2312,7 @@ begin
 end;
 
 function GcGoal(Live, Percent, MinHeapBytes: Integer): Integer; forward;
+function ProbeCurrentRoutine: Integer; forward;
 
 { Young reclamation is paced by newly allocated bytes. A full trace is
   paced separately by retained bytes since the last completed full trace.
@@ -2354,25 +2363,39 @@ begin
   Result := Result or Full;
 end;
 
+{ Has the program passed the goal by as much as the goal is past what
+  was alive? An allocator goes on up to here beside a collection that
+  runs, and beside a full one it has handed to the routine of the
+  background collections; past here it takes part. Go's allocators pay
+  as they go (runtime/mgcmark.go gcAssistAlloc) and the goroutine that
+  crosses the trigger starts the cycle itself (runtime/malloc.go,
+  gcStart). Subtract to avoid overflow. }
+function PastCeiling(H0: Integer): Boolean;
+var allocated, goal, allowance: Integer;
+begin
+  goal := AtomicLoad(PInt(H0 + HGoal)^);
+  allocated := AtomicLoad(PInt(H0 + HAllocated)^);
+  allowance := goal - AtomicLoad(PInt(H0 + HLive)^);
+  if allowance < PasDefaultGcMinHeapBytes then allowance := PasDefaultGcMinHeapBytes;
+  Result := (allocated > goal) and (allocated - goal >= allowance);
+end;
+
 function GcDue(H0: Integer): Boolean;
 var
-  left, allocated, goal, allowance: Integer;
+  left: Integer;
   full: Boolean;
 begin
   Result := False;
   if AtomicLoad(GcProbeReads) <> 0 then Exit;
   if AtomicLoad(PInt(H0 + HGcBusy)^) <> 0 then
   begin
-    if not BackgroundPolicy or (AtomicLoad(PInt(H0 + HGcPercent)^) < 0) or
-       ((AtomicLoad(ProbeMarking) = 0) and (AtomicLoad(SweepBusy) = 0)) then Exit;
-    goal := AtomicLoad(PInt(H0 + HGoal)^);
-    allocated := AtomicLoad(PInt(H0 + HAllocated)^);
-    allowance := goal - AtomicLoad(PInt(H0 + HLive)^);
-    if allowance < PasDefaultGcMinHeapBytes then allowance := PasDefaultGcMinHeapBytes;
+    if not BackgroundPolicy or (AtomicLoad(PInt(H0 + HGcPercent)^) < 0) then Exit;
     { An allocation already in flight can cross the ceiling. Subsequent
-      safe refills join the active cycle; a runtime lock holder retains
-      rt_alloc's ordinary one-refill exemption. Subtract to avoid overflow. }
-    if (allocated > goal) and (allocated - goal >= allowance) then
+      safe refills join the active cycle, from its claim on: the thread
+      that claimed it may still be starting others or wait for a
+      processor. A runtime lock holder retains rt_alloc's ordinary
+      one-refill exemption. }
+    if PastCeiling(H0) then
     begin
       AtomicAdd(@DebtWaits, 1);
       Result := True;
@@ -2394,13 +2417,18 @@ begin
     Exit;
   Result := AllocationDue(H0, full);
   { A full collection that is due goes to the routine of the background
-    collections when there is one. When there is none yet this routine
+    collections when there is one, and this routine goes on. That one
+    needs a thread and a processor, and may wait for them for as long as
+    others compute: at the ceiling this routine runs the collection
+    itself, and the other then finds none due (CoordinatorLate). Before
+    P767 nothing held the program, which reached 238 MiB with a goal of
+    24 beside four routines that computed. When there is none yet this routine
     runs it, and says that one was wanted: rt_gccollect makes it after
     that cycle (PasGcCoordinatorDue). }
   if full then
   begin
     if AtomicLoad(CoordinatorFdPlusOne) > 0 then
-      Result := not RequestMajor(AtomicLoad(CoordinatorFdPlusOne) - 1)
+      Result := not RequestMajor(AtomicLoad(CoordinatorFdPlusOne) - 1) or PastCeiling(H0)
     else
       AtomicStore(CoordinatorWanted, 1);
   end;
@@ -4818,6 +4846,7 @@ procedure PasGcCoordinator(Fd: Integer);
 var n, token, h0: Integer;
     full: Boolean;
 begin
+  CoordinatorG := ProbeCurrentRoutine;
   AtomicStore(CoordinatorFdPlusOne, Fd + 1);
   h0 := GcHeapState;
   while True do
@@ -4848,6 +4877,8 @@ begin
   GenAutoRemaining := 0;
   GenAutoMinors := 0;
   GenAutoMajors := 0;
+  MajorsBegun := 0;
+  GenAutoForce := 0;
 end;
 
 { The generations on, when every unit of the program tells the collector
@@ -4924,24 +4955,43 @@ end;
 
 { An explicit collection still completes a full mark and sweep.
   The winner checks the request with the world stopped. A caller that
-  joined a minor retries until a major has completed since it arrived,
-  the mark-and-sweep guarantee of Go's runtime.GC. }
+  joined another cycle retries until a full one that began after the
+  call has ended, as Go's runtime.GC waits for cycle N+1 (runtime/mgc.go,
+  GC): one that had begun may have marked what the caller dropped since.
+  The request is the number of that collection, so it is void once the
+  collection has begun. A flag stayed set when the caller joined a full
+  one that had read it, and the next young collection was a full one
+  (P767). }
 function GcProbeFullCollect: Integer;
-var before: Integer;
+var want: Integer;
 begin
   if GenAutoInterval = 0 then Exit(GcCollect);
-  before := AtomicLoad(GenAutoMajors);
+  want := AtomicLoad(MajorsBegun) + 1;
   repeat
-    AtomicStore(GenAutoForce, 1);
+    AtomicStore(GenAutoForce, want);
     Result := GcCollect;
-    if Result = 0 then Exit;
-  until AtomicLoad(GenAutoMajors) > before;
+    if Result = 0 then
+    begin
+      { none could run here: leave no request behind }
+      AtomicCas(@GenAutoForce, want, 0);
+      Exit;
+    end;
+  until AtomicLoad(GenAutoMajors) >= want;
 end;
 
 procedure GcProbeGenerationStages(out Minors, Majors: Integer);
 begin
   Minors := GenAutoMinors;
   Majors := GenAutoMajors;
+end;
+
+{ The count of young collections when the last full one began. The two
+  totals of GcProbeGenerationStages, read after both, do not say which
+  came first: a young collection may follow a full one before the
+  program reads them, when it allocated its young budget meanwhile. }
+function GcProbeMinorsBeforeMajor: Integer;
+begin
+  Result := AtomicLoad(MinorsBeforeMajor);
 end;
 
 { The current routine register is the same accessor used in pasdebug.
@@ -7482,6 +7532,19 @@ begin
   SubsetGlobals := globals;
 end;
 
+{ Is this cycle the one of the routine of the background collections,
+  and no full one due any more? It asked before it claimed the cycle, and
+  a routine at the ceiling or a GcCollect may have made the collection in
+  between. Go asks again under the lock of the transition (runtime/mgc.go,
+  gcStart). With the claim held no other cycle changes the answer. }
+function CoordinatorLate(H0: Integer): Boolean;
+var full: Boolean;
+begin
+  Result := False;
+  if (CoordinatorG = 0) or (RdW(RdW(RdW(H0 + HGcG) + GM) + MCurG) <> CoordinatorG) then Exit;
+  Result := (AtomicLoad(PInt(H0 + HGcPercent)^) < 0) or not AllocationDue(H0, full) or not full;
+end;
+
 { One cycle, on the collector's own routine record (rt_gccollect put it
   there): stop the world, take back the mcaches' runs, mark from the
   roots, sweep, set the next goal, give memory back, start the world. }
@@ -7492,6 +7555,7 @@ var
   deferred, more, sweepGate, steady, indexDuringMark: Boolean;
 begin
   h0 := Integer(H);
+  if CoordinatorLate(h0) then Exit;
   oldMark := MMarkNs;
   firstPause := 0;
   t0 := Nanotime;
@@ -7506,8 +7570,12 @@ begin
   FlushCaches(h0);
   if GenAutoInterval > 0 then
   begin
-    GenMinor := not MajorDue(h0) and (OldCapacity <> 0) and (AtomicLoad(GenAutoForce) = 0);
-    AtomicStore(GenAutoForce, 0);
+    GenMinor := not MajorDue(h0) and (OldCapacity <> 0) and (AtomicLoad(GenAutoForce) <= MajorsBegun);
+    if not GenMinor then
+    begin
+      AtomicStore(MinorsBeforeMajor, GenAutoMinors);
+      AtomicAdd(@MajorsBegun, 1);
+    end;
   end
   else
     GenMinor := GenWantMinor and (OldCapacity <> 0);
