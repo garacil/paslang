@@ -1,0 +1,160 @@
+{ This file is part of paslang's benchmarks.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  GPL version 3 or later. See COPYING. }
+
+{ Handlers that sleep where they ran. Sixteen routines, each 30,000
+  frames deep with a cell in every frame, wait in their last frame for
+  a request, replace the cells of a ring for it and answer. One routine
+  sends the requests, one at a time, to each handler in turn: at any
+  moment one of the sixteen runs and the others sleep, as the handlers
+  of a service wait for their next request, while the collector runs as
+  the allocation asks. The time is the wall time of all the requests,
+  taken in batches of 256, and the longest batch is given too. The
+  runtime keeps the longest stop since the start, which here is from
+  while the routines went deep, so the stop of the last collection is
+  read after each batch; missed counts collections no batch saw.
+  Arguments: routines, frames, requests. }
+program deepparked;
+uses pasheap, pastime;
+
+const
+  Ring = 32;
+  MaxRoutines = 64;
+  Batch = 256;
+
+type
+  PCell = ^TCell;
+  TCell = record Value, Tag: Integer; end;
+
+var
+  Routines, Frames, Requests, Code, I, Total, Served, Elapsed, Worst, Stopped, Missed: Integer;
+  Bad: Integer;
+  Counts: array [0..MaxRoutines - 1] of Integer;
+  Work: array [0..MaxRoutines - 1] of chan of Integer;
+  Reply: chan of Integer;
+  Deep, Ended: WaitGroup;
+  BeforeGC, AfterGC: TGcStats;
+
+function MakeCell(N: Integer): PCell;
+var C: PCell;
+begin
+  New(C);
+  C^.Value := N;
+  C^.Tag := N * 3 + 7;
+  Result := C;
+end;
+
+function Serve(Id: Integer): Integer;
+var
+  Cells: array [0..Ring - 1] of PCell;
+  Slot, N, Sum, Done: Integer;
+begin
+  for Slot := 0 to Ring - 1 do Cells[Slot] := MakeCell(Slot);
+  Done := 0;
+  Deep.Done;
+  while True do
+  begin
+    N := Recv(Work[Id]);
+    if N < 0 then Exit(Done);
+    Sum := 0;
+    for Slot := 0 to Ring - 1 do
+    begin
+      Sum := Sum + Cells[Slot]^.Value + Cells[Slot]^.Tag;
+      Cells[Slot] := MakeCell(N + Slot);
+    end;
+    Inc(Done);
+    Send(Reply, Sum);
+  end;
+end;
+
+function Dive(Left, Id: Integer): Integer;
+var Keep: PCell;
+begin
+  Keep := MakeCell(Left);
+  if Left = 0 then
+    Result := Serve(Id)
+  else
+    Result := Dive(Left - 1, Id);
+  if Keep^.Tag <> Left * 3 + 7 then AtomicAdd(@Bad, 1);
+end;
+
+procedure Run(Id: Integer);
+begin
+  Counts[Id] := Dive(Frames, Id);
+  Ended.Done;
+end;
+
+{ The requests, one at a time; the sum of the answers, and through the
+  out parameters the longest batch, the most one collection stopped the
+  program and the collections not seen. }
+function Drive(Count, Handlers: Integer; out Longest, MostStopped, Unseen: Integer): Integer;
+var Sent, K, Sum, Began, Took, Seen: Integer; Stats: TGcStats;
+begin
+  GcReadStats(Stats);
+  Seen := Stats.Cycles;
+  MostStopped := 0;
+  Unseen := 0;
+  Sum := 0;
+  Sent := 0;
+  Longest := 0;
+  while Sent < Count do
+  begin
+    Began := Monotonic;
+    for K := 1 to Batch do
+    begin
+      Send(Work[Sent mod Handlers], Sent);
+      Sum := Sum + Recv(Reply);
+      Inc(Sent);
+    end;
+    Took := Monotonic - Began;
+    if Took > Longest then Longest := Took;
+    GcReadStats(Stats);
+    if Stats.Cycles <> Seen then
+    begin
+      Unseen := Unseen + Stats.Cycles - Seen - 1;
+      Seen := Stats.Cycles;
+      if Stats.PauseLastNs > MostStopped then MostStopped := Stats.PauseLastNs;
+    end;
+  end;
+  Result := Sum;
+end;
+
+function Argument(N, Fallback: Integer): Integer;
+begin
+  Result := Fallback;
+  if ParamCount >= N then
+  begin
+    Val(ParamStr(N), Result, Code);
+    if (Code <> 0) or (Result <= 0) then Halt(1);
+  end;
+end;
+
+begin
+  Routines := Argument(1, 16);
+  Frames := Argument(2, 30000);
+  Requests := (Argument(3, 400000) + Batch - 1) div Batch * Batch;
+  if Routines > MaxRoutines then Halt(1);
+  Reply := MakeChan(1);
+  for I := 0 to Routines - 1 do Work[I] := MakeChan(1);
+  Deep.Add(Routines);
+  Ended.Add(Routines);
+  for I := 0 to Routines - 1 do pas Run(I);
+  Deep.Wait;
+  GcReadStats(BeforeGC);
+  Elapsed := Monotonic;
+  Total := Drive(Requests, Routines, Worst, Stopped, Missed);
+  Elapsed := Monotonic - Elapsed;
+  GcReadStats(AfterGC);
+  for I := 0 to Routines - 1 do Send(Work[I], -1);
+  Ended.Wait;
+  Served := 0;
+  for I := 0 to Routines - 1 do Served := Served + Counts[I];
+  if (Bad <> 0) or (Served <> Requests) then Halt(2);
+  WriteLn('checksum ', Total);
+  WriteLn('cycles ', AfterGC.Cycles - BeforeGC.Cycles);
+  WriteLn('paused_ns ', AfterGC.PauseTotalNs - BeforeGC.PauseTotalNs);
+  WriteLn('pause_max_ns ', Stopped);
+  WriteLn('missed ', Missed);
+  WriteLn('worst_batch_ns ', Worst);
+  WriteLn('elapsed_ns ', Elapsed);
+end.

@@ -1024,6 +1024,16 @@ that ran are read once more. `testdata/gcdeepstacks` runs sixteen such
 routines beside young marks, with a stop budget of one nanosecond and
 with the ordinary one.
 
+A thread's record names the routine it ran last, and a routine that
+went to sleep, or ended, stays named there while its thread finds
+nothing else to run. Since 1.3.131 such a routine is not one that runs:
+it is read once with the routines that wait, under their budget, and
+not again in the last stop. Go clears the name wherever a routine
+leaves its thread (`dropg`, `runtime/proc.go`). Here a stop takes the
+running routines off their threads into the queue, and the name is what
+says which ones it interrupted, so it stays and the routine's state
+tells the two apart.
+
 For stacks that could not be claimed, each stop visits up to 8,192
 records under a half-millisecond budget. Idle Ms join the collector
 to trace the heap. A worker puts half its pending blocks on the shared

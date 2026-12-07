@@ -111,6 +111,7 @@ procedure GcProbeParkWork(out Claimed, Remaining: Integer);
 procedure GcProbeHoldParked(G: Integer);
 procedure GcProbeAfterParkGate;
 function GcProbeParkHeld: Boolean;
+function GcProbeParked(Id: Integer): Boolean;
 procedure GcProbeStops(out StopCount, LongestNs: Integer);
 procedure GcProbeLateStacks(out Stops, Waiting, Running: Integer);
 function GcProbeTraceBytes: Integer;
@@ -421,6 +422,8 @@ const
   GWord1 = 136;
   GWord2 = 144;
   GStatus = 152;
+  { the routine's number, what GId gives (rt_gid) }
+  GNumber = 176;
   GTry = 224;
   GLink = 248;
   GLocks = 184;
@@ -5906,6 +5909,35 @@ begin
   Result := AtomicLoad(ParkHeld) <> 0;
 end;
 
+{ Whether the routine of number Id (what GId gives it) sleeps: parked,
+  its registers saved, on no thread. For a test that must know that a
+  routine has gone to sleep before it goes on: it asks in a loop with
+  Yield, as Go's own tests ask a goroutine's state
+  (runtime/metrics_test.go: a loop of runtime.Gosched that ends when
+  runtime.GIsWaitingOnMutex(gp) is true). False for a number no live
+  routine has. }
+function GcProbeParked(Id: Integer): Boolean;
+var h0, i, g, s: Integer;
+begin
+  Result := False;
+  h0 := GcHeapState;
+  SpinLock(PInt(h0 + HAllGLock));
+  for i := 0 to RdW(h0 + HNAllGs) - 1 do
+  begin
+    g := RdW(RdW(h0 + HAllGs) + i * 8);
+    if (g <> 0) and (RdW(g + GNumber) = Id) then
+    begin
+      s := AtomicLoad(PInt(g + GStatus)^) and 4294967295;
+      if s <> GDead then
+      begin
+        Result := (s = GParked) or (s = GScanParked);
+        Break;
+      end;
+    end;
+  end;
+  SpinUnlock(PInt(h0 + HAllGLock));
+end;
+
 procedure GcProbeStops(out StopCount, LongestNs: Integer);
 begin
   StopCount := ProbeStopCount;
@@ -6648,6 +6680,48 @@ begin
   AuditChecked := AuditChecked + 1;
 end;
 
+{ The routine M runs in this stop, 0 when it runs none. An M's word
+  keeps the routine it ran last: rt_execute writes it and nothing
+  clears it when the routine leaves the thread. Go clears the link at
+  every such place (runtime/proc.go, dropg: "setGNoWB(&gp.m.curg,
+  nil)", from park_m, goschedImpl, goexit0). Here the word has to
+  outlive the routine's leaving, and that is the reason it is not Go's:
+  a stop takes a running routine off its thread itself (rt_morestack's
+  .ms_preempt puts it on the global queue, runnable, and the M goes to
+  rt_mloop, where it stops), so in a stop no M runs anything, and the
+  M's word is the one record of which routines the stop interrupted,
+  the ones a start brings back at once; the end of a young mark reads
+  those in one stop and no other (P733). Go needs no such record: it
+  reads no stack twice.
+
+  But the word names as well a routine that went to sleep on that M,
+  or ended there, when the M found nothing to run after it. Such a
+  routine does not run: one that is parked (GParked: its registers are
+  saved and it is on no thread; GScanParked while the collector reads
+  it) or dead is told from one the stop interrupted by its state, which
+  the park and the end write, and a start does not bring it back. A
+  routine woken while it marked itself to park has the state of a
+  runnable one and still runs (rt_parkmarked), and so has the one the
+  stop queued: no other state is left out. PrepareRootLog reads the
+  word the same way at the cut.
+
+  The end of a young mark took every word for a routine that ran
+  (P765): it read the whole stack of a sleeping one in its last stop,
+  with the ones that run and outside the budget, and counted it with
+  them. testdata/gcyoungmark, which waits for a routine that ran during
+  the mark and sleeps again to be read with the ones that wait, found
+  none one run in thirty on arm64 under the emulator, when that
+  routine's thread had found nothing else to run, and stopped a
+  release. }
+function RunningOf(M: Integer): Integer;
+var s: Integer;
+begin
+  Result := RdW(M + MCurG);
+  if Result = 0 then Exit;
+  s := RdW(Result + GStatus) and 4294967295;
+  if (s = GParked) or (s = GScanParked) or (s = GDead) then Result := 0;
+end;
+
 { rt_execute and rt_ready note routines in GcRootLog. The G that is
   running on an M can resume after this stop without going through either
   one. Include it in the next visit, as PrepareRootLog does at the cut. }
@@ -6657,7 +6731,7 @@ begin
   allm := RdW(H0 + HAllM);
   for i := 0 to MCount(H0) - 1 do
   begin
-    g := RdW(allm + i * MRecSize + MCurG);
+    g := RunningOf(allm + i * MRecSize);
     if g <> 0 then
     begin
       slot := RootHintSlot(g);
@@ -6694,7 +6768,7 @@ begin
   allm := RdW(H0 + HAllM);
   for i := 0 to n - 1 do
   begin
-    g := RdW(allm + i * MRecSize + MCurG);
+    g := RunningOf(allm + i * MRecSize);
     if g <> 0 then
     begin
       slot := RootHintSlot(g) and (Length(RunSet) - 1);
@@ -6712,7 +6786,7 @@ begin
   begin
     allm := RdW(H0 + HAllM);
     for i := 0 to MCount(H0) - 1 do
-      if RdW(allm + i * MRecSize + MCurG) = G then Exit(True);
+      if RunningOf(allm + i * MRecSize) = G then Exit(True);
     Exit(False);
   end;
   slot := RootHintSlot(G) and (Length(RunSet) - 1);
@@ -6821,7 +6895,7 @@ begin
     allm := RdW(H0 + HAllM);
     for i := 0 to MCount(H0) - 1 do
     begin
-      g := RdW(allm + i * MRecSize + MCurG);
+      g := RunningOf(allm + i * MRecSize);
       if g <> 0 then
       begin
         MarkG(W, g);

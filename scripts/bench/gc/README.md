@@ -755,3 +755,65 @@ fresh processes of each in turn:
 `testdata/stackpool` under the collector stress of `make check` took
 7.0, 6.5, 6.3 s natively in 1.3.125 and 1.7, 4.2, 4.2 s in 1.3.126, and
 under QEMU for arm64 133.0, 141.8, 134.4 s and 62.1, 76.9, 66.7 s.
+
+## Handlers that sleep where they ran (P765)
+
+On 2026-12-07 the three `deepparked` programs ran on the Ryzen 7 4800H.
+Sixteen routines, each 30,000 frames deep with a cell in every frame,
+wait in their last frame for a request, replace the cells of a ring of
+32 and answer. One routine sends 400,000 requests, one at a time, to
+each handler in turn: one of the sixteen runs and the others sleep, as
+the handlers of a service do. The table gives medians of seven rounds,
+the programs run in turn, in milliseconds. The last column is the most
+one collection stopped the program in the timed part.
+
+| Sixteen processors | Timed part | Longest batch of 256 | Collections | Stopped | Most by one collection |
+|---|---:|---:|---:|---:|---:|
+| Paslang 1.3.130 | 521.7 | 16.3 | 27 | 176.5 | 7.90 |
+| Paslang 1.3.131 | 371.4 | 10.1 | 27 | 36.6 | 1.77 |
+| Go 1.27.4 | 790.1 | 7.0 | 9 | 1.6 | 0.22 |
+| Rust 1.100.1 | 6,599.9 | 7.6 | 0 | 0.0 | 0.00 |
+
+| Four processors | Timed part | Longest batch of 256 | Collections | Stopped | Most by one collection |
+|---|---:|---:|---:|---:|---:|
+| Paslang 1.3.130 | 353.6 | 9.9 | 27 | 53.3 | 2.59 |
+| Paslang 1.3.131 | 330.6 | 8.6 | 27 | 28.4 | 1.37 |
+| Go 1.27.4 | 729.7 | 12.2 | 9 | 0.9 | 0.16 |
+| Rust 1.100.1 | 5,565.3 | 4.5 | 0 | 0.0 | 0.00 |
+
+A thread's record names the routine it ran last. When a handler went to
+sleep and its thread found nothing else to run, 1.3.130 took it for a
+routine that runs, and the last stop of each young mark read its 30,000
+frames. 1.3.131 asks the routine's state. The time a collection stops
+the program, in milliseconds, medians of five runs on sixteen
+processors, by handlers and frames:
+
+| Handlers, frames | 1, 30,000 | 4, 30,000 | 16, 30,000 | 32, 30,000 | 16, 7,500 | 16, 15,000 | 16, 60,000 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Paslang 1.3.130 | 1.37 | 2.38 | 7.00 | 6.56 | 1.83 | 3.71 | 12.76 |
+| Paslang 1.3.131 | 1.58 | 1.64 | 1.50 | 1.26 | 0.67 | 1.06 | 2.84 |
+
+The stop no longer grows with the handlers that sleep. It still grows
+with the depth of the one that runs, and there Go is ahead: it reads a
+running routine's stack once, with that routine alone held, and stops
+the program 0.17 ms a collection. P741 tracks the second reading of a
+running stack and P743 the frames a routine has not returned into.
+
+With handlers of one frame the two versions are alike: 169.8 and
+168.9 ms, stopped 14.6 and 14.6 ms in 51 collections; Go takes 738.3 ms,
+stopped 7.1 ms in 57, and Rust 6,702.7 ms. `deepstacks`, whose routines
+never sleep, is as it was: 749.6 and 741.7 ms at 2,000,000 turns,
+stopped 584.7 and 578.8 ms.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/gc
+paslangc -cpu v3 -o "$out/parked-paslang" "$src/deepparked.paslang"
+GOAMD64=v3 go build -o "$out/parked-go" "$src/deepparked.go"
+rustc --edition 2021 -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/parked-rust" "$src/deepparked.rs"
+python3 "$src/deepparked.py" 7 paslang="$out/parked-paslang" go="$out/parked-go" \
+    rust="$out/parked-rust" -- 16 30000 400000
+```
+
+For four processors run it with `PASLANG_MAXPROCS=4` under
+`taskset -c 0,2,4,6`: no variable limits Rust's threads.

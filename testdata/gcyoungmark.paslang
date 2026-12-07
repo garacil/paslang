@@ -16,6 +16,8 @@ var
   ProducerReady, StartSend, Sent: WaitGroup;
   Arrived, Received, Resume, Finished, Mutated: WaitGroup;
   Ended, Observed, Bad, I, Stops, Longest, Claimed, Remaining: Integer;
+  ReceiverId: Integer;
+  Slept: Boolean;
   Scanned, Cards, Spans, Alive, LateStops, Waiting, Running: Integer;
 
 procedure Park(N: Integer);
@@ -30,11 +32,15 @@ begin
 end;
 
 procedure Receiver;
-var P: PCell;
+var P: PCell; K: Integer;
 begin
+  AtomicStore(ReceiverId, GId);
   Arrived.Done;
   P := Recv(Handoff);
   Received.Done;
+  { still running when the other side hears of the value: it has to
+    ask whether this routine sleeps (P765) }
+  for K := 1 to 64 do Yield;
   Resume.Wait;
   if (P^.Stamp <> -1) or (P^.Next^.Stamp <> -2) then AtomicAdd(@Bad, 1);
   Finished.Done;
@@ -131,6 +137,12 @@ begin
   Send(Handoff, Before);
   Before := nil;
   Received.Wait;
+  { The marker goes on once the receiver, which ran during the mark,
+    sleeps again: the stop that ends the mark then reads it with the
+    routines that wait. Go's tests wait the same way for a goroutine
+    to block (runtime/metrics_test.go, GIsWaitingOnMutex). }
+  while not GcProbeParked(AtomicLoad(ReceiverId)) do Yield;
+  Slept := GcProbeParked(AtomicLoad(ReceiverId));
   GcProbeReleaseMarker;
   Mutated.Done;
 end;
@@ -164,6 +176,10 @@ begin
   AtomicStore(Ended, 1);
   Mutated.Wait;
   if Observed <> 1 then Halt(2);
+  { the receiver slept when the marker was let go. The counts below do
+    not say it: other routines that ran during the mark and ended are
+    among the ones that wait (P765) }
+  if not Slept then Halt(8);
   CheckReplies;
   GcProbeStops(Stops, Longest);
   GcProbeParkWork(Claimed, Remaining);
