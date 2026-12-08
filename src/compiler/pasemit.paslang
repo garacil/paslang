@@ -971,6 +971,8 @@ type
     function RealSwapped(E: PExpr; const Reg: string): Boolean;
     function RealIntConst(E: PExpr): Boolean;
     function VexOk: Boolean;
+    procedure SignedToDouble(const Src, Dest: string; Depth: LongInt = 7);
+    function DirectSignedToDouble(E: PExpr; const Dest: string; Depth: LongInt = 7): Boolean;
     function SdOp(B: TBinOp): string;
     procedure RealInPlace(E: PExpr; K: LongInt);
     function RealAssign(S: PStmt): Boolean;
@@ -21162,6 +21164,82 @@ begin
   Result := (not FArm) and HasFeat(CpuFeatBit('avx', False));
 end;
 
+{ Intel SDM, CVTSI2SD: VEX copies bits 127:64 from its merge source. Read
+  an idle high register so the conversion need not wait for the previous
+  result or a promoted variable. Vector regions allocate down from xmm15,
+  scalar leaves and loops allocate up from xmm8. Only the low Double is used.
+  Go's cmd/compile/internal/amd64/ssa.go breaks the SSE2 dependency with XORPS. }
+procedure TEmitter.SignedToDouble(const Src, Dest: string; Depth: LongInt);
+var
+  n: LongInt;
+  i: SizeInt;
+  merge: string;
+  busy: Boolean;
+begin
+  if VexOk then
+  begin
+    for n := 15 - FVecTop downto 8 do
+    begin
+      merge := 'xmm' + IntToStr(n);
+      busy := Dest = '%' + merge;
+      for i := High(FSym) downto 0 do
+        if FSym[i].Reg = merge then
+        begin
+          busy := True;
+          Break;
+        end;
+      if not busy then
+      begin
+        Line('  vcvtsi2sdq ' + Src + ', %' + merge + ', ' + Dest);
+        Exit;
+      end;
+    end;
+    { RealToD keeps older operands below Depth. Its leaf has no live
+      temporary above Depth, even when every high register holds a variable. }
+    if (Depth < 7) and (Dest <> '%xmm7') then
+    begin
+      Line('  vcvtsi2sdq ' + Src + ', %xmm7, ' + Dest);
+      Exit;
+    end;
+    Line('  vxorps ' + Dest + ', ' + Dest + ', ' + Dest);
+    Line('  vcvtsi2sdq ' + Src + ', ' + Dest + ', ' + Dest);
+    Exit;
+  end;
+  Line('  xorps ' + Dest + ', ' + Dest);
+  Line('  cvtsi2sdq ' + Src + ', ' + Dest);
+end;
+
+{ A signed whole word already in a register or memory. LoadTyp describes
+  the stored value even when a cast has given E a different type. Let the
+  ordinary load extend narrow values and handle boxed and var parameters. }
+function TEmitter.DirectSignedToDouble(E: PExpr; const Dest: string; Depth: LongInt): Boolean;
+var
+  sy: TSym;
+  t: LongInt;
+  src: string;
+begin
+  Result := False;
+  if FArm or (E = nil) then
+    Exit;
+  if ((TKind(E^.Typ) <> tykInteger) and (TKind(E^.Typ) <> tykSubrange)) or
+    (TSize(E^.Typ) <> 8) then
+    Exit;
+  t := LoadTyp(E);
+  if ((TKind(t) <> tykInteger) and (TKind(t) <> tykSubrange)) or (TSize(t) <> 8) then
+    Exit;
+  if WordVar(E, sy) and not sy.Boxed then
+    src := MemA(sy)
+  else if LoadKind(E) and OrdSimple(E, 0) then
+  begin
+    FSkipCanon := False;
+    src := EmitWordMem(E, 0);
+  end
+  else
+    Exit;
+  SignedToDouble(src, Dest, Depth);
+  Result := True;
+end;
+
 { The amd64 instruction of a Double operation. }
 function TEmitter.SdOp(B: TBinOp): string;
 begin
@@ -21440,19 +21518,15 @@ begin
       BufFree(E);
       Exit;
     end;
+    if DirectSignedToDouble(E, r, K) then
+      Exit;
     EmitExpr(E);
     if FArm then
       RealInto(E^.Typ, False, 'd' + IntToStr(K))
+    else if TKind(E^.Typ) <> tykReal then
+      SignedToDouble('%rax', r, K)
     else
-    begin
-      { cvtsi2sd keeps the register's upper half, so it waits for the last
-        write of it: a zeroed register breaks the chain across iterations
-        (Intel 64 and IA-32 Optimization Reference Manual, 3.5.1.8; Go's
-        ssagen zeroes it too) }
-      if TKind(E^.Typ) <> tykReal then
-        Line('  xorps ' + r + ', ' + r);
       RealInto(E^.Typ, False, 'xmm' + IntToStr(D));
-    end;
     Exit;
   end;
   if (E^.Kind = ekCall) and (E^.Name = 'rt_fma') then
@@ -21920,7 +21994,7 @@ begin
     if Sgl then
       Line('  cvtsi2ssq %rax, %' + R)
     else
-      Line('  cvtsi2sdq %rax, %' + R);
+      SignedToDouble('%rax', '%' + R);
   end
   else if Sgl then
     Line('  movd %eax, %' + R)
@@ -22995,6 +23069,11 @@ begin
   Result := True;
   if Length(E^.Args) < 1 then
     Refuse('isreal builtin');
+  if (E^.Name = 'rt_int2real') and DirectSignedToDouble(E^.Args[0], '%xmm0') then
+  begin
+    Line('  movq %xmm0, %rax');
+    Exit;
+  end;
   { Trunc, Round, Floor and Ceil of a Double (P540): amd64 works the argument out in xmm0
     itself, with no trip through rax and back }
   viaReal := (not FArm) and ((E^.Name = 'rt_trunc') or (E^.Name = 'rt_round') or
@@ -23072,7 +23151,7 @@ begin
           Line('  movq %rax, %xmm0');
         Line('  cvttsd2siq ' + xs + ', %rax');
         RealIntCheck;
-        Line('  cvtsi2sdq %rax, %xmm1');
+        SignedToDouble('%rax', '%xmm1');
         Line('  ucomisd %xmm1, ' + xs);
         Line('  jae ' + a);
         Line('  decq %rax');
@@ -23097,7 +23176,7 @@ begin
           Line('  movq %rax, %xmm0');
         Line('  cvttsd2siq ' + xs + ', %rax');
         RealIntCheck;
-        Line('  cvtsi2sdq %rax, %xmm1');
+        SignedToDouble('%rax', '%xmm1');
         Line('  ucomisd %xmm1, ' + xs);
         Line('  jbe ' + a);
         Line('  incq %rax');
@@ -23237,7 +23316,7 @@ begin
       end
       else
       begin
-        Line('  cvtsi2sdq %rax, %xmm0');
+        SignedToDouble('%rax', '%xmm0');
         Line('  movq %xmm0, %rax');
       end;
     end;
@@ -23280,7 +23359,7 @@ begin
       end
       else
       begin
-        Line('  cvtsi2sdq %rax, %xmm0');
+        SignedToDouble('%rax', '%xmm0');
         Line('  movq %xmm0, %rax');
       end;
     end;
@@ -23396,7 +23475,7 @@ begin
   end
   else
   begin
-    Line('  cvtsi2sdq %rax, %xmm0');
+    SignedToDouble('%rax', '%xmm0');
     Line('  movq %xmm0, %rax');
   end;
 end;
