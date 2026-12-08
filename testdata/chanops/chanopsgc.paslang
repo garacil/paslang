@@ -1,0 +1,352 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P762: what a recv arm of a select stores is told to the collector.
+
+  The arm wrote its variable itself: rt_select a word at the variable's
+  address, or the emitter what it had unboxed. A pointer, a string, an
+  object, a slice or a record that holds one, received into a field of
+  an aged object through a var parameter or into a variable a closure
+  took (in its routine's box, aged too), was a young value in an old
+  place the collector had not heard of, and the next young collection
+  freed it. The arm now assigns, and an assignment tells the collector.
+
+  The shape of testdata/gcboxstore: the old place has 64 KiB beside it
+  so that it is a span of its own and no other store remembers its
+  page; a full collection ages it; then each round receives a young
+  value into it while garbage keeps young collections coming, every
+  one checked against a full trace (GcProbeAuditMinors), and the value
+  is read back. One kind of value at a time, each in an old place of
+  its own: a store the collector hears of would hide the one beside it
+  that it does not. Globals, which every young collection reads, take
+  the same road.
+
+  With two arguments, a road (1 a var parameter, 2 a closure's
+  variable, 3 a global) and a kind (1 to 5), that one alone runs: the
+  evidence of what each lost before. }
+program chanopsgc;
+
+uses sysutils, pasheap;
+
+const
+  Rounds = 60;
+  Garbage = 4000;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Value: Integer;
+  end;
+  TPad = array[0..65535] of Byte;
+  TThing = class
+    Value: Integer;
+  end;
+  TInts = array of Integer;
+  TPair = record
+    Node: PNode;
+    Title: string;
+  end;
+  THolder = class
+    Pad: TPad;
+    Node: PNode;
+    Title: string;
+    Thing: TThing;
+    Items: TInts;
+    Pair: TPair;
+  end;
+  TGet = function: Integer;
+
+var
+  Junk: array of PNode;
+  Failures: Integer;
+  cn: chan of PNode;
+  cs: chan of string;
+  co: chan of TThing;
+  ca: chan of TInts;
+  cp: chan of TPair;
+  gNode: PNode;
+  gTitle: string;
+  gThing: TThing;
+  gItems: TInts;
+  gPair: TPair;
+
+function NewNode(Stamp: Integer): PNode;
+begin
+  New(Result);
+  Result^.Next := nil;
+  Result^.Value := Stamp;
+end;
+
+{ young collections come while this runs }
+procedure Churn(Seed: Integer);
+var
+  i: Integer;
+begin
+  for i := 1 to Garbage do
+    Junk[i and 63] := NewNode(-Seed - i);
+end;
+
+procedure Fail(const Where: string; Want, Got: Integer);
+begin
+  Inc(Failures);
+  if Failures = 1 then
+    WriteLn('chanopsgc: ', Where, ': ', Got, ' read back for ', Want);
+end;
+
+{ one young value of the kind, in its channel }
+procedure Feed(Kind, Stamp: Integer);
+var
+  t: TThing;
+  a: TInts;
+  p: TPair;
+begin
+  case Kind of
+    1: Send(cn, NewNode(Stamp));
+    2: Send(cs, IntToStr(Stamp) + 'x');
+    3:
+      begin
+        t := TThing.Create;
+        t.Value := Stamp;
+        Send(co, t);
+      end;
+    4:
+      begin
+        a := [Stamp, Stamp + 1];
+        Send(ca, a);
+      end;
+    5:
+      begin
+        p.Node := NewNode(Stamp);
+        p.Title := IntToStr(Stamp) + 'y';
+        Send(cp, p);
+      end;
+  end;
+end;
+
+{ what the value of the kind says: its stamp, -1 when it is not whole }
+function Said(Kind: Integer; Node: PNode; const Title: string; Thing: TThing; const Items: TInts;
+  const Pair: TPair): Integer;
+begin
+  Result := -1;
+  case Kind of
+    1:
+      if Node <> nil then
+        Result := Node^.Value;
+    2:
+      if (Length(Title) > 1) and (Title[Length(Title)] = 'x') then
+        Result := StrToInt(Copy(Title, 1, Length(Title) - 1));
+    3:
+      if Thing <> nil then
+        Result := Thing.Value;
+    4:
+      if (Length(Items) = 2) and (Items[1] = Items[0] + 1) then
+        Result := Items[0];
+    5:
+      if (Pair.Node <> nil) and (Pair.Title = IntToStr(Pair.Node^.Value) + 'y') then
+        Result := Pair.Node^.Value;
+  end;
+end;
+
+procedure IntoNode(var n: PNode);
+begin
+  select
+    Recv(cn, n): ;
+  end;
+end;
+
+procedure IntoTitle(var s: string);
+begin
+  select
+    Recv(cs, s): ;
+  end;
+end;
+
+procedure IntoThing(var t: TThing);
+begin
+  select
+    Recv(co, t): ;
+  end;
+end;
+
+procedure IntoItems(var a: TInts);
+begin
+  select
+    Recv(ca, a): ;
+  end;
+end;
+
+procedure IntoPair(var p: TPair);
+begin
+  select
+    Recv(cp, p): ;
+  end;
+end;
+
+{ a field of an aged object, through a var parameter }
+procedure ByRef(Kind, First: Integer);
+var
+  h: THolder;
+  r, stamp, got: Integer;
+begin
+  h := THolder.Create;
+  h.Pad[0] := 0;
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    Feed(Kind, stamp);
+    case Kind of
+      1: IntoNode(h.Node);
+      2: IntoTitle(h.Title);
+      3: IntoThing(h.Thing);
+      4: IntoItems(h.Items);
+      5: IntoPair(h.Pair);
+    end;
+    Churn(stamp);
+    got := Said(Kind, h.Node, h.Title, h.Thing, h.Items, h.Pair);
+    if got <> stamp then
+      Fail('the target of a var parameter', stamp, got);
+  end;
+end;
+
+{ a variable a closure took, in the routine's aged box }
+procedure Taken(Kind, First: Integer);
+var
+  node: PNode;
+  title: string;
+  thing: TThing;
+  items: TInts;
+  pair: TPair;
+  pad: TPad;
+  get: TGet;
+  r, stamp: Integer;
+begin
+  node := nil;
+  title := '';
+  thing := nil;
+  items := nil;
+  pair.Node := nil;
+  pair.Title := '';
+  pad[0] := 0;
+  get := function: Integer
+  begin
+    Result := Said(Kind, node, title, thing, items, pair) + pad[0];
+  end;
+  if GcCollect <> 1 then
+    Halt(1);
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    Feed(Kind, stamp);
+    case Kind of
+      1:
+        select
+          Recv(cn, node): ;
+        end;
+      2:
+        select
+          Recv(cs, title): ;
+        end;
+      3:
+        select
+          Recv(co, thing): ;
+        end;
+      4:
+        select
+          Recv(ca, items): ;
+        end;
+      5:
+        select
+          Recv(cp, pair): ;
+        end;
+    end;
+    Churn(stamp);
+    if get() <> stamp then
+      Fail('a variable a closure took', stamp, get());
+  end;
+end;
+
+procedure Globals(Kind, First: Integer);
+var
+  r, stamp, got: Integer;
+begin
+  for r := 1 to Rounds do
+  begin
+    stamp := First + r;
+    Feed(Kind, stamp);
+    case Kind of
+      1:
+        select
+          Recv(cn, gNode): ;
+        end;
+      2:
+        select
+          Recv(cs, gTitle): ;
+        end;
+      3:
+        select
+          Recv(co, gThing): ;
+        end;
+      4:
+        select
+          Recv(ca, gItems): ;
+        end;
+      5:
+        select
+          Recv(cp, gPair): ;
+        end;
+    end;
+    Churn(stamp);
+    got := Said(Kind, gNode, gTitle, gThing, gItems, gPair);
+    if got <> stamp then
+      Fail('a global', stamp, got);
+  end;
+end;
+
+procedure Run(Road, Kind: Integer);
+begin
+  case Road of
+    1: ByRef(Kind, Road * 1000000 + Kind * 10000);
+    2: Taken(Kind, Road * 1000000 + Kind * 10000);
+    3: Globals(Kind, Road * 1000000 + Kind * 10000);
+  end;
+end;
+
+var
+  minors, majors, road, kind: Integer;
+
+begin
+  if not GcConfigure(-1, 1048576) then
+    Halt(1);
+  GcProbeAuditMinors;
+  SetLength(Junk, 64);
+  cn := MakeChan(2);
+  cs := MakeChan(2);
+  co := MakeChan(2);
+  ca := MakeChan(2);
+  cp := MakeChan(2);
+  if GcCollect <> 1 then
+    Halt(1);
+  if not GcConfigure(50, 1048576) then
+    Halt(1);
+  if ParamCount = 2 then
+    Run(StrToInt(ParamStr(1)), StrToInt(ParamStr(2)))
+  else
+    for road := 1 to 3 do
+      for kind := 1 to 5 do
+        Run(road, kind);
+  GcProbeGenerationStages(minors, majors);
+  if minors = 0 then
+  begin
+    WriteLn('chanopsgc: no minor collection ran');
+    Halt(1);
+  end;
+  if Failures <> 0 then
+  begin
+    WriteLn('chanopsgc: ', Failures, ' values read back wrong');
+    Halt(1);
+  end;
+  WriteLn('ok chanopsgc');
+end.

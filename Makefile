@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-unitvar $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-unitvar check-chanops $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6461,6 +6461,51 @@ check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  timeout 60 $$runner $$d/mp < testdata/unitvar/evidence.in >> $$d/got; \
 	  diff -u testdata/unitvar/evidence.out $$d/got; \
 	  echo "ok unitvar $$profile"; \
+	done
+
+# P762: the operations of a channel check their operands. What Send,
+# Recv, Close and the arms of a select refuse, each with its words, for
+# both machines: what is no channel, a value a send arm cannot send and
+# a variable a recv arm cannot receive into. Then what the arms convert
+# and store as the statements do and what was right, on four processors
+# of the two machines with each flag that changes the code of a routine;
+# and what the collector hears of an arm's store, with young collections
+# audited, as testdata/gcboxstore runs.
+.PHONY: check-chanops
+check-chanops: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	while IFS= read -r f; do \
+	  n=$${f%%:*}; w=$${f#*:}; \
+	  for target in amd64 arm64; do \
+	    units=$(BUILDDIR); if [ "$$target" = arm64 ]; then units=$(A64DIR); fi; \
+	    if $(OUTDIR)/paslangc -target $$target -Fu $$units -o $(BUILDDIR)/chanopsbad_$$n testdata/chanops/bad/$$n.paslang >$(BUILDDIR)/chanopsbad_$$n.err 2>&1; then \
+	      echo "chanops bad $$n should fail for $$target"; exit 1; \
+	    fi; \
+	    grep -qF -e "paslangc: $$w in testdata/chanops/bad/$$n.paslang" $(BUILDDIR)/chanopsbad_$$n.err || { cat $(BUILDDIR)/chanopsbad_$$n.err; exit 1; }; \
+	  done; \
+	done < testdata/chanops/bad/words; \
+	test $$(grep -c . testdata/chanops/bad/words) -eq $$(ls testdata/chanops/bad/*.paslang | wc -l); \
+	echo "ok chanops bad"; \
+	for profile in amd64/base amd64/native arm64/base arm64/max; do \
+	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; \
+	  if [ "$$target" = arm64 ]; then \
+	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	    units=$(A64DIR); runner="$(QEMU_A64) -cpu $$model"; \
+	  fi; \
+	  for mode in plain inline0 debug checkptr; do \
+	    case $$mode in plain) flags=;; inline0) flags='-inline 0';; debug) flags=-debug;; checkptr) flags=-checkptr;; esac; \
+	    d=$(BUILDDIR)/chanops-$$target-$$cpu-$$mode; mkdir -p $$d; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -o $$d/chanops testdata/chanops/chanops.paslang; \
+	    timeout 60 $$runner $$d/chanops > $$d/chanops.got; \
+	    diff -u testdata/chanops/chanops.out $$d/chanops.got; \
+	  done; \
+	  for inl in 0 40; do \
+	    d=$(BUILDDIR)/chanopsgc-$$target-$$cpu-$$inl; mkdir -p $$d; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline $$inl -Fu $$units -o $$d/chanopsgc testdata/chanops/chanopsgc.paslang; \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$d/chanopsgc > $$d/chanopsgc.got || { head -n 5 $$d/chanopsgc.got; echo "chanopsgc $$profile inline $$inl"; exit 1; }; \
+	    diff -u testdata/chanops/chanopsgc.out $$d/chanopsgc.got; \
+	  done; \
+	  echo "ok chanops $$profile"; \
 	done
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.

@@ -20,6 +20,8 @@ it goes to the heap, and these were machine stores up to 1.3.131:
   any assignment, in a nested routine, to a var parameter of the
   routine around it.
 
+P762 adds the assignment performed by a selected receive arm.
+
 This script writes programs, one for each kind of value the collector
 follows, where each statement writes a variable that is in turn a var
 parameter, an outer routine's var parameter, a variable of a routine's
@@ -110,6 +112,7 @@ STATEMENTS = {
     "Pop of a heap": ("h: heap of TVal;", "New(h); Push(h, Make(Stamp)); if Pop(h, $) then Inc(N);", ("string",), True),
     "an assignment": ("", "$ := Make(Stamp);", EVERY, True),
     "a receive": ("c: chan of TVal;", "c := MakeChan(1); Send(c, Make(Stamp)); $ := Recv(c);", EVERY, True),
+    "a select receive": ("c: chan of TVal;", "c := MakeChan(1); Send(c, Make(Stamp)); select Recv(c, $): ; end;", EVERY, True),
     "a call by reference": ("", "Fill($, Stamp);", EVERY, True),
     "New": ("", "New($); $^.Value := Stamp;", ("pointer",), True),
     "New of a field": ("", "$.Title := IntToStr(Stamp) + 'x'; New($.Node); $.Node^.Value := Stamp;", ("record",), True),
@@ -120,6 +123,7 @@ STATEMENTS = {
     "a character of a string": ("", "$ := IntToStr(Stamp) + 'y'; $[Length($)] := 'x';", ("string",), True),
 }
 GLOBAL = [s for s in STATEMENTS if s.startswith(("for", "TryGet")) and s != "for in a json, decoded"]
+GLOBAL.append("a select receive")
 
 HEAD = """program namedstore;
 uses sysutils, pasheap, pasjson;

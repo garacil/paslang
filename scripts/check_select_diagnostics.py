@@ -25,8 +25,8 @@ def main():
             parser.error('--host-arm64 requires qemu')
         prefix = [str(args.qemu.resolve()), '-cpu', 'max', *prefix]
     cases = json.loads((root / 'testdata/selectwalkbad/expected.json').read_text())
-    if len(cases) != 9:
-        raise SystemExit('select diagnostics: expected nine refusal fixtures')
+    if len(cases) != 8:
+        raise SystemExit('select diagnostics: expected eight refusal fixtures')
     output = build / 'select-diagnostics'
     output.mkdir(exist_ok=True)
     checked = 0

@@ -3168,8 +3168,9 @@ WriteLn(g(), ' ', g());          { 11 12: n lives on after Counter }
   P618: such a channel read nil, and such a counter came from a frame
   that was gone; `testdata/selclosure`). A counter used only inside a
   channel index also reads that pass's counter (`testdata/selchannelindex`).
-  A receive destination counts as a write for const-parameter and captured-
-  counter checks, just as an ordinary assignment does.
+  A receive into a captured loop counter updates the current iteration's
+  cell and affects the loop just like an assignment. A const parameter
+  cannot serve as the destination.
 - A routine nested two deep reaches its grandparent's variables (it said
   unknown identifier before 1.0.134).
 - A `var` parameter cannot be kept (a closure may outlive the variable
@@ -5268,10 +5269,12 @@ buffered channel, as Go's
 `make(chan T, n)`: it keeps up to `n` values, a send parks only when the
 buffer is full and a receive takes the oldest value first. `Close(c)`
 ends a channel: a receive on a closed channel gives what its buffer
-still holds, then the zero value at once. `select` tries its arms, `Recv(c, x):`
-(`x` a variable named by itself, §4)
-or `Send(c, v):`, runs the first one that is ready, and takes the `else`
-when none is; without `else` it parks until one is. `Sleep(ms)` parks
+still holds, then the zero value at once. `Send`, `Recv` and `Close` require
+a channel operand. In a `select`, a `Send(c, v):` arm converts its value
+as ordinary `Send` does. A `Recv(c, x):` arm takes a named variable (§4)
+and assigns the received value as in `x := Recv(c)`. Only the chosen arm
+assigns its destination. The first ready arm runs. If none is ready,
+the `else` arm runs when present, otherwise the pasroutine parks. `Sleep(ms)` parks
 the routine for that many milliseconds. `Yield` (also `Gosched`) lets
 other routines run. `Goid` (also `GId`) is 1 for the main routine. Each
 routine started with `pas` or `pas background` gets its own number, even

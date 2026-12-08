@@ -815,13 +815,15 @@ type
     function NestedUnder(const Sym, Parent: string; K0: SizeInt): Boolean;
     procedure PinCaptured(const Name: string; K0: SizeInt);
     procedure PerIter(St: PStmt; const Counters: array of string; K0: SizeInt);
-    function RenameCell(S: PStmt; const N, Cell: string; CT, T: LongInt): PStmt;
+    function RenameCell(S: PStmt; const N, Cell: string; CT, T: LongInt; Owner: SizeInt): PStmt;
     function RenameCellE(E: PExpr; const N, Cell: string; CT, T: LongInt): PExpr;
     function CellCopy(S: PStmt; const N, Cell: string; CT, T: LongInt; Depth: LongInt): PStmt;
     procedure AppendStmt(B, S: PStmt);
     function HiddenNamed(const Base: string; T: LongInt): string;
     function LowerForIn(St: PStmt; XT: LongInt; var Loop: PStmt): PStmt;
     function NamedVar(const What: string; var Nm, At: string): string;
+    function ChannelOperand(const What: string): PExpr;
+    procedure RecvInto(var Arm: TSelArm; Place: PExpr; Owner: SizeInt);
     function ParsePas: PStmt;
     procedure MarkBackground(S: PStmt);
     function PasThunk(Call: PStmt; const Typs: array of LongInt): PStmt;
@@ -12854,13 +12856,12 @@ begin
       begin
         FTok := FLex.Next;
         Eat(tkLParen);
-        Result := NewRecv(ParseExpr);
+        Result := NewRecv(ChannelOperand('Recv'));
         { A one-word element comes back as its type: Recv of a chan of
           Double was an Integer, its bits (1.0.75). }
         { Of the element's type, whatever it is: a wider one travels
           boxed (1.0.83). }
-        if TypeOf(Result^.L^.Typ).Kind = tykChan then
-          Result^.Typ := TypeOf(Result^.L^.Typ).Elem;
+        Result^.Typ := TypeOf(Result^.L^.Typ).Elem;
         Eat(tkRParen);
       end;
     tkIdent:
@@ -16406,12 +16407,81 @@ begin
   Result := st;
 end;
 
+function TParser.ChannelOperand(const What: string): PExpr;
+var
+  line, col: LongInt;
+  got: string;
+begin
+  line := FTok.Line;
+  col := FTok.Col;
+  Result := ParseExpr;
+  if TypeOf(Result^.Typ).Kind = tykChan then
+    Exit;
+  if Result^.Kind = ekNil then
+    got := 'nil'
+  else
+    got := TypName(Result^.Typ);
+  Refuse(What + ' takes a channel, not ' + got + ' at ' + IntToStr(line) + ':' + IntToStr(col));
+end;
+
+{ As in Go's walk/order.go (OSELRECV2), receive into an element-typed
+  temporary and assign only in the selected arm. Owner identifies an
+  already parsed nested routine when PerIter rewrites its captured counter. }
+procedure TParser.RecvInto(var Arm: TSelArm; Place: PExpr; Owner: SizeInt);
+var
+  elem: LongInt;
+  tmp: string;
+  d: TVarDecl;
+  asg, blk: PStmt;
+  v: PExpr;
+begin
+  elem := TypeOf(Arm.Chan^.Typ).Elem;
+  if Owner < 0 then
+    tmp := HiddenNamed('recv.', elem)
+  else
+  begin
+    Inc(FCellN);
+    tmp := 'recv.' + IntToStr(FCellN);
+    d := Default(TVarDecl);
+    d.Name := tmp;
+    d.Typ := elem;
+    SetLength(FProg.Procs[Owner].Locals, Length(FProg.Procs[Owner].Locals) + 1);
+    FProg.Procs[Owner].Locals[High(FProg.Procs[Owner].Locals)] := d;
+  end;
+  Arm.Dest := tmp;
+  v := NewVar(tmp, elem);
+  v^.PosLine := Place^.PosLine;
+  v^.PosCol := Place^.PosCol;
+  asg := NewStmt(skAssign);
+  asg^.Line := Place^.PosLine;
+  asg^.Col := Place^.PosCol;
+  asg^.Dest := Place;
+  asg^.E := ValArg(Place^.Typ, v);
+  blk := NewStmt(skBlock);
+  blk^.Line := asg^.Line;
+  blk^.Col := asg^.Col;
+  AppendStmt(blk, TrackStore(asg));
+  { The temporary is a GC root, even a global in the main program.
+    Drop the received reference before running a body that may park. }
+  if TypHasPtr(elem, 0) then
+  begin
+    asg := NewStmt(skAssign);
+    asg^.Dest := NewVar(tmp, elem);
+    asg^.E := NewCall('rt_default', nil, elem);
+    AppendStmt(blk, TrackStore(asg));
+  end;
+  if Arm.Body <> nil then
+    AppendStmt(blk, Arm.Body);
+  Arm.Body := blk;
+end;
+
 function TParser.ParseSelect: PStmt;
 var
   st, nst: PStmt;
   n: SizeInt;
   dest, dsym, dat: string;
-  ch, v: PExpr;
+  ch, v, place: PExpr;
+  dl, dc, elem, target: LongInt;
 begin
   st := NewStmt(skSelect);
   st^.Sels := nil;
@@ -16428,9 +16498,13 @@ begin
     begin
       FTok := FLex.Next;
       Eat(tkLParen);
-      ch := ParseExpr;
+      ch := ChannelOperand('Send');
       Eat(tkComma);
       v := ParseExpr;
+      { converted and checked as the statement Send converts and checks
+        it (P762): 7 sent into a chan of Double from a select was the
+        integer's bits, and 300 went into a chan of Byte }
+      v := ValArg(TypeOf(ch^.Typ).Elem, v);
       Eat(tkRParen);
       Eat(tkColon);
       nst := Self.ParseStmt;
@@ -16443,12 +16517,15 @@ begin
     begin
       FTok := FLex.Next;
       Eat(tkLParen);
-      ch := ParseExpr;
+      ch := ChannelOperand('Recv');
       Eat(tkComma);
       if FTok.Kind <> tkIdent then
         Expected('the variable recv receives into');
+      dl := FTok.Line;
+      dc := FTok.Col;
       { the variable by the name the code has for it (P755) }
       dsym := NamedVar('the variable a select''s recv receives into', dest, dat);
+      target := VarTyp(dest);
       Eat(tkRParen);
       Eat(tkColon);
       nst := Self.ParseStmt;
@@ -16456,6 +16533,17 @@ begin
       st^.Sels[n].Chan := ch;
       st^.Sels[n].Dest := dsym;
       st^.Sels[n].Body := nst;
+      elem := TypeOf(ch^.Typ).Elem;
+      { rt_select can write an identical full-word numeric value directly.
+        RenameCell lowers that arm too if the target becomes a loop cell. }
+      if not (SameTyp(elem, target) and (ValSize(target) = 8) and
+        (TypeOf(target).Kind in [tykInteger, tykReal])) then
+      begin
+        place := NewVar(dsym, target);
+        place^.PosLine := dl;
+        place^.PosCol := dc;
+        RecvInto(st^.Sels[n], place, -1);
+      end;
     end
     else
       Fail('send, recv or else expected in a select');
@@ -19095,11 +19183,10 @@ begin
         FTok := FLex.Next;
         Eat(tkLParen);
         st := NewStmt(skSend);
-        st^.E := ParseExpr;
+        st^.E := ChannelOperand('Send');
         Eat(tkComma);
         st^.E2 := ParseExpr;
-        if TypeOf(st^.E^.Typ).Kind = tykChan then
-          st^.E2 := ValArg(TypeOf(st^.E^.Typ).Elem, st^.E2);
+        st^.E2 := ValArg(TypeOf(st^.E^.Typ).Elem, st^.E2);
         Eat(tkRParen);
       end;
     tkClose:
@@ -19107,7 +19194,7 @@ begin
         FTok := FLex.Next;
         Eat(tkLParen);
         st := NewStmt(skClose);
-        st^.E := ParseExpr;
+        st^.E := ChannelOperand('Close');
         Eat(tkRParen);
       end;
     tkPas:
@@ -24063,10 +24150,11 @@ begin
     E^.Args[i] := RenameCellE(E^.Args[i], N, Cell, CT, T);
 end;
 
-function TParser.RenameCell(S: PStmt; const N, Cell: string; CT, T: LongInt): PStmt;
+function TParser.RenameCell(S: PStmt; const N, Cell: string; CT, T: LongInt; Owner: SizeInt): PStmt;
 var
   i: SizeInt;
   whole: Boolean;
+  place: PExpr;
 begin
   Result := S;
   if S = nil then
@@ -24086,23 +24174,27 @@ begin
   S^.Dest := RenameCellE(S^.Dest, N, Cell, CT, T);
   if whole then
     Result := TrackStore(S);
-  S^.ThenSt := RenameCell(S^.ThenSt, N, Cell, CT, T);
-  S^.ElseSt := RenameCell(S^.ElseSt, N, Cell, CT, T);
-  S^.Body := RenameCell(S^.Body, N, Cell, CT, T);
+  S^.ThenSt := RenameCell(S^.ThenSt, N, Cell, CT, T, Owner);
+  S^.ElseSt := RenameCell(S^.ElseSt, N, Cell, CT, T, Owner);
+  S^.Body := RenameCell(S^.Body, N, Cell, CT, T, Owner);
   for i := 0 to High(S^.Args) do
     S^.Args[i] := RenameCellE(S^.Args[i], N, Cell, CT, T);
   for i := 0 to High(S^.Stmts) do
-    S^.Stmts[i] := RenameCell(S^.Stmts[i], N, Cell, CT, T);
+    S^.Stmts[i] := RenameCell(S^.Stmts[i], N, Cell, CT, T, Owner);
   for i := 0 to High(S^.Arms) do
-    S^.Arms[i].Body := RenameCell(S^.Arms[i].Body, N, Cell, CT, T);
+    S^.Arms[i].Body := RenameCell(S^.Arms[i].Body, N, Cell, CT, T, Owner);
   for i := 0 to High(S^.Sels) do
   begin
     if SameId(S^.Sels[i].Dest, N) then
-      Refuse(N + ' is the counter a closure in this loop keeps: select cannot receive into it' +
-        HerePos);
+    begin
+      place := NewVar(N, T);
+      place^.PosLine := S^.Line;
+      place^.PosCol := S^.Col;
+      RecvInto(S^.Sels[i], place, Owner);
+    end;
     S^.Sels[i].Chan := RenameCellE(S^.Sels[i].Chan, N, Cell, CT, T);
     S^.Sels[i].ValX := RenameCellE(S^.Sels[i].ValX, N, Cell, CT, T);
-    S^.Sels[i].Body := RenameCell(S^.Sels[i].Body, N, Cell, CT, T);
+    S^.Sels[i].Body := RenameCell(S^.Sels[i].Body, N, Cell, CT, T, Owner);
   end;
 end;
 
@@ -24196,7 +24288,7 @@ begin
     end;
     cell := VarSym(cell);
     cellv := NewVar(cell, pt);
-    St^.Body := RenameCell(St^.Body, cs, cell, pt, ct);
+    St^.Body := RenameCell(St^.Body, cs, cell, pt, ct, -1);
     for k := K0 to High(FProg.Procs) do
     begin
       own := False;
@@ -24207,7 +24299,7 @@ begin
         if SameId(FProg.Procs[k].Locals[j].Name, c) then
           own := True;
       if not own then
-        FProg.Procs[k].Body := RenameCell(FProg.Procs[k].Body, cs, cell, pt, ct);
+        FProg.Procs[k].Body := RenameCell(FProg.Procs[k].Body, cs, cell, pt, ct, k);
     end;
     PinCaptured(cell, K0);
     { the pass: a new cell with the counter's value, the body, and the
@@ -24862,9 +24954,9 @@ begin
       block^.Line := ALine;
       AppendStmt(block, alloc);
       AppendStmt(block, Result);
-      Result := RenameCell(block, temps[i], cell, pt, typs[i]);
+      Result := RenameCell(block, temps[i], cell, pt, typs[i], -1);
       for k := k0 to High(FProg.Procs) do
-        FProg.Procs[k].Body := RenameCell(FProg.Procs[k].Body, temps[i], cell, pt, typs[i]);
+        FProg.Procs[k].Body := RenameCell(FProg.Procs[k].Body, temps[i], cell, pt, typs[i], k);
       if bindings[i] = temps[i] then
         bindings[i] := cell;
     end;
