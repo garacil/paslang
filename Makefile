@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-unitvar check-chanops $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-unitvar check-chanops check-selectjoin $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6461,6 +6461,25 @@ check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  timeout 60 $$runner $$d/mp < testdata/unitvar/evidence.in >> $$d/got; \
 	  diff -u testdata/unitvar/evidence.out $$d/got; \
 	  echo "ok unitvar $$profile"; \
+	done
+
+# P772: distinct arm effects, observable assignments, the stepped value,
+# and the code of the measured receive loop on both architectures.
+.PHONY: check-selectjoin
+check-selectjoin: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@set -e; \
+	for target in amd64 arm64; do \
+	  units=$(BUILDDIR); runner=; \
+	  if [ "$$target" = arm64 ]; then units=$(A64DIR); runner="$(QEMU_A64) -cpu cortex-a53"; fi; \
+	  d=$(BUILDDIR)/selectjoin-$$target; mkdir -p $$d; \
+	  cc="$(OUTDIR)/paslangc -target $$target -cpu base -Fu $$units"; \
+	  $$cc -o $$d/join testdata/selectjoin.paslang; \
+	  $$cc -debug -o $$d/debug testdata/selectjoin.paslang; \
+	  $$cc -o $$d/bench scripts/bench/selectrecv/selectrecv.paslang; \
+	  timeout 60 $$runner $$d/join > $$d/join.got; grep -Fxq 'ok selectjoin' $$d/join.got; \
+	  timeout 60 $$runner $$d/bench > $$d/bench.got; grep -Fxq 500000500000 $$d/bench.got; \
+	  python3 -I scripts/check_nextjump.py $$d/join.s; \
+	  python3 -I scripts/check_selectjoin.py $$target $$d/join.s $$d/bench.s $$d/debug $$runner; \
 	done
 
 # P762: the operations of a channel check their operands. What Send,

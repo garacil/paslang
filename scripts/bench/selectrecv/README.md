@@ -32,3 +32,22 @@ converted double and reads it back for the addition. The Rust executable
 has one conversion after dispatch. The disassemblies and REA/Ghidra
 decompilations were checked against the three sources. These timings
 cover ready buffered channels on one processor.
+
+On the same machine and CPU on 2026-12-08, the two paslang compilers
+and the Go and Rust builds above ran in balanced interleaved order.
+Each binary had four warmups and 24 timed processes. Every process
+printed the expected sum.
+
+| Compiler | Median ms | Range ms |
+|---|---:|---:|
+| paslangc 1.3.134 | 35.652 | 33.766–38.968 |
+| paslangc 1.3.135 | 35.147 | 32.392–36.259 |
+| Go 1.27.4 | 79.413 | 77.921–81.050 |
+| rustc 1.100.1 | 41.645 | 41.175–43.528 |
+
+Both paslang targets now pass the same integer slot to both arms.
+The selector needs no test after the call. A single conversion feeds
+the addition in XMM0 on amd64 and D1 on arm64. The Run routine shrank
+from 497 to 452 bytes on amd64 and from 544 to 512 on arm64. The two
+paslang timing ranges overlap. The arm64 comparison covers code size
+and output under QEMU. All timings are native amd64.

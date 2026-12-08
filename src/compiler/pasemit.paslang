@@ -933,6 +933,7 @@ type
     procedure StoreVar(const N: string);
     procedure EmitStmt(S: PStmt);
     procedure EmitStmtNow(S: PStmt);
+    procedure SelectBodies(S: PStmt; const BoxOff: array of LongInt);
     function DaBit(const N: string): Int64;
     procedure DaWalk(S: PStmt; var M: Int64);
     procedure DaSetup(const Pr: TProc; Loc0: LongInt);
@@ -32625,6 +32626,74 @@ begin
   PopLoop;
 end;
 
+{ rt_select returns a source arm index on every normal return, including
+  a default and a waiter woken after parking. Like Go walk/select.go,
+  dispatch the final arm unconditionally. When all it did was deliver
+  the value to its slot there is no dispatch to emit at all. }
+procedure TEmitter.SelectBodies(S: PStmt; const BoxOff: array of LongInt);
+var
+  i, last, lastBody: SizeInt;
+  done, next: string;
+begin
+  last := High(S^.Sels);
+  { Trailing empty arms all go straight to the join. The last body
+    needs a test if an empty arm can win, but no jump after its work. }
+  lastBody := last;
+  while (lastBody >= 0) and (BoxOff[lastBody] = 0) and NoStmt(S^.Sels[lastBody].Body) do
+    Dec(lastBody);
+  if lastBody < 0 then
+    Exit;
+  done := Lab;
+  for i := 0 to High(S^.Sels) do
+  begin
+    if i > lastBody then
+      Break;
+    if i < last then
+    begin
+      next := Lab;
+      if FArm then
+      begin
+        if i = 0 then
+          Line('  cbnz x0, ' + next)
+        else
+        begin
+          CmpImmArm('x0', i, 'x9');
+          Line('  b.ne ' + next);
+        end;
+      end
+      else
+      begin
+        if i = 0 then
+          Line('  testq %rax, %rax')
+        else
+          Line('  cmpq $' + IntToStr(i) + ', %rax');
+        Line('  jne ' + next);
+      end;
+    end;
+    if BoxOff[i] <> 0 then
+    begin
+      if FArm then
+        LdFP('x0', BoxOff[i])
+      else
+        Line('  movq ' + IntToStr(BoxOff[i]) + '(%rbp), %rax');
+      EmitUnbox(FTypes[S^.Sels[i].Chan^.Typ].Elem);
+      StoreTo(NewVar(S^.Sels[i].Dest, FindSym(S^.Sels[i].Dest).Typ));
+    end;
+    { Break and Continue enter the body with no selector on the stack. }
+    EmitStmt(S^.Sels[i].Body);
+    if i < lastBody then
+    begin
+      if FArm then
+        Line('  b ' + done)
+      else
+        Line('  jmp ' + done);
+    end;
+    if i < last then
+      Line(next + ':');
+  end;
+  Line(done + ':');
+end;
+
 procedure TEmitter.EmitStmtNow(S: PStmt);
 var
   i, j, n, nreg, nv, ns: SizeInt;
@@ -32868,31 +32937,7 @@ begin
           AddImmArm('x2', 'sp', n * 32);
           Line('  bl rt_select');
           SpAdjArm('add', n * 32 + 144 + n * 48);
-          b := Lab;
-          for i := 0 to n - 1 do
-          begin
-            a := Lab;
-            CmpImmArm('x0', i, 'x9');
-            Line('  b.ne ' + a);
-            if (S^.Sels[i].Kind = selRecv) and ChanBoxed(S^.Sels[i].Chan^.Typ) then
-            begin
-              LdFP('x0', boxoff[i]);
-              EmitUnbox(FTypes[S^.Sels[i].Chan^.Typ].Elem);
-              StoreTo(NewVar(S^.Sels[i].Dest, FindSym(S^.Sels[i].Dest).Typ));
-              Imm('x0', i);
-            end;
-            { The chosen arm never needs the selector again. Keeping it
-              on the stack made Break/Continue skip its pop (P192), so
-              subsequent safe points no longer matched their stack maps.
-              Like Go walk/select.go, enter the body with no temporary
-              selector storage that a control-flow exit must unwind. }
-            EmitStmt(S^.Sels[i].Body);
-            { the last arm falls to the end (P305) }
-            if i < n - 1 then
-              Line('  b ' + b);
-            Line(a + ':');
-          end;
-          Line(b + ':');
+          SelectBodies(S, boxoff);
         end;
       skPas:
         if S^.E <> nil then
@@ -33681,25 +33726,7 @@ begin
         Line('  leaq ' + IntToStr(n * 32) + '(%rsp), %rdx');
         Line('  call rt_select');
         Line('  addq $' + IntToStr(n * 32 + 144 + n * 48) + ', %rsp');
-        b := Lab;
-        for i := 0 to n - 1 do
-        begin
-          a := Lab;
-          Line('  cmpq $' + IntToStr(i) + ', %rax');
-          Line('  jne ' + a);
-          if (S^.Sels[i].Kind = selRecv) and ChanBoxed(S^.Sels[i].Chan^.Typ) then
-          begin
-            Line('  movq ' + IntToStr(boxoff[i]) + '(%rbp), %rax');
-            EmitUnbox(FTypes[S^.Sels[i].Chan^.Typ].Elem);
-            StoreTo(NewVar(S^.Sels[i].Dest, FindSym(S^.Sels[i].Dest).Typ));
-          end;
-          EmitStmt(S^.Sels[i].Body);
-          { the last arm falls to the end (P305) }
-          if i < n - 1 then
-            Line('  jmp ' + b);
-          Line(a + ':');
-        end;
-        Line(b + ':');
+        SelectBodies(S, boxoff);
       end;
     skPas:
       if S^.E <> nil then

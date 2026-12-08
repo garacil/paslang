@@ -145,7 +145,9 @@ type
     function FoldExpr(E: PExpr): PExpr;
     function NoStmt(S: PStmt): Boolean;
     function NoBodyFor(S: PStmt): PStmt;
-    function FoldStmt(S: PStmt): PStmt;
+    function JoinedRecv(S, Following: PStmt): PStmt;
+    function ForwardRecv(Asg, Consumer: PStmt): Boolean;
+    function FoldStmt(S: PStmt; Following: PStmt = nil): PStmt;
     function InlineCall(E: PExpr): PExpr;
     function IsEmptyProc(const Pr: TProc): Boolean;
     function ConstResult(const Pr: TProc; out V: PExpr): Boolean;
@@ -621,7 +623,121 @@ begin
   Result^.ThenSt := st;
 end;
 
-function TOpt.FoldStmt(S: PStmt): PStmt;
+{ All arms receive the same integer type, and their entire action is
+  the same conversion into the same named place. Only the chosen arm
+  writes its element slot. Use the first hidden slot for every arm and
+  perform the original assignment once on return, as the Rust binary
+  for scripts/bench/selectrecv does. Keep each assignment when stepping. }
+function TOpt.JoinedRecv(S, Following: PStmt): PStmt;
+var
+  i, j: SizeInt;
+  body, asg, first: PStmt;
+  elem: LongInt;
+  arg: PExpr;
+begin
+  Result := S;
+  if FProg^.Debug or (Length(S^.Sels) < 2) then
+    Exit;
+  first := nil;
+  elem := TyNone;
+  for i := 0 to High(S^.Sels) do
+  begin
+    if (S^.Sels[i].Kind <> selRecv) or (Copy(S^.Sels[i].Dest, 1, 5) <> 'recv.') then
+      Exit;
+    body := S^.Sels[i].Body;
+    if (body = nil) or (body^.Kind <> skBlock) or (Length(body^.Stmts) = 0) then
+      Exit;
+    asg := body^.Stmts[0];
+    if (asg = nil) or (asg^.Kind <> skAssign) or (asg^.Track <> '') or
+      (asg^.Dest = nil) or (asg^.Dest^.Kind <> ekVar) or (asg^.E = nil) or
+      (asg^.E^.Kind <> ekCall) or
+      ((asg^.E^.Name <> 'rt_int2real') and (asg^.E^.Name <> 'rt_i2s')) or
+      (Length(asg^.E^.Args) <> 1) then
+      Exit;
+    arg := asg^.E^.Args[0];
+    if (arg = nil) or (arg^.Kind <> ekVar) or (arg^.Name <> S^.Sels[i].Dest) then
+      Exit;
+    for j := 1 to High(body^.Stmts) do
+      if not NoStmt(body^.Stmts[j]) then
+        Exit;
+    if first = nil then
+    begin
+      first := asg;
+      elem := FProg^.Types[S^.Sels[i].Chan^.Typ].Elem;
+    end
+    else if (FProg^.Types[S^.Sels[i].Chan^.Typ].Elem <> elem) or
+      (asg^.E^.Name <> first^.E^.Name) or (asg^.Dest^.Typ <> first^.Dest^.Typ) or
+      not SameId(asg^.Dest^.Name, first^.Dest^.Name) then
+      Exit;
+  end;
+  for i := 0 to High(S^.Sels) do
+  begin
+    S^.Sels[i].Dest := S^.Sels[0].Dest;
+    S^.Sels[i].Body := nil;
+  end;
+  if ForwardRecv(first, Following) then
+    Exit;
+  Result := NewStmt(skBlock);
+  Result^.Line := S^.Line;
+  AddStmt(Result, S);
+  AddStmt(Result, first);
+end;
+
+{ Forward a joined conversion into the very next arithmetic operation
+  if that operand was the local's only use. JoinedRecv has removed the
+  arm stores. Replacing the operand lets NamesS check for any remaining
+  reference in the scope. Observable places keep their stores. }
+function TOpt.ForwardRecv(Asg, Consumer: PStmt): Boolean;
+var
+  scope: PStmt;
+  e, use, other: PExpr;
+  n: string;
+  left: Boolean;
+begin
+  Result := False;
+  if (FCur < 0) or (Consumer = nil) or (Consumer^.Kind <> skAssign) or
+    (Consumer^.Dest = nil) or (Consumer^.Dest^.Kind <> ekVar) or
+    (Asg^.E^.Name <> 'rt_int2real') or (Asg^.Dest^.Typ <> TyReal) then
+    Exit;
+  n := asg^.Dest^.Name;
+  e := Consumer^.E;
+  if (e = nil) or (e^.Kind <> ekBin) or (e^.Typ <> TyReal) or
+    not (e^.Bin in [boAdd, boSub, boMul, boSlash]) or (e^.L = nil) or (e^.R = nil) then
+    Exit;
+  left := (e^.L^.Kind = ekVar) and SameId(e^.L^.Name, n);
+  if left then
+  begin
+    use := e^.L;
+    other := e^.R;
+  end
+  else
+  begin
+    use := e^.R;
+    other := e^.L;
+  end;
+  if not (other^.Kind in [ekInt, ekReal, ekVar]) or (use^.Kind <> ekVar) or
+    (use^.Typ <> TyReal) or not SameId(use^.Name, n) or (FProcs[FCur].IsFunc and
+    (SameId(n, 'result') or SameId(n, FProcs[FCur].Name))) or
+    not CallerLocal(n) or FProcs[FCur].Boxing or (Length(FNested[FCur]) <> 0) then
+    Exit;
+  scope := FProcs[FCur].Body;
+  if HasAsmS(scope) or Dumps(scope) then
+    Exit;
+  if left then
+    e^.L := asg^.E
+  else
+    e^.R := asg^.E;
+  Result := not NamesS(scope, n);
+  if not Result then
+  begin
+    if left then
+      e^.L := use
+    else
+      e^.R := use;
+  end;
+end;
+
+function TOpt.FoldStmt(S: PStmt; Following: PStmt): PStmt;
 var
   i: SizeInt;
   idx: LongInt;
@@ -640,7 +756,10 @@ begin
   S^.ElseSt := Self.FoldStmt(S^.ElseSt);
   S^.Body := Self.FoldStmt(S^.Body);
   for i := 0 to High(S^.Stmts) do
-    S^.Stmts[i] := Self.FoldStmt(S^.Stmts[i]);
+    if i < High(S^.Stmts) then
+      S^.Stmts[i] := Self.FoldStmt(S^.Stmts[i], S^.Stmts[i + 1])
+    else
+      S^.Stmts[i] := Self.FoldStmt(S^.Stmts[i]);
   for i := 0 to High(S^.Arms) do
     S^.Arms[i].Body := Self.FoldStmt(S^.Arms[i].Body);
   for i := 0 to High(S^.Sels) do
@@ -648,7 +767,11 @@ begin
     S^.Sels[i].Chan := Self.FoldExpr(S^.Sels[i].Chan);
     S^.Sels[i].ValX := Self.FoldExpr(S^.Sels[i].ValX);
     S^.Sels[i].Body := Self.FoldStmt(S^.Sels[i].Body);
+    if (not FProg^.Debug) and NoStmt(S^.Sels[i].Body) then
+      S^.Sels[i].Body := nil;
   end;
+  if S^.Kind = skSelect then
+    Exit(JoinedRecv(S, Following));
   { a for whose body folded to nothing is no loop (P753) }
   if (S^.Kind = skFor) and NoStmt(S^.Body) then
   begin
@@ -3290,7 +3413,11 @@ begin
   FReach := nil;
   for i := 0 to High(Prog.Procs) do
     if (not Prog.Procs[i].IsExt) and (Prog.Procs[i].Body <> nil) then
+    begin
+      FCur := LongInt(i);
       Prog.Procs[i].Body := FoldStmt(Prog.Procs[i].Body);
+    end;
+  FCur := -1;
   Prog.Body := FoldStmt(Prog.Body);
   if FMax > 0 then
   begin
@@ -3321,7 +3448,11 @@ begin
     end;
     for i := 0 to High(Prog.Procs) do
       if (not Prog.Procs[i].IsExt) and (Prog.Procs[i].Body <> nil) then
+      begin
+        FCur := LongInt(i);
         Prog.Procs[i].Body := FoldStmt(Prog.Procs[i].Body);
+      end;
+    FCur := -1;
     Prog.Body := FoldStmt(Prog.Body);
     Prog.InitBody := FoldStmt(Prog.InitBody);
     Prog.FiniBody := FoldStmt(Prog.FiniBody);

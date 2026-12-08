@@ -430,6 +430,7 @@ def removal_controls(root, contracts):
         ('pasemit', 'haswith', 'haswith', 'body'),
         ('pasemit', 'vecins', 'vecins', 'body'),
         ('pasemit', 'hasasm', 'hasasm', 'body'),
+        ('pasemit', 'selectbodies', 'emitstmt', 'body'),
     )
     classes = {"pasparse": "tparser.", "pasopt": "topt.", "pasemit": "temitter."}
     for unit, name, expr, field in targets:
