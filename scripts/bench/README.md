@@ -11,6 +11,11 @@ b26slice, b31map and b44fma. The other 34 programs and 192 sections still
 need audited Rust twins. An explicitly requested unsupported Rust section is
 refused before building. It is never counted as a win.
 
+## Channel selection and integer-to-Double conversion
+
+- **P762 and P772.** Two buffered channels alternate a million integer receives into a Double. The comparison records the sum, native amd64 timings and the size of the select routine on both targets. [Selected receives](selectrecv/README.md)
+- **P773 through P775.** An ordered sum exercises signed conversion, loop unrolling and scheduler wakeups. Separate measurements cover the full process and the 8,192 passes over the array. [Ordered sum and scheduler measurements](inttodouble/README.md)
+
 ## Routine ID reservation (P702)
 
 On Linux amd64, this comparison uses the instructions that reserve one 64-bit

@@ -129,7 +129,7 @@ fingerprints.
 
 On 2026-12-09 the same x86-64-v3 sweep ran on CPU 10 of the Ryzen 7
 4800H, with one runtime processor, Go 1.27.4 and Rust 1.100.1.
-Each median below covers 24 independent processes per binary, rotating
+Each development-build median below covers 24 independent processes per binary, rotating
 the order and reversing it after each block. The two timing protocols
 ran separately. Both output fingerprints matched on every run.
 
@@ -151,3 +151,28 @@ distinguish launch and other fixed work from the long computation. In
 48 rotated runs, median whole-process times were 2.399 ms for P775,
 1.779 ms for Go and 1.304 ms for Rust. These include process launch,
 input setup, one pass, output and process exit.
+
+#### Installed SDK results
+
+After the native and arm64 suites finished, the installed SDK ran the same
+two timing protocols on CPU 10. Each binary had four warmups and 24 timed
+processes per protocol. All runs produced both expected fingerprints.
+The x86-64-v3 arithmetic loop had the same 358 bytes before and after P775.
+
+| Median milliseconds | Previous paslang | P775 | Go | Rust |
+|---|---:|---:|---:|---:|
+| Whole process | 27.160 | 26.542 | 26.389 | 25.078 |
+| Timed passes | 24.440 | 23.884 | 24.374 | 23.644 |
+
+A separate service test used 64 Unix socket pairs. Each client exchanged
+2,000 requests and replies of 64 bytes each. The two paslang releases’
+elapsed-time ranges overlapped on both one and four processors.
+
+In the one-pass startup experiment, the host’s transparent huge page
+policy was `always`. A diagnostic run found 10,240 KiB of anonymous huge
+pages in the writable mapping containing the runtime’s static data. Peak
+resident memory reported by the child was 10,532 KiB. Disabling huge
+pages for that process reduced the peak to 340 KiB. Across 48 interleaved
+runs per setting, the same installed one-pass binary took 2.401 ms at the
+median under the host policy and 0.504 ms with the process override.
+Selective huge-page use at startup remains open in P239.
