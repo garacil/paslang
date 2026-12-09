@@ -1,0 +1,143 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later; see COPYING. No warranty. }
+program pollinit;
+uses paslib, paslinux, pasnet;
+
+const Workers = 12;
+var
+  readers, peers: array[0..Workers-1] of Integer;
+  waiting, release, writesReady, i, a, b, started: Integer;
+  group: waitgroup;
+  mode: string;
+  payload: Byte;
+
+procedure CheckPoller(Ready, ClosedStreams: Boolean);
+var
+  fd, ctl, sets, counters: Integer;
+  path, kind: string;
+begin
+  sets := 0;
+  counters := 0;
+  if Amd64 = 1 then ctl := 72 else ctl := 25;
+  for fd := 0 to 63 do
+  begin
+    path := '/proc/self/fd/' + IntToStr(fd);
+    if not ReadLink(path, kind) then Continue;
+    if kind = 'anon_inode:[eventpoll]' then Inc(sets)
+    else if kind = 'anon_inode:[eventfd]' then
+    begin
+      Inc(counters);
+      if (Syscall(ctl, fd, 3) and 2048) = 0 then Halt(10); { O_NONBLOCK }
+    end
+    else Continue;
+    if Syscall(ctl, fd, 1) <> 1 then Halt(11); { FD_CLOEXEC }
+  end;
+  if Ready then
+  begin
+    if (sets <> 2) or (counters <> 1) then Halt(12);
+    if ClosedStreams then
+      for fd := 0 to 2 do
+        if not ReadLink('/proc/self/fd/' + IntToStr(fd), kind) or
+           ((kind <> 'anon_inode:[eventpoll]') and (kind <> 'anon_inode:[eventfd]')) then Halt(13);
+  end
+  else if (sets <> 0) or (counters <> 0) then Halt(14);
+end;
+
+procedure FirstWait(Index: Integer);
+var value: Byte;
+begin
+  AtomicAdd(@waiting, 1);
+  while AtomicLoad(release) = 0 do Yield;
+  if Odd(Index) then
+  begin
+    if WaitIo(readers[Index], 1) <> 0 then Halt(20);
+    if OsRead(readers[Index], Integer(@value), 1) <> 1 then Halt(21);
+    if value <> Index then Halt(22);
+  end
+  else
+  begin
+    if WaitIo(peers[Index], 4) <> 0 then Halt(23);
+    AtomicAdd(@writesReady, 1);
+  end;
+  group.Done;
+end;
+
+{ The kernel lists each read registration in /proc/self/fdinfo. Wait
+  until every reader is parked before sending any bytes. Waiting for
+  the first writer also keeps fdinfo's open from borrowing 0, 1 or 2
+  while the runtime creates the poller in the closed-stream case. }
+procedure WaitForReaders;
+var fd, index, entries: Integer;
+    kind, path, info: string;
+begin
+  while AtomicLoad(writesReady) = 0 do Yield;
+  for fd := 0 to 63 do
+    if ReadLink('/proc/self/fd/' + IntToStr(fd), kind) and (kind = 'anon_inode:[eventpoll]') then
+    begin
+      path := '/proc/self/fdinfo/' + IntToStr(fd);
+      repeat
+        if not ReadFile(path, info) then Halt(24);
+        entries := 0;
+        index := Pos('tfd:', info);
+        while index > 0 do
+        begin
+          Inc(entries);
+          index := Pos('tfd:', info, index + 4);
+        end;
+        { The read set always also contains the wake counter and write set. }
+        if entries = Workers div 2 + 2 then Exit;
+        Yield;
+      until False;
+    end;
+  Halt(25);
+end;
+
+begin
+  mode := ParamStr(1);
+  if mode = 'failure' then
+  begin
+    Sleep(2);
+    Halt(30); { an initialization failure must terminate the process }
+  end;
+  if not UnixPair(a, b) then Halt(31);
+  if (OsClose(a) <> 0) or (OsClose(b) <> 0) then Halt(32);
+  { Let the monitor scan the runnable process repeatedly without a timer. }
+  started := Nanotime;
+  while Nanotime - started < 15000000 do Yield;
+  CheckPoller(False, False);
+  if mode = 'cold' then Halt(0);
+  if mode = 'timer' then
+  begin
+    started := Nanotime;
+    Sleep(5);
+    if Nanotime - started < 5000000 then Halt(33);
+    CheckPoller(True, False);
+    Halt(0);
+  end;
+  group.Add(Workers);
+  for i := 0 to Workers-1 do
+  begin
+    if not UnixPair(readers[i], peers[i]) then Halt(34);
+    pas FirstWait(i);
+  end;
+  while AtomicLoad(waiting) <> Workers do Yield;
+  if mode = 'closed' then
+    for i := 0 to 2 do
+      if OsClose(i) <> 0 then Halt(35);
+  AtomicStore(release, 1);
+  WaitForReaders;
+  for i := 0 to Workers-1 do
+    if Odd(i) then
+    begin
+      payload := Byte(i);
+      if OsWrite(peers[i], Integer(@payload), 1) <> 1 then Halt(36);
+    end;
+  group.Wait;
+  CheckPoller(True, mode = 'closed');
+  for i := 0 to Workers-1 do
+  begin
+    OsClose(readers[i]);
+    OsClose(peers[i]);
+  end;
+end.

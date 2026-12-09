@@ -1,0 +1,93 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gc_poll_resources;
+uses pasheap;
+
+var
+  held: array[0..3] of array of Byte;
+  oldLimit, newLimit: array[0..1] of Integer;
+  slots, resourceCall, closeCall, fcntlCall, i: Integer;
+  arg: string;
+  gcgate, timerDone: Integer;
+  overlap: Boolean;
+
+{ The overlap fixture stops the optional reservation after obtaining one
+  fd, then releases it as soon as the timer enters mandatory setup. }
+procedure Timer;
+begin
+  while AtomicLoad(gcgate) = 0 do Yield;
+  Sleep(1);
+  AtomicStore(timerDone, 1);
+end;
+
+{ Make an allocating routine need the background collector, and prove that
+  full collections finish even when its descriptors cannot be allocated. }
+procedure ForceMajors;
+var step, young, firstFull, full: Integer;
+begin
+  GcProbeGenerationStages(young, firstFull);
+  for step := 1 to 8192 do
+  begin
+    if not GcConfigure(0, 262144) then Halt(2);
+    held[step mod 4] := nil;
+    SetLength(held[step mod 4], 65536 + 8 * (step mod 10));
+    held[step mod 4][High(held[step mod 4])] := Byte(step mod 127);
+    Yield;
+    GcProbeGenerationStages(young, full);
+    if full - firstFull >= 6 then Exit;
+  end;
+  Halt(3);
+end;
+
+function Flags(Fd: Integer): Integer;
+begin
+  Result := Syscall(fcntlCall, Fd, 1); { F_GETFD }
+end;
+
+begin
+  arg := ParamStr(1);
+  overlap := arg = 'race';
+  if overlap then slots := 3
+  else
+  begin
+    if Length(arg) <> 1 then Halt(1);
+    slots := Ord(arg[1]) - Ord('0');
+  end;
+  if (slots < 0) or (slots > 4) then Halt(1);
+  if Amd64 = 1 then begin resourceCall := 302; closeCall := 3; fcntlCall := 72; end
+  else begin resourceCall := 261; closeCall := 57; fcntlCall := 25; end;
+  for i := 0 to 2 do if Flags(i) < 0 then Halt(4);
+  for i := 3 to 6 do if Flags(i) <> -9 then Halt(5);
+  if Syscall(resourceCall, 0, 7, 0, @oldLimit) <> 0 then Halt(6);
+  newLimit[0] := 3 + slots;
+  newLimit[1] := oldLimit[1];
+  if Syscall(resourceCall, 0, 7, @newLimit, 0) <> 0 then Halt(7);
+  if overlap then pas Timer;
+  ForceMajors;
+  if overlap then
+  begin
+    while AtomicLoad(timerDone) = 0 do Yield;
+    if AtomicLoad(gcgate) <> 2 then Halt(16);
+    if GcProbeCoordinatorFd >= 0 then Halt(17);
+    for i := 3 to 5 do if Flags(i) <> 1 then Halt(18);
+    if Flags(6) <> -9 then Halt(19);
+    Exit;
+  end;
+  for i := 3 to 6 do
+    if slots = 4 then
+    begin
+      if Flags(i) <> 1 then Halt(8); { every permanent fd is close-on-exec }
+    end
+    else if Flags(i) <> -9 then Halt(9); { every provisional fd released }
+  if slots < 4 then
+    if Syscall(closeCall, 0) <> 0 then Halt(10);
+  if Syscall(resourceCall, 0, 7, @oldLimit, 0) <> 0 then Halt(11);
+  ForceMajors;
+  if slots < 4 then
+  begin
+    if (GcProbeCoordinatorFd <> 0) or (Flags(0) <> 1) then Halt(12);
+    for i := 3 to 5 do if Flags(i) <> 1 then Halt(13);
+    if Flags(6) <> -9 then Halt(14);
+  end;
+  if HeapCheck <> 0 then Halt(15);
+end.

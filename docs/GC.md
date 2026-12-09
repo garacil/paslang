@@ -1091,8 +1091,10 @@ young collection.
 
 Until the heap asks for a second full collection, the routine that
 allocates runs them. Then the runtime makes a routine of its own for
-the full collections that are due, which waits on an eventfd made at
-the program's start beside the poller's. It has no number and is not
+the full collections that are due. The runtime opens its eventfd and
+initializes the shared poller when it first needs this worker. If Linux
+cannot provide the descriptors, the allocating routine continues to run
+full collections and later cycles can retry. The worker has no number and is not
 counted among the program's routines, the debugger does not list it,
 it does not keep the program alive, and a deadlock is still reported
 with it asleep. A program that never needs it has the two threads it

@@ -15290,10 +15290,13 @@ socket or standard input, parks: its registers and stack pointer are
 saved in the G and the thread picks the next runnable routine. A
 routine that another one readies goes first in line on the thread that
 readied it, so a send and the receive it wakes cost no thread switch.
-When nothing is runnable a thread looks for work for a short while and
-then sleeps: one thread waits in `epoll_wait` for events and timers,
-the others on a futex until they are needed; an idle program uses no
-CPU. The poller adds a new descriptor on its first wait and rearms
+When nothing is runnable, a thread looks for work briefly and then sleeps
+on a futex. The first timer or wait for descriptor readiness creates the
+two epoll sets and their wake eventfd. Concurrent first waits share one
+initialization. From then on one idle thread can wait in `epoll_wait` for
+events and timers while the others sleep on their futexes. The background
+collector opens its own eventfd when it needs a worker.
+The poller adds a new descriptor on its first wait and rearms
 a known entry for another wait. The timers are heaps of routines by
 wake time, one in each P under that P's own lock. These heaps use base
 pages so a single timer uses one page of the reserved space.

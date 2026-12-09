@@ -68,6 +68,7 @@ procedure PasGcCoordinator(Fd: Integer);
 procedure GcProbeMode(Minor: Boolean);
 procedure GcProbeAutomatic(MinorsBetweenMajors: Integer);
 procedure GcProbeGenerationStages(out Minors, Majors: Integer);
+function GcProbeCoordinatorFd: Integer;
 function GcProbeMinorsBeforeMajor: Integer;
 procedure GcProbeStore(Destination, Value: Pointer);
 function PasGcRead(Nr, Fd: Integer; Dest: Pointer; Bytes: Integer): Integer;
@@ -550,8 +551,8 @@ var
   GcProbeReads, GcProbeDeferred: Integer;
   ConcurrentProbe, ProbeContinue: Integer;
   ProbeAllocYield, ProbeSteady, BackgroundPolicy: Boolean;
-  CoordinatorFdPlusOne, CoordinatorPending, CoordinatorMade, CoordinatorWanted: Integer;
-  CoordinatorEventFd: Integer;
+  CoordinatorFdPlusOne, CoordinatorPending, CoordinatorCreatedFdPlusOne, CoordinatorWanted: Integer;
+  CoordinatorEnabled: Boolean;
   { 1 while a full mark traces the heap beside the program with the
     Ms that have nothing to run (TraceProbeShared). }
   HelpOpen: Integer;
@@ -3680,7 +3681,7 @@ begin
             if (pm <> 0) and (AtomicLoad(PInt(pm)^) = m) then
             begin
               fd := PInt(RdW(H0 + HEvFdAt))^;
-              if fd <> 0 then
+              if fd >= 0 then
               begin
                 one := 1;
                 if Amd64 = 1 then
@@ -4884,7 +4885,7 @@ end;
 { The generations on, when every unit of the program tells the collector
   of its stores (Capability, the linker's count). }
 procedure PasGcStart(Capability: Pointer);
-var h0, sp, fd, nr: Integer;
+var h0, sp: Integer;
 begin
   h0 := GcHeapState;
   if (h0 = 0) or (PInt(Capability)^ = 0) then Exit;
@@ -4914,20 +4915,52 @@ begin
     were still being made (scripts/check_jsonconst.py). The globals of a
     program are few beside its heap; the log stays for a measurement. }
   GcProbeAutomatic(3);
-  { The descriptor the routine of the background collections will wait
-    on (eventfd2, EFD_CLOEXEC or EFD_NONBLOCK: 290 on amd64 and 19 on
-    arm64, Go's zsysnum_linux_*.go), made now, as the runtime makes its
-    poller's before the program's first statement: a program that
-    counts its descriptors when it starts and when it ends finds the
-    same (testdata/http2fake), whenever the routine itself is made
-    (PasGcCoordinatorDue). With one P there is neither. }
-  if ProbeSteady and (RdW(h0 + HNProc) > 1) then
+  CoordinatorEnabled := ProbeSteady and (RdW(h0 + HNProc) > 1);
+end;
+
+{ A new runtime reserves the coordinator's eventfd under the same lock
+  as the scheduler's poller, so a failed optional reservation cannot
+  exhaust descriptors needed by a simultaneous application wait.
+  -4096 is outside Linux's errno range and denotes the absent entry in
+  an older runtime whose poller was already open at process entry. }
+function CoordinatorFd: Integer;
+var nr: Integer;
+begin
+  asm amd64 (Result: out rax)
+    .weak rt_coordfd
+    movq rt_coordfd@GOTPCREL(%rip), %rcx
+    movq $-4096, %rax
+    testq %rcx, %rcx
+    jz 1f
+    call *%rcx
+    1:
+  end;
+  asm arm64 (Result: out x0)
+    .weak rt_coordfd
+    adrp x16, :got:rt_coordfd
+    ldr x16, [x16, :got_lo12:rt_coordfd]
+    mov x0, #-4096
+    cbz x16, 1f
+    str x30, [sp, #-16]!
+    blr x16
+    ldr x30, [sp], #16
+    1:
+  end;
+  if Result = -4096 then
   begin
     if Amd64 = 1 then nr := 290 else nr := 19;
-    fd := Syscall(nr, 0, 526336);
-    if fd >= 0 then
-      CoordinatorEventFd := fd + 1;
+    repeat
+      Result := BootCall(nr, 0, 526336, 0);
+    until Result <> -4;
   end;
+end;
+
+{ The descriptor used by the background collector, or -1. A program
+  checking its own descriptor lifetimes can identify this process-wide
+  resource even when the first automatic full collection starts it. }
+function GcProbeCoordinatorFd: Integer;
+begin
+  Result := AtomicLoad(CoordinatorCreatedFdPlusOne) - 1;
 end;
 
 { Asked by rt_gccollect after each cycle, on the collector's own stack
@@ -4936,21 +4969,21 @@ end;
   that was due had to be run by a routine that allocates (GcDue wanted
   the routine and there was none), in a program with generations and
   more than one P; with one, the routine that allocates always runs
-  them. The result is 0, or one more than the descriptor on which
-  that routine is to wait, the one PasGcStart made. An M starts when
-  there is work for it (P91): a program whose heap never asks for a
-  second full collection, or that collects only when it says so
-  (GcCollect), has neither the routine nor a thread for it
-  (testdata/lazym). Made at the program's start, the routine was work
-  for a second M at the first system call; made after the first
-  collection, a thread started for it with PASLANG_GCWORKERS=1. }
+  them. Create the eventfd at the same time as its only user. The
+  collection claim serializes creation. A process at its descriptor
+  limit keeps collecting synchronously and can try again after the
+  next cycle. The result is one plus the fd, including descriptor zero,
+  or zero when no coordinator should start. }
 function PasGcCoordinatorDue: Integer;
+var fd: Integer;
 begin
   Result := 0;
-  if (CoordinatorMade <> 0) or (AtomicLoad(CoordinatorWanted) = 0) then Exit;
-  if not BackgroundPolicy or (CoordinatorEventFd = 0) then Exit;
-  CoordinatorMade := 1;
-  Result := CoordinatorEventFd;
+  if (CoordinatorCreatedFdPlusOne <> 0) or (AtomicLoad(CoordinatorWanted) = 0) then Exit;
+  if not CoordinatorEnabled or not BackgroundPolicy then Exit;
+  fd := CoordinatorFd;
+  if fd < 0 then Exit;
+  AtomicStore(CoordinatorCreatedFdPlusOne, fd + 1);
+  Result := fd + 1;
 end;
 
 { An explicit collection still completes a full mark and sweep.

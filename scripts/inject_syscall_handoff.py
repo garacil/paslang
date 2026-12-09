@@ -35,10 +35,10 @@ def setregister(name, number):
     gdb.execute(f"set ${name} = {number}")
 
 
-# QEMU's user-mode stub stops the selected thread. At rt_ioinit the
+# QEMU's user-mode stub stops the selected thread. At the end of rt_initsched the
 # boot thread has set up the Ps and M0. Sysmon starts later, so the
 # detector sees stable scheduler counters in each case.
-boot = gdb.Breakpoint("*rt_ioinit", internal=True)
+boot = gdb.Breakpoint("*'.is_done'", internal=True)
 gdb.execute("continue" if arm else "run")
 if boot.hit_count != 1 or len(gdb.selected_inferior().threads()) != 1 or word("rt_mstarted") != 1:
     raise gdb.GdbError("detector probe requires the initialized scheduler with one M")

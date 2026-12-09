@@ -10,7 +10,7 @@
 program http2fake;
 
 uses
-  sysutils, pasnet, pasconn, pastls, pashttp2;
+  sysutils, pasnet, pasconn, pastls, pashttp2, pasheap;
 
 const
   { how long the peer waits for a frame that must come: a failure when
@@ -2467,19 +2467,27 @@ begin
   Group('connections the unit makes');
 end;
 
-{ the lowest descriptor that is free: a pair of sockets takes it. It
-  is the same after every connection of the test as before the first
-  when each gave back what it had opened }
-function LowestFree: Integer;
+{ A socket pair borrows the two lowest free descriptors. If the collector
+  later takes the first for its coordinator, the second is the expected
+  lowest free descriptor after all connections close. }
+function LowestFree(out NextFree: Integer): Integer;
 var
   a, b: Integer;
 begin
   Result := -1;
+  NextFree := -1;
   if not UnixPair(a, b) then
     Exit;
-  Result := a;
-  if b < a then
+  if a < b then
+  begin
+    Result := a;
+    NextFree := b;
+  end
+  else
+  begin
     Result := b;
+    NextFree := a;
+  end;
   TcpClose(a);
   TcpClose(b);
 end;
@@ -2497,17 +2505,18 @@ begin
     nr := 72;
   Result := 0;
   for fd := 0 to 4095 do
-    if Syscall(nr, fd, 1) >= 0 then
+    if (Syscall(nr, fd, 1) >= 0) and (fd <> GcProbeCoordinatorFd) then
       Inc(Result);
 end;
 
 var
-  before, opened: Integer;
+  before, nextFree, after, unused, opened, remaining: Integer;
 
 begin
   if ParamCount = 0 then
   begin
-    before := LowestFree;
+    Sleep(1); { include the runtime poller in both descriptor counts }
+    before := LowestFree(nextFree);
     opened := OpenCount;
     KeptBegin;
     Shapes;
@@ -2524,10 +2533,13 @@ begin
     KeptEnd;
     { every routine of a connection that was disposed of has ended, or
       Dispose had not come back; its descriptors are given back too }
-    Check((before >= 0) and (LowestFree = before), 'a descriptor was left open: the lowest free was ' + IntToStr(before) +
-      ' and is ' + IntToStr(LowestFree));
-    Check(OpenCount = opened, 'descriptors were left open: ' + IntToStr(opened) + ' were open at the start and ' +
-      IntToStr(OpenCount) + ' are now');
+    after := LowestFree(unused);
+    if before = GcProbeCoordinatorFd then before := nextFree;
+    Check((before >= 0) and (after = before), 'a descriptor was left open: expected the lowest free to be ' +
+      IntToStr(before) + ' and it is ' + IntToStr(after));
+    remaining := OpenCount;
+    Check(remaining = opened, 'descriptors were left open: ' + IntToStr(opened) + ' were open at the start and ' +
+      IntToStr(remaining) + ' are now');
     Group('nothing left behind');
   end
   else if ParamStr(1) = 'numbers' then

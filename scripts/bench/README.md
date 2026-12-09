@@ -16,6 +16,13 @@ refused before building. It is never counted as a win.
 - **P762 and P772.** Two buffered channels alternate a million integer receives into a Double. The comparison records the sum, native amd64 timings and the size of the select routine on both targets. [Selected receives](selectrecv/README.md)
 - **P773 through P775.** An ordered sum exercises signed conversion, loop unrolling and scheduler wakeups. Separate measurements cover the full process and the 8,192 passes over the array. [Ordered sum and scheduler measurements](inttodouble/README.md)
 
+## First network poll and socket echo
+
+The firstpoll programs time two successive 64-byte echoes on separate Unix
+socketpairs in one process. The first exchange includes any lazy poller
+initialization. The second uses the same process after both peers have
+finished. [Workload and measurements](firstpoll/README.md)
+
 ## Routine ID reservation (P702)
 
 On Linux amd64, this comparison uses the instructions that reserve one 64-bit

@@ -1431,6 +1431,7 @@ type
     procedure EmitXxh3Arm;
     procedure EmitMapGetStrArm;
     procedure EmitScheduler;
+    procedure BranchPollReady(Ready: Boolean; const Target: string);
     procedure EmitPasEntry(const Entry, Start, Glob: string);
     procedure EmitPasEntryArm(const Entry, Start, Sfx: string);
     procedure EmitChan;
@@ -46559,6 +46560,26 @@ begin
   end;
 end;
 
+{ Go runtime/netpoll.go netpollGenericInit publishes the whole poller.
+  A separate word lets Linux return descriptor zero. An acquire orders
+  all subsequent descriptor reads (Arm ARM LDAR; Intel SDM 3A 11.2.3). }
+procedure TEmitter.BranchPollReady(Ready: Boolean; const Target: string);
+begin
+  if FArm then
+  begin
+    LeaS('rt_pollready', 'x16');
+    Line('  ldar w16, [x16]');
+    if Ready then Line('  cbnz w16, ' + Target)
+    else Line('  cbz w16, ' + Target);
+  end
+  else
+  begin
+    Line('  cmpl $0, rt_pollready(%rip)');
+    if Ready then Line('  jne ' + Target)
+    else Line('  je ' + Target);
+  end;
+end;
+
 procedure TEmitter.EmitScheduler;
 begin
   { M: 128 bytes. 0 id, 8 p, 16 curg, 32 syssp.
@@ -47152,8 +47173,7 @@ begin
   Line('.fr_steal:');
   { the poller first (1.1.1): a routine a descriptor woke goes to this
     P's runnext and is taken here, before this M steals from another }
-  Line('  cmpq $0, rt_epfd(%rip)');
-  Line('  je .fr_steal0');
+  BranchPollReady(False, '.fr_steal0');
   Line('  call rt_netpoll0');
   Line('  movq 8(%r13), %rdi');
   Line('  call rt_runqget');
@@ -47478,6 +47498,7 @@ begin
   Line('  movq $1, %rax');
   Line('  xchgq %rax, 120(%r13)');
   Line('  lock incq rt_nidle(%rip)');
+  BranchPollReady(False, '.ml_sleep');
   Line('  xorq %rax, %rax');
   Line('  movq %r13, %rcx');
   Line('  lock cmpxchgq %rcx, rt_pollerm(%rip)');
@@ -48382,8 +48403,6 @@ begin
     the M that drains the eventfd lets the next one through (P350). }
   Line('rt_poke:');
   Line('  movq rt_evfd(%rip), %rdi');
-  Line('  testq %rdi, %rdi');
-  Line('  jz .pk2_done');
   Line('  movl $1, %eax');
   Line('  xchgl %eax, rt_wakesig(%rip)');
   Line('  testl %eax, %eax');
@@ -48409,19 +48428,67 @@ begin
     descriptor from NewFile is polled only when it already was
     nonblocking): a blocking stream blocks in rt_syscall, which hands
     its P over (P178), and one found nonblocking parks on the poller. }
+  { Reserve the optional collector descriptor under the same lock as
+    the poller. If only three slots are free, a competing first socket
+    wait can use all three once the optional attempt gives them back. }
+  Line('.globl rt_coordfd');
+  Line('rt_coordfd:');
+  Line('  pushq %rbx');
+  Line('  leaq rt_iolock(%rip), %rdi');
+  Line('  call rt_lock');
+  Line('.ii_event:');
+  Line('  xorq %rdi, %rdi');
+  Line('  movl $526336, %esi');
+  Line('  movl $290, %eax');
+  Line('  syscall');
+  Line('  cmpq $-4, %rax');
+  Line('  je .ii_event');
+  Line('  movq %rax, %rbx');
+  Line('  testq %rax, %rax');
+  Line('  js .ii_coordout');
+  Line('  call .ii_init');
+  Line('  testl %eax, %eax');
+  Line('  jz .ii_coordout');
+  Line('  movq %rbx, %rdi');
+  Line('  movl $3, %eax');
+  Line('  syscall');
+  Line('  movq $-1, %rbx');
+  Line('.ii_coordout:');
+  Line('  leaq rt_iolock(%rip), %rdi');
+  Line('  call rt_unlock');
+  Line('  movq %rbx, %rax');
+  Line('  popq %rbx');
+  Line('  ret');
   Line('rt_ioinit:');
+  Line('  leaq rt_iolock(%rip), %rdi');
+  Line('  call rt_lock');
+  Line('  call .ii_init');
+  Line('  testl %eax, %eax');
+  Line('  jnz .ii_fatal');
+  Line('  leaq rt_iolock(%rip), %rdi');
+  Line('  jmp rt_unlock');
+  Line('.ii_fatal:');
+  Line('  leaq rt_iolock(%rip), %rdi');
+  Line('  call rt_unlock');
+  Line('  jmp rt_dieepoll');
+  { The caller holds rt_iolock. Release-publish only after both ADDs
+    succeed. On failure close exactly the descriptors acquired here. }
+  Line('.ii_init:');
+  BranchPollReady(True, '.ii_ready');
+  Line('  subq $16, %rsp');
   Line('  movq $524288, %rdi');
   Line('  movq $291, %rax');
   Line('  syscall');
   Line('  testq %rax, %rax');
-  Line('  js rt_dieepoll');
+  Line('  js .ii_failed');
   Line('  movq %rax, rt_epfd(%rip)');
   Line('  xorq %rdi, %rdi');
   Line('  movq $526336, %rsi');
   Line('  movq $290, %rax');
   Line('  syscall');
+  Line('  testq %rax, %rax');
+  Line('  js .ii_closeep');
   Line('  movq %rax, rt_evfd(%rip)');
-  Line('  subq $16, %rsp');
   Line('  movl $1, (%rsp)');
   Line('  movq $1, 4(%rsp)');
   Line('  movq rt_epfd(%rip), %rdi');
@@ -48430,6 +48497,8 @@ begin
   Line('  movq %rsp, %r10');
   Line('  movq $233, %rax');
   Line('  syscall');
+  Line('  testq %rax, %rax');
+  Line('  js .ii_closeev');
   { the writers' set (P667, at rt_pollpark), a member of the first for
     reading, level-triggered: its event carries 2 where a wait's carries
     its token and the eventfd's 1 }
@@ -48437,7 +48506,7 @@ begin
   Line('  movq $291, %rax');
   Line('  syscall');
   Line('  testq %rax, %rax');
-  Line('  js rt_dieepoll');
+  Line('  js .ii_closeev');
   Line('  movq %rax, rt_epfdw(%rip)');
   Line('  movl $1, (%rsp)');
   Line('  movq $2, 4(%rsp)');
@@ -48447,7 +48516,28 @@ begin
   Line('  movq %rsp, %r10');
   Line('  movq $233, %rax');
   Line('  syscall');
+  Line('  testq %rax, %rax');
+  Line('  js .ii_closewriters');
+  Line('  movl $1, rt_pollready(%rip)');
   Line('  addq $16, %rsp');
+  Line('.ii_ready:');
+  Line('  xorl %eax, %eax');
+  Line('  ret');
+  Line('.ii_closewriters:');
+  Line('  movq rt_epfdw(%rip), %rdi');
+  Line('  movl $3, %eax');
+  Line('  syscall');
+  Line('.ii_closeev:');
+  Line('  movq rt_evfd(%rip), %rdi');
+  Line('  movl $3, %eax');
+  Line('  syscall');
+  Line('.ii_closeep:');
+  Line('  movq rt_epfd(%rip), %rdi');
+  Line('  movl $3, %eax');
+  Line('  syscall');
+  Line('.ii_failed:');
+  Line('  addq $16, %rsp');
+  Line('  movq $-1, %rax');
   Line('  ret');
   Line('');
   { rt_now: CLOCK_MONOTONIC in ns through the vDSO's clock_gettime when
@@ -48708,6 +48798,9 @@ begin
   Line('rt_tadd:');
   Line('  pushq %rbx');
   Line('  movq %rsi, %rbx');
+  BranchPollReady(True, '.ta_pollready');
+  Line('  call rt_ioinit');
+  Line('.ta_pollready:');
   Line('  leaq 2160(%rbx), %rdi');
   Line('  call rt_lock');
   Line('  movq 2168(%rbx), %rax');
@@ -48966,8 +49059,6 @@ begin
   Line('  testq %rax, %rax');
   Line('  jnz .ip_g');
   Line('  movq rt_epfd(%rip), %rdi');
-  Line('  testq %rdi, %rdi');
-  Line('  jz .ip_none');
   { The last look found nothing: this M sleeps (rt_msleep), and when it
     is the last one to, checks for a deadlock (1.0.139). }
   Line('  call rt_msleepin');
@@ -49037,7 +49128,6 @@ begin
   Line('  jmp .ip_ev');
   Line('.ip_ed:');
   Line('  addq $192, %rsp');
-  Line('.ip_none:');
   Line('  xorq %rax, %rax');
   Line('  addq $8, %rsp');
   Line('  popq %r12');
@@ -49061,8 +49151,6 @@ begin
   Line('  pushq %rbx');
   Line('  pushq %r12');
   Line('  movq rt_epfd(%rip), %rdi');
-  Line('  testq %rdi, %rdi');
-  Line('  jz .np_none');
   Line('  subq $192, %rsp');
   Line('  movq %rsp, %rsi');
   Line('  movq $16, %rdx');
@@ -49098,7 +49186,6 @@ begin
   Line('  jmp .np_ev');
   Line('.np_ed:');
   Line('  addq $192, %rsp');
-  Line('.np_none:');
   Line('  popq %r12');
   Line('  popq %rbx');
   Line('  ret');
@@ -49241,8 +49328,7 @@ begin
   Line('.sm_poll_io:');
   Line('  cmpq $0, rt_polluntil(%rip)');
   Line('  jne .sm_chk');
-  Line('  cmpq $0, rt_epfd(%rip)');
-  Line('  je .sm_chk');
+  BranchPollReady(False, '.sm_chk');
   Line('  subq rt_lastpoll(%rip), %rax');
   Line('  cmpq $10000000, %rax');
   Line('  jb .sm_chk');
@@ -49482,6 +49568,9 @@ begin
   Line('  movq $0, (%rsp)');
   Line('  jmp .wi_cas0');
   Line('.wi_fd:');
+  BranchPollReady(True, '.wi_registeredset');
+  Line('  call rt_ioinit');
+  Line('.wi_registeredset:');
   Line('  subq $16, %rsp');
   Line('  movq $0, 8(%rsp)');
   Line('  movl %r12d, (%rsp)');
@@ -54250,7 +54339,6 @@ begin
   Line('  movq $2, rt_stderr+32(%rip)');
   Line('  movq $1, rt_nlive(%rip)');
   Line('  call rt_initsched');
-  Line('  call rt_ioinit');
   Line('  movq $8192, %rdi');
   Line('  call rt_mmap');
   Line('  leaq 8192(%rax), %rsi');
@@ -55819,8 +55907,6 @@ begin
   Line('.weak p_f.11_pasroutines14_paspollclosing');
   Line('.weak p_f.11_pasroutines13_paspollclosed');
   Line('rt_closeout:');
-  Line('  cmpq $0, rt_epfd(%rip)');
-  Line('  je .co_ret');
   Line('  pushq %rax');
   Line('  leaq p_f.11_pasroutines14_paspollclosing(%rip), %rax');
   Line('  testq %rax, %rax');
@@ -55828,6 +55914,7 @@ begin
   Line('  call rt_gocall');
   Line('  movb $1, 258(%r14)');
   Line('.co_set:');
+  BranchPollReady(False, '.co_done');
   Line('  pushq %rdi');
   Line('  pushq %rsi');
   Line('  pushq %rdx');
@@ -55869,8 +55956,8 @@ begin
   Line('  popq %rdx');
   Line('  popq %rsi');
   Line('  popq %rdi');
+  Line('.co_done:');
   Line('  popq %rax');
-  Line('.co_ret:');
   Line('  ret');
   Line('');
   { rt_syscall: the Syscall builtin. rax the number, rdi, rsi, rdx, r10,
@@ -59761,6 +59848,10 @@ begin
     { Same header as a print stream. Bytes at +40 stay zero. }
     Line('rt_reportlock:');
     Line('  .zero 64');
+    Line('rt_iolock:');
+    Line('  .long 0');
+    Line('rt_pollready:');
+    Line('  .long 0');
     Line('rt_epfd:');
     Line('  .quad 0');
     { The set of the waits for writing alone (P667), itself a member of
@@ -65931,8 +66022,7 @@ begin
   Line('  bl rt_globgetbatch');
   Line('  cbnz x0, .fr_done');
   Line('.fr_steal:');
-  LdS('rt_epfd', 'x9');
-  Line('  cbz x9, .fr_steal0');
+  BranchPollReady(False, '.fr_steal0');
   Line('  bl rt_netpoll0');
   Line('  ldr x0, [x21, #8]');
   Line('  bl rt_runqget');
@@ -66265,6 +66355,7 @@ begin
   Line('  add x10, x10, #1');
   Line('  stlxr w11, x10, [x9]');
   Line('  cbnz w11, .ml_inc');
+  BranchPollReady(False, '.ml_sleep');
   LeaS('rt_pollerm', 'x9');
   Line('.ml_pcas:');
   Line('  ldaxr x10, [x9]');
@@ -67201,7 +67292,6 @@ begin
   Line('  ret');
   Line('rt_poke:');
   LdS('rt_evfd', 'x0');
-  Line('  cbz x0, .pk2_done');
   { one write while a wake is pending, as on amd64 (P350): an exchange,
     SWPAL with the atomics (ARM DDI 0487 M.c C6.2.467, FEAT_LSE: the old
     word loaded with acquire, the new stored with release), else an
@@ -67231,20 +67321,69 @@ begin
   Line('  ret');
   { as on amd64: the poller, and the standard streams keep the flags
     the program found (P217) }
+  { Reserve the optional collector descriptor under the same lock as
+    the poller. If only three slots are free, a competing first socket
+    wait can use all three once the optional attempt gives them back. }
+  Line('.globl rt_coordfd');
+  Line('rt_coordfd:');
+  Line('  stp x19, x30, [sp, #-16]!');
+  LeaS('rt_iolock', 'x0');
+  Line('  bl rt_lock');
+  Line('.ii_event:');
+  Line('  mov x0, xzr');
+  Line('  movz x1, #0x800');
+  Line('  movk x1, #0x8, lsl #16');
+  Line('  mov x8, #19');
+  Line('  svc #0');
+  Line('  cmn x0, #4');
+  Line('  b.eq .ii_event');
+  Line('  mov x19, x0');
+  Line('  tbnz x0, #63, .ii_coordout');
+  Line('  bl .ii_init');
+  Line('  cbz x0, .ii_coordout');
+  Line('  mov x0, x19');
+  Line('  mov x8, #57');
+  Line('  svc #0');
+  Line('  mov x19, #-1');
+  Line('.ii_coordout:');
+  LeaS('rt_iolock', 'x0');
+  Line('  bl rt_unlock');
+  Line('  mov x0, x19');
+  Line('  ldp x19, x30, [sp], #16');
+  Line('  ret');
   Line('rt_ioinit:');
+  Line('  str x30, [sp, #-16]!');
+  LeaS('rt_iolock', 'x0');
+  Line('  bl rt_lock');
+  Line('  bl .ii_init');
+  Line('  cbnz x0, .ii_fatal');
+  Line('  ldr x30, [sp], #16');
+  LeaS('rt_iolock', 'x0');
+  Line('  b rt_unlock');
+  Line('.ii_fatal:');
+  LeaS('rt_iolock', 'x0');
+  Line('  bl rt_unlock');
+  Line('  ldr x30, [sp], #16');
+  Line('  b rt_dieepoll');
+  { The caller holds rt_iolock. Release-publish only after both ADDs
+    succeed. On failure close exactly the descriptors acquired here. }
+  Line('.ii_init:');
+  BranchPollReady(True, '.ii_ready');
+  Line('  sub sp, sp, #16');
   Line('  mov x0, #524288');
   Line('  mov x8, #20');
   Line('  svc #0');
   Line('  cmp x0, #0');
-  Line('  b.lt rt_dieepoll');
+  Line('  b.lt .ii_failed');
   StS('x0', 'rt_epfd');
   Line('  mov x0, xzr');
   Line('  movz x1, #0x800');
   Line('  movk x1, #0x8, lsl #16');
   Line('  mov x8, #19');
   Line('  svc #0');
+  Line('  cmp x0, #0');
+  Line('  b.lt .ii_closeep');
   StS('x0', 'rt_evfd');
-  Line('  sub sp, sp, #16');
   Line('  mov w9, #1');
   Line('  str w9, [sp]');
   Line('  mov x9, #1');
@@ -67255,13 +67394,15 @@ begin
   Line('  mov x3, sp');
   Line('  mov x8, #21');
   Line('  svc #0');
+  Line('  cmp x0, #0');
+  Line('  b.lt .ii_closeev');
   { the writers' set, as on amd64 (P667): epoll_create1 is 20 and
     epoll_ctl 21 here; its event in the first set carries 2 }
   Line('  mov x0, #524288');
   Line('  mov x8, #20');
   Line('  svc #0');
   Line('  cmp x0, #0');
-  Line('  b.lt rt_dieepoll');
+  Line('  b.lt .ii_closeev');
   StS('x0', 'rt_epfdw');
   Line('  mov w9, #1');
   Line('  str w9, [sp]');
@@ -67273,7 +67414,30 @@ begin
   Line('  mov x3, sp');
   Line('  mov x8, #21');
   Line('  svc #0');
+  Line('  cmp x0, #0');
+  Line('  b.lt .ii_closewriters');
+  LeaS('rt_pollready', 'x16');
+  Line('  mov w9, #1');
+  Line('  stlr w9, [x16]');
   Line('  add sp, sp, #16');
+  Line('.ii_ready:');
+  Line('  mov x0, xzr');
+  Line('  ret');
+  Line('.ii_closewriters:');
+  LdS('rt_epfdw', 'x0');
+  Line('  mov x8, #57');
+  Line('  svc #0');
+  Line('.ii_closeev:');
+  LdS('rt_evfd', 'x0');
+  Line('  mov x8, #57');
+  Line('  svc #0');
+  Line('.ii_closeep:');
+  LdS('rt_epfd', 'x0');
+  Line('  mov x8, #57');
+  Line('  svc #0');
+  Line('.ii_failed:');
+  Line('  add sp, sp, #16');
+  Line('  mov x0, #-1');
   Line('  ret');
   { Sleep, as on amd64: G+208 is the wake time in ns, G+216 links the
     sleepers under rt_glock; rt_checktimers readies the due ones and
@@ -67517,6 +67681,9 @@ begin
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
   Line('  mov x19, x1');
+  BranchPollReady(True, '.ta_pollready');
+  Line('  bl rt_ioinit');
+  Line('.ta_pollready:');
   Line('  add x0, x19, #2160');
   Line('  bl rt_lock');
   Line('  ldr x20, [x19, #2168]');
@@ -67730,8 +67897,6 @@ begin
     is the last one to. }
   Line('  bl rt_findrunnable');
   Line('  cbnz x0, .aip_g');
-  LdS('rt_epfd', 'x0');
-  Line('  cbz x0, .aip_none');
   Line('  bl rt_msleepin');
   { the deadline it sleeps to, as on amd64 (P352) }
   StS('x24', 'rt_polluntil');
@@ -67798,7 +67963,6 @@ begin
   Line('  b .aip_ev');
   Line('.aip_ed:');
   Line('  add sp, sp, #256');
-  Line('.aip_none:');
   Line('  mov x0, xzr');
   Line('.aip_g:');
   Line('  ldp x23, x24, [sp], #16');
@@ -67846,7 +68010,6 @@ begin
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
   LdS('rt_epfd', 'x0');
-  Line('  cbz x0, .anp_none');
   Line('  sub sp, sp, #256');
   Line('  mov x1, sp');
   Line('  mov x2, #16');
@@ -67879,7 +68042,6 @@ begin
   Line('  b .anp_ev');
   Line('.anp_ed:');
   Line('  add sp, sp, #256');
-  Line('.anp_none:');
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
@@ -68961,8 +69123,7 @@ begin
   Line('.sm_poll_io:');
   LdS('rt_polluntil', 'x9');
   Line('  cbnz x9, .sm_chk');
-  LdS('rt_epfd', 'x9');
-  Line('  cbz x9, .sm_chk');
+  BranchPollReady(False, '.sm_chk');
   LdS('rt_lastpoll', 'x9');
   Line('  sub x0, x0, x9');
   Imm('x9', 10000000);
@@ -69308,7 +69469,6 @@ begin
   LeaS('rt_stderr', 'x9');
   Line('  str x0, [x9, #32]');
   Line('  bl rt_initsched');
-  Line('  bl rt_ioinit');
   { sysmon, on a thread of its own with an 8 KB stack, as on amd64. It was
     never started on arm64, so nothing asked a routine that loops without
     calls to leave its M (found by P93). }
@@ -70993,8 +71153,6 @@ begin
     x16 and x17 are kept above, x0 to x3 and x8 here }
   Line('  cmp x8, #57');
   Line('  b.ne .asy_go');
-  LdS('rt_epfd', 'x16');
-  Line('  cbz x16, .asy_go');
   { the routines that wait on it first, as amd64's rt_closeout says
     (P441): PasPollClosing takes their tokens, byte G+258 marks the
     close as this routine's, and PasPollClosed is called on the way out.
@@ -71007,6 +71165,7 @@ begin
   Line('  mov w17, #1');
   Line('  strb w17, [x28, #258]');
   Line('.asy_ev:');
+  BranchPollReady(False, '.asy_go');
   Line('  mov x17, #65536');
   Line('  cmp x0, x17');
   Line('  b.hs .asy_del');
@@ -73216,6 +73375,9 @@ begin
   Line('  str xzr, [sp]');
   Line('  b .awi_cas0');
   Line('.awi_fd:');
+  BranchPollReady(True, '.wi_registeredset');
+  Line('  bl rt_ioinit');
+  Line('.wi_registeredset:');
   Line('  sub sp, sp, #16');
   Line('  str xzr, [sp]');
   Line('  str xzr, [sp, #8]');

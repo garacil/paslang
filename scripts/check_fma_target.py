@@ -200,6 +200,10 @@ def functions(text):
             # GNU objdump --syms: value, seven flag groups, arbitrary section,
             # size, optional visibility, name. Section names need no prefix.
             fields = line.split()
+            # GNU ld can emit an unnamed local STT_FILE for its GOT.
+            # elf(5) gives file symbols SHN_ABS and permits st_name 0.
+            if re.fullmatch(r"0+\s+l\s+df\s+\*ABS\*\s+0+", line.strip()):
+                continue
             if len(fields) >= 2 and fields[-2] in (".hidden", ".protected", ".internal"):
                 del fields[-2]
             if (len(fields) < 4 or not _HEX.fullmatch(fields[0])
