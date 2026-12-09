@@ -15309,10 +15309,14 @@ When none remains and a routine is alive, the runtime stops with
 This model applies to every unit, including user-written units. A
 pollable wait parks its G. An unavoidable blocking system call keeps
 its P on the short-call path; sysmon retakes that P if the call is still
-blocked and hands it to another M. After a handoff the monitor scans
-at 20 µs intervals. If fifty short scans find no handoff, it doubles
-the interval up to 10 ms. Network polling and preemption keep their
-own 10 ms timing. When all workers are idle, the monitor sleeps until
+blocked and hands it to another M. After startup or a handoff the monitor checks again
+in 20 µs. Its initial probe window covers fifty such intervals. With one P
+and one live foreground routine, the monitor can wait out the remaining
+intervals in a single sleep. A new competitor can appear during that
+sleep, which lasts at most 980 µs. With competing routines or multiple Ps
+it keeps probing every 20 µs through the window. It then doubles the
+interval up to 10 ms. An earlier preemption deadline shortens any sleep,
+and the standby network poll keeps its 10 ms cadence. When all workers are idle, the monitor sleeps until
 the scheduler wakes it. A returned G whose P was retaken rejoins the
 same scheduler and may resume on a different M. Its stack,
 GC roots, exception and per-G state move with it. Returned no-P Ms are

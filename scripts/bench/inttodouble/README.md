@@ -124,3 +124,30 @@ and collector preemption. Ghidra recovered the eight ordered additions in
 Rust. Paslang's floating accumulator was absent from its decompiler view,
 so the loop was checked against the ELF instructions and both printed
 fingerprints.
+
+### P775 scheduler monitor
+
+On 2026-12-09 the same x86-64-v3 sweep ran on CPU 10 of the Ryzen 7
+4800H, with one runtime processor, Go 1.27.4 and Rust 1.100.1.
+Each median below covers 24 independent processes per binary, rotating
+the order and reversing it after each block. The two timing protocols
+ran separately. Both output fingerprints matched on every run.
+
+| Median milliseconds | Previous paslang | P775 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Whole process | 27.162 | 26.621 | 27.208 | 25.240 |
+| Timed passes | 24.475 | 23.896 | 24.418 | 23.653 |
+
+The monitor requested 59 sleeps in one trace of the previous release
+and 12 in the candidate. Both requested the initial 20 µs scan. When
+only one foreground routine was live, P775 combined the following 49
+probes in a 980 µs wait. Preemption and standby polling kept their
+deadlines. The arithmetic loop used the same eight ordered conversions
+and adds. Go also used a monitor with an initial short-probe window.
+Rust ran the computation on its main thread.
+
+A separate run used blocking wait4 and a single 4,096-element pass to
+distinguish launch and other fixed work from the long computation. In
+48 rotated runs, median whole-process times were 2.399 ms for P775,
+1.779 ms for Go and 1.304 ms for Rust. These include process launch,
+input setup, one pass, output and process exit.

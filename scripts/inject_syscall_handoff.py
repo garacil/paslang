@@ -55,6 +55,65 @@ if not arm:
     # The return PC, saved count and call to rt_anytimer each use a word.
     saved_stack = bytes(gdb.selected_inferior().read_memory(registers[sp] - 24, 24))
 
+# Run the emitted monitor's delay selection on the boot thread, before
+# sysmon starts. Give it its own frame and a fixed monotonic clock.
+# Stop at the sleep or the poll, before either can change runtime state.
+def monitor_delays():
+    frame = (registers[sp] - 64) & ~15
+    inferior = gdb.selected_inferior()
+    scratch = inferior.read_memory(frame - 8, 56).tobytes()
+    procs_before = word("rt_nproc")
+    tick = value("(unsigned long)&'.sm_tick'")
+    nap = gdb.Breakpoint("*'.sm_nanosleep'", internal=True)
+    poll = gdb.Breakpoint("*'.sm_poll'", internal=True)
+    clock = gdb.Breakpoint("*rt_now", internal=True)
+    now = 100000000
+    # Ps, foreground routines, completed short scans, deadline, requested
+    # nanoseconds (zero for immediate poll), short scans after selection.
+    for procs, live, scans, deadline, delay, after in (
+            (1, 1, 0, 0, 20000, 1), (1, 1, 1, 0, 980000, 50),
+            (1, 1, 39, 0, 220000, 50), (2, 1, 1, 0, 20000, 2),
+            (1, 2, 1, 0, 20000, 2), (2, 2, 49, 0, 20000, 50),
+            (1, 2, 50, 0, 40000, 50), (1, 1, 1, now + 375, 375, 50),
+            (1, 1, 1, now, 0, 50), (1, 1, 1, now - 1, 0, 50)):
+        setword("rt_nproc", procs)
+        setword("rt_nlive", live)
+        for offset, n in ((16, 20000), (24, scans), (32, deadline)):
+            inferior.write_memory(frame + offset, n.to_bytes(8, "little"))
+        setregister(sp, frame)
+        setregister(pc, tick)
+        gdb.execute("continue", to_string=True)
+        if deadline:
+            if value("$" + pc) != value("(unsigned long)&rt_now"):
+                raise gdb.GdbError("monitor did not consult its deadline")
+            if arm:
+                ret = value("$x30")
+            else:
+                ret = value("*(unsigned long*)$rsp")
+                setregister(sp, frame)
+            setregister("x0" if arm else "rax", now)
+            setregister(pc, ret)
+            gdb.execute("continue", to_string=True)
+        stop = ".sm_nanosleep" if delay else ".sm_poll"
+        if value("$" + pc) != value(f"(unsigned long)&'{stop}'"):
+            raise gdb.GdbError(f"monitor failed to reach {stop}")
+        actual = int.from_bytes(inferior.read_memory(frame + 8, 8), "little")
+        count = int.from_bytes(inferior.read_memory(frame + 24, 8), "little")
+        if (delay and actual != delay) or count != after:
+            raise gdb.GdbError(f"monitor with {procs} P, {live} live, {scans} scans: "
+                               f"nap {actual}, count {count}; expected {delay}, {after}")
+    for point in (nap, poll, clock):
+        point.delete()
+    inferior.write_memory(frame - 8, scratch)
+    setword("rt_nproc", procs_before)
+    setword("rt_nlive", snapshot["rt_nlive"])
+    for name, number in registers.items():
+        setregister(name, number)
+    gdb.write("monitor probe window, contention and preemption deadlines passed\n")
+
+
+monitor_delays()
+
 for spinning, wake in ((1, 0), (0, 1), (0, 0)):
     setword("rt_msleep", 0)
     setword("rt_nlive", 2)
