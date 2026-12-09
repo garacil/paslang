@@ -1014,6 +1014,8 @@ type
     procedure AccStep(S: PStmt; const R: string);
     function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string): Boolean;
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
+    function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
+    procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
     function PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
     procedure EmitFor(S: PStmt);
     procedure ForEnter(S: PStmt; const Skip: string);
@@ -14305,6 +14307,110 @@ begin
   JumpCC('', Test);
 end;
 
+{ A single ordered addition. A promoted local holds each sum, and a
+  fact or the run's bounds proof covers every indexed load. }
+function TEmitter.OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
+var
+  putSt: PStmt;
+  rhs: PExpr;
+  base: TSym;
+  name, dest: string;
+  td: TTypeDef;
+begin
+  Result := False;
+  if S^.Down or FDebug or FCheckPtr or FFlat or (Ctr.Typ <> TyInteger) or
+    Ctr.Global or Ctr.ByRef or Ctr.Boxed or (Ctr.Up <> 0) then Exit;
+  putSt := S^.Body;
+  if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
+    putSt := putSt^.Stmts[0];
+  if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') then Exit;
+  name := putSt^.Name;
+  if putSt^.Dest <> nil then
+  begin
+    if putSt^.Dest^.Kind <> ekVar then Exit;
+    name := putSt^.Dest^.Name;
+  end;
+  rhs := putSt^.E;
+  if (rhs = nil) or (rhs^.Kind <> ekBin) or (rhs^.Bin <> boAdd) or
+    (rhs^.L = nil) or (rhs^.L^.Kind <> ekVar) or not SameSym(rhs^.L^.Name, name) or
+    not RealHome(name, acc, dest) or (acc.Reg = '') or acc.Global or acc.ByRef or
+    acc.Boxed or (acc.Up <> 0) or (acc.Typ <> rhs^.Typ) or (acc.Typ <> rhs^.L^.Typ) then Exit;
+  elem := rhs^.R;
+  if (elem = nil) or (elem^.Kind <> ekIndex) or (elem^.Typ <> TyInteger) or
+    (elem^.L = nil) or (elem^.L^.Kind <> ekVar) or (TKind(elem^.L^.Typ) <> tykArray) or
+    IsStr(elem^.L^.Typ) or (elem^.R = nil) or (elem^.R^.Kind <> ekVar) or
+    (elem^.R^.Typ <> Ctr.Typ) or not SameSym(elem^.R^.Name, Ctr.Name) or
+    not TryFindSym(elem^.L^.Name, base) or (base.Typ <> elem^.L^.Typ) or
+    base.Boxed or base.InBox or (base.Up <> 0) then Exit;
+  td := FTypes[base.Typ];
+  if (td.Elem <> TyInteger) or (td.Hi - td.Lo < 7) or
+    not IndexInRange(elem^.R, td.Lo, td.Hi) or not OrdSimple(elem, 0) then Exit;
+  Result := True;
+end;
+
+{ LLVM unrolls Rust's core/slice/iter/macros.rs fold without regrouping
+  its additions. Go's walk/range.go also indexes one array value.
+  Form the cursor after any stack move. Only complete groups enter the
+  loop. Test resumes at the last processed index, leaving at most seven
+  elements for the original scalar loop. }
+procedure TEmitter.EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
+var
+  top, cursor, add: string;
+  k: LongInt;
+begin
+  top := Lab;
+  EmitLoc(Elem^.PosLine);
+  EmitWordBase(elem, 0);
+  cursor := OrdPool(0);
+  if FArm then
+  begin
+    Line('  sub x1, ' + FChunkReg + ', ' + Ctr.Reg);
+    Line('  add x1, x1, #1');
+    Line('  and x2, x1, #7');
+    Line('  lsr x1, x1, #3');
+    Line('  cbz x1, ' + Body);
+    AlignLoop;
+    Line(top + ':');
+    for k := 0 to 7 do
+    begin
+      Line('  ldr x3, [' + cursor + ', #' + IntToStr(k * 8) + ']');
+      Line('  scvtf d0, x3');
+      Line('  fadd ' + acc.Reg + ', ' + acc.Reg + ', d0');
+    end;
+    Line('  add ' + cursor + ', ' + cursor + ', #64');
+    Line('  subs x1, x1, #1');
+    JumpCC('ne', top);
+    Line('  sub ' + Ctr.Reg + ', ' + FChunkReg + ', x2');
+  end
+  else
+  begin
+    Line('  movq %' + FChunkReg + ', %rcx');
+    Line('  subq %' + Ctr.Reg + ', %rcx');
+    Line('  incq %rcx');
+    Line('  movl %ecx, %edx');
+    Line('  andl $7, %edx');
+    Line('  shrq $3, %rcx');
+    JumpCC('eq', Body);
+    AlignLoop;
+    Line(top + ':');
+    if VexOk then
+      add := '  vaddsd %xmm0, %' + Acc.Reg + ', %' + Acc.Reg
+    else
+      add := '  addsd %xmm0, %' + Acc.Reg;
+    for k := 0 to 7 do
+    begin
+      SignedToDouble(IntToStr(k * 8) + '(%' + cursor + ')', '%xmm0', 0);
+      Line(add);
+    end;
+    Line('  addq $64, %' + cursor);
+    Line('  decq %rcx');
+    JumpCC('ne', top);
+    Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
+    Line('  subq %rdx, %' + Ctr.Reg);
+  end;
+  JumpCC('', Test);
+end;
+
 function TEmitter.PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
 var
   putSt, step: PStmt;
@@ -14358,9 +14464,10 @@ end;
   loops sysmon preempts by signal. The run's end is in FChunkReg. }
 procedure TEmitter.EmitFor(S: PStmt);
 var
-  vs: TSym;
+  vs, sum: TSym;
+  elem: PExpr;
   top, head, body, test, brk, ftop, fbody, ftest, fillx, oldfill, oldctr: string;
-  strip, fact: Boolean;
+  strip, fact, ordered: Boolean;
   proofs: array of TProof;
   fille: PExpr;
   nf, k: SizeInt;
@@ -14435,6 +14542,9 @@ begin
     FProvCtr := S^.Name;
     FProvNarrow := IsNarrowId(vs.Typ);
     ProofScanS(S^.Body);
+    FProvOn := True;
+    ordered := OrderedSum(S, vs, elem, sum);
+    FProvOn := False;
     proofs := FProv;
     FProv := nil;
     FProvCtr := '';
@@ -14445,15 +14555,20 @@ begin
     Line(head + ':');
     EmitStackCheck(head, '16');
     EmitExpr(S^.E2);
-    if FArm then
+    { Signal-preemptible reductions need no guard between groups.
+      A cooperative reduction still polls after at most 1024 elements. }
+    if ordered and FAsyncOK then
+    begin
+      if FArm then
+        Line('  mov ' + FChunkReg + ', x0')
+      else
+        Line('  movq %rax, %' + FChunkReg);
+    end
+    else if FArm then
       ForChunk(S, vs.Reg, FChunkReg, 'x0', 'x1')
     else
       ForChunk(S, vs.Reg, FChunkReg, 'rax', 'rdx');
-    if Length(proofs) = 0 then
-    begin
-      if not PointerRun(S, vs, body, test) then JumpCC('', body);
-    end
-    else
+    if Length(proofs) <> 0 then
     begin
       { Every such index in range from the counter to the run's end:
         the run takes a copy of the body without their checks, as Go's
@@ -14462,6 +14577,19 @@ begin
       FProvCtr := S^.Name;
       FProvNarrow := IsNarrowId(vs.Typ);
       ProofTests(vs.Reg, FChunkReg, body);
+    end;
+    if ordered then
+    begin
+      FProvOn := True;
+      EmitOrderedSum(elem, sum, vs, body, test);
+      FProvOn := False;
+    end
+    else if Length(proofs) = 0 then
+    begin
+      if not PointerRun(S, vs, body, test) then JumpCC('', body);
+    end
+    else
+    begin
       ftop := Lab;
       fbody := Lab;
       ftest := Lab;
@@ -14478,9 +14606,9 @@ begin
       Line(ftest + ':');
       ForRunTail(S, vs, ftop, brk);
       JumpCC('', head);
-      FProv := nil;
-      FProvCtr := '';
     end;
+    FProv := nil;
+    FProvCtr := '';
   end
   else
   begin

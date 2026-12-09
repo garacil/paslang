@@ -1,0 +1,153 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program orderedsum;
+
+const
+  Bottom = -13;
+  Top = 2077;
+  Pattern: array[0..15] of Integer = (
+    9223372036854775807, 9007199254740993, -9223372036854775807 - 1, 3,
+    -9007199254740995, 9007199254740994, -1, 37,
+    -9007199254740993, 9007199254740995, 1, -39,
+    -9007199254740994, 7, 9007199254740991, -17);
+type
+  TData = array[Bottom..Top] of Integer;
+  TDoublePtr = ^Double;
+var
+  LastCounter: Integer;
+  Workers, Watcher: waitgroup;
+  Phase, Ready, Seen: Integer;
+
+function Sweep(const Data: TData; First, Last: Integer; Seed: Double): Double;
+var
+  i: Integer;
+  sum: Double;
+begin
+  i := 83;
+  sum := Seed;
+  for i := First to Last do
+    sum := sum + Data[i];
+  LastCounter := i;
+  Result := sum;
+end;
+
+{ A var argument may overlap a future element. Each pass must observe
+  the bits left there by the preceding write. }
+procedure Overlap(const Data: TData; var Sum: Double);
+var i: Integer;
+begin
+  for i := Bottom to Bottom + 15 do
+    Sum := Sum + Data[i];
+end;
+
+{ A slice variable can acquire a different backing array during the loop. }
+type TSlice = array of Integer;
+function Rebind(var Data: TSlice; const Other: TSlice): Double;
+var i: Integer; sum: Double;
+begin
+  sum := 0;
+  for i := 0 to 15 do
+  begin
+    sum := sum + Data[i];
+    if i = 5 then Data := Other;
+  end;
+  Result := sum;
+end;
+
+{ Inline assembly selects cooperative preemption. Install the same guard
+  request as the runtime just before the loop, with no intervening call.
+  A stack move must repair Data, which lives in the worker's frame. }
+function Cooperative(const Data: TData; Request: Integer): Double;
+var i: Integer; sum: Double;
+begin
+  sum := 0.25;
+  AtomicStore(Phase, 1);
+  asm amd64 (Request: in rax)
+    movq %rax, 16(%r14)
+  end;
+  asm arm64 (Request: in x0)
+    str x0, [x28, #16]
+  end;
+  for i := Bottom to Top do
+    sum := sum + Data[i];
+  AtomicStore(Phase, 2);
+  Result := sum;
+end;
+
+{ With one P the observer can see phase 1 only when the reduction yields. }
+procedure Observe;
+begin
+  AtomicStore(Ready, 1);
+  while AtomicLoad(Phase) = 0 do Yield;
+  Seen := AtomicLoad(Phase);
+  Watcher.Done;
+end;
+
+procedure Worker;
+var
+  data: TData;
+  a, b: TSlice;
+  i, k, n, moves: Integer;
+  sum: Double;
+begin
+  for i := Bottom to Top do
+    data[i] := Pattern[(i - Bottom) mod 16];
+  if ParamCount > 0 then
+  begin
+    if ParamStr(1) = 'below' then
+      sum := Sweep(data, Bottom - 1, Top, 0)
+    else
+      sum := Sweep(data, Bottom, Top + 8, 0);
+    WriteLn(sum as Int64);
+    Halt(7);
+  end;
+  for k := 0 to 2 do
+    for n := 0 to 23 do
+    begin
+      sum := Sweep(data, Bottom + 5, Bottom + 4 + k * 1024 + n, -0.5);
+      WriteLn(sum as Int64, ' ', LastCounter);
+    end;
+  sum := Sweep(data, Bottom, Top, 0.25);
+  WriteLn(sum as Int64, ' ', LastCounter);
+  moves := HeapStat(13);
+  sum := Cooperative(data, -1315);
+  if HeapStat(13) <= moves then Halt(8);
+  WriteLn(sum as Int64);
+  AtomicStore(Phase, 0);
+  Watcher.Add(1);
+  pas Observe;
+  while AtomicLoad(Ready) = 0 do Yield;
+  sum := Cooperative(data, -1314);
+  Watcher.Wait;
+  if Seen <> 1 then Halt(9);
+  WriteLn(sum as Int64);
+  { Swapping either neighbour in (2^53 + 1) - 2^53 changes zero
+    into one. Place that pair at every position in a group of eight. }
+  for k := 0 to 6 do
+  begin
+    for i := Top - 7 to Top do data[i] := 0;
+    data[Top - 7 + k] := 1;
+    data[Top - 6 + k] := -9007199254740992;
+    sum := Sweep(data, Top - 7, Top, 9007199254740992.0);
+    if (sum as Int64) <> 0 then Halt(10 + k);
+  end;
+  data[Bottom + 6] := 0;
+  Overlap(data, TDoublePtr(@data[Bottom + 6])^);
+  WriteLn(data[Bottom + 6]);
+  SetLength(a, 16);
+  SetLength(b, 16);
+  for i := 0 to 15 do
+  begin
+    a[i] := i;
+    b[i] := 100 - i;
+  end;
+  sum := Rebind(a, b);
+  WriteLn(sum as Int64);
+  Workers.Done;
+end;
+
+begin
+  Workers.Add(1);
+  pas Worker;
+  Workers.Wait;
+end.

@@ -61,10 +61,66 @@ In the isolated sweep Rust uses memory-source VEX conversions with eight
 ordered scalar additions per loop trip. Go loads each integer into a
 general register, clears the destination with `xorps`, then converts it
 with SSE2. Go and Rust keep the array base available throughout the loop.
-Paslang reloads its array parameter's address at each element. In the
+That paslang release reloaded its array parameter's address at each element. In the
 select workload Rust converts one selected general register and Go
 converts separately in the two arms. The compiler assembly, ELF
 disassembly and REA/Ghidra instruction and procedure views were compared.
 Ghidra omitted the floating-point accumulator from the recovered paslang
 sweep. The ELF instructions and both printed fingerprints establish the
 loop operations and the result.
+
+## Ordered reductions
+
+The compiler now reads eight successive elements through one array cursor
+and advances it by 64 bytes. All eight additions feed the same binary64
+sum in source order. The proof covers the whole ascending range in a
+routine eligible for asynchronous preemption. A cooperative routine
+checks at each run of at most 1,024 elements. Short runs, remainders and
+failed range proofs use the ordinary scalar path. On x86-64-v3 each
+conversion takes its operand from memory and `vaddsd` writes the sum. For
+this accumulator the VEX addition takes four bytes, the legacy SSE2 form
+five. Base amd64 uses SSE2. Arm64 loads each signed integer, converts it
+with `scvtf` and adds it with `fadd`.
+
+On 2026-12-09 (Europe/Madrid), the same sweep ran on CPU 10 of the Ryzen
+7 4800H. Each process used one processor. Six binaries ran alone in
+rotating order with six warmups and 24 timed processes apiece. Every
+process printed the expected bits. This comparison used the whole-range
+development build with legacy SSE2 additions and the preceding release's
+SDK libraries.
+
+| Implementation | Process wall time, median ms (range) |
+|---|---:|
+| Previous paslang release | 27.119 (26.868–28.272) |
+| Stable array base, one element per trip | 27.132 (26.943–28.515) |
+| Eight elements per trip, base reloaded for every element | 27.167 (26.991–28.282) |
+| Stable cursor and eight elements per trip | 27.128 (26.955–28.442) |
+| Go 1.27.4 | 27.125 (25.935–27.928) |
+| Rust 1.100.1, LLVM 23.1.5 | 24.971 (24.823–26.405) |
+
+The scalar base control used a compiler build that kept the array
+parameter in a register. The eight-element reload control used the
+whole-range build's assembly with the parameter reloaded from the frame
+for each conversion. The four paslang ranges overlapped. Neither change
+produced a measurable end-to-end speedup in this single dependent sum.
+
+A separate comparison timed only the 8,192 passes with a monotonic clock.
+The paslang sweep's object code matched the uninstrumented binary.
+Keeping the cooperative chunk size in the asynchronous sweep took
+24.460 ms at the median. Using the whole range took 24.431 ms. Go
+took 24.358 ms with inlining and 24.365 ms with inlining disabled on
+the sweep. Rust took 23.652 and 23.629 ms respectively. Both
+non-inlined binaries contained a call to the sweep on every pass.
+
+In another 24-round comparison the paslang sweep took 24.452 ms with
+legacy additions, 24.450 ms with VEX additions and 24.446 ms with
+Rust's instruction order and temporary-register use. The Rust executable
+took 23.611 ms. A private diagnostic binary in which the newly created
+monitor thread exited immediately took 23.773 ms with the same paslang
+loop. A syscall trace of the ordinary binary counted 59 monitor sleeps
+during one process. The monitor accounts for most of the measured gap
+inside the loop on this single-CPU setup. The compiler retains scheduler
+and collector preemption. Ghidra recovered the eight ordered additions in
+Rust. Paslang's floating accumulator was absent from its decompiler view,
+so the loop was checked against the ELF instructions and both printed
+fingerprints.
