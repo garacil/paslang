@@ -296,9 +296,9 @@ CHECKPTR_BUDGET = {"b8ptr": 10.0}
 # pairs' numbers were Python's own size (peak.py says why).
 MEM_BUDGET = 0.99
 # Runs of each program for its memory, traced to read VmHWM as it exits:
-# a small program's peak moves by 2 MiB from one run to the next on a
-# system with transparent huge pages always on (0, 1 or 2 of them under
-# a 276 KiB paslang program, as its regions fall with ASLR; Go's alike).
+# peak.py disables transparent huge pages for each child to compare the
+# pages each workload touches. P239 also checks the normal Linux policy:
+# sparse runtime tables use base pages and full heap chunks keep huge pages.
 MEM_RUNS = 5
 
 

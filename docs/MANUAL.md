@@ -15280,6 +15280,10 @@ The main routine starts with a 1 MiB moving stack on both targets.
 The heap uses base pages for a partially assigned huge-page chunk.
 Once the allocator has assigned the whole chunk to spans, it makes
 that range eligible for Linux transparent huge pages.
+At process entry, the runtime asks Linux to use base pages for its
+sparse collector and scheduler tables. A small program can touch a few
+words in several tables without allocating a huge page for each one.
+Ordinary program globals retain the system's page policy.
 
 A routine that waits, on a channel, a mutex, a condition, `Sleep`, a
 socket or standard input, parks: its registers and stack pointer are

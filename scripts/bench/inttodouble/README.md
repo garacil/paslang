@@ -176,3 +176,31 @@ pages for that process reduced the peak to 340 KiB. Across 48 interleaved
 runs per setting, the same installed one-pass binary took 2.401 ms at the
 median under the host policy and 0.504 ms with the process override.
 Selective huge-page use at startup remains open in P239.
+
+### Transparent huge pages at startup
+
+On Linux with transparent huge pages set to `always`, the first store
+into a sparse collector or scheduler table could allocate a 2 MiB page.
+P239 gives these two sets of tables `MADV_NOHUGEPAGE` before the runtime
+stores its argument count. Full heap chunks retain their own huge-page
+policy. The assembly and disassembly show the two advice calls at process
+entry. Rust's executable has 194 bytes of BSS and Go has 219,744 bytes of
+BSS including pointer-free data. The previous paslang executable reserved
+about 16 MiB for collector and runtime storage.
+
+The same three programs ran on CPU 10 of the Ryzen 7 4800H on 2026-12-09.
+One build kept all 8,192 passes. A second changed the pass count to one
+in each source to expose startup cost. Every process printed the expected
+bits. Each median covers 48 interleaved runs with the host's default page
+policy. The compilers used the x86-64-v3 settings above.
+
+| Compiler | One pass, median ms | Full sweep, median ms |
+|---|---:|---:|
+| paslangc 1.3.138 | 2.560 | 26.478 |
+| paslangc 1.3.139 | 0.487 | 24.670 |
+| Go 1.27.4 | 1.552 | 26.179 |
+| rustc 1.100.1 | 1.038 | 25.076 |
+
+In a separate 24-run check, the one-pass process's median peak resident
+memory fell from 10,528 to 328 KiB. Disabling transparent huge pages for
+the child gave 332 and 328 KiB respectively.
