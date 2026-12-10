@@ -136,3 +136,25 @@ to the selector. A ready buffered channel writes its integer directly to
 the selected field. The routine continues after `rt_select` without testing
 which arm ran. Go dispatches on the result of `runtime.selectgo`. Rust
 uses crossbeam's source-order selection.
+
+## P779 comparisons on 2026-12-10
+
+The same six reader inputs ran with the P778 and P779 SDK applications, Go 1.27.4 and Rust 1.100.1 on the Ryzen 7 4800H. Values are median receiver milliseconds across 50 measured runs per executable. A native parent timed process launch through exit after opening the input. The receiver ran on CPU 10 and the pipe producer on CPU 12. Every result matched the reference checksum.
+
+| Workload | Previous | P779 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 64 requests, fields | 0.435 | 0.439 | 1.496 | 0.782 |
+| 32,768 requests, fields | 4.438 | 4.379 | 5.049 | 3.805 |
+| 32,768 requests, closures | 6.276 | 6.393 | 5.738 | 4.826 |
+| 256 long lines, fields | 3.951 | 3.906 | 6.527 | 2.852 |
+| One oversized line and 63 short lines, fields | 2.203 | 2.154 | 3.225 | 1.853 |
+| 32,768 requests over a pipe, fields | 4.529 | 4.572 | 6.016 | 3.812 |
+
+For ordinary requests the file and pipe distributions overlap the previous SDK. A longer replay exercises sustained string allocation. Generate it with `python3 input.py 64 --long-lines` and pass the resulting file to the same field readers, directly or through the pinned pipe producer. Its 54,641,664 bytes produce `4096 1559740608` on all builds.
+
+| 4,096 long lines, median of 25 runs (ms) | Previous | P779 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Regular file | 38.998 | 32.861 | 45.893 | 19.346 |
+| Pipe | 39.622 | 34.072 | 45.908 | 19.018 |
+
+The P779 receiver peaked at a median 11,056 KiB on both sources, down from 14,636 KiB. Linking the v3 SDK reader with `-cpu v3+aes+pclmul` gave 30.643 ms for the file and 30.573 ms for the pipe. All measured processes returned the expected checksum with zero major faults.

@@ -243,8 +243,16 @@ conservatively, word by word, and does not move what it finds that way.
    today. Tiny allocator for pointer-free blocks under 16 bytes (b2str's
    blocks). The slow path takes a span from the class's `mcentral`
    (sweeping it first), else pages from `mheap`, else a new arena. A
-   reused slot is zeroed when handed out; fresh memory is not, so P94's
-   gain stays.
+   fresh run is already zero. When an ordinary allocation requests a
+   dirty run, the allocator clears it in bulk. When a producer that
+   overwrites every character requests a dirty run, a one-byte flag for
+   that size class in the P's cache records that it still needs clearing.
+   An ordinary allocation from that run clears its slot. A fully
+   overwritten string clears only the rounding after its payload,
+   including on a recycled large span. Its producer sets
+   the copy-on-write header and writes every character once. Tiny
+   allocations still share zeroed slots. Growing a string with
+   `SetLength` exposes zero bytes in the newly added range.
 3. **What a block holds.** Three kinds, decided by the compiler at the
    allocation site: *noscan* (strings, arrays of scalars, sets);
    *typed*, with a pointer bitmap the compiler writes in `.rodata`
@@ -1087,7 +1095,10 @@ during their stopped root visits. Until the collector publishes the
 completed index, a store to an unclassified destination records the
 incoming value or requests a full root scan. If a routine runs or
 moves its stack after the visit, the scheduler records it for the next
-young collection.
+young collection. When rebuilding the index, the collector clears just the
+occupied slots if there are at most 256. Larger indexes use a full
+reset. This keeps unused pages of the 4 MiB table untouched in small
+services.
 
 Until the heap asks for a second full collection, the routine that
 allocates runs them. Then the runtime makes a routine of its own for

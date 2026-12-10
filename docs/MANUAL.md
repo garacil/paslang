@@ -7933,7 +7933,9 @@ always the concatenation's, also when the routines `x` calls change
 `s` first. `'ab'#10'c'` is one
 string with a newline inside. `s[i]` is a byte, 1-based. `Length` counts
 bytes and `for r in s do` walks Unicode scalars. `Copy(s, from, count)`
-cuts, `SetLength(s, n)` sizes: a string no other variable holds keeps
+returns the requested substring. A write through an existing pointer into
+the source leaves that copy intact. `SetLength(s, n)` sizes the string.
+A string no other variable holds keeps
 its block when it gets shorter or keeps its length, as Go's `s[:n]`
 does, while it fills more than half of the block, as FPC's
 `SetLength` does: shorter, it moves to a block of its own, so a string

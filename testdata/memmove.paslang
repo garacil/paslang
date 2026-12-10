@@ -85,6 +85,101 @@ begin
   end;
 end;
 
+{ A promoted vector can stay live over a Move of variable length. Check
+  a lane in each half after both a medium copy and a long disjoint copy. }
+var
+  vecData: array[0..8191] of Byte;
+
+function LiveVector(Len: Integer): Integer;
+var
+  acc, first, second: V256;
+  i: Integer;
+begin
+  acc := VSplat8(3);
+  first := VSplat8(5);
+  second := VSplat8(9);
+  for i := 1 to 7 do
+  begin
+    acc := VAdd8(acc, first);
+    Move(vecData[0], vecData[4096], Len);
+    acc := VAdd8(acc, second);
+  end;
+  Result := (acc as array[0..31] of Byte)[0] * 1000 +
+            (acc as array[0..31] of Byte)[31];
+end;
+function ShortVector(Len: Integer): Integer;
+var
+  acc, step: V128;
+  i: Integer;
+begin
+  acc := VSplat8(3);
+  step := VSplat8(7);
+  for i := 1 to 7 do
+  begin
+    acc := VAdd8(acc, step);
+    Move(vecData[0], vecData[4096], Len);
+    acc := VAdd8(acc, step);
+  end;
+  Result := (acc as array[0..15] of Byte)[0] * 1000 +
+            (acc as array[0..15] of Byte)[15];
+end;
+
+const
+  Page = 4096;
+  Capacity = 65 * Page;
+  GuardLengths: array[0..15] of Integer =
+    (17, 33, 63, 64, 65, 127, 128, 129, 2047, 2048, 2049,
+     8191, 65539, 262143, 262144, 262145);
+
+{ Linux anonymous mapping with PROT_NONE on either side. }
+function Guarded: Integer;
+var
+  base, status: Integer;
+begin
+  if Amd64 = 1 then base := Syscall(9, 0, Capacity + 2 * Page, 0, 34, -1, 0)
+  else base := Syscall(222, 0, Capacity + 2 * Page, 0, 34, -1, 0);
+  if base < 0 then Halt(1);
+  Result := base + Page;
+  if Amd64 = 1 then status := Syscall(10, Result, Capacity, 3)
+  else status := Syscall(226, Result, Capacity, 3);
+  if status <> 0 then Halt(2);
+end;
+
+procedure ReleaseGuarded(Base: Integer);
+var status: Integer;
+begin
+  if Amd64 = 1 then status := Syscall(11, Base - Page, Capacity + 2 * Page)
+  else status := Syscall(215, Base - Page, Capacity + 2 * Page);
+  if status <> 0 then Halt(3);
+end;
+
+procedure CheckGuards;
+var
+  input, output, size, src, dst, k, i, edge: Integer;
+begin
+  input := Guarded;
+  output := Guarded;
+  for i := 0 to Capacity - 1 do PByte(Pointer(input + i))^ := Byte(i * 7 + i div 251);
+  for k := 0 to High(GuardLengths) do
+  begin
+    size := GuardLengths[k];
+    for edge := 0 to 3 do
+    begin
+      if (edge and 1) = 0 then src := 0 else src := Capacity - size;
+      if (edge and 2) = 0 then dst := 0 else dst := Capacity - size;
+      FillChar(PByte(Pointer(output))^, Capacity, 204);
+      Move(PByte(Pointer(input + src))^, PByte(Pointer(output + dst))^, size);
+      for i := 0 to size - 1 do
+        if PByte(Pointer(output + dst + i))^ <> Byte((src + i) * 7 + (src + i) div 251) then
+          Halt(4);
+      if (dst > 0) and (PByte(Pointer(output + dst - 1))^ <> 204) then Halt(5);
+      if (dst + size < Capacity) and (PByte(Pointer(output + dst + size))^ <> 204) then Halt(6);
+    end;
+  end;
+  ReleaseGuarded(output);
+  ReleaseGuarded(input);
+end;
+
 var
   n, off, d: Integer;
 
@@ -120,6 +215,9 @@ begin
   Big(4097);
   Big(4200);
   WriteLn('all: ', checks, ' checks, ', bad, ' wrong');
+  CheckGuards;
+  WriteLn('guarded ranges and live vectors ', LiveVector(197), ' ', LiveVector(4095));
+  WriteLn('short live vector ', ShortVector(65));
 end.
 
 { This file is part of paslang's tests.

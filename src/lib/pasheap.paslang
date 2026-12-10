@@ -191,7 +191,9 @@ const
   PoolStep = 1048576;
   BitsStep = 262144;
   { An mcache: tiny block, tiny offset, two spare words, then one entry
-    of four words (cursor, limit, span, spare) per span class. }
+    of four words (cursor, limit, span, free-slot bits) per span class.
+    The next MCacheEntries bytes, starting at offset 4384, record whether
+    each active run still needs clearing. rt_alloc sets the byte on refill. }
   MCacheEntries = 136;
   MCacheSize = 4608;
   { Objects up to this size with pointers keep their bits in the span. }
@@ -611,6 +613,7 @@ var
   ProbeStackIndex, StackIndexReady: Boolean;
   ProbeIndexEntries, ProbeIndexMisses, ProbeSeenIndexMisses: Integer;
   StackPageIndex: array [0..524287] of Integer;
+  StackPageSlots: array [0..255] of LongWord;
   ValuesWritten, CapturedValues, ProbeSeenMissingWidth: Integer;
   ProbeMissingWidth: Integer;
   ExternalValues: array [0..1, 0..65535] of Integer;
@@ -6102,11 +6105,26 @@ begin
     slot := StackPageSlot(page);
     if StackPageIndex[slot] = 0 then
     begin
+      if Entries < Length(StackPageSlots) then StackPageSlots[Entries] := LongWord(slot);
       StackPageIndex[slot] := page;
       Entries := Entries + 1;
     end;
     page := page + 1;
   end;
+end;
+
+{ A small service has few distinct stack pages. Remember occupied slots
+  in a dense list as in Go's cmd/compile/internal/ssa/sparseset.go.
+  Rebuilding a sparse index then touches only those slots. Above the
+  list capacity use the full reset. The collector owns either reset. }
+procedure ClearStackPages(var Entries: Integer);
+var i: Integer;
+begin
+  if Entries > Length(StackPageSlots) then
+    ZeroMem(Integer(@StackPageIndex[0]), SizeOf(StackPageIndex))
+  else
+    for i := 0 to Entries - 1 do StackPageIndex[StackPageSlots[i]] := 0;
+  Entries := 0;
 end;
 
 procedure IndexStack(G: Integer; var Entries: Integer);
@@ -6137,8 +6155,7 @@ begin
   end
   else
   begin
-    ZeroMem(Integer(@StackPageIndex[0]), SizeOf(StackPageIndex));
-    ProbeIndexEntries := 0;
+    ClearStackPages(ProbeIndexEntries);
     StackIndexReady := True;
     count := RdW(H0 + HNAllGs);
     base := RdW(H0 + HAllGs);
@@ -7327,8 +7344,7 @@ begin
         their visit for the next young collection. }
       if IndexDuringMark and not SubsetRoots and (entries >= Length(StackPageIndex) * 3 div 4) then
       begin
-        ZeroMem(Integer(@StackPageIndex[0]), SizeOf(StackPageIndex));
-        entries := 0;
+        ClearStackPages(entries);
       end;
       g := 0;
       if SubsetRoots then g := Integer(@RootList[0]);

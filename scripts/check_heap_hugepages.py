@@ -6,8 +6,8 @@
 """Check the Linux VM policy for heap chunks and sparse runtime storage."""
 
 from pathlib import Path
-import re
 import os
+import re
 import select
 import subprocess
 import sys
@@ -26,8 +26,9 @@ begin
     b[i] := 'x';
     i := i + 4096;
   end;
+  if ParamCount = 0 then GcCollect;
   WriteLn(Integer(@b[1]), ' ', Integer(@b[bytes]), ' ', Integer(@userpages[65536]), ' ',
-          MemBase(@userpages[65536]), ' ', MemEnd(@userpages[65536]));
+          MemBase(@userpages[65536]), ' ', MemEnd(@userpages[65536]), ' ', HeapStat(68));
   ReadLn(stop);
   if b[1] <> 'x' then
     Halt(1);
@@ -70,7 +71,7 @@ def sparse_addresses(image):
         fields = line.split()
         if fields[0] in names:
             symbols[fields[0]] = int(fields[2], 16)
-    return {name: symbols[name] + 65536 for name in names}
+    return {name: symbols[name] for name in names}
 
 
 def vm_pages(pid, addresses):
@@ -91,6 +92,17 @@ def vm_pages(pid, addresses):
         else:
             raise RuntimeError(f'no mapping for {address:#x}')
     return result
+
+
+def present_pages(pid, address, count):
+    page = os.sysconf('SC_PAGE_SIZE')
+    with open(f'/proc/{pid}/pagemap', 'rb') as pagemap:
+        pagemap.seek((address // page) * 8)
+        words = pagemap.read(count * 8)
+    if len(words) != count * 8:
+        raise RuntimeError(f'incomplete page map for {address:#x}')
+    return sum(int.from_bytes(words[i:i + 8], sys.byteorder) >> 63
+               for i in range(0, len(words), 8))
 
 
 def check_startup(image):
@@ -130,13 +142,23 @@ def check_image(argv, large, sparse=None):
                 raise RuntimeError(f'no heap address from {argv!r}')
             addresses = list(map(int, p.stdout.readline().split()))
             if sparse:
-                first, last, user, base, limit = addresses
+                first, last, user, base, limit, stack_entries = addresses
                 check_global_range(p.pid, base, user, limit)
-                addresses = [first, last, user, *sparse.values()]
+                addresses = [first, last, user, *(base + 65536 for base in sparse.values())]
             (head, _), (tail, _), *static = vm_pages(p.pid, addresses)
             if ('hg' if large else 'nh') not in head or 'nh' not in tail:
                 raise RuntimeError(f'{argv!r} large={large}: heap VM flags {head}, {tail}')
             if sparse:
+                if not large:
+                    # Each occupied slot can touch at most one page. Exclude
+                    # partial boundary pages shared with neighboring globals.
+                    page = os.sysconf('SC_PAGE_SIZE')
+                    index = sparse['v_pasheap.stackpageindex']
+                    first_page = (index + page - 1) // page
+                    limit_page = (index + 4 * 1024 * 1024) // page
+                    resident = present_pages(p.pid, first_page * page, limit_page - first_page)
+                    if resident > stack_entries:
+                        raise RuntimeError(f'{argv!r}: sparse stack index populated unused pages')
                 user, *work = static
                 if 'nh' in user[0]:
                     raise RuntimeError(f'{argv!r}: ordinary global has no-huge-page advice')

@@ -1417,6 +1417,8 @@ type
     function MainFrameVars(const Prog: TProgram): LongInt;
     procedure LoadGlobals(const Prog: TProgram);
     procedure EmitJournalRuntime;
+    procedure EmitCopyForwardX86(const Op, LoopLabel: string);
+    procedure EmitMemcpyX86;
     procedure EmitRuntime;
     procedure EmitRuntimeArm;
     procedure EmitXxh3X86;
@@ -6166,7 +6168,7 @@ begin
 end;
 
 { S is Move(a, b, n) with no call in a, b or n (P396). rt_memcpy keeps
-  every register but rax, rcx, rsi, rdi and xmm14-xmm15 on amd64, x0 to
+  every register but rax, rcx, rsi and rdi on amd64, x0 to
   x3 and v30-v31 on arm64, in none of which a region keeps a variable,
   and rt_yieldpoint, where a copy past 256 KiB stops between two pieces,
   keeps every one, as for FillChar (P301): so Move is a statement of a
@@ -51979,6 +51981,256 @@ begin
   end;
 end;
 
+{ The final word may overlap the last loop iteration. Keep it across the
+  forward stores so an overlapping Move reads each source byte in time. }
+procedure TEmitter.EmitCopyForwardX86(const Op, LoopLabel: string);
+begin
+  Line('  ' + Op + ' -16(%rsi,%rcx), %xmm15');
+  Line('  leaq -16(%rdi,%rcx), %rax');
+  Line(LoopLabel + ':');
+  Line('  ' + Op + ' (%rsi), %xmm14');
+  Line('  ' + Op + ' %xmm14, (%rdi)');
+  Line('  addq $16, %rsi');
+  Line('  addq $16, %rdi');
+  Line('  subq $16, %rcx');
+  Line('  cmpq $16, %rcx');
+  Line('  ja ' + LoopLabel);
+  Line('  ' + Op + ' %xmm15, (%rax)');
+end;
+
+procedure TEmitter.EmitMemcpyX86;
+var
+  wordBytes, pair, limit: LongInt;
+  wordMove, alignedMove, lo, hi, first, second: string;
+begin
+  { rdi destination, rsi source, rcx count; clobbers only these and rax.
+    Up to 16 bytes both ends are read before either store. Larger
+    overlapping ranges follow the safe direction. Short disjoint copies
+    use fixed head and tail words through the same entry as string Copy.
+    Disjoint moves of 2 KiB or more use aligned vector stores. Beyond
+    256 KiB the outer loop yields between pieces in the safe direction. }
+  if HasFeat(CpuFeatBit('avx', False)) then
+  begin
+    wordBytes := 32;
+    wordMove := 'vmovdqu';
+    alignedMove := 'vmovdqa';
+    lo := '%ymm14';
+    hi := '%ymm15';
+  end
+  else
+  begin
+    wordBytes := 16;
+    wordMove := 'movdqu';
+    alignedMove := 'movdqa';
+    lo := '%xmm14';
+    hi := '%xmm15';
+  end;
+  Line('rt_memcpy:');
+  Line('  cmpq $16, %rcx');
+  Line('  ja .mcp_vec');
+  Line('.mcp_small:');
+  Line('  cmpq $8, %rcx');
+  Line('  jb .mcp_lt8');
+  Line('  movq (%rsi), %rax');
+  Line('  movq -8(%rsi,%rcx), %rsi');
+  Line('  movq %rax, (%rdi)');
+  Line('  movq %rsi, -8(%rdi,%rcx)');
+  Line('  ret');
+  Line('.mcp_lt8:');
+  Line('  cmpq $4, %rcx');
+  Line('  jb .mcp_lt4');
+  Line('  movl (%rsi), %eax');
+  Line('  movl -4(%rsi,%rcx), %esi');
+  Line('  movl %eax, (%rdi)');
+  Line('  movl %esi, -4(%rdi,%rcx)');
+  Line('  ret');
+  Line('.mcp_lt4:');
+  Line('  cmpq $2, %rcx');
+  Line('  jb .mcp_1');
+  Line('  movzwl (%rsi), %eax');
+  Line('  movzwl -2(%rsi,%rcx), %esi');
+  Line('  movw %ax, (%rdi)');
+  Line('  movw %si, -2(%rdi,%rcx)');
+  Line('  ret');
+  Line('.mcp_1:');
+  Line('  testq %rcx, %rcx');
+  Line('  jz .mc_done');
+  Line('  movzbl (%rsi), %eax');
+  Line('  movb %al, (%rdi)');
+  Line('.mc_done:');
+  Line('  ret');
+  { Legacy 128-bit MOVDQU leaves the upper half of the scratch register
+    intact. Ordinary short copies stay in the SSE state used by the base
+    SDK, including its line reader. In the AVX bulk loop both scratch
+    registers are saved and restored at full width. }
+  Line('.mcp_vec:');
+  Line('  cmpq $262144, %rcx');
+  Line('  ja .mcp_big');
+  Line('  movq %rdi, %rax');
+  Line('  subq %rsi, %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb .mcp_words');
+  Line('  negq %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb .mcp_words');
+  Line('  cmpq $128, %rcx');
+  Line('  ja .mcp_long');
+  Line('  subq $16, %rsp');
+  Line('  movdqu %xmm15, (%rsp)');
+  Line('  call .mcp_short');
+  Line('  movdqu (%rsp), %xmm15');
+  Line('  addq $16, %rsp');
+  Line('  ret');
+  { Disjoint only, 17..128 bytes. Go's move_17through32, 33through64
+    and 65through128 cover the head and tail of each range. Disjoint
+    input lets one scratch register stream all the words. RAX and RDX
+    can hold the finished substring descriptor across this entry. }
+  Line('.mcp_short:');
+  Line('  cmpq $32, %rcx');
+  Line('  jbe .mcp_unroll32');
+  Line('  cmpq $64, %rcx');
+  Line('  jbe .mcp_unroll64');
+  limit := 128;
+  while limit >= 32 do
+  begin
+    Line('.mcp_unroll' + IntToStr(limit) + ':');
+    for pair := 0 to (limit div 32) - 1 do
+    begin
+      first := IntToStr(pair * 16);
+      Line('  movdqu ' + first + '(%rsi), %xmm15');
+      Line('  movdqu %xmm15, ' + first + '(%rdi)');
+    end;
+    for pair := 0 to (limit div 32) - 1 do
+    begin
+      second := IntToStr(pair * 16 - limit div 2);
+      Line('  movdqu ' + second + '(%rsi,%rcx), %xmm15');
+      Line('  movdqu %xmm15, ' + second + '(%rdi,%rcx)');
+    end;
+    Line('  ret');
+    limit := limit div 2;
+  end;
+  Line('.mcp_long:');
+  Line('  cmpq $2048, %rcx');
+  Line('  jb .mcp_words');
+  Line('  subq $' + IntToStr(2 * wordBytes) + ', %rsp');
+  Line('  ' + wordMove + ' ' + lo + ', (%rsp)');
+  Line('  ' + wordMove + ' ' + hi + ', ' + IntToStr(wordBytes) + '(%rsp)');
+  { Go's memmove_amd64.s avxUnaligned aligns the destination and
+    copies 128 bytes at a time. These ranges are disjoint, so the first
+    word can overlap the aligned body. No load or store crosses an end. }
+  Line('  ' + wordMove + ' (%rsi), ' + lo);
+  Line('  ' + wordMove + ' ' + lo + ', (%rdi)');
+  Line('  movq %rdi, %rax');
+  Line('  negq %rax');
+  Line('  andl $' + IntToStr(wordBytes - 1) + ', %eax');
+  Line('  addq %rax, %rsi');
+  Line('  addq %rax, %rdi');
+  Line('  subq %rax, %rcx');
+  Line('.mcp_bulk:');
+  for pair := 0 to (128 div (2 * wordBytes)) - 1 do
+  begin
+    first := IntToStr(pair * 2 * wordBytes);
+    second := IntToStr((pair * 2 + 1) * wordBytes);
+    Line('  ' + wordMove + ' ' + first + '(%rsi), ' + lo);
+    Line('  ' + wordMove + ' ' + second + '(%rsi), ' + hi);
+    Line('  ' + alignedMove + ' ' + lo + ', ' + first + '(%rdi)');
+    Line('  ' + alignedMove + ' ' + hi + ', ' + second + '(%rdi)');
+  end;
+  Line('  addq $128, %rsi');
+  Line('  addq $128, %rdi');
+  Line('  subq $128, %rcx');
+  Line('  cmpq $128, %rcx');
+  Line('  jae .mcp_bulk');
+  Line('  cmpq $16, %rcx');
+  Line('  ja .mcp_wide17');
+  Line('  call .mcp_small');
+  Line('  jmp .mcp_bulk_done');
+  Line('.mcp_wide17:');
+  EmitCopyForwardX86(wordMove, '.mcp_wf');
+  Line('.mcp_bulk_done:');
+  Line('  ' + wordMove + ' (%rsp), ' + lo);
+  Line('  ' + wordMove + ' ' + IntToStr(wordBytes) + '(%rsp), ' + hi);
+  Line('  addq $' + IntToStr(2 * wordBytes) + ', %rsp');
+  Line('  ret');
+  Line('.mcp_words:');
+  Line('  subq $32, %rsp');
+  Line('  movdqu %xmm14, (%rsp)');
+  Line('  movdqu %xmm15, 16(%rsp)');
+  Line('  movq %rdi, %rax');
+  Line('  subq %rsi, %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb .mcp_back');
+  EmitCopyForwardX86('movdqu', '.mcp_f');
+  Line('  jmp .mcp_rest');
+  Line('.mcp_back:');
+  Line('  testq %rax, %rax');
+  Line('  jz .mcp_rest');
+  Line('  movdqu (%rsi), %xmm15');
+  Line('.mcp_bl:');
+  Line('  subq $16, %rcx');
+  Line('  movdqu (%rsi,%rcx), %xmm14');
+  Line('  movdqu %xmm14, (%rdi,%rcx)');
+  Line('  cmpq $16, %rcx');
+  Line('  ja .mcp_bl');
+  Line('  movdqu %xmm15, (%rdi)');
+  Line('.mcp_rest:');
+  Line('  movdqu (%rsp), %xmm14');
+  Line('  movdqu 16(%rsp), %xmm15');
+  Line('  addq $32, %rsp');
+  Line('  ret');
+  { Past 256 KiB: rdx what is left, r8 the source and r9 the destination
+    of the next piece (their ends going backwards), kept on the stack
+    for the caller; each piece is a call of rt_memcpy, which keeps them. }
+  Line('.mcp_big:');
+  Line('  pushq %rdx');
+  Line('  pushq %r8');
+  Line('  pushq %r9');
+  Line('  movq %rcx, %rdx');
+  Line('  movq %rsi, %r8');
+  Line('  movq %rdi, %r9');
+  Line('  movq %rdi, %rax');
+  Line('  subq %rsi, %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb .mcb_back');
+  Line('.mcb_f:');
+  Line('  movl $262144, %ecx');
+  Line('  cmpq %rcx, %rdx');
+  Line('  cmovbq %rdx, %rcx');
+  Line('  movq %r8, %rsi');
+  Line('  movq %r9, %rdi');
+  Line('  addq %rcx, %r8');
+  Line('  addq %rcx, %r9');
+  Line('  subq %rcx, %rdx');
+  Line('  call rt_memcpy');
+  Line('  testq %rdx, %rdx');
+  Line('  jz .mcb_done');
+  YieldCheckX86('.mcb_f');
+  Line('  jmp .mcb_f');
+  Line('.mcb_back:');
+  Line('  addq %rdx, %r8');
+  Line('  addq %rdx, %r9');
+  Line('.mcb_b:');
+  Line('  movl $262144, %ecx');
+  Line('  cmpq %rcx, %rdx');
+  Line('  cmovbq %rdx, %rcx');
+  Line('  subq %rcx, %r8');
+  Line('  subq %rcx, %r9');
+  Line('  subq %rcx, %rdx');
+  Line('  movq %r8, %rsi');
+  Line('  movq %r9, %rdi');
+  Line('  call rt_memcpy');
+  Line('  testq %rdx, %rdx');
+  Line('  jz .mcb_done');
+  YieldCheckX86('.mcb_b');
+  Line('  jmp .mcb_b');
+  Line('.mcb_done:');
+  Line('  popq %r9');
+  Line('  popq %r8');
+  Line('  popq %rdx');
+  Line('  ret');
+  Line('');
+end;
+
 procedure TEmitter.EmitRuntime;
 begin
   Line('');
@@ -54938,152 +55190,7 @@ begin
   Line('  leave');
   Line('  ret');
   Line('');
-  { rdi destination, rsi source, rcx count; clobbers rax, rcx, rsi, rdi
-    and xmm14-xmm15 only (the emitter never uses xmm8 and up). Move of an
-    overlapping range is Pascal's, and a copy onto itself does nothing
-    (P94). Up to 32 bytes: two loads that may overlap, the first bytes
-    and the last ones, then two stores, so the direction does not matter
-    (1.0.86; the byte loop for a tail under 8 bytes was a fifth of string
-    building). Longer: 16 bytes at a time with the last 16 (the first 16
-    going backwards) loaded before any store and stored at the end, so an
-    overlap either way reads each byte before it is written; 2048 bytes
-    and more without an overlap with rep movsb (ERMS). Past 256 KiB, a
-    piece of 256 KiB at a time through the same paths, from the end when
-    the destination lies inside the source, with rt_yieldpoint between
-    two when the routine was asked to stop (P271; Go's chunk for its
-    large clears, malloc.go). }
-  Line('rt_memcpy:');
-  Line('  cmpq $16, %rcx');
-  Line('  ja .mcp_17');
-  Line('  cmpq $8, %rcx');
-  Line('  jb .mcp_lt8');
-  Line('  movq (%rsi), %rax');
-  Line('  movq -8(%rsi,%rcx), %rsi');
-  Line('  movq %rax, (%rdi)');
-  Line('  movq %rsi, -8(%rdi,%rcx)');
-  Line('  ret');
-  Line('.mcp_lt8:');
-  Line('  cmpq $4, %rcx');
-  Line('  jb .mcp_lt4');
-  Line('  movl (%rsi), %eax');
-  Line('  movl -4(%rsi,%rcx), %esi');
-  Line('  movl %eax, (%rdi)');
-  Line('  movl %esi, -4(%rdi,%rcx)');
-  Line('  ret');
-  Line('.mcp_lt4:');
-  Line('  cmpq $2, %rcx');
-  Line('  jb .mcp_1');
-  Line('  movzwl (%rsi), %eax');
-  Line('  movzwl -2(%rsi,%rcx), %esi');
-  Line('  movw %ax, (%rdi)');
-  Line('  movw %si, -2(%rdi,%rcx)');
-  Line('  ret');
-  Line('.mcp_1:');
-  Line('  testq %rcx, %rcx');
-  Line('  jz .mc_done');
-  Line('  movzbl (%rsi), %eax');
-  Line('  movb %al, (%rdi)');
-  Line('.mc_done:');
-  Line('  ret');
-  Line('.mcp_17:');
-  Line('  cmpq $32, %rcx');
-  Line('  ja .mcp_33');
-  Line('  movdqu (%rsi), %xmm14');
-  Line('  movdqu -16(%rsi,%rcx), %xmm15');
-  Line('  movdqu %xmm14, (%rdi)');
-  Line('  movdqu %xmm15, -16(%rdi,%rcx)');
-  Line('  ret');
-  Line('.mcp_33:');
-  Line('  cmpq $262144, %rcx');
-  Line('  ja .mcp_big');
-  Line('  movq %rdi, %rax');
-  Line('  subq %rsi, %rax');
-  Line('  cmpq %rcx, %rax');
-  Line('  jb .mcp_back');
-  Line('  cmpq $2048, %rcx');
-  Line('  jb .mcp_fwd');
-  Line('  movq %rsi, %rax');
-  Line('  subq %rdi, %rax');
-  Line('  cmpq %rcx, %rax');
-  Line('  jb .mcp_fwd');
-  Line('  rep movsb');
-  Line('  ret');
-  Line('.mcp_fwd:');
-  Line('  movdqu -16(%rsi,%rcx), %xmm15');
-  Line('  leaq -16(%rdi,%rcx), %rax');
-  Line('.mcp_f:');
-  Line('  movdqu (%rsi), %xmm14');
-  Line('  movdqu %xmm14, (%rdi)');
-  Line('  addq $16, %rsi');
-  Line('  addq $16, %rdi');
-  Line('  subq $16, %rcx');
-  Line('  cmpq $16, %rcx');
-  Line('  ja .mcp_f');
-  Line('  movdqu %xmm15, (%rax)');
-  Line('  ret');
-  Line('.mcp_back:');
-  Line('  testq %rax, %rax');
-  Line('  jz .mc_done');
-  Line('  movdqu (%rsi), %xmm15');
-  Line('.mcp_bl:');
-  Line('  subq $16, %rcx');
-  Line('  movdqu (%rsi,%rcx), %xmm14');
-  Line('  movdqu %xmm14, (%rdi,%rcx)');
-  Line('  cmpq $16, %rcx');
-  Line('  ja .mcp_bl');
-  Line('  movdqu %xmm15, (%rdi)');
-  Line('  ret');
-  { Past 256 KiB: rdx what is left, r8 the source and r9 the destination
-    of the next piece (their ends going backwards), kept on the stack
-    for the caller; each piece is a call of rt_memcpy, which keeps them. }
-  Line('.mcp_big:');
-  Line('  pushq %rdx');
-  Line('  pushq %r8');
-  Line('  pushq %r9');
-  Line('  movq %rcx, %rdx');
-  Line('  movq %rsi, %r8');
-  Line('  movq %rdi, %r9');
-  Line('  movq %rdi, %rax');
-  Line('  subq %rsi, %rax');
-  Line('  cmpq %rcx, %rax');
-  Line('  jb .mcb_back');
-  Line('.mcb_f:');
-  Line('  movl $262144, %ecx');
-  Line('  cmpq %rcx, %rdx');
-  Line('  cmovbq %rdx, %rcx');
-  Line('  movq %r8, %rsi');
-  Line('  movq %r9, %rdi');
-  Line('  addq %rcx, %r8');
-  Line('  addq %rcx, %r9');
-  Line('  subq %rcx, %rdx');
-  Line('  call rt_memcpy');
-  Line('  testq %rdx, %rdx');
-  Line('  jz .mcb_done');
-  YieldCheckX86('.mcb_f');
-  Line('  jmp .mcb_f');
-  Line('.mcb_back:');
-  Line('  addq %rdx, %r8');
-  Line('  addq %rdx, %r9');
-  Line('.mcb_b:');
-  Line('  movl $262144, %ecx');
-  Line('  cmpq %rcx, %rdx');
-  Line('  cmovbq %rdx, %rcx');
-  Line('  subq %rcx, %r8');
-  Line('  subq %rcx, %r9');
-  Line('  subq %rcx, %rdx');
-  Line('  movq %r8, %rsi');
-  Line('  movq %r9, %rdi');
-  Line('  call rt_memcpy');
-  Line('  testq %rdx, %rdx');
-  Line('  jz .mcb_done');
-  YieldCheckX86('.mcb_b');
-  Line('  jmp .mcb_b');
-  Line('.mcb_done:');
-  Line('  popq %r9');
-  Line('  popq %r8');
-  Line('  popq %rdx');
-  Line('  ret');
-  Line('');
+  EmitMemcpyX86;
   { rt_fillbig (P271): FillChar and a zero value past 256 KiB, rdi the
     bytes, rcx how many, al the byte; rep stosb a piece of 256 KiB at a
     time with rt_yieldpoint between two. rcx and rdi as rep stosb leaves
@@ -55105,11 +55212,12 @@ begin
   Line('  ret');
   Line('');
   { rt_alloc (P95a, docs/GC.md): rdi size, rsi GC word (0 no pointer,
-    1 every word may be one, else a descriptor); the block in rax. The
+    1 conservative, 2 pointer-free and fully overwritten, otherwise a
+    descriptor). The block is returned in rax. The
     heap is Go's: a size class for up to 32 KiB, a span class of size
     and noscan, and the P's mcache (P+2136: tiny block, tiny offset, two
-    spare words, then cursor, limit, span and a spare word per span
-    class) hands out the next block of its span without a lock; a
+    spare words, then cursor, limit, span and free-slot bits per span
+    class, followed by one clearing flag per class) hands out the next block of its span without a lock; a
     routine is not preempted inside assembly. A block under 16 bytes
     without pointers shares a 16-byte block (Go's tiny allocator). A
     block with pointers up to 512 bytes writes its pointer bits in its
@@ -55131,7 +55239,9 @@ begin
   Line('  jz rt_persistentalloc');
   Line('  testq %rdi, %rdi');
   Line('  jz .al_zero');
-  Line('  testq %rsi, %rsi');
+  { GC word 2 asks for pointer-free storage whose caller overwrites every
+    byte, as mallocgc(size, nil, false) in Go's runtime/malloc.go. }
+  Line('  testq $-3, %rsi');
   Line('  jnz .al_scan');
   Line('  cmpq $16, %rdi');
   Line('  jb .al_tiny');
@@ -55156,6 +55266,7 @@ begin
   Line('  movzbl (%rcx,%r8), %eax');
   Line('.al_cls:');
   Line('  leaq (%r10,%rax,2), %r9');
+  Line('  leaq 4384(%r11,%r9), %rdx');
   Line('  shlq $5, %r9');
   Line('  leaq 32(%r11,%r9), %r9');
   Line('  leaq rt_class2size(%rip), %rcx');
@@ -55166,7 +55277,26 @@ begin
   Line('  ja .al_refill');
   Line('  movq %rcx, (%r9)');
   Line('  testl %r10d, %r10d');
+  { One byte per span class at mcache+4384 (after 136 32-byte entries
+    and the 32-byte header) records how this run was handed out. Fresh
+    runs and ordinary refills give zeroed slots. An overwrite into a
+    dirty span defers clearing: subsequent ordinary calls clear their
+    slot; overwrites clear only rounding exposed by MemEnd (Go's
+    mallocgcSmallNoscan and rawbyteslice in runtime/malloc.go and runtime/string.go). }
   Line('  jz .al_bits');
+  Line('  cmpb $0, (%rdx)');
+  Line('  je .al_nret');
+  Line('  testq %rsi, %rsi');
+  Line('  jnz .al_tail');
+  Line('  xorl %edi, %edi');
+  Line('.al_tail:');
+  Line('  addq %rax, %rdi');
+  Line('  subq %rdi, %rcx');
+  Line('  movq %rax, %rdx');
+  Line('  xorl %eax, %eax');
+  Line('  rep stosb');
+  Line('  movq %rdx, %rax');
+  Line('.al_nret:');
   Line('  ret');
   Line('.al_zero:');
   Line('  leaq rt_zerobase(%rip), %rax');
@@ -55386,6 +55516,12 @@ begin
   Line('  movq %rax, (%r9)');
   Line('  leaq (%rax,%rcx), %rdx');
   Line('  movq %rdx, 8(%r9)');
+  Line('  movq %r9, %r10');
+  Line('  subq %r11, %r10');
+  Line('  shrq $5, %r10');
+  Line('  cmpq $2, %rsi');
+  Line('  sete 4383(%r11,%r10)');
+  Line('  je rt_alloc');
   Line('  cmpq $256, %rcx');
   Line('  jae .al_rcr');
   Line('  xorl %edx, %edx');
@@ -55432,6 +55568,8 @@ begin
   Line('  orq $256, %rdx');
   Line('  jmp .al_rfcall');
   Line('.al_rfd:');
+  Line('  andl $255, %edx');
+  Line('  movb $0, 4384(%r11,%rdx)');
   Line('  popq %rsi');
   Line('  popq %rdi');
   Line('  testq %rax, %rax');
@@ -55441,8 +55579,12 @@ begin
   Line('  popq %rsi');
   Line('  popq %rdi');
   Line('  jmp rt_alloc');
-  { 3: the run handed out held blocks before; clear it (entry at r9). }
+  { 3: the run at r9 is dirty. Ordinary requests clear it once. }
   Line('.al_rfzero:');
+  Line('  andl $255, %edx');
+  Line('  cmpq $2, (%rsp)');
+  Line('  sete 4384(%r11,%rdx)');
+  Line('  je .al_rfagain');
   Line('  movq (%r9), %rdi');
   Line('  movq 8(%r9), %rcx');
   Line('  subq %rdi, %rcx');
@@ -55457,7 +55599,9 @@ begin
   Line('  jb rt_persistentalloc');
   Line('  cmpq 8(%r14), %rsp');
   Line('  ja rt_persistentalloc');
+  Line('  pushq %rsi');
   Line('  movq %rsi, %rdx');
+  Line('  andq $-3, %rdx');
   { 4: this rt_alloc clears a reused block a piece at a time and types
     it after (P271), which PasHeapLarge must know: with a runtime older
     than the units it types the block at once }
@@ -55477,6 +55621,7 @@ begin
   Line('  orq $2, %rdx');
   Line('  jmp .al_lgcall');
   Line('.al_lgd:');
+  Line('  popq %rcx');
   Line('  testq %rax, %rax');
   Line('  jz rt_dieoom');
   { 4 added: the pages held something; clear them (rsi the size) a piece
@@ -55487,6 +55632,13 @@ begin
   Line('  testq $4, %rax');
   Line('  jz .al_lgr');
   Line('  andq $-8, %rax');
+  Line('  cmpq $2, %rcx');
+  Line('  jne .al_lgfill');
+  Line('  movq %rsi, %rdi');
+  Line('  leaq 8191(%rax,%rsi), %rcx');
+  Line('  andq $-8192, %rcx');
+  Line('  jmp .al_tail');
+  Line('.al_lgfill:');
   Line('  pushq %rax');
   Line('  pushq %rdx');
   Line('  movq %rax, %rdi');
@@ -56892,7 +57044,7 @@ begin
   Line('  popq %r12');
   Line('  ret');
   Line('.cc_alloc:');
-  Line('  call rt_stralloc');
+  Line('  call rt_stralloc_copy');
   Line('  movq %rax, %rdi');
   Line('  movq %r12, %rsi');
   Line('  movq %r13, %rcx');
@@ -57204,6 +57356,17 @@ begin
     before a write), 0 already since rt_alloc's blocks are zero; the
     empty string is rt_zerobase and has no header. Every register but
     rax may change, as with rt_alloc. }
+  { Only for a producer that writes all requested characters. The mark
+    is always initialized. Tiny blocks may serve more than one caller. }
+  Line('rt_stralloc_copy:');
+  Line('  cmpq $16, %rdi');
+  Line('  jb rt_stralloc');
+  Line('  incq %rdi');
+  Line('  movl $2, %esi');
+  Line('  call rt_alloc');
+  Line('  movb $0, (%rax)');
+  Line('  incq %rax');
+  Line('  ret');
   Line('.globl rt_stralloc');
   Line('rt_stralloc:');
   Line('  testq %rdi, %rdi');
@@ -57239,7 +57402,7 @@ begin
   Line('  movq %rdi, %rbx');
   Line('  movq %rcx, %r12');
   Line('  movq %rcx, %rdi');
-  Line('  call rt_stralloc');
+  Line('  call rt_stralloc_copy');
   Line('  movq %rax, %r13');
   Line('  movq %rax, %rdi');
   Line('  movq (%rbx), %rsi');
@@ -58185,10 +58348,22 @@ begin
   Line('  ret');
   Line('.sc_alloc:');
   Line('  movq %rbx, %rdi');
-  Line('  call rt_stralloc');
+  Line('  call rt_stralloc_copy');
   Line('  movq %rax, %rdi');
   Line('  movq %r12, %rsi');
   Line('  movq %rbx, %rcx');
+  { Fresh storage cannot overlap the source. The short kernel leaves
+    the result in RAX:RDX and uses only the volatile low half of XMM15.
+    An allocating string call ends register promotion in its caller. }
+  Line('  leaq -17(%rcx), %rdx');
+  Line('  cmpq $111, %rdx');
+  Line('  ja .sc_general');
+  Line('  movq %rbx, %rdx');
+  Line('  popq %rbx');
+  Line('  popq %r13');
+  Line('  popq %r12');
+  Line('  jmp .mcp_short');
+  Line('.sc_general:');
   Line('  pushq %rax');
   Line('  call rt_memcpy');
   Line('  popq %rax');
@@ -58223,7 +58398,7 @@ begin
   Line('  pushq %rsi');
   Line('  pushq %rdx');
   Line('  movq %rdx, %rdi');
-  Line('  call rt_stralloc');
+  Line('  call rt_stralloc_copy');
   Line('  popq %rcx');
   Line('  popq %rsi');
   Line('  pushq %rax');
@@ -69874,8 +70049,9 @@ begin
   Line('  ret');
   { x0 destination, x1 source, x2 count; clobbers x0 to x3 and v30-v31
     (the emitter never uses v8 and up). As on amd64 (1.0.86): up to 32
-    bytes two loads that may overlap and then two stores; longer, 16
-    bytes at a time with the last 16 (the first 16 going backwards)
+    bytes two loads that may overlap and then two stores; long forward
+    ranges use pairs of vector words. The 16-byte loop has its last 16
+    (the first 16 going backwards)
     loaded before any store, a destination inside the source backwards
     (P94). Past 256 KiB a piece of 256 KiB at a time, with
     rt_yieldpoint between two when the routine was asked to stop, as on
@@ -69934,6 +70110,23 @@ begin
   Line('  sub x3, x0, x1');
   Line('  cmp x3, x2');
   Line('  b.lo .amcp_back');
+  { Go's memmove_arm64.s moves a long forward range in 64-byte
+    steps. LDP/STP of two Q registers transfer a pair of 16-byte words
+    before advancing. Every load precedes the corresponding store, so
+    a destination below the source is safe even if the ranges overlap.
+    The initial bounds check leaves the 256 KiB yield points intact. }
+  Line('  cmp x2, #128');
+  Line('  b.lo .amcp_fwd');
+  Line('.amcp_bulk:');
+  Line('  ldp q30, q31, [x1], #32');
+  Line('  stp q30, q31, [x0], #32');
+  Line('  ldp q30, q31, [x1], #32');
+  Line('  stp q30, q31, [x0], #32');
+  Line('  sub x2, x2, #64');
+  Line('  cmp x2, #64');
+  Line('  b.hs .amcp_bulk');
+  Line('  b rt_memcpy');
+  Line('.amcp_fwd:');
   Line('  add x3, x1, x2');
   Line('  ldur q31, [x3, #-16]');
   Line('  add x3, x0, x2');
@@ -70438,7 +70631,8 @@ begin
   Line('  ldr x11, [x11, #2136]');
   Line('  cbz x11, rt_persistentalloc');
   Line('  cbz x0, .al_zero');
-  Line('  cbnz x1, .al_scan');
+  Line('  tst x1, #-3');
+  Line('  b.ne .al_scan');
   Line('  cmp x0, #16');
   Line('  b.lo .al_tiny');
   Line('  mov x9, #32768');
@@ -70461,6 +70655,8 @@ begin
   Line('  ldrb w12, [x12, x8]');
   Line('.al_cls:');
   Line('  add x9, x10, x12, lsl #1');
+  Line('  add x16, x11, x9');
+  Line('  add x16, x16, #4096');
   Line('  add x9, x11, x9, lsl #5');
   Line('  add x9, x9, #32');
   LeaS('rt_class2size', 'x13');
@@ -70472,6 +70668,20 @@ begin
   Line('  b.hi .al_refill');
   Line('  str x13, [x9]');
   Line('  cbz x10, .al_bits');
+  Line('  ldrb w15, [x16, #288]');
+  Line('  cbz x15, .al_nret');
+  Line('  cmp x1, #0');
+  Line('  csel x0, xzr, x0, eq');
+  Line('  add x0, x14, x0');
+  Line('  sub x1, x13, x0');
+  Line('.al_tail:');
+  Line('  cbz x1, .al_nret');
+  Line('  mov w2, wzr');
+  Line('  stp x14, x30, [sp, #-16]!');
+  Line('  bl rt_fill');
+  Line('  ldp x0, x30, [sp], #16');
+  Line('  ret');
+  Line('.al_nret:');
   Line('  mov x0, x14');
   Line('  ret');
   Line('.al_zero:');
@@ -70644,6 +70854,13 @@ begin
   Line('  add x15, x14, x8');
   Line('  str x14, [x9]');
   Line('  str x15, [x9, #8]');
+  Line('  sub x16, x9, x11');
+  Line('  add x16, x11, x16, lsr #5');
+  Line('  add x16, x16, #4096');
+  Line('  cmp x1, #2');
+  Line('  cset w17, eq');
+  Line('  strb w17, [x16, #287]');
+  Line('  b.eq rt_alloc');
   Line('.al_rcz:');
   Line('  str xzr, [x14], #8');
   Line('  cmp x14, x15');
@@ -70676,8 +70893,16 @@ begin
   Line('  cbnz x0, .al_rfagain');
   Line('  orr x2, x2, #256');
   Line('  b .al_rfcall');
-  { 3: clear the run handed out (entry at x9), sixteen bytes a step. }
+  { 3: the run at x9 is dirty. Ordinary requests clear it once. }
   Line('.al_rfzero:');
+  Line('  ldr x14, [sp, #24]');
+  Line('  cmp x14, #2');
+  Line('  cset w14, eq');
+  Line('  and x16, x2, #255');
+  Line('  add x16, x11, x16');
+  Line('  add x16, x16, #4096');
+  Line('  strb w14, [x16, #288]');
+  Line('  b.eq .al_rfagain');
   Line('  ldr x12, [x9]');
   Line('  ldr x13, [x9, #8]');
   Line('.al_rfz16:');
@@ -70691,6 +70916,10 @@ begin
   Line('  str xzr, [x12]');
   Line('  b .al_rfagain');
   Line('.al_rfd:');
+  Line('  and x16, x2, #255');
+  Line('  add x16, x11, x16');
+  Line('  add x16, x16, #4096');
+  Line('  strb wzr, [x16, #288]');
   Line('  ldr x30, [sp], #16');
   Line('  mov x9, x0');
   Line('  ldp x0, x1, [sp], #16');
@@ -70708,8 +70937,8 @@ begin
   Line('  ldr x12, [x28, #8]');
   Line('  cmp x13, x12');
   Line('  b.hi rt_persistentalloc');
-  Line('  str x30, [sp, #-16]!');
-  Line('  mov x2, x1');
+  Line('  stp x1, x30, [sp, #-16]!');
+  Line('  bic x2, x1, #2');
   { 4: cleared a piece at a time and typed after, as on amd64 (P271) }
   Line('  orr x2, x2, #4');
   Line('  mov x1, x0');
@@ -70725,13 +70954,21 @@ begin
   Line('  orr x2, x2, #2');
   Line('  b .al_lgcall');
   Line('.al_lgd:');
-  Line('  ldr x30, [sp], #16');
+  Line('  ldp x3, x30, [sp], #16');
   Line('  cbz x0, rt_dieoom');
   { 4 added: clear the pages (x1 the size) a piece at a time through
     rt_fillbig, then give the block its type, as on amd64 (P271); x2 is
     still the GC word, which rt_gocall keeps. }
   Line('  tbz x0, #2, .al_lgr');
   Line('  bic x0, x0, #7');
+  Line('  cmp x3, #2');
+  Line('  b.ne .al_lgfill');
+  Line('  mov x14, x0');
+  Line('  add x0, x14, x1');
+  Line('  neg x1, x1');
+  Line('  and x1, x1, #8191');
+  Line('  b .al_tail');
+  Line('.al_lgfill:');
   Line('  stp x0, x30, [sp, #-32]!');
   Line('  str x2, [sp, #16]');
   AddImmArmT('x1', 'x1', 8191, 'x13');
@@ -72071,6 +72308,17 @@ begin
   { rt_stralloc, rt_strunique and rt_strshare as on amd64 (1.0.82):
     x0 the length, the address of a string, a copied block with x1 its
     string map. }
+  Line('rt_stralloc_copy:');
+  Line('  cmp x0, #16');
+  Line('  b.lo rt_stralloc');
+  Line('  add x0, x0, #1');
+  Line('  mov x1, #2');
+  Line('  str x30, [sp, #-16]!');
+  Line('  bl rt_alloc');
+  Line('  ldr x30, [sp], #16');
+  Line('  strb wzr, [x0]');
+  Line('  add x0, x0, #1');
+  Line('  ret');
   Line('rt_stralloc:');
   Line('  cbz x0, .asa_zero');
   Line('  add x0, x0, #1');
@@ -72095,7 +72343,7 @@ begin
   Line('  mov x19, x0');
   Line('  mov x20, x9');
   Line('  mov x0, x9');
-  Line('  bl rt_stralloc');
+  Line('  bl rt_stralloc_copy');
   Line('  mov x22, x0');
   Line('  ldr x1, [x19]');
   Line('  mov x2, x20');
@@ -72197,7 +72445,7 @@ begin
   Line('  ldr x30, [sp], #16');
   Line('  ret');
   Line('.acc_alloc:');
-  Line('  bl rt_stralloc');
+  Line('  bl rt_stralloc_copy');
   Line('  mov x23, x0');
   Line('  mov x1, x19');
   Line('  mov x2, x20');
@@ -74071,7 +74319,7 @@ begin
   Line('  mov x19, x1');
   Line('  mov x20, x2');
   Line('  mov x0, x2');
-  Line('  bl rt_stralloc');
+  Line('  bl rt_stralloc_copy');
   Line('  mov x1, x19');
   Line('  mov x2, x20');
   Line('  mov x19, x0');
@@ -74123,7 +74371,7 @@ begin
   Line('  ret');
   Line('.asc_alloc:');
   Line('  mov x0, x21');
-  Line('  bl rt_stralloc');
+  Line('  bl rt_stralloc_copy');
   Line('  mov x9, x0');
   Line('  mov x1, x19');
   Line('  mov x2, x21');

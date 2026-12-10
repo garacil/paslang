@@ -68,3 +68,37 @@ A repeat with the final installed SDK and the commands above gave 6.760, 3.382, 
 In the linked binaries the paslang fresh path calls `rt_stralloc` and `rt_memcpy` through `rt_strcopy`. Go's fresh path requests `runtime.mallocgc(size, nil, false)` and calls `runtime.memmove`. The false argument permits the allocator to skip clearing storage the caller will overwrite. Rust calls `__rust_alloc` and the provider's `memcpy`.
 
 P779 covers the cost of obtaining and copying new string storage. The long workload takes substantially longer for fresh paslang copies even with all templates already in memory. The 4,096-row reuse result also shows a residual cost when the destination slots already own their storage. The experiment measures allocation, copying, faults and reclamation together. Attributing time to clearing reused spans, collector work or the copy kernel requires separate controls.
+
+## P779 comparisons on 2026-12-10
+
+The same Ryzen 7 4800H ran the P778 and P779 SDK applications, Go 1.27.4 and Rust 1.100.1, built for x86-64-v3. The values are median whole-process milliseconds across 30 measured runs per cell. Each block gave every executable and mode each position once. CPU 10 ran the workload with one logical processor allocated to each runtime. Every output matched the independent checksum.
+
+| Workload | Previous | P779 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Short, 256, fresh | 0.452 | 0.458 | 1.568 | 0.828 |
+| Short, 256, reuse | 0.438 | 0.445 | 1.616 | 0.79 |
+| Short, 256, alias | 0.441 | 0.449 | 1.62 | 0.792 |
+| Short, 4,096, fresh | 0.664 | 0.698 | 1.879 | 0.931 |
+| Short, 4,096, reuse | 0.496 | 0.479 | 1.63 | 0.8 |
+| Short, 4,096, alias | 0.457 | 0.468 | 1.652 | 0.828 |
+| Long, 256, fresh | 7.005 | 4.498 | 3.702 | 2.48 |
+| Long, 256, reuse | 2.36 | 2.092 | 2.633 | 2.264 |
+| Long, 256, alias | 1.337 | 1.436 | 2.174 | 1.632 |
+| Long, 4,096, fresh | 35.994 | 28.09 | 15.4 | 3.773 |
+| Long, 4,096, reuse | 8.787 | 3.303 | 3.517 | 3.336 |
+| Long, 4,096, alias | 1.387 | 1.351 | 2.085 | 1.628 |
+
+Median minor faults and peak resident memory in KiB for fresh long copies follow.
+
+| Rows | Previous | P779 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 256 | 2,296 / 9,008 | 1,534 / 5,424 | 222 / 7,890 | 666 / 4,636 |
+| 4,096 | 6,236 / 19,548 | 5,472 / 15,976 | 329 / 10,302 | 667 / 4,664 |
+
+For disjoint copies of at least 2 KiB the amd64 runtime now aligns the destination and moves 128 bytes per iteration. Its AVX path uses 32-byte loads and stores, and the base path uses 16-byte instructions. Overlap and copies crossing a scheduler safepoint use the same public Move semantics. The Go and Rust executables on this processor also use 128-byte cached vector loops for these sizes. The Rust executable frees each displaced owned string. Its 4,096 clones in a separate run used 322 distinct destination addresses.
+
+For 4,096 fresh long strings, the program copied 54,637,568 payload bytes with both SDKs. Allocator counters recorded 43,753,144 bytes cleared in recycled slots and spans before P779 and 4,469,833 bytes afterward. The remaining clears protect the padding accessible through checked pointers. Ordinary allocations continue to receive zeroed storage. In a separate control, 262,144 ordinary 69-byte allocations took 18.992 ms before and 19.056 ms afterward, with overlapping middle halves.
+
+The collector now clears only the occupied stack-page index entries when it records up to 256 slots. Above that limit it clears the full index. In the 256-row fresh control, time stopped for the single collection fell from 2.737 to 0.781 ms. At 4,096 rows each version collected 13 times. Total stopped time fell from 7.892 to 4.495 ms and the measured loop from 32.114 to 24.593 ms. The reused-buffer loop took 1.614 ms and completed without a collection.
+
+A separate lifetime control made 4,096 independent copies, saved them in a ring of 64 or kept them all alive, and checked the retained strings again. With the ring, P779 took 26.792 ms and peaked at 16,264 KiB, Go took 21.106 ms and Rust took 5.328 ms. Keeping every result alive brought the medians to 43.297, 43.007 and 37.375 ms respectively. Rust releases an individual displaced owner. Paslang's collector reclaims unreachable storage during collection. Reusing an old buffer on assignment requires proof that no alias or pointer can still observe its contents.

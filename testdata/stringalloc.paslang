@@ -1,0 +1,98 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program stringalloc;
+uses pasheap;
+
+type
+  TWords = record Data: Pointer; Len: Integer; end;
+  PWords = ^TWords;
+
+var
+  rows: array[0..159] of string;
+
+{ MemEnd includes allocator rounding. For dedicated string blocks,
+  the bytes after the characters up to that end remain zero. Mark the
+  padding of the blocks to be released so reuse makes a missing clear
+  observable with either the ordinary or the poisoning collector. }
+procedure Tail(var S: string; Prime: Boolean; Failure: Integer);
+var p, stop: PByte;
+begin
+  if Length(S) < 16 then Exit;
+  p := PByte(PWords(@S)^.Data);
+  stop := PByte(MemEnd(p));
+  p := p + Length(S);
+  if p > stop then Halt(10);
+  while p < stop do
+  begin
+    if Prime then p^ := $AB
+    else if p^ <> 0 then Halt(Failure);
+    Inc(p);
+  end;
+end;
+
+{ Prime one size class, hold its odd slots and release its even slots.
+  Then alternate plain zeroed strings and Copy results in the holes.
+  Reading the descriptor directly leaves the COW mark alone. }
+procedure CheckSize(N, Count: Integer);
+var i, j: Integer; source, resultText, aliasText, prefix: string;
+begin
+  source := StringOfChar('S', N + 2);
+  source[2] := 'B';
+  source[N + 1] := 'E';
+  prefix := Copy(source, 1, N - 1);
+  for i := 0 to Count - 1 do
+  begin
+    rows[i] := StringOfChar('D', N);
+    Tail(rows[i], True, 0);
+    aliasText := rows[i];
+  end;
+  aliasText := '';
+  for i := 0 to Count div 2 - 1 do rows[2 * i] := '';
+  GcCollect;
+  for i := 0 to Count div 2 - 1 do
+  begin
+    if i mod 2 = 0 then
+    begin
+      resultText := Copy(source, 2, N);
+      if (PByte(PWords(@resultText)^.Data) - 1)^ <> 0 then Halt(1);
+      Tail(resultText, False, 11);
+      if (resultText[1] <> 'B') or (resultText[N] <> 'E') then Halt(2);
+      for j := 2 to N - 1 do if resultText[j] <> 'S' then Halt(3);
+      aliasText := resultText;
+      resultText[2] := 'Z';
+      if (aliasText[2] <> 'S') or (source[3] <> 'S') then Halt(4);
+      if (PByte(PWords(@resultText)^.Data) - 1)^ <> 0 then Halt(5);
+      Tail(resultText, False, 12);
+      rows[2 * i] := resultText;
+      resultText := prefix + 'X';
+      Tail(resultText, False, 13);
+      if resultText[N] <> 'X' then Halt(14);
+    end
+    else
+    begin
+      resultText := '';
+      SetLength(resultText, N);
+      for j := 1 to N do if resultText[j] <> #0 then Halt(6);
+      rows[2 * i] := resultText;
+    end;
+  end;
+  GcCollect;
+  for i := 0 to Count - 1 do
+    case i mod 4 of
+      0: if (rows[i][2] <> 'Z') or (rows[i][N] <> 'E') then Halt(7);
+      2: if (rows[i][1] <> #0) or (rows[i][N] <> #0) then Halt(8);
+    else if (rows[i][1] <> 'D') or (rows[i][N] <> 'D') then Halt(9);
+    end;
+  for i := 0 to Count - 1 do rows[i] := '';
+end;
+
+var i: Integer;
+const
+  Sizes: array[0..13] of Integer =
+    (13, 14, 15, 16, 17, 69, 197, 4095, 4096, 8191, 8192, 32767, 32768, 65539);
+begin
+  for i := 0 to High(Sizes) do
+    if Sizes[i] <= 4096 then CheckSize(Sizes[i], 160)
+    else CheckSize(Sizes[i], 32);
+  WriteLn('ok string allocation');
+end.
