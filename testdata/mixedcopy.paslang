@@ -1,0 +1,140 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program mixedcopy;
+
+const
+  Width = 8;
+  Batches = 24;
+  Bytes = 8191;
+  Publications = 4;
+type
+  PCharByte = ^Char;
+var
+  early, late, again: array[0..Publications-1] of PCharByte;
+  count, tests: Integer;
+  threaded: Boolean;
+  handoff: chan of PCharByte;
+  ready, finish, done: chan of Integer;
+
+function PublishesEarly(batch, rowNumber: Integer): Boolean;
+begin
+  Inc(tests);
+  Result := (batch < Publications) and (rowNumber = batch + 1);
+end;
+
+procedure Worker;
+var p: PCharByte;
+begin
+  p := Recv(handoff);
+  GcCollect;
+  Send(ready, 1);
+  GcCollect;
+  Send(ready, 2);
+  if Recv(finish) <> 1 then Halt(31);
+  if p^ <> 'B' then Halt(32);
+  p^ := '?';
+  Send(done, 1);
+end;
+
+procedure Save(rowNumber: Integer; p, same: PCharByte);
+begin
+  if (rowNumber <> count + 1) or (p <> same) then Halt(46);
+  if count >= Publications then Halt(33);
+  late[count] := p;
+  if threaded and (count = 0) then
+  begin
+    Send(handoff, p);
+    if Recv(ready) <> 1 then Halt(34);
+  end;
+  Inc(count);
+end;
+
+procedure Run(KeepAll: Boolean; Mode: Integer);
+var
+  templates: array[0..25] of string;
+  rows: array[0..Width-1] of string;
+  retained: array of string;
+  current, i, batch, sum, score, start, cycles, slot: Integer;
+  expected: Char;
+begin
+  if KeepAll then SetLength(retained, Width * Batches)
+  else SetLength(retained, Width);
+  for i := 0 to High(templates) do
+    templates[i] := StringOfChar(Chr(65 + i), Bytes);
+
+  current := 0;
+  sum := 0;
+  GcCollect;
+  cycles := HeapStat(0);
+  start := HeapStat(7);
+  for batch := 0 to Batches - 1 do
+  begin
+    for i := 0 to Width - 1 do
+    begin
+      case Mode of
+        0: rows[i] := Copy(templates[current], 1, Bytes);
+        else rows[i] := templates[current];
+      end;
+      Inc(current);
+      if current = Length(templates) then current := 0;
+    end;
+    for i := 0 to Width - 1 do
+    begin
+      if PublishesEarly(batch, i) then early[batch] := @rows[i][3];
+      retained[(batch * Width + i) mod Length(retained)] := rows[i];
+      if (batch < Publications) and (i = batch + 1) then
+      begin
+        Save(i, @rows[i][3], @rows[i][3]);
+        again[batch] := @rows[i][3];
+      end;
+      score := Length(rows[i]) + Ord(rows[i][3]);
+      sum := (sum * 31 + score) and $7fffffff;
+    end;
+  end;
+  if threaded then
+    if Recv(ready) <> 2 then Halt(45);
+  WriteLn(HeapStat(7) - start, ' ', HeapStat(0) - cycles);
+  if threaded then
+  begin
+    Send(finish, 1);
+    if Recv(done) <> 1 then Halt(35);
+  end;
+  GcCollect;
+  if (count <> Publications) or (tests <> Batches * Width) then Halt(36);
+  for i := 0 to Publications - 1 do
+  begin
+    slot := i * Width + i + 1;
+    expected := Chr(65 + slot mod 26);
+    if early[i]^ <> expected then Halt(37);
+    if late[i] <> again[i] then Halt(38);
+    if late[i] = early[i] then Halt(39);
+    if threaded and (i = 0) then
+    begin
+      if again[i]^ <> '?' then Halt(40);
+    end
+    else if again[i]^ <> expected then Halt(41);
+    late[i]^ := '!';
+    if (again[i]^ <> '!') or (early[i]^ <> expected) then Halt(42);
+    early[i]^ := '#';
+    if KeepAll then
+    begin
+      { The pointer taken before the store still points at its backing. }
+      if retained[slot][3] <> '#' then Halt(43);
+    end
+    else if retained[i+1][3] <> Chr(65 + ((Batches-1)*Width+i+1) mod 26) then Halt(44);
+  end;
+  WriteLn(sum);
+end;
+
+begin
+  threaded := ParamStr(3) = 'threaded';
+  if threaded then
+  begin
+    handoff := MakeChan();
+    ready := MakeChan();
+    finish := MakeChan();
+    done := MakeChan();
+    pas Worker();
+  end;
+  Run(ParamStr(1) = 'all', Ord(ParamStr(2) = 'alias'));
+end.

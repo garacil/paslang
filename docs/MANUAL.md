@@ -7940,6 +7940,13 @@ if it proves that the previous bytes have no remaining observer. Two counted
 passes may also transfer an owned string to a private result array and
 reuse the displaced buffer on a later pass. A retained string or a published
 pointer into its characters keeps its original bytes across replacement.
+Taking a character address from the current row of a counted pass still
+allows other rows to reuse their buffers. If the row has already been
+assigned to a result, taking its address detaches its characters from that
+result. Repeated addresses into the same row then refer to that detached
+buffer. An address taken before the assignment can still refer to the
+bytes held by the result. The compiler preserves that buffer when its slot
+is replaced.
 `SetLength(s, n)` sizes the string.
 A string no other variable holds keeps
 its block when it gets shorter or keeps its length, as Go's `s[:n]`

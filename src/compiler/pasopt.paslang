@@ -37,6 +37,7 @@ type
   PProgram = ^TProgram;
   TOwnerPass = record
     Produce, Choice, Drain, Transfer: PStmt;
+    BeforeStore, AfterStore: TStmtArray;
     Rows, Kept: string;
     Tag: Int64;
   end;
@@ -149,8 +150,12 @@ type
     function ClosedArrays(S: PStmt; const P: TOwnerPass): Boolean;
     function OwnedProducer(S: PStmt; const Counter: string): Boolean;
     function FindProducer(Pass: PStmt; var P: TOwnerPass): Boolean;
+    function RowAddress(E: PExpr; const P: TOwnerPass; const Counter: string): Boolean;
+    function DrainRead(S: PStmt; const P: TOwnerPass; const Counter: string;
+      var Publications: TStmtArray): Boolean;
     function FindDrain(Pass: PStmt; var P: TOwnerPass): Boolean;
     function TransferBranch(const P: TOwnerPass; Yes, No: PStmt): PStmt;
+    function TransferRow(const P: TOwnerPass; At, Spill: PExpr): PStmt;
     procedure RotatePass(Producer, Consumer: PStmt);
     procedure RewriteCopy(Site: PStmt; Dst, Src: PExpr; First: Int64; Count: PExpr);
     function StringLocal(E: PExpr): Boolean;
@@ -3451,36 +3456,88 @@ begin
   Result := False;
 end;
 
+{ A publication is a writable address of a byte in this iteration's row.
+  Its condition runs only where written. A different row, a reference to
+  the descriptor or an aggregate alias needs the ordinary copying path. }
+function TOpt.RowAddress(E: PExpr; const P: TOwnerPass; const Counter: string): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekAddr) and (E^.Num = 0) and
+    (E^.L <> nil) and (E^.L^.Kind = ekIndex) and StringSlot(E^.L^.L, P.Rows, Counter) and
+    ArrayObservation(E^.L^.R, P.Rows, Counter) and ArrayObservation(E^.L^.R, P.Kept, '');
+end;
+
+function TOpt.DrainRead(S: PStmt; const P: TOwnerPass; const Counter: string;
+  var Publications: TStmtArray): Boolean;
+var i: SizeInt; hasAddress: Boolean;
+begin
+  if S = nil then Exit(True);
+  if S^.Kind = skBlock then
+  begin
+    for i := 0 to High(S^.Stmts) do
+      if not DrainRead(S^.Stmts[i], P, Counter, Publications) then Exit(False);
+    Exit(True);
+  end;
+  if S^.Kind = skIf then
+    Exit(ArrayObservation(S^.E, P.Rows, Counter) and ArrayObservation(S^.E, P.Kept, '') and
+      DrainRead(S^.ThenSt, P, Counter, Publications) and
+      DrainRead(S^.ElseSt, P, Counter, Publications));
+  if S^.Kind = skAssign then
+  begin
+    if S^.Dest = nil then Exit(False);
+    if (S^.Dest^.Kind = ekVar) and (S^.Dest^.Typ = TyInteger) and
+      CallerLocal(S^.Dest^.Name) and not SameId(S^.Dest^.Name, Counter) then
+      Exit(ArrayObservation(S^.E, P.Rows, Counter) and ArrayObservation(S^.E, P.Kept, ''));
+    if (TypKind(S^.Dest^.Typ) <> tykPointer) or
+      (NameUses(S^.Dest, P.Rows) + NameUses(S^.Dest, P.Kept) <> 0) then Exit(False);
+    if not RowAddress(S^.E, P, Counter) then Exit(False);
+  end
+  else if (S^.Kind = skCall) and (S^.E = nil) then
+  begin
+    hasAddress := False;
+    for i := 0 to High(S^.Args) do
+      if RowAddress(S^.Args[i], P, Counter) then hasAddress := True
+      else if not ArrayObservation(S^.Args[i], P.Rows, Counter) or
+        not ArrayObservation(S^.Args[i], P.Kept, '') then Exit(False);
+    if not hasAddress then Exit(False);
+  end
+  else Exit(False);
+  SetLength(Publications, Length(Publications) + 1);
+  Publications[High(Publications)] := S;
+  Result := True;
+end;
+
 function TOpt.FindDrain(Pass: PStmt; var P: TOwnerPass): Boolean;
-var i: SizeInt; s: PStmt;
+var i, transferAt: SizeInt; s: PStmt;
 begin
   P.Drain := Pass^.Body;
+  transferAt := -1;
   for i := 0 to High(P.Drain^.Stmts) do
   begin
     s := P.Drain^.Stmts[i];
-    if (s = nil) or (s^.Kind <> skAssign) or (s^.Dest = nil) then Exit(False);
-    if StringSlot(s^.E, P.Rows, Pass^.Name) then
+    if (s <> nil) and (s^.Kind = skAssign) and StringSlot(s^.E, P.Rows, Pass^.Name) then
     begin
-      if (P.Transfer <> nil) or (s^.Dest^.Kind <> ekIndex) or
+      if (P.Transfer <> nil) or (s^.Dest = nil) or (s^.Dest^.Kind <> ekIndex) or
         not PrivateArray(s^.Dest^.L, False) or SameId(s^.Dest^.L^.Name, P.Rows) or
         (s^.Track <> ProcSym('pasheap', 'GcProbeStringAssign')) then Exit(False);
       P.Transfer := s;
       P.Kept := s^.Dest^.L^.Name;
-    end
-    else if (s^.Dest^.Kind <> ekVar) or (s^.Dest^.Typ <> TyInteger) or
-      not CallerLocal(s^.Dest^.Name) or SameId(s^.Dest^.Name, Pass^.Name) then Exit(False);
+      transferAt := i;
+    end;
   end;
   if P.Transfer = nil then Exit(False);
   for i := 0 to High(P.Drain^.Stmts) do
   begin
     s := P.Drain^.Stmts[i];
-    if s = P.Transfer then
+    if i = transferAt then
     begin
       if (NameUses(s^.Dest^.R, P.Rows) <> 0) or
         not ArrayObservation(s^.Dest^.R, P.Kept, '') then Exit(False);
     end
-    else if not ArrayObservation(s^.E, P.Rows, Pass^.Name) or
-      not ArrayObservation(s^.E, P.Kept, '') then Exit(False);
+    else if i < transferAt then
+    begin
+      if not DrainRead(s, P, Pass^.Name, P.BeforeStore) then Exit(False);
+    end
+    else if not DrainRead(s, P, Pass^.Name, P.AfterStore) then Exit(False);
   end;
   Result := True;
 end;
@@ -3501,12 +3558,91 @@ begin
   Result^.Args := [Value, NewAddr(Dest)];
 end;
 
+{ Insert at the actual publication, preserving its branch and source order. }
+procedure BeforeOwnerSite(Site, Prefix: PStmt);
+var original, blk: PStmt;
+begin
+  original := NewStmt(Site^.Kind);
+  original^ := Site^;
+  blk := NewStmt(skBlock);
+  SetLength(blk^.Stmts, 2);
+  blk^.Stmts[0] := Prefix;
+  blk^.Stmts[1] := original;
+  Site^ := blk^;
+end;
+
+function OwnerFlag(Flag: PExpr; Value: Integer): PStmt;
+begin
+  Result := NewStmt(skAssign);
+  Result^.Dest := NewVar(Flag^.Name, Flag^.Typ);
+  Result^.E := NewInt(Value);
+end;
+
+function TOpt.TransferRow(const P: TOwnerPass; At, Spill: PExpr): PStmt;
+var slot, seen: PExpr; st, put, edge, share, mark: PStmt; i: SizeInt;
+begin
+  slot := NewIndex(CloneE(p.Transfer^.Dest^.L), CloneE(at), TyString);
+  Result := NewStmt(skBlock);
+  st := NewStmt(skAssign);
+  st^.Dest := at;
+  st^.E := CloneE(p.Transfer^.Dest^.R);
+  AddStmt(Result, st);
+  st := OwnerMove(CloneE(slot), CloneE(spill));
+  put := OwnerMove(CloneE(p.Transfer^.E), CloneE(slot));
+  if Length(p.BeforeStore) > 0 then
+  begin
+    { An address published before assignment can still name the retained
+      bytes. At displacement only a private owner may become scratch. }
+    st^.Name := ProcSym('pasheap', 'GcProbeStringRecycle');
+    seen := Hidden('owner.published', TyInteger);
+    for i := 0 to High(p.BeforeStore) do BeforeOwnerSite(p.BeforeStore[i], OwnerFlag(seen, 1));
+    SetLength(p.Drain^.Stmts, Length(p.Drain^.Stmts) + 1);
+    for i := High(p.Drain^.Stmts) downto 1 do p.Drain^.Stmts[i] := p.Drain^.Stmts[i - 1];
+    p.Drain^.Stmts[0] := OwnerFlag(seen, 0);
+    edge := NewStmt(skIf);
+    edge^.E := NewBin(boNe, CloneE(seen), NewInt(0));
+    share := OwnerMove(CloneE(p.Transfer^.E), CloneE(slot));
+    share^.Name := p.Transfer^.Track;
+    edge^.ThenSt := share;
+    edge^.ElseSt := put;
+    put := edge;
+  end;
+  AddStmt(Result, st);
+  AddStmt(Result, put);
+  if Length(p.AfterStore) > 0 then
+  begin
+    { Restore ordinary sharing just before the first published address.
+      The address operation detaches its row, leaving the retained value
+      intact. A second address of the same row must see that same copy. }
+    if Length(p.AfterStore) > 1 then
+    begin
+      seen := Hidden('owner.detached', TyInteger);
+      AddStmt(Result, OwnerFlag(seen, 0));
+    end;
+    for i := 0 to High(p.AfterStore) do
+    begin
+      share := OwnerMove(CloneE(p.Transfer^.E), CloneE(slot));
+      share^.Name := p.Transfer^.Track;
+      if Length(p.AfterStore) > 1 then
+      begin
+        mark := NewStmt(skBlock);
+        AddStmt(mark, share);
+        AddStmt(mark, OwnerFlag(seen, 1));
+        share := NewStmt(skIf);
+        share^.E := NewBin(boEq, CloneE(seen), NewInt(0));
+        share^.ThenSt := mark;
+      end;
+      BeforeOwnerSite(p.AfterStore[i], TransferBranch(p, share, nil));
+    end;
+  end;
+end;
+
 procedure TOpt.RotatePass(Producer, Consumer: PStmt);
 var
   a, b, blk, old, edge, st: PStmt;
   p: TOwnerPass;
   lo, hi, lo2, hi2: Int64;
-  slot, spill, at, src, dest, n: PExpr;
+  spill, at, src, dest, n: PExpr;
   t, i: LongInt;
 begin
   a := CountedPass(Producer, lo, hi);
@@ -3537,14 +3673,7 @@ begin
   Inc(FN);
   at := Hidden('owner.index', TyInteger);
   spill := Hidden('owner.displaced', TyString);
-  slot := NewIndex(CloneE(p.Transfer^.Dest^.L), CloneE(at), TyString);
-  blk := NewStmt(skBlock);
-  st := NewStmt(skAssign);
-  st^.Dest := at;
-  st^.E := CloneE(p.Transfer^.Dest^.R);
-  AddStmt(blk, st);
-  AddStmt(blk, OwnerMove(CloneE(slot), CloneE(spill)));
-  AddStmt(blk, OwnerMove(CloneE(p.Transfer^.E), slot));
+  blk := TransferRow(p, at, spill);
   old := NewStmt(skAssign);
   old^ := p.Transfer^;
   edge := TransferBranch(p, blk, old);

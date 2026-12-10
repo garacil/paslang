@@ -31,10 +31,11 @@ def interval(source):
   Result := sum;""")
 
 
-def escaped(source):
+def escaped(source, after=False):
     source = replace(source, "function Run", "var observed: ^Char;\n\nfunction Run")
-    source = replace(source, "      retained[", """      if (batch = 0) and (i = 0) then observed := @rows[i][537];
-      retained[""")
+    store = "      retained[(batch * Width + i) mod Length(retained)] := rows[i];"
+    publish = "      if (batch = 0) and (i = 0) then observed := @rows[i][537];"
+    source = replace(source, store, "\n".join((store, publish) if after else (publish, store)))
     return replace(source, "  Result := sum;", """  GcCollect;
   if observed^ <> 'A' then Halt(21);
   observed := nil;
@@ -55,20 +56,27 @@ def check_target(target, units, runner):
                         "-Fu", units.resolve(), "-o", exe, path], check=True)
         return exe
 
-    def execute(exe, *args):
-        return subprocess.check_output([*runner, exe, *args], env=env, text=True, timeout=90).splitlines()
+    def execute(exe, *args, processors=1):
+        return subprocess.check_output([*runner, exe, *args], env=dict(env, PASLANG_MAXPROCS=str(processors)),
+                                       text=True, timeout=90).splitlines()
 
     local = program("local", Path("testdata/exclusivecopy.paslang").read_text())
     if execute(local) != ["ok exclusivecopy"]:
         raise ValueError(f"{target}: local replacement")
 
     measured = program("measured", interval(fixture))
-    pointer = program("pointer", escaped(fixture))
+    pointers = [program(name, escaped(interval(fixture), after))
+                for name, after in (("before-store", False), ("after-store", True))]
     for mode, checksum in (("ring", "4096 1389511872"), ("all", "4096 2069217152")):
         stats, result = execute(measured, mode)
         total, warm = map(int, stats.split())
-        if result != checksum or execute(pointer, mode) != [checksum]:
-            raise ValueError(f"{target} {mode}: retained or escaped value")
+        if result != checksum:
+            raise ValueError(f"{target} {mode}: retained value")
+        for pointer in pointers:
+            counters, value = execute(pointer, mode)
+            charged, _ = map(int, counters.split())
+            if value != checksum or (mode == "ring" and not 0 < charged < 3_000_000):
+                raise ValueError(f"{target} {pointer.name}/{mode}: {counters}, {value}")
         if mode == "ring" and not (0 < total < 3_000_000 and warm == 0):
             raise ValueError(f"{target} ring: expected reuse after two batches, got {stats}")
         if mode == "all" and not (total >= 54_637_568 and warm >= 50_000_000):
@@ -129,6 +137,56 @@ function Run""")
     for mode in ("fresh", "alias"):
         if execute(effect, "ring", mode)[1:] != [str(expected), "4096 1389511872"]:
             raise ValueError(f"{target} {mode}: retained index evaluation")
+    # The callback publishes the current row through a channel. Mutations
+    # after collection distinguish addresses taken before and after the store.
+    mixed = program("mixed", Path("testdata/mixedcopy.paslang").read_text())
+    for hold in ("ring", "all"):
+        for mode in ("fresh", "alias"):
+            for worker in ("alone", "threaded"):
+                stats, checksum = execute(mixed, hold, mode, worker, processors=2 if worker == "threaded" else 1)
+                charged, cycles = map(int, stats.split())
+                valid_cycles = cycles >= 2 if worker == "threaded" else cycles == 0
+                if checksum != "2051610464" or not valid_cycles:
+                    raise ValueError(f"{target} {hold}/{mode}/{worker}: {stats}, {checksum}")
+                if mode == "fresh" and hold == "all":
+                    if charged < 8 * 24 * 8191:
+                        raise ValueError(f"{target}: missing live copies, {charged} bytes")
+                elif charged >= 400_000:
+                    raise ValueError(f"{target} {hold}/{mode}: repeated private allocation, {charged} bytes")
+
+    # An address from the next row is already published by the time that
+    # row reaches its own transfer. Later writes target the original owner.
+    cross = replace(escaped(fixture), "@rows[i][537]", "@rows[(i + 1) mod Width][2]")
+    cross = replace(cross, "if observed^ <> 'A' then Halt(21);", """if observed^ <> 'B' then Halt(45);
+  observed^ := '!';
+  if KeepAll then
+  begin
+    if retained[1][2] <> '!' then Halt(46);
+  end
+  else if retained[1][2] <> 'D' then Halt(47);""")
+    # A whole array saved after the first drain must keep all its strings.
+    group = replace(fixture, "function Run", """type TGroup = array[0..Width-1] of string;
+var snapshot: record group: TGroup; end;
+
+function Run""")
+    group = replace(group, "rows: array[0..Width-1] of string;", "rows: TGroup;")
+    group = replace(group, "  end;\n  for i := 0 to Width * Batches",
+                    "    if batch = 0 then snapshot.group := rows;\n  end;\n  for i := 0 to Width * Batches")
+    group = replace(group, "  Result := sum;", """  GcCollect;
+  for i := 0 to Width-1 do
+    if snapshot.group[i][1] <> Chr(65 + i mod 26) then Halt(48);
+  snapshot.group[0][1] := '?';
+  if KeepAll then
+  begin
+    if retained[0][1] <> 'A' then Halt(49);
+  end
+  else if retained[0][1] <> 'C' then Halt(50);
+  Result := sum;""")
+    for name, source in (("cross-row", cross), ("aggregate", group)):
+        exe = program(name, source)
+        for hold, checksum in (("ring", "4096 1389511872"), ("all", "4096 2069217152")):
+            if execute(exe, hold) != [checksum]:
+                raise ValueError(f"{target} {name}/{hold}: published storage")
     print(f"ok exclusivecopy {target}")
 
 
