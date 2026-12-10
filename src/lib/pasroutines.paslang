@@ -156,6 +156,8 @@ function PasWaitEvents(Ep: Integer; const Fds: array of Integer; Ev, Ms: Integer
 
 implementation
 
+uses passtr;
+
 function PasDitEnter: Boolean;
 begin
 {$ifdef CPUAARCH64}
@@ -720,58 +722,117 @@ end;
 type
   PStr = ^string;
 
+const
+  InputChunk = 8192;
+  { Bound the reusable input window and the bytes read ahead in one call.
+    A longer line collects full windows and joins them at its end. }
+  InputMaxWindow = 131072;
+  InputMaxRead = 65536;
+
 var
-  InBuf: array[0..4095] of Char;
+  InBuf: string;
   InPos, InEnd: Integer;
   InMu: TPasMutex;
 
-{ One line into Line; Fed says whether a line feed ended it, False when
-  the end of the input or an error did (P665): Go's ReadString('\n')
-  keeps the delimiter for the same reason, so that a copy can give back
-  a last line that had none. }
+{ InPos and InEnd are byte offsets. Keep the unfinished line contiguous
+  across reads, as bufio.Reader.fill slides unread bytes. Grow only when
+  that line fills the window. }
+function FillInput: Boolean;
+var
+  pending, capacity, n: Integer;
+begin
+  pending := InEnd - InPos;
+  capacity := Length(InBuf);
+  if capacity = 0 then
+  begin
+    SetLength(InBuf, InputChunk);
+    capacity := InputChunk;
+  end;
+  if (pending = 0) or (capacity = InEnd) then
+  begin
+    if (pending > 0) and (InPos > 0) then
+      Move(InBuf[InPos + 1], InBuf[1], pending);
+    InEnd := pending;
+    InPos := 0;
+    if InEnd = capacity then
+    begin
+      { ReadLine takes a full InputMaxWindow before requesting a refill. }
+      capacity := capacity * 2;
+      SetLength(InBuf, capacity);
+    end;
+  end;
+  n := capacity - InEnd;
+  if n > InputMaxRead then n := InputMaxRead;
+  n := PasIoRead(0, @InBuf[InEnd + 1], n, 0);
+  Result := n > 0;
+  if Result then InEnd := InEnd + n;
+end;
+
+{ Go's bufio.collectFragments holds full buffers until it knows the
+  line length. Transfer ours without copying, then allocate one exact
+  string for the result. No view of an input buffer leaves the lock. }
+type
+  TLineParts = array of string;
+
+function JoinLine(const Parts: TLineParts; Total, Last: Integer): string;
+var i, used: Integer;
+begin
+  if (Length(Parts) = 1) and (Last = 0) then Exit(Parts[0]);
+  SetLength(Result, Total + Last);
+  used := 0;
+  for i := 0 to High(Parts) do
+  begin
+    Move(Parts[i][1], Result[used + 1], Length(Parts[i]));
+    used := used + Length(Parts[i]);
+  end;
+  if Last > 0 then Move(InBuf[InPos + 1], Result[used + 1], Last);
+end;
+
+{ Go's bufio.ReadSlice and Rust's default_read_until search only the
+  newly arrived bytes. The result owns its storage across later reads. }
 procedure ReadLine(var Line: string; var Fed: Boolean);
 var
+  scanned, rest, lf, used, total: Integer;
+  parts: TLineParts;
+  ended: Boolean;
   got: string;
-  n, k, old: Integer;
-  done: Boolean;
 begin
-  got := '';
-  Fed := False;
   PasMutexLock(InMu);
-  done := False;
-  while not done do
-    if InPos >= InEnd then
+  total := 0;
+  scanned := 0;
+  ended := False;
+  repeat
+    rest := InEnd - InPos - scanned;
+    if rest > 0 then
     begin
-      n := PasIoRead(0, @InBuf[0], 4096, 0);
-      if n > 0 then
+      lf := IndexByte(InBuf[InPos + scanned + 1], rest, 10);
+      if lf >= 0 then
       begin
-        InPos := 0;
-        InEnd := n;
-      end
-      else
-        done := True;
-    end
-    else
-    begin
-      k := InPos;
-      while (k < InEnd) and (InBuf[k] <> #10) do
-        k := k + 1;
-      if k > InPos then
-      begin
-        old := Length(got);
-        SetLength(got, old + k - InPos);
-        Move(InBuf[InPos], got[old + 1], k - InPos);
+        scanned := scanned + lf;
+        ended := True;
+        Break;
       end;
-      if k < InEnd then
+      scanned := scanned + rest;
+      if (InPos = 0) and (InEnd = InputMaxWindow) then
       begin
-        InPos := k + 1;
-        Fed := True;
-        done := True;
-      end
-      else
-        InPos := InEnd;
+        SetLength(parts, Length(parts) + 1);
+        parts[High(parts)] := InBuf;
+        total := total + scanned;
+        InBuf := '';
+        SetLength(InBuf, InputMaxWindow);
+        InPos := 0;
+        InEnd := 0;
+        scanned := 0;
+      end;
     end;
+  until not FillInput;
+  used := scanned + Ord(ended);
+  if total > 0 then got := JoinLine(parts, total, scanned)
+  else if scanned = 0 then got := ''
+  else got := Copy(InBuf, InPos + 1, scanned);
+  InPos := InPos + used;
   PasMutexUnlock(InMu);
+  Fed := ended;
   Line := got;
 end;
 
@@ -797,20 +858,10 @@ end;
   does, and the other routines run. A failed read is the end, as it is
   for ReadLn. }
 function PasEof: Boolean;
-var
-  n: Integer;
 begin
   PasMutexLock(InMu);
-  if InPos >= InEnd then
-  begin
-    n := PasIoRead(0, @InBuf[0], 4096, 0);
-    if n > 0 then
-    begin
-      InPos := 0;
-      InEnd := n;
-    end;
-  end;
-  Result := InPos >= InEnd;
+  if InPos < InEnd then Result := False
+  else Result := not FillInput;
   PasMutexUnlock(InMu);
 end;
 

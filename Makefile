@@ -997,13 +997,13 @@ GOLDEN_A64 += boxconst
 CORE_UNITS := \
 	src/lib/pasnum.paslang \
 	src/lib/pasobject.paslang \
+	src/lib/pasfmt.paslang \
+	src/lib/passtr.paslang \
 	src/lib/pasroutines.paslang \
 	src/lib/pasmap.paslang \
 	src/lib/pashash.paslang \
 	src/lib/pastree.paslang \
 	src/lib/pasheap.paslang \
-	src/lib/pasfmt.paslang \
-	src/lib/passtr.paslang \
 	src/lib/pasquad.paslang \
 	src/lib/pasjson.paslang \
 	src/lib/pasmath.paslang
@@ -1681,6 +1681,8 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/p665/eofcopy testdata/eofcopy.paslang; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/p665/eofpark testdata/eofpark.paslang; \
 	sh scripts/eofinputs.sh $(BUILDDIR)/p665 "" ""; \
+	$(OUTDIR)/paslangc -o $(BUILDDIR)/p665/readchunks testdata/readchunks.paslang; \
+	python3 -I scripts/check_readchunks.py $(BUILDDIR)/p665/readchunks; \
 	echo ok stdin; \
 	echo "==== collector ===="; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/gcoff testdata/gcoff.paslang; \
@@ -7586,6 +7588,8 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/p665/eofcopy-arm testdata/eofcopy.paslang; \
 	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/p665/eofpark-arm testdata/eofpark.paslang; \
 	sh scripts/eofinputs.sh $(BUILDDIR)/p665 $(QEMU_A64) -arm; \
+	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/p665/readchunks-arm testdata/readchunks.paslang; \
+	python3 -I scripts/check_readchunks.py $(QEMU_A64) $(BUILDDIR)/p665/readchunks-arm; \
 	echo ok stdin-arm; \
 	echo "==== collector arm64 ===="; \
 	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/gcoff-arm testdata/gcoff.paslang; \

@@ -1,0 +1,106 @@
+# Copyright (C) 2026 Germán Luis Aracil Boned
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check ReadLn across refills, including two readers waiting on one pipe."""
+import fcntl
+import os
+import select
+import subprocess
+import sys
+import tempfile
+
+command = sys.argv[1:]
+env = dict(os.environ, PASLANG_MAXPROCS="1", PASLANG_GCVERIFY="1", PASLANG_GCPOISON="1")
+
+
+def framed(lines):
+    return b"".join(f"{len(line)} {int(fed)}:".encode() + line for line, fed in lines)
+
+
+def compare(output, lines):
+    expected = framed(lines)
+    if output != expected:
+        first = next((i for i, (x, y) in enumerate(zip(output, expected)) if x != y),
+                     min(len(output), len(expected)))
+        raise RuntimeError(f"line framing or content differs at byte {first}")
+
+
+def check_file(lines, *args, run_env=env):
+    with tempfile.TemporaryFile() as source:
+        for line, fed in lines:
+            source.write(line)
+            if fed:
+                source.write(b"\n")
+        source.seek(0)
+        result = subprocess.run([*command, *args], stdin=source, stdout=subprocess.PIPE,
+                                env=run_env, timeout=60, check=True)
+    compare(result.stdout, lines)
+
+
+# Absolute delimiter positions cover either side of SIMD and refill edges.
+# No LF occurs inside the payload. NUL, CR and non-UTF-8 bytes are data.
+pattern = b"\0a\xffz\r"
+# The first short line leaves 38 consumed bytes. The next line is longer
+# than a complete window, so compaction must retain its unfinished prefix.
+lines = [(b"x" * 37, True), (b"B" * (131072 - 39), True)]
+start = 0
+for position in (0, 15, 16, 31, 32, 63, 64, 4095, 8191, 16384, 24577, 131071, 131072):
+    length = position - start
+    lines.append(((pattern * ((length + 4) // 5))[:length], True))
+    start = position + 1
+# The last short refill ends without LF. Bytes left in the buffer beyond
+# the valid input must never count as a delimiter.
+lines.append((b"final\r\0", False))
+check_file(lines)
+
+# A line longer than 1 MiB leaves several binary records in its final
+# read. The driver drops that line and collects before reading them.
+huge = pattern * 209716
+check_file([(huge + b"delimited", True), (b"", True), (b"tail\0\r\xff", True),
+            (b"z" * 32749, True), (huge + b"unterminated\r\0", False)], "drop")
+
+# With automatic collection disabled, HeapStat includes every prefix
+# allocated during the read. An exact fragment may transfer ownership
+# whether LF or EOF ends it.
+no_gc = dict(env, PASLANG_GC="off", PASLANG_GCSTRESS="0")
+check_file([(huge + b"delimited", True)], "allocation", run_env=no_gc)
+fragment = (pattern * 26215)[:131072]
+for fed in (True, False):
+    check_file([(fragment[:-1], True), (fragment, fed)], "exact", run_env=no_gc)
+
+# Start the child before writing. The prefix exceeds two full fragments
+# plus the pipe's capacity, so two fragments must have been consumed
+# when the producer finishes writing. No LF or EOF has arrived yet.
+read_fd, write_fd = os.pipe()
+gate_read, gate_write = os.pipe()
+try:
+    os.set_blocking(read_fd, False)
+    os.set_blocking(gate_read, False)
+    capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+    prefix = fragment + b"B" * len(fragment) + b"z" * (capacity + 8192)
+    process = subprocess.Popen([*command, "park", str(gate_read)], stdin=read_fd,
+                               stdout=subprocess.PIPE, env=env, pass_fds=(gate_read,))
+    try:
+        # A failed reader cannot hang the test with a full input pipe.
+        subprocess.run(["cat"], input=prefix, stdout=write_fd, timeout=60, check=True)
+        os.write(gate_write, b"g")
+        if not select.select([process.stdout], [], [], 60)[0] or process.stdout.readline() != b"waiting\n":
+            raise RuntimeError("two readers did not park with a partial line")
+        os.write(write_fd, b"end\nsecond\0\r")
+        os.close(write_fd)
+        write_fd = -1
+        output, _ = process.communicate(timeout=60)
+        if process.returncode:
+            raise RuntimeError(f"parked readers exited with {process.returncode}")
+        compare(output, [(prefix + b"end", True), (b"second\0\r", False)])
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+finally:
+    os.close(read_fd)
+    os.close(gate_read)
+    os.close(gate_write)
+    if write_fd >= 0:
+        os.close(write_fd)
+
+print("ok ReadLn refill boundaries, retained binary lines and two parked readers")

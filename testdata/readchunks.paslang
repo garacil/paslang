@@ -1,0 +1,168 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program readchunks;
+uses pasheap;
+
+type
+  TLine = record
+    Text: string;
+    Fed: Boolean;
+  end;
+
+var
+  saved: array[0..63] of TLine;
+  readers: array[0..1] of Integer;
+  done: waitgroup;
+
+{ Keep the string over later reads and a collection. A write through
+  the reader's copy must leave the retained line alone. }
+procedure Keep(Index: Integer);
+var
+  line: string;
+  old: Char;
+begin
+  ReadLn(line, saved[Index].Fed);
+  saved[Index].Text := line;
+  if Length(line) > 0 then
+  begin
+    old := line[1];
+    line[1] := Chr(Ord(old) xor 255);
+    if line[1] = old then Halt(1);
+  end;
+end;
+
+procedure Reader(Index: Integer);
+begin
+  AtomicStore(readers[Index], GId);
+  Keep(Index);
+  done.Done;
+end;
+
+procedure PrintLine(const L: TLine);
+begin
+  Write(Length(L.Text), ' ', Ord(L.Fed), ':', L.Text);
+end;
+
+{ A regular file places trailing records in the same read as the end of
+  this line. Collect while they are still unread, after the caller
+  drops its large result. HeapStat(1) counts live bytes after a GC. }
+procedure DropLarge;
+var
+  before, live, n: Integer;
+begin
+  GcCollect;
+  before := HeapStat(1);
+  Keep(0);
+  n := Length(saved[0].Text);
+  if (n <= 1024 * 1024) or not saved[0].Fed then Halt(5);
+  GcCollect;
+  if HeapStat(1) - before < n then Halt(6);
+  PrintLine(saved[0]);
+  saved[0].Text := '';
+  GcCollect;
+  live := HeapStat(1) - before;
+  { Allow a normal 128 KiB window plus an equal allowance for the
+    collector and stream. A retained input-sized window exceeds it. }
+  if live > 256 * 1024 then
+  begin
+    WriteLn(ErrOutput, 'live bytes above baseline after dropping line: ', live);
+    Halt(7);
+  end;
+end;
+
+{ With automatic collection disabled, bytes handed out between these
+  two readings include every intermediate string made to read the line. }
+procedure CheckAllocation(Exact: Boolean);
+const
+  Fragment = 128 * 1024;
+var
+  line: TLine;
+  before, cycles, allocated, n, budget: Integer;
+begin
+  if Exact then
+  begin
+    { Warm the normal window to its ceiling, with the delimiter at
+      its last byte. The next line is exactly one complete window. }
+    ReadLn(line.Text, line.Fed);
+    if not line.Fed or (Length(line.Text) <> Fragment - 1) then Halt(8);
+    PrintLine(line);
+  end;
+  cycles := HeapStat(0);
+  before := HeapStat(7);
+  ReadLn(line.Text, line.Fed);
+  allocated := HeapStat(7) - before;
+  n := Length(line.Text);
+  if HeapStat(0) <> cycles then Halt(8);
+  if Exact then
+  begin
+    if n <> Fragment then Halt(8);
+    { One replacement window, a small parts array and heap rounding.
+      Copying the full fragment again would take a second window. }
+    budget := n + n div 2;
+  end
+  else
+  begin
+    if (n <= 1024 * 1024) or (allocated < n) then Halt(8);
+    { Allow generous room for window growth, fragments, an exact
+      result and page rounding. Recopying each prefix exceeds it. }
+    budget := 8 * n;
+  end;
+  if allocated > budget then
+  begin
+    WriteLn(ErrOutput, 'bytes handed out for ', n, ' input bytes: ', allocated);
+    Halt(9);
+  end;
+  PrintLine(line);
+end;
+
+var
+  i, count, gate, code: Integer;
+  s: string;
+  fed: Boolean;
+begin
+  if (ParamCount > 0) and ((ParamStr(1) = 'allocation') or (ParamStr(1) = 'exact')) then
+  begin
+    CheckAllocation(ParamStr(1) = 'exact');
+    Halt(0);
+  end;
+  count := 0;
+  if (ParamCount > 0) and (ParamStr(1) = 'drop') then DropLarge;
+  if (ParamCount > 0) and (ParamStr(1) = 'park') then
+  begin
+    { The parent sends a prefix spanning two fragments before opening
+      the gate. While both readers are parked, collect the first
+      reader's fragments. Only then may the parent finish the line. }
+    Val(ParamStr(2), gate, code);
+    if code <> 0 then Halt(10);
+    for i := 0 to 1 do
+    begin
+      done.Add(1);
+      pas Reader(i);
+      if i = 0 then
+      begin
+        NetRead(gate, 1, s);
+        if s <> 'g' then Halt(10);
+      end;
+      while (AtomicLoad(readers[i]) = 0) or not GcProbeParked(AtomicLoad(readers[i])) do Yield;
+    end;
+    GcCollect;
+    WriteLn('waiting');
+    done.Wait;
+    count := 2;
+  end
+  else
+    while not Eof do
+    begin
+      if count = Length(saved) then Halt(2);
+      Keep(count);
+      Inc(count);
+    end;
+  GcCollect;
+  for i := 0 to count - 1 do
+    PrintLine(saved[i]);
+  if not Eof(Input) then Halt(3);
+  s := 'prior line';
+  fed := True;
+  ReadLn(s, fed);
+  if (s <> '') or fed or not Eof then Halt(4);
+end.

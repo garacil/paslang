@@ -2660,7 +2660,10 @@ line of standard input into a string, without its line feed, and
 False for a last line that had none. Either destination can be a variable,
 a writable field, an indexed element or a pointer's target. In
 `ReadLn(rows[Next()].Text, row.Fed)`, the index runs once before input is
-consumed. A field named inside a `with` or method follows ordinary lookup.
+consumed. The string keeps its bytes across subsequent reads, including
+reads by another routine. A line can span multiple input buffers. NUL and
+carriage return are ordinary data. A field named inside a `with` or
+method follows ordinary lookup.
 Each closure that keeps a loop variable sees the line read in its iteration.
 The variable holds the last iteration's value after the loop. `Eof`, also written `Eof(Input)`
 or `Eof()`, is True when standard input has nothing left (1.3.13,

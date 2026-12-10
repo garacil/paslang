@@ -61,6 +61,40 @@ made 554 standard-input reads, Go 559, and Rust 278. Rust requested 8 KiB per
 read, compared with up to 4 KiB in Go and paslang. The field control retains
 the replay gap even without closure allocation.
 
+## P778 buffered line input on 2026-12-10
+
+The same Linux host and compiler targets ran the published and new readers in balanced order. Each table entry is a whole-process median in milliseconds from 50 runs after warmup. The receiver ran on CPU 10 with one processor. The pipe producer ran on CPU 12. Every process returned the independently calculated checksum.
+
+| Input and destination | Previous | New | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 64 requests, fields | 0.480 | 0.513 | 1.464 | 1.030 |
+| 32,768 requests, fields | 6.606 | 4.565 | 4.965 | 4.199 |
+| 32,768 requests, closures | 8.475 | 6.356 | 5.759 | 5.278 |
+| 256 lines up to 65,539 bytes, fields | 14.720 | 4.125 | 5.490 | 3.255 |
+| One 1,048,589-byte line and 63 short lines, fields | 47.258 | 2.476 | 3.025 | 2.295 |
+| 32,768 requests over a pipe, fields | 7.888 | 5.936 | 5.709 | 4.992 |
+
+Generate the two additional inputs from the benchmark directory.
+
+```sh
+python3 input.py 4 --long-lines > /tmp/requests-long
+python3 input.py 1 --oversized > /tmp/requests-oversized
+```
+
+The expected outputs are `256 155037312` and `64 320856114`. For the pipe case, feed the regular 32,768-request input through a separate producer.
+
+```sh
+taskset -c 12 cat /tmp/requests-32768 | PASLANG_MAXPROCS=1 taskset -c 10 /tmp/readplace-pas fields
+```
+
+The reader searches newly arrived bytes using the existing byte-search kernel. Its window starts at 8 KiB and grows to 128 KiB. A longer line keeps full windows as fragments. A single complete fragment can become the result directly. Otherwise the reader joins the fragments in order into a string of the exact size. A later read keeps at most the ordinary window. Reading a 1,048,589-byte line with automatic collection disabled handed out 2,579,520 bytes on each architecture. The previous reader handed out 137,591,424 bytes.
+
+The x86-64-v3 application links the base SDK reader and uses SSE2. An additional application compiled with `-cpu v3+aes+pclmul` links the v3 SDK reader and uses AVX2. Its medians were 4.604 ms for regular requests and 2.447 ms for the oversized case. The Go executable searches with `IndexByte` and joins fragments. Rust uses a word-parallel delimiter search and grows its byte vector.
+
+Rust holds its standard-input lock across the primary benchmark. Paslang serializes each call. In a separate regular-file comparison using a per-line lock, the median for fields was 4.575 ms for paslang, 5.278 for Go and 4.525 for Rust. On the pipe the corresponding medians were 5.960, 6.139 and 5.164 ms.
+
+The [owned-string copy control](copies/README.md) repeats the long workload entirely in memory. P779 follows the allocation and copy costs that remain there. P748 covers the cost of retained closures.
+
 ## Receiving into the selected record field
 
 The programs in `select/` alternate 250,000 integer messages between two
