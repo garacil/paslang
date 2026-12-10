@@ -313,7 +313,8 @@ The release page provides four distribution packages and a relocatable
 archive for each architecture, with compilers and debuggers built for
 `-cpu base`. Download `SHA256SUMS` alongside your package and run
 `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
-[Latest release](https://github.com/garacil/paslang/releases/latest)
+[Latest release](https://github.com/garacil/paslang/releases/latest) ·
+[Previous versions and their packages](https://github.com/garacil/paslang/releases)
 
 Distribution packages install `paslangc` and `pasdbg` in `/usr/bin`, the
 units in `/usr/lib/paslang`, the manual in `/usr/share/doc/paslang` and
