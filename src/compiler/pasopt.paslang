@@ -35,6 +35,11 @@ uses
 
 type
   PProgram = ^TProgram;
+  TOwnerPass = record
+    Produce, Choice, Drain, Transfer: PStmt;
+    Rows, Kept: string;
+    Tag: Int64;
+  end;
   TOpt = class
   private
     FProcs: TProcArray;
@@ -135,6 +140,24 @@ type
     function OwnContinue(S: PStmt; Loops: LongInt): Boolean;
     function LoopAt(S: PStmt): PStmt;
     function InlineS(S: PStmt): PStmt;
+    function PrivateInteger(E: PExpr): Boolean;
+    procedure RotateLoops(S: PStmt);
+    function PrivateArray(E: PExpr; Fixed: Boolean): Boolean;
+    function Named(E: PExpr; const N: string): Boolean;
+    function StringSlot(E: PExpr; const N, Counter: string): Boolean;
+    function ArrayObservation(E: PExpr; const N, Counter: string): Boolean;
+    function ClosedArrays(S: PStmt; const P: TOwnerPass): Boolean;
+    function OwnedProducer(S: PStmt; const Counter: string): Boolean;
+    function FindProducer(Pass: PStmt; var P: TOwnerPass): Boolean;
+    function FindDrain(Pass: PStmt; var P: TOwnerPass): Boolean;
+    function TransferBranch(const P: TOwnerPass; Yes, No: PStmt): PStmt;
+    procedure RotatePass(Producer, Consumer: PStmt);
+    procedure RewriteCopy(Site: PStmt; Dst, Src: PExpr; First: Int64; Count: PExpr);
+    function StringLocal(E: PExpr): Boolean;
+    function CopyCount(E, Src: PExpr): Boolean;
+    function StringRead(E: PExpr; const N: string): Boolean;
+    function ExclusiveCopies(S: PStmt; const N: string; var Sites: TStmtArray): Boolean;
+    procedure ReuseCopies(Body: PStmt);
     function NameUses(E: PExpr; const N: string): LongInt;
     function SafeArg(E: PExpr): Boolean;
     function ExprBody(Idx: LongInt; out B: PExpr): Boolean;
@@ -3179,6 +3202,452 @@ end;
   stands where the call was. }
 
 { How many times E reads the name N. }
+{ A repeated Copy may overwrite a local's characters only while nobody
+  can observe their identity. Rust's String::clone_from has an exclusive
+  receiver. Here the proof is over the whole Pascal routine, including
+  uses before the loop which could have published a character pointer. }
+function TOpt.StringLocal(E: PExpr): Boolean;
+var
+  i: SizeInt;
+begin
+  Result := False;
+  if (E = nil) or (E^.Kind <> ekVar) or (E^.Typ <> TyString) then Exit;
+  for i := 0 to High(FProcs[FCur].Locals) do
+    if SameId(E^.Name, FProcs[FCur].Locals[i].Name) then
+      Exit((FProcs[FCur].Locals[i].Typ = TyString) and
+        not FProcs[FCur].Locals[i].Alias and not Reached(E^.Name) and
+        not SameId(E^.Name, 'result') and not SameId(E^.Name, FProcs[FCur].Name));
+end;
+
+function TOpt.CopyCount(E, Src: PExpr): Boolean;
+begin
+  if E^.Kind = ekInt then Exit(E^.Num > 1);
+  if E^.Kind = ekVar then Exit(PrivateInteger(E));
+  Result := (E^.Kind = ekCall) and (E^.Name = 'rt_length') and
+    (Length(E^.Args) = 1) and (E^.Args[0]^.Kind = ekVar) and
+    (E^.Args[0]^.Typ = TyString) and SameId(E^.Args[0]^.Name, Src^.Name);
+end;
+
+function TOpt.StringRead(E: PExpr; const N: string): Boolean;
+begin
+  if E = nil then Exit(True);
+  if E^.Kind = ekBin then Exit(StringRead(E^.L, N) and StringRead(E^.R, N));
+  if E^.Kind = ekUn then Exit(StringRead(E^.L, N));
+  if (E^.Kind = ekIndex) and (E^.L^.Kind = ekVar) and
+    (E^.L^.Typ = TyString) and SameId(E^.L^.Name, N) then
+    Exit(StringRead(E^.R, N));
+  if (E^.Kind = ekCall) and (E^.Name = 'rt_length') and
+    (Length(E^.Args) = 1) and (E^.Args[0]^.Kind = ekVar) and
+    (E^.Args[0]^.Typ = TyString) then Exit(True);
+  Result := NameUses(E, N) = 0;
+end;
+
+function TOpt.ExclusiveCopies(S: PStmt; const N: string; var Sites: TStmtArray): Boolean;
+var
+  i: SizeInt;
+  e: PExpr;
+begin
+  if S = nil then Exit(True);
+  if (S^.Kind in [skAsm, skSelect, skWith]) or SameId(S^.Name, N) or
+    (S^.Name = 'rt_dumplocs') then Exit(False);
+  e := S^.E;
+  if (S^.Kind = skAssign) and (S^.Dest <> nil) and
+    (S^.Dest^.Kind = ekVar) and SameId(S^.Dest^.Name, N) then
+  begin
+    if (e = nil) or (e^.Kind <> ekCall) or (S^.Track <> '') then Exit(False);
+    if e^.Name = 'rt_copy' then
+    begin
+      if (Length(e^.Args) = 3) and StringLocal(e^.Args[0]) and
+        not SameId(e^.Args[0]^.Name, N) and (e^.Args[1]^.Kind = ekInt) and
+        CopyCount(e^.Args[2], e^.Args[0]) then
+      begin
+        SetLength(Sites, Length(Sites) + 1);
+        Sites[High(Sites)] := S;
+      end;
+    end
+    else if e^.Name <> ProcSym('passtr', 'PasStringOfChar') then Exit(False);
+  end
+  else if NameUses(S^.Dest, N) <> 0 then Exit(False);
+  if not StringRead(e, N) or not StringRead(S^.E2, N) then Exit(False);
+  for i := 0 to High(S^.Args) do
+    if NameUses(S^.Args[i], N) <> 0 then Exit(False);
+  if not ExclusiveCopies(S^.ThenSt, N, Sites) or
+    not ExclusiveCopies(S^.ElseSt, N, Sites) or
+    not ExclusiveCopies(S^.Body, N, Sites) then Exit(False);
+  for i := 0 to High(S^.Stmts) do
+    if not ExclusiveCopies(S^.Stmts[i], N, Sites) then Exit(False);
+  for i := 0 to High(S^.Arms) do
+    if not ExclusiveCopies(S^.Arms[i].Body, N, Sites) then Exit(False);
+  Result := True;
+end;
+
+{ The for limit may be a parser temporary immediately initialized to a
+  constant. Only matched ascending ranges within the static array take part. }
+function CountedPass(S: PStmt; out Lo, Hi: Int64): PStmt;
+var bound: PStmt; limit: PExpr;
+begin
+  Result := nil;
+  if S = nil then Exit;
+  bound := nil;
+  if S^.Kind = skBlock then
+  begin
+    if Length(S^.Stmts) <> 2 then Exit;
+    bound := S^.Stmts[0];
+    S := S^.Stmts[1];
+  end;
+  if (S = nil) or (S^.Kind <> skFor) or S^.Down or (S^.E^.Kind <> ekInt) or
+    (S^.Body = nil) or (S^.Body^.Kind <> skBlock) then Exit;
+  limit := S^.E2;
+  if bound <> nil then
+  begin
+    if (bound^.Kind <> skAssign) or (bound^.Dest = nil) or
+      (bound^.Dest^.Kind <> ekVar) or (limit^.Kind <> ekVar) or
+      (limit^.Name <> bound^.Dest^.Name) then Exit;
+    limit := bound^.E;
+  end;
+  if (limit = nil) or (limit^.Kind <> ekInt) then Exit;
+  Lo := S^.E^.Num;
+  Hi := limit^.Num;
+  Result := S;
+end;
+
+function TOpt.PrivateInteger(E: PExpr): Boolean;
+var i: SizeInt;
+begin
+  if (E = nil) or (E^.Kind <> ekVar) or (E^.Typ <> TyInteger) then Exit(False);
+  for i := 0 to High(FProcs[FCur].Params) do
+    if SameId(E^.Name, FProcs[FCur].Params[i].Name) then
+      Exit((FProcs[FCur].Params[i].Typ = TyInteger) and not FProcs[FCur].Params[i].ByRef and
+        not FProcs[FCur].Params[i].IsConst and not Reached(E^.Name));
+  for i := 0 to High(FProcs[FCur].Locals) do
+    if SameId(E^.Name, FProcs[FCur].Locals[i].Name) then
+      Exit((FProcs[FCur].Locals[i].Typ = TyInteger) and
+        not FProcs[FCur].Locals[i].Alias and not Reached(E^.Name));
+  Result := False;
+end;
+
+function TOpt.PrivateArray(E: PExpr; Fixed: Boolean): Boolean;
+var i, t: LongInt;
+begin
+  if (E = nil) or (E^.Kind <> ekVar) then Exit(False);
+  t := E^.Typ;
+  if (TypKind(t) <> tykArray) or (FProg^.Types[t].Elem <> TyString) or
+    (Fixed and (FProg^.Types[t].Hi < FProg^.Types[t].Lo)) then Exit(False);
+  for i := 0 to High(FProcs[FCur].Locals) do
+    if SameId(E^.Name, FProcs[FCur].Locals[i].Name) then
+      Exit((FProcs[FCur].Locals[i].Typ = t) and not FProcs[FCur].Locals[i].Alias and
+        (FProcs[FCur].Locals[i].Init = '') and not SameId(E^.Name, 'result') and not SameId(E^.Name, FProcs[FCur].Name) and
+        not Reached(E^.Name));
+  Result := False;
+end;
+
+function TOpt.Named(E: PExpr; const N: string): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekVar) and SameId(E^.Name, N);
+end;
+
+function TOpt.StringSlot(E: PExpr; const N, Counter: string): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekIndex) and (E^.Typ = TyString) and
+    Named(E^.L, N) and (TypKind(E^.L^.Typ) = tykArray) and
+    (FProg^.Types[E^.L^.Typ].Elem = TyString) and ((Counter = '') or Named(E^.R, Counter));
+end;
+
+{ A length or a loaded byte is independent of the descriptor. Any other
+  mention, including an address of a byte, can expose the owner. }
+function TOpt.ArrayObservation(E: PExpr; const N, Counter: string): Boolean;
+var base: PExpr;
+begin
+  if E = nil then Exit(True);
+  if E^.Kind = ekBin then
+    Exit(ArrayObservation(E^.L, N, Counter) and ArrayObservation(E^.R, N, Counter));
+  if E^.Kind = ekUn then Exit(ArrayObservation(E^.L, N, Counter));
+  base := nil;
+  if (E^.Kind = ekCall) and (E^.Name = 'rt_length') and (Length(E^.Args) = 1) then
+  begin
+    base := E^.Args[0];
+    if Named(base, N) then Exit(True);
+  end
+  else if E^.Kind = ekIndex then
+  begin
+    base := E^.L;
+    if not ArrayObservation(E^.R, N, Counter) then Exit(False);
+  end;
+  if StringSlot(base, N, Counter) then Exit(NameUses(base^.R, N) = 0);
+  Result := NameUses(E, N) = 0;
+end;
+
+{ Outside the two passes, the retained array can grow and can be
+  inspected by value. No reference to either array may escape. The case
+  containing the producer is skipped only with an invariant selector. }
+function TOpt.ClosedArrays(S: PStmt; const P: TOwnerPass): Boolean;
+var i: SizeInt;
+begin
+  if (S = nil) or (S = P.Choice) or (S = P.Produce) or (S = P.Drain) then Exit(True);
+  if (S^.Kind in [skAsm, skTry, skSelect, skWith, skBreak, skContinue]) or
+    (S^.Name = 'rt_dumplocs') or SameId(S^.Name, P.Rows) or SameId(S^.Name, P.Kept) then Exit(False);
+  if (NameUses(S^.Dest, P.Rows) + NameUses(S^.Dest, P.Kept) +
+      NameUses(S^.E, P.Rows) + NameUses(S^.E2, P.Rows) <> 0) or
+    not ArrayObservation(S^.E, P.Kept, '') or not ArrayObservation(S^.E2, P.Kept, '') then Exit(False);
+  for i := 0 to High(S^.Args) do
+    if not ((i = 0) and (S^.Kind = skCall) and (S^.Name = 'rt_setlength') and
+      (S^.Args[0]^.Kind = ekAddr) and Named(S^.Args[0]^.L, P.Kept)) then
+      if NameUses(S^.Args[i], P.Rows) + NameUses(S^.Args[i], P.Kept) <> 0 then Exit(False);
+  if not ClosedArrays(S^.ThenSt, P) or not ClosedArrays(S^.ElseSt, P) or
+    not ClosedArrays(S^.Body, P) then Exit(False);
+  for i := 0 to High(S^.Stmts) do if not ClosedArrays(S^.Stmts[i], P) then Exit(False);
+  for i := 0 to High(S^.Arms) do if not ClosedArrays(S^.Arms[i].Body, P) then Exit(False);
+  Result := True;
+end;
+
+function TOpt.OwnedProducer(S: PStmt; const Counter: string): Boolean;
+var e, src: PExpr;
+begin
+  if (S = nil) or (S^.Kind <> skAssign) or (S^.Dest = nil) or
+    (S^.Dest^.Kind <> ekIndex) or not PrivateArray(S^.Dest^.L, True) or
+    not Named(S^.Dest^.R, Counter) then Exit(False);
+  e := S^.E;
+  if (e = nil) or (e^.Kind <> ekCall) or (e^.Name <> 'rt_copy') or
+    (Length(e^.Args) <> 3) or (e^.Args[1]^.Kind <> ekInt) or (e^.Args[1]^.Num <> 1) then Exit(False);
+  src := e^.Args[0];
+  Result := (src^.Kind = ekIndex) and PrivateArray(src^.L, True) and
+    not SameId(src^.L^.Name, S^.Dest^.L^.Name) and
+    ((src^.R^.Kind = ekInt) or PrivateInteger(src^.R)) and
+    (((e^.Args[2]^.Kind = ekInt) and (e^.Args[2]^.Num > 1)) or PrivateInteger(e^.Args[2]));
+end;
+
+function TOpt.FindProducer(Pass: PStmt; var P: TOwnerPass): Boolean;
+var i, j: SizeInt; s: PStmt; selector: PExpr;
+begin
+  for i := 0 to High(Pass^.Body^.Stmts) do
+  begin
+    s := Pass^.Body^.Stmts[i];
+    if OwnedProducer(s, Pass^.Name) then
+    begin
+      P.Produce := s;
+      Exit(True);
+    end;
+    if (s = nil) or (s^.Kind <> skCase) or (s^.E^.Kind <> ekVar) or
+      (s^.E^.Typ <> TyInteger) then Continue;
+    for j := 0 to High(s^.Arms) do
+      if (Length(s^.Arms[j].Vals) = 1) and (Length(s^.Arms[j].His) = 1) and
+        (s^.Arms[j].Vals[0] = s^.Arms[j].His[0]) and
+        OwnedProducer(s^.Arms[j].Body, Pass^.Name) then
+      begin
+        selector := s^.E;
+        if not PrivateInteger(selector) then Exit(False);
+        { A selector occurring only at this read cannot be assigned or
+          published anywhere in the procedure. }
+        s^.E := nil;
+        Result := not NamesS(FProcs[FCur].Body, selector^.Name);
+        s^.E := selector;
+        if not Result then Exit;
+        P.Choice := s;
+        P.Tag := s^.Arms[j].Vals[0];
+        P.Produce := s^.Arms[j].Body;
+        Exit(True);
+      end;
+  end;
+  Result := False;
+end;
+
+function TOpt.FindDrain(Pass: PStmt; var P: TOwnerPass): Boolean;
+var i: SizeInt; s: PStmt;
+begin
+  P.Drain := Pass^.Body;
+  for i := 0 to High(P.Drain^.Stmts) do
+  begin
+    s := P.Drain^.Stmts[i];
+    if (s = nil) or (s^.Kind <> skAssign) or (s^.Dest = nil) then Exit(False);
+    if StringSlot(s^.E, P.Rows, Pass^.Name) then
+    begin
+      if (P.Transfer <> nil) or (s^.Dest^.Kind <> ekIndex) or
+        not PrivateArray(s^.Dest^.L, False) or SameId(s^.Dest^.L^.Name, P.Rows) or
+        (s^.Track <> ProcSym('pasheap', 'GcProbeStringAssign')) then Exit(False);
+      P.Transfer := s;
+      P.Kept := s^.Dest^.L^.Name;
+    end
+    else if (s^.Dest^.Kind <> ekVar) or (s^.Dest^.Typ <> TyInteger) or
+      not CallerLocal(s^.Dest^.Name) or SameId(s^.Dest^.Name, Pass^.Name) then Exit(False);
+  end;
+  if P.Transfer = nil then Exit(False);
+  for i := 0 to High(P.Drain^.Stmts) do
+  begin
+    s := P.Drain^.Stmts[i];
+    if s = P.Transfer then
+    begin
+      if (NameUses(s^.Dest^.R, P.Rows) <> 0) or
+        not ArrayObservation(s^.Dest^.R, P.Kept, '') then Exit(False);
+    end
+    else if not ArrayObservation(s^.E, P.Rows, Pass^.Name) or
+      not ArrayObservation(s^.E, P.Kept, '') then Exit(False);
+  end;
+  Result := True;
+end;
+
+function TOpt.TransferBranch(const P: TOwnerPass; Yes, No: PStmt): PStmt;
+begin
+  if P.Choice = nil then Exit(Yes);
+  Result := NewStmt(skIf);
+  Result^.E := NewBin(boEq, CloneE(P.Choice^.E), NewInt(P.Tag));
+  Result^.ThenSt := Yes;
+  Result^.ElseSt := No;
+end;
+
+function OwnerMove(Value, Dest: PExpr): PStmt;
+begin
+  Result := NewStmt(skCall);
+  Result^.Name := ProcSym('pasheap', 'GcProbeStringMove');
+  Result^.Args := [Value, NewAddr(Dest)];
+end;
+
+procedure TOpt.RotatePass(Producer, Consumer: PStmt);
+var
+  a, b, blk, old, edge, st: PStmt;
+  p: TOwnerPass;
+  lo, hi, lo2, hi2: Int64;
+  slot, spill, at, src, dest, n: PExpr;
+  t, i: LongInt;
+begin
+  a := CountedPass(Producer, lo, hi);
+  b := CountedPass(Consumer, lo2, hi2);
+  if (a = nil) or (b = nil) or (lo <> lo2) or (hi <> hi2) or (hi < lo) or
+    not CallerLocal(a^.Name) or not CallerLocal(b^.Name) then Exit;
+  p := Default(TOwnerPass);
+  if not FindProducer(a, p) then Exit;
+  dest := p.Produce^.Dest;
+  t := dest^.L^.Typ;
+  p.Rows := dest^.L^.Name;
+  if (lo < FProg^.Types[t].Lo) or (hi > FProg^.Types[t].Hi) or not FindDrain(b, p) then Exit;
+  { In particular ReadLn and for-in can write a counter by name.
+    Outside the admitted producer no sibling needs to name the counter. }
+  for i := 0 to High(a^.Body^.Stmts) do
+    if (a^.Body^.Stmts[i] <> p.Produce) and (a^.Body^.Stmts[i] <> p.Choice) and
+      NamesS(a^.Body^.Stmts[i], a^.Name) then Exit;
+  src := p.Produce^.E^.Args[0];
+  n := p.Produce^.E^.Args[2];
+  if SameId(src^.L^.Name, p.Kept) or not ClosedArrays(FProcs[FCur].Body, p) or
+    WritesName(a^.Body, a^.Name) or HasAsmS(FProcs[FCur].Body) or Dumps(FProcs[FCur].Body) then Exit;
+
+  { Before each production the slot holds a displaced owner, or the
+    empty string. Its only observable copy was consumed by the earlier
+    transfer. More than one byte excludes interned single characters. }
+  RewriteCopy(p.Produce, dest, src, 1, n);
+
+  Inc(FN);
+  at := Hidden('owner.index', TyInteger);
+  spill := Hidden('owner.displaced', TyString);
+  slot := NewIndex(CloneE(p.Transfer^.Dest^.L), CloneE(at), TyString);
+  blk := NewStmt(skBlock);
+  st := NewStmt(skAssign);
+  st^.Dest := at;
+  st^.E := CloneE(p.Transfer^.Dest^.R);
+  AddStmt(blk, st);
+  AddStmt(blk, OwnerMove(CloneE(slot), CloneE(spill)));
+  AddStmt(blk, OwnerMove(CloneE(p.Transfer^.E), slot));
+  old := NewStmt(skAssign);
+  old^ := p.Transfer^;
+  edge := TransferBranch(p, blk, old);
+  edge^.Line := old^.Line;
+  p.Transfer^ := edge^;
+  blk := NewStmt(skBlock);
+  AddStmt(blk, OwnerMove(CloneE(spill), CloneE(old^.E)));
+  st := NewStmt(skAssign);
+  st^.Dest := spill;
+  st^.E := NewStr('');
+  AddStmt(blk, st);
+  AddStmt(p.Drain, TransferBranch(p, blk, nil));
+end;
+
+{ Visit only an installed procedure body. Inlining also folds nodes
+  before attaching them to a scope, where an escape proof is premature. }
+procedure TOpt.RotateLoops(S: PStmt);
+var i: SizeInt;
+begin
+  if S = nil then Exit;
+  if (S^.Kind in [skFor, skWhile]) and (S^.Body <> nil) and
+    (S^.Body^.Kind = skBlock) then
+    for i := 1 to High(S^.Body^.Stmts) do
+      RotatePass(S^.Body^.Stmts[i - 1], S^.Body^.Stmts[i]);
+  for i := 0 to High(S^.Stmts) do RotateLoops(S^.Stmts[i]);
+  RotateLoops(S^.ThenSt);
+  RotateLoops(S^.ElseSt);
+  RotateLoops(S^.Body);
+  for i := 0 to High(S^.Arms) do RotateLoops(S^.Arms[i].Body);
+end;
+
+procedure TOpt.RewriteCopy(Site: PStmt; Dst, Src: PExpr; First: Int64; Count: PExpr);
+var fallback, moveSt, branch: PStmt; available: PExpr;
+begin
+  fallback := NewStmt(skAssign);
+  fallback^ := site^;
+  moveSt := NewStmt(skCall);
+  moveSt^.Line := site^.Line;
+  moveSt^.Name := 'rt_move';
+  moveSt^.Args := [NewAddr(NewIndex(CloneE(src), NewInt(first), TyChar)),
+    NewAddr(NewIndex(CloneE(dst), NewInt(1), TyChar)), CloneE(count)];
+  moveSt^.Args[0]^.Num := 1;
+  branch := NewStmt(skIf);
+  branch^.Line := site^.Line;
+  branch^.Col := site^.Col;
+  available := NewCall('rt_length', [CloneE(src)], TyInteger);
+  if first > 1 then available := NewBin(boSub, available, NewInt(first - 1));
+  branch^.E := NewBin(boAnd,
+    NewBin(boEq, NewCall('rt_length', [CloneE(dst)], TyInteger), CloneE(count)),
+    NewBin(boGe, available, CloneE(count)));
+  if count^.Kind <> ekInt then
+    branch^.E := NewBin(boAnd, NewBin(boGt, CloneE(count), NewInt(1)), branch^.E);
+  branch^.ThenSt := moveSt;
+  branch^.ElseSt := fallback;
+  site^ := branch^;
+end;
+
+procedure TOpt.ReuseCopies(Body: PStmt);
+var
+  i, j: SizeInt;
+  valid: Boolean;
+  seed, site: PStmt;
+  sites: TStmtArray;
+  dst, src, count: PExpr;
+  first: Int64;
+begin
+  if (Body = nil) or (Body^.Kind <> skBlock) or FProcs[FCur].Boxing or
+    (Length(FNested[FCur]) <> 0) then Exit;
+  for i := 0 to High(Body^.Stmts) do
+  begin
+    seed := Body^.Stmts[i];
+    if (seed = nil) or (seed^.Kind <> skAssign) or (seed^.E = nil) or
+      (seed^.E^.Kind <> ekCall) or
+      ((seed^.E^.Name <> 'rt_copy') and
+       (seed^.E^.Name <> ProcSym('passtr', 'PasStringOfChar'))) or
+      not StringLocal(seed^.Dest) then Continue;
+    { Every use must be safe, but only copies after a dominating
+      initialization may inspect the old length. }
+    valid := True;
+    sites := nil;
+    for j := 0 to High(Body^.Stmts) do
+    begin
+      if not ExclusiveCopies(Body^.Stmts[j], seed^.Dest^.Name, sites) then
+      begin
+        valid := False;
+        Break;
+      end;
+      if j = i then sites := nil;
+    end;
+    if not valid then Continue;
+    for j := 0 to High(sites) do
+    begin
+      site := sites[j];
+      dst := site^.Dest;
+      src := site^.E^.Args[0];
+      first := site^.E^.Args[1]^.Num;
+      if first < 1 then first := 1;
+      count := site^.E^.Args[2];
+      RewriteCopy(site, dst, src, first, count);
+    end;
+  end;
+end;
+
 function TOpt.NameUses(E: PExpr; const N: string): LongInt;
 var
   i: SizeInt;
@@ -3383,7 +3852,7 @@ end;
 procedure TOpt.Run(var Prog: TProgram);
 var
   i: SizeInt;
-  pass: LongInt;
+  pass, j, t, arrays: LongInt;
 begin
   FProg := @Prog;
   FProcs := Prog.Procs;
@@ -3415,8 +3884,26 @@ begin
     if (not Prog.Procs[i].IsExt) and (Prog.Procs[i].Body <> nil) then
     begin
       FCur := LongInt(i);
+      if not Prog.Debug then ReuseCopies(Prog.Procs[i].Body);
       Prog.Procs[i].Body := FoldStmt(Prog.Procs[i].Body);
     end;
+  FProcs := Prog.Procs;
+  if not Prog.Debug then
+    for i := 0 to High(FProcs) do
+      if (FProcs[i].Body <> nil) and not FProcs[i].Boxing and (Length(FNested[i]) = 0) then
+      begin
+        arrays := 0;
+        for j := 0 to High(FProcs[i].Locals) do
+        begin
+          t := FProcs[i].Locals[j].Typ;
+          if (TypKind(t) = tykArray) and (FProg^.Types[t].Elem = TyString) then Inc(arrays);
+        end;
+        if arrays >= 2 then
+        begin
+          FCur := LongInt(i);
+          RotateLoops(FProcs[i].Body);
+        end;
+      end;
   FCur := -1;
   Prog.Body := FoldStmt(Prog.Body);
   if FMax > 0 then

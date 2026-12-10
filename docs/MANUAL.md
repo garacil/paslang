@@ -7934,7 +7934,13 @@ always the concatenation's, also when the routines `x` calls change
 string with a newline inside. `s[i]` is a byte, 1-based. `Length` counts
 bytes and `for r in s do` walks Unicode scalars. `Copy(s, from, count)`
 returns the requested substring. A write through an existing pointer into
-the source leaves that copy intact. `SetLength(s, n)` sizes the string.
+the source leaves that copy intact. When a local destination has the same
+length as the requested copy, the compiler can refill its existing storage
+if it proves that the previous bytes have no remaining observer. Two counted
+passes may also transfer an owned string to a private result array and
+reuse the displaced buffer on a later pass. A retained string or a published
+pointer into its characters keeps its original bytes across replacement.
+`SetLength(s, n)` sizes the string.
 A string no other variable holds keeps
 its block when it gets shorter or keeps its length, as Go's `s[:n]`
 does, while it fills more than half of the block, as FPC's

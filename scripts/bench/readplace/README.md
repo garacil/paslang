@@ -158,3 +158,5 @@ For ordinary requests the file and pipe distributions overlap the previous SDK. 
 | Pipe | 39.622 | 34.072 | 45.908 | 19.018 |
 
 The P779 receiver peaked at a median 11,056 KiB on both sources, down from 14,636 KiB. Linking the v3 SDK reader with `-cpu v3+aes+pclmul` gave 30.643 ms for the file and 30.573 ms for the pipe. All measured processes returned the expected checksum with zero major faults.
+
+The [owned-string lifetime benchmark](lifetime/README.md) compares retaining the last 64 copies with keeping all 4,096 results alive.
