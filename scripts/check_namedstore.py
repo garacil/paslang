@@ -20,7 +20,8 @@ it goes to the heap, and these were machine stores up to 1.3.131:
   any assignment, in a nested routine, to a var parameter of the
   routine around it.
 
-P762 adds the assignment performed by a selected receive arm.
+P762 adds the assignment performed by a selected receive arm. P759 checks
+both forms of ReadLn, including writes into a captured cell after it ages.
 
 This script writes programs, one for each kind of value the collector
 follows, where each statement writes a variable that is in turn a var
@@ -113,6 +114,8 @@ STATEMENTS = {
     "an assignment": ("", "$ := Make(Stamp);", EVERY, True),
     "a receive": ("c: chan of TVal;", "c := MakeChan(1); Send(c, Make(Stamp)); $ := Recv(c);", EVERY, True),
     "a select receive": ("c: chan of TVal;", "c := MakeChan(1); Send(c, Make(Stamp)); select Recv(c, $): ; end;", EVERY, True),
+    "ReadLn": ("", "ReadLn($);", ("string",), True),
+    "ReadLn with a line-feed flag": ("fed: Boolean;", "ReadLn($, fed); if not fed then Halt(4);", ("string",), True),
     "a call by reference": ("", "Fill($, Stamp);", EVERY, True),
     "New": ("", "New($); $^.Value := Stamp;", ("pointer",), True),
     "New of a field": ("", "$.Title := IntToStr(Stamp) + 'x'; New($.Node); $.Node^.Value := Stamp;", ("record",), True),
@@ -276,6 +279,7 @@ def program(kind):
     typ, make, said = KINDS[kind]
     text = [HEAD.format(typ=typ, make=make, said=said)]
     main, told = [], []
+    lines = bytearray()
     i = 0
     for name, (decl, code, kinds, kept) in STATEMENTS.items():
         if kind not in kinds:
@@ -284,6 +288,8 @@ def program(kind):
             if "kept" in place and not kept:
                 continue
             i += 1
+            if name.startswith("ReadLn"):
+                lines.extend(b"1001x\n1002x\n1003x\n")
             main.append(f"  WriteLn('{name}, {place}');".replace("outer routine's", "outer routine''s"))
             if body is None:
                 mine = code.replace("$", f"mv{i}").replace("Stamp", "ms")
@@ -305,7 +311,7 @@ def program(kind):
                 "  if not GcConfigure(-1, 0) then Halt(1);\n  GcProbeAuditMinors;\n")
     text += [line + "\n" for line in main]
     text.append("  WriteLn('ok');\nend.\n")
-    return "".join(text), i, told
+    return "".join(text), i, told, bytes(lines)
 
 
 env = dict(os.environ, PASLANG_MAXPROCS="4")
@@ -318,7 +324,7 @@ out.mkdir(exist_ok=True)
 
 def run(job):
     target, cpu, model, kind = job
-    text, cases, told = program(kind)
+    text, cases, told, lines_in = program(kind)
     source = out / f"{kind}-{target}-{cpu}.paslang"
     source.write_text(text)
     units = build if target == "amd64" else build / "a64"
@@ -347,7 +353,7 @@ def run(job):
                     return f"{what}: no routine {routine} in the assembly", 0
                 if not any(re.search(r"\b(call|bl)\s.*gcprobeglobal", x) for x in lines[0]):
                     return f"{what}: {name} writes a global and does not tell the collector", 0
-        r = subprocess.run([*runner, str(binary)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+        r = subprocess.run([*runner, str(binary)], input=lines_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                            timeout=600)
         said = r.stdout.decode(errors="replace").splitlines()
         if r.returncode != 0 or not said or said[-1] != "ok" or len(said) != cases + 1:

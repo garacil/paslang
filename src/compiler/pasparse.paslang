@@ -36,6 +36,9 @@ uses
   paslib, pasiface, pasfmt, pasquad, pashelp, pasjson, pashash;
 
 
+const
+  ExprProperty = 1024;   { a property lowered to its backing field or getter }
+
 type
   TConstEnt = record
     Name: string;
@@ -821,6 +824,9 @@ type
     procedure AppendStmt(B, S: PStmt);
     function HiddenNamed(const Base: string; T: LongInt): string;
     function LowerForIn(St: PStmt; XT: LongInt; var Loop: PStmt): PStmt;
+    function ParseReadLn: PStmt;
+    function BindMapInputs(Place: PExpr; var Pre: TStmtArray): PExpr;
+    function OutputPlace(const What: string): PExpr;
     function NamedVar(const What: string; var Nm, At: string): string;
     function ChannelOperand(const What: string): PExpr;
     procedure RecvInto(var Arm: TSelArm; Place: PExpr; Owner: SizeInt);
@@ -2021,30 +2027,9 @@ begin
   end;
 end;
 
-{ The variable a for, a for x in, a ReadLn or the recv of a select
-  names (P755), read at FTok, which is left after it: the name the code
-  has for it, as an expression has (VarSym). The statement kept the name
-  as written, and the emitter looks a statement's variable up among its
-  symbols: a global of a unit, which is unit.Name there (1.0.76), and a
-  typed constant of a routine, routine.Name, ended the compiler with
-  "unknown identifier Name at line N" for a name the parser had taken.
-
-  The name means what it means in an expression at the same place: a
-  variable of a unit written ua.Count (P138); under a with, a member of
-  the with's record or object, which hides every other name (P165); in
-  a method, a member of Self. And what these statements take is a
-  variable named by itself, a local, a parameter or a global: ISO 7185
-  asks it of a for (6.8.3.9: "control-variable = entire-variable";
-  6.5.2: "entire-variable = variable-identifier") and FPC's reference
-  draws it so (13.2.4: "control variable: variable identifier", and "it
-  is however allowed to use a global variable in a procedure"). A field
-  of Self reached the emitter and its "unknown identifier"; a field of
-  a with's record, a property and a class variable were "unknown
-  identifier" here; and under a with a for, a for x in, a ReadLn and a
-  recv took the local of the name while the statements under them read
-  the record's field. What names the statement in a refusal; Nm is the
-  name as written, with its unit when it was written so, and At its
-  place. }
+{ A loop counter is an entire variable (ISO 7185 §§6.5.2 and 6.8.3.9,
+  FPC Reference §13.2.4). Resolve its actual symbol, including unit
+  qualification, and diagnose fields hidden by a with or method scope. }
 function TParser.NamedVar(const What: string; var Nm, At: string): string;
 var
   wi, i: SizeInt;
@@ -10443,6 +10428,7 @@ begin
         Result := NewField(Obj, pr.WriteName, pr.Typ, pr.WriteOff)
       else
         Result := NewField(Obj, pr.ReadName, pr.Typ, pr.ReadOff);
+      Result^.Flags := Result^.Flags or ExprProperty;
       Exit;
     end;
     args := nil;
@@ -10504,6 +10490,7 @@ begin
     FMemberAt := ' at ' + IntToStr(ALine) + ':' + IntToStr(ACol);
     Result := HelperCall(Obj, hh, FTypes[hh].Meths[mi], args, rname);
     Result^.Typ := pr.Typ;
+    Result^.Flags := Result^.Flags or ExprProperty;
     Exit;
   end;
   args := nil;
@@ -12131,6 +12118,7 @@ begin
     fname := st.Props[I].Name;
     ftyp := st.Props[I].Typ;
     Result := NewField(E, fname, ftyp, roff);
+    Result^.Flags := Result^.Flags or ExprProperty;
   end
   else
     Refuse('unknown accessor ' + st.Props[I].Name);
@@ -16407,6 +16395,122 @@ begin
   Result := st;
 end;
 
+{ ReadLn and selected receives write addressable storage. A property can
+  already have become its backing field by the time the expression is read. }
+function TParser.OutputPlace(const What: string): PExpr;
+var
+  name, at: string;
+  cv: Int64;
+  base: PExpr;
+begin
+  name := FTok.Lexeme;
+  at := HerePos;
+  Result := ParseExpr;
+  CheckTyped(Result);
+  base := Result;
+  while (base^.Kind in [ekField, ekIndex]) and (base^.L <> nil) and
+    (IsBlockTyp(base^.L^.Typ) or IsStrTyp(base^.L^.Typ)) do
+  begin
+    if (base^.Flags and ExprProperty) <> 0 then Break;
+    base := base^.L;
+  end;
+  if ((base^.Flags and ExprProperty) <> 0) or (base^.Kind = ekProp) then
+    Refuse(What + ' needs a variable; a property has no address' + at);
+  if ValuePlace(Result) then
+    Refuse('a field or an element of the value a call gives is no place to write' + at);
+  if not (base^.Kind in [ekVar, ekField, ekIndex, ekDeref]) and (MapPlaceRoot(base) = nil) then
+  begin
+    if FindConst(name, cv) then
+      Refuse(What + ' needs a variable; ' + name + ' is a constant' + at);
+    Refuse(What + ' needs a variable, not a value' + at);
+  end;
+end;
+
+{ A table slot can move while the read waits, or when evaluating the other
+  argument grows the table. Preserve its container, key and subscripts;
+  publish the result through the current slot once the read completes. }
+function TParser.ParseReadLn: PStmt;
+var
+  args, dest: TExprArray;
+  blk, st: PStmt;
+  e, addr: PExpr;
+  i, pt: LongInt;
+  tables: Boolean;
+begin
+  Eat(tkReadLn);
+  Eat(tkLParen);
+  SetLength(args, 1);
+  args[0] := OutputPlace('ReadLn');
+  if not IsStrTyp(args[0]^.Typ) then
+    Refuse('ReadLn takes a string variable, not ' + TypName(args[0]^.Typ) + PosOf(args[0]));
+  tables := MapPlaceRoot(args[0]) <> nil;
+  if FTok.Kind = tkComma then
+  begin
+    FTok := FLex.Next;
+    SetLength(args, 2);
+    args[1] := OutputPlace('the second argument of ReadLn');
+    if not SameTyp(args[1]^.Typ, TyBoolean) then
+      Refuse('the second argument of ReadLn is a Boolean variable, not ' + TypName(args[1]^.Typ) + PosOf(args[1]));
+    tables := tables or (MapPlaceRoot(args[1]) <> nil);
+  end;
+  Eat(tkRParen);
+  if tables then
+  begin
+    blk := NewStmt(skBlock);
+    SetLength(dest, Length(args));
+    for i := 0 to High(args) do
+      if MapPlaceRoot(args[i]) <> nil then
+      begin
+        args[i] := BindMapInputs(args[i], blk^.Stmts);
+        dest[i] := MapPutPlace(args[i]);
+        { Validate the slot and its bounds before consuming input. No
+          address into the table survives the read. }
+        addr := VarArgOf(dest[i]);
+        addr^.Typ := InternPtr(args[i]^.Typ);
+        args[i] := HiddenVar(args[i]^.Typ, blk^.Stmts, NewDeref(addr, args[i]^.Typ));
+      end
+      else
+      begin
+        pt := InternPtr(args[i]^.Typ);
+        addr := VarArgOf(args[i]);
+        addr^.Typ := pt;
+        args[i] := NewDeref(HiddenVar(pt, blk^.Stmts, addr), args[i]^.Typ);
+      end;
+  end;
+  if Length(args) = 1 then
+  begin
+    st := NewStmt(skReadLn);
+    { Preserve the named form for existing register and lifetime analysis.
+      RenameCell materializes the address if a closure captures this line. }
+    if args[0]^.Kind = ekVar then
+      st^.Name := args[0]^.Name
+    else
+      st^.E := VarArgOf(args[0]);
+  end
+  else
+  begin
+    e := CoreProc('PasReadLnFed', args, 0);
+    st := NewStmt(skCall);
+    st^.Name := e^.Name;
+    st^.Args := e^.Args;
+    for i := 0 to High(st^.Args) do
+      st^.Args[i]^.Flags := st^.Args[i]^.Flags or 16;
+  end;
+  if not tables then Exit(st);
+  for i := 0 to High(blk^.Stmts) do
+    blk^.Stmts[i] := TrackStore(blk^.Stmts[i]);
+  AppendStmt(blk, st);
+  for i := 0 to High(args) do
+    if dest[i] <> nil then
+    begin
+      st := NewStmt(skAssign);
+      st^.Dest := dest[i];
+      st^.E := args[i];
+      AppendStmt(blk, TrackStore(st));
+    end;
+  Result := blk;
+end;
+
 function TParser.ChannelOperand(const What: string): PExpr;
 var
   line, col: LongInt;
@@ -16477,12 +16581,41 @@ end;
 
 function TParser.ParseSelect: PStmt;
 var
-  st, nst: PStmt;
-  n: SizeInt;
-  dest, dsym, dat: string;
-  ch, v, place: PExpr;
-  dl, dc, elem, target: LongInt;
+  st, nst, prefix: PStmt;
+  n, first, i: SizeInt;
+  ch, v, place, addr, index: PExpr;
+  directWord, fixed: Boolean;
+  dl, dc, elem, target, pt: LongInt;
+
+  { A record or fixed array rooted at a variable has its storage for
+    the duration of the select. An identical numeric word can arrive
+    directly there, as it can in a named variable. }
+  function FixedPlace(E: PExpr): Boolean;
+  begin
+    while (E^.Kind in [ekIndex, ekField]) and IsBlockTyp(E^.L^.Typ) do
+      E := E^.L;
+    Result := E^.Kind = ekVar;
+  end;
+
+  { A structured destination is evaluated when its receive arm is
+    prepared. Preserve all earlier channel and send operands in source
+    order before binding its address. Later arms still evaluate in place. }
+  procedure SaveOperands;
+  var
+    j: SizeInt;
+  begin
+    if prefix = nil then prefix := NewStmt(skBlock);
+    for j := first to n do
+    begin
+      st^.Sels[j].Chan := HiddenVar(st^.Sels[j].Chan^.Typ, prefix^.Stmts, st^.Sels[j].Chan);
+      if st^.Sels[j].Kind = selSend then
+        st^.Sels[j].ValX := HiddenVar(st^.Sels[j].ValX^.Typ, prefix^.Stmts, st^.Sels[j].ValX);
+    end;
+    first := n + 1;
+  end;
 begin
+  prefix := nil;
+  first := 0;
   st := NewStmt(skSelect);
   st^.Sels := nil;
   Eat(tkSelect);
@@ -16519,30 +16652,65 @@ begin
       Eat(tkLParen);
       ch := ChannelOperand('Recv');
       Eat(tkComma);
-      if FTok.Kind <> tkIdent then
-        Expected('the variable recv receives into');
       dl := FTok.Line;
       dc := FTok.Col;
-      { the variable by the name the code has for it (P755) }
-      dsym := NamedVar('the variable a select''s recv receives into', dest, dat);
-      target := VarTyp(dest);
+      place := OutputPlace('a selected receive');
+      target := place^.Typ;
+      place^.PosLine := dl;
+      place^.PosCol := dc;
       Eat(tkRParen);
       Eat(tkColon);
       nst := Self.ParseStmt;
       st^.Sels[n].Kind := selRecv;
       st^.Sels[n].Chan := ch;
-      st^.Sels[n].Dest := dsym;
       st^.Sels[n].Body := nst;
       elem := TypeOf(ch^.Typ).Elem;
       { rt_select can write an identical full-word numeric value directly.
         RenameCell lowers that arm too if the target becomes a loop cell. }
-      if not (SameTyp(elem, target) and (ValSize(target) = 8) and
-        (TypeOf(target).Kind in [tykInteger, tykReal])) then
+      directWord := SameTyp(elem, target) and (ValSize(target) = 8) and
+        (TypeOf(target).Kind in [tykInteger, tykReal]);
+      if (place^.Kind = ekVar) and directWord then
+        st^.Sels[n].Dest := place^.Name
+      else
       begin
-        place := NewVar(dsym, target);
-        place^.PosLine := dl;
-        place^.PosCol := dc;
-        RecvInto(st^.Sels[n], place, -1);
+        fixed := False;
+        if place^.Kind <> ekVar then
+        begin
+          SaveOperands;
+          if MapPlaceRoot(place) <> nil then
+          begin
+            place := BindMapInputs(place, prefix^.Stmts);
+            { Read through any fixed subindices now to check them. Only
+              the winning arm inserts or updates the logical entry. }
+            if place <> MapPlaceRoot(place) then
+              HiddenVar(target, prefix^.Stmts, place);
+            place := MapPutPlace(place);
+          end
+          else
+          begin
+            fixed := FixedPlace(place);
+            if fixed then
+            begin
+              { A call in a standalone assignment can be inlined. Keep
+                its original position before the bounds check. }
+              index := place;
+              while index^.Kind = ekField do index := index^.L;
+              if (index^.Kind = ekIndex) and (index^.L^.Kind = ekVar) and
+                (index^.R^.Kind in [ekCall, ekMethod]) then
+                index^.R := HiddenVar(index^.R^.Typ, prefix^.Stmts, index^.R);
+            end;
+            pt := InternPtr(target);
+            addr := VarArgOf(place);
+            addr^.Typ := pt;
+            place := NewDeref(HiddenVar(pt, prefix^.Stmts, addr), target);
+          end;
+          place^.PosLine := dl;
+          place^.PosCol := dc;
+        end;
+        if fixed and directWord then
+          st^.Sels[n].ValX := place^.L
+        else
+          RecvInto(st^.Sels[n], place, -1);
       end;
     end
     else
@@ -16562,7 +16730,11 @@ begin
       FTok := FLex.Next;
   end;
   Eat(tkEnd);
-  Result := st;
+  if prefix = nil then Exit(st);
+  for i := 0 to High(prefix^.Stmts) do
+    prefix^.Stmts[i] := TrackStore(prefix^.Stmts[i]);
+  AppendStmt(prefix, st);
+  Result := prefix;
 end;
 
 { E calls something somewhere in it. }
@@ -19276,40 +19448,7 @@ begin
         st := CoreOnceStmt(e, nst);
       end;
     tkReadLn:
-      begin
-        FTok := FLex.Next;
-        Eat(tkLParen);
-        if FTok.Kind <> tkIdent then
-          Expected('a variable for ReadLn');
-        { the variable by the name the code has for it (P755) }
-        csym := NamedVar('the variable of a ReadLn', name, vat);
-        { PasReadLn writes a two-word UTF-8 string. Passing an ordinal
-          or record silently overwrote storage beyond its actual type. }
-        if not IsStrTyp(VarTyp(name)) then
-          Refuse('ReadLn takes a string variable, not ' + TypName(VarTyp(name)) + vat);
-        st := NewStmt(skReadLn);
-        st^.Name := csym;
-        { ReadLn(s, fed): fed says whether a line feed ended the line, so
-          a copy gives back a last line that had none (P665) }
-        if FTok.Kind = tkComma then
-        begin
-          FTok := FLex.Next;
-          if FTok.Kind <> tkIdent then
-            Expected('a Boolean variable for ReadLn');
-          vsym := NamedVar('the variable of a ReadLn', vname, vat);
-          if VarTyp(vname) <> TyBoolean then
-            Refuse('the second argument of ReadLn is a Boolean variable, not ' + TypName(VarTyp(vname)) + vat);
-          args := nil;
-          SetLength(args, 2);
-          args[0] := NewVar(csym, VarTyp(name));
-          args[1] := NewVar(vsym, VarTyp(vname));
-          e := CoreProc('PasReadLnFed', args, 0);
-          st := NewStmt(skCall);
-          st^.Name := e^.Name;
-          st^.Args := e^.Args;
-        end;
-        Eat(tkRParen);
-      end;
+      st := ParseReadLn;
     tkSleep:
       begin
         FTok := FLex.Next;
@@ -22423,6 +22562,7 @@ begin
   if ci >= 0 then
   begin
     Result := NewVar(st.CVars[ci].Sym, st.CVars[ci].Typ);
+    Result^.Flags := Result^.Flags or ExprProperty;
     Exit;
   end;
   for k := 0 to High(st.Meths) do
@@ -22456,6 +22596,7 @@ begin
       end;
       args := nil;
       Result := NewCall(st.Meths[k].Sym, args, st.Meths[k].RetTyp);
+      Result^.Flags := Result^.Flags or ExprProperty;
       Exit;
     end;
   Refuse('unknown accessor ' + acc + ' of class property ' + pr.Name + HerePos);
@@ -23621,8 +23762,11 @@ begin
         ((S^.Dest <> nil) and WritesOut(S^.Dest, Pr)) then
         Exit;
     skReadLn:
-      if (S^.Name <> '') and (not OwnVar(S^.Name, Pr)) then
-        Exit;
+      if S^.E <> nil then
+      begin
+        if WritesOut(S^.E^.L, Pr) then Exit;
+      end
+      else if not OwnVar(S^.Name, Pr) then Exit;
     skCall:
       begin
         if UserCall(S^.Name) then
@@ -24167,6 +24311,11 @@ begin
   if (S^.Kind = skAssign) and (S^.Dest = nil) and SameId(S^.Name, N) then
   begin
     S^.Dest := NewDeref(NewVar(Cell, CT), T);
+    S^.Name := '';
+  end;
+  if (S^.Kind = skReadLn) and SameId(S^.Name, N) then
+  begin
+    S^.E := VarArgOf(NewVar(N, T));
     S^.Name := '';
   end;
   S^.E := RenameCellE(S^.E, N, Cell, CT, T);
@@ -25278,6 +25427,32 @@ begin
     Result^.L := MapPutPlace(E^.L);
 end;
 
+{ Bind the logical location in source order without retaining a table
+  slot across the operation that supplies its new value. }
+function TParser.BindMapInputs(Place: PExpr; var Pre: TStmtArray): PExpr;
+var
+  args: TExprArray;
+begin
+  { A with binding may share the same nodes with other statements. }
+  New(Result);
+  Result^ := Place^;
+  if Place^.Kind = ekCall then
+  begin
+    SetLength(args, 2);
+    args[0] := HiddenVar(Place^.Args[0]^.Typ, Pre, Place^.Args[0]);
+    args[1] := Place^.Args[1];
+    if not (args[1]^.Kind in [ekInt, ekStr, ekNil]) then
+      args[1] := HiddenVar(args[1]^.Typ, Pre, args[1]);
+    Result^.Args := args;
+  end
+  else
+  begin
+    Result^.L := BindMapInputs(Place^.L, Pre);
+    if (Place^.Kind = ekIndex) and not (Place^.R^.Kind in [ekInt, ekNil]) then
+      Result^.R := HiddenVar(Place^.R^.Typ, Pre, Place^.R);
+  end;
+end;
+
 { m[k] op= e, Inc(m[k], n) and Dec(m[k], n), and the same of a place
   inside the value, m[k].X += 1 (1.0.140): m[k] := m[k] op e with the
   map and the key worked out once, in hidden variables unless they are
@@ -25291,22 +25466,10 @@ var
   st: PStmt;
   i: SizeInt;
 
-  procedure BindIndices(E: PExpr);
-  begin
-    if E = root then Exit;
-    BindIndices(E^.L);
-    if (E^.Kind = ekIndex) and not ((E^.R^.Kind = ekInt) or (E^.R^.Kind = ekNil)) then
-      E^.R := HiddenVar(E^.R^.Typ, pre, E^.R);
-  end;
-
 begin
-  root := MapPlaceRoot(Place);
   pre := nil;
-  root^.Args[0] := HiddenVar(root^.Args[0]^.Typ, pre, root^.Args[0]);
-  if not ((root^.Args[1]^.Kind = ekInt) or
-    (root^.Args[1]^.Kind = ekStr) or (root^.Args[1]^.Kind = ekNil)) then
-    root^.Args[1] := HiddenVar(root^.Args[1]^.Typ, pre, root^.Args[1]);
-  BindIndices(Place);
+  Place := BindMapInputs(Place, pre);
+  root := MapPlaceRoot(Place);
   if Place = root then
     dest := Place
   else

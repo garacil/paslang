@@ -2540,20 +2540,12 @@ counter. The variable of `for x in s`, `s` a set, is an ordinal that
 holds every member: a `ShortInt` took the member 200 of a `set of Byte`
 as -56 and is refused. The counter may be a `var` parameter or a variable
 a closure shares, and so may the variable of `for x in` (1.0.135; the
-loop wrote over the address it holds). The variable a `for`, a
-`for x in`, a `ReadLn` or the `recv` of a `select` names is a variable
-named by itself (1.3.130): a local, a parameter, a variable of a
-routine around, a typed constant of the routine, or a global of the
-program or of a unit, written `ua.Count` too. A unit's global and a
-typed constant ended the compiler with "unknown identifier". A field,
-an element, what a pointer points at, a property and a class variable
-are no such variable, as ISO 7185 asks of a `for` (6.8.3.9 and 6.5.2:
-an entire variable, a variable-identifier) and FPC's reference draws
-it, and the name means there what it means in an expression: a member
-of a `with`'s record or object, or of `Self` in a method, is refused
-where it is named, with what it is. Under a `with` those statements
-took the local of the name while the statements under them read the
-record's field. A `for` whose body is nothing,
+loop wrote over the address it holds). A counted `for` and a `for x in` take a variable
+named by itself. It may be a local, a parameter, a variable of an enclosing
+routine, a writable typed constant or a global, including a unit global such
+as `ua.Count`. ISO 7185 §§6.8.3.9 and 6.5.2 describe this as an entire
+variable. Ordinary lookup applies inside a method or a `with`. A field found
+there cannot serve as the loop counter. A `for` whose body is nothing,
 an empty statement or statements the compiler folded away (an `if`
 under a false constant, the call of an empty procedure), is no loop
 (1.3.129), with `-debug` too: its ends are worked out as in any other,
@@ -2665,8 +2657,12 @@ decimals: `WriteLn(i:5, ' ', x:10:3, ' ', s:8)`; `w` and `d` are any
 integer expressions, `x:0:0` rounds to a whole number. `ReadLn(s)` reads a
 line of standard input into a string, without its line feed, and
 `ReadLn(s, fed)` sets the Boolean `fed` to whether a line feed ended it,
-False for a last line that had none; `s` and `fed` are variables named
-by themselves (§4). `Eof`, also written `Eof(Input)`
+False for a last line that had none. Either destination can be a variable,
+a writable field, an indexed element or a pointer's target. In
+`ReadLn(rows[Next()].Text, row.Fed)`, the index runs once before input is
+consumed. A field named inside a `with` or method follows ordinary lookup.
+Each closure that keeps a loop variable sees the line read in its iteration.
+The variable holds the last iteration's value after the loop. `Eof`, also written `Eof(Input)`
 or `Eof()`, is True when standard input has nothing left (1.3.13,
 P665): ReadLn gives `''` for an empty line and at the end alike, and
 Eof tells them apart. It waits for the next octet or the end, as Free
@@ -5271,9 +5267,14 @@ buffer is full and a receive takes the oldest value first. `Close(c)`
 ends a channel: a receive on a closed channel gives what its buffer
 still holds, then the zero value at once. `Send`, `Recv` and `Close` require
 a channel operand. In a `select`, a `Send(c, v):` arm converts its value
-as ordinary `Send` does. A `Recv(c, x):` arm takes a named variable (§4)
-and assigns the received value as in `x := Recv(c)`. Only the chosen arm
-assigns its destination. The first ready arm runs. If none is ready,
+as ordinary `Send` does. A `Recv(c, x):` arm assigns the received value
+as in `x := Recv(c)`. The destination can be a variable, field, indexed
+element or pointer's target. The arms evaluate their channel, send value or
+receive destination once in source order before the select waits. For example,
+the index in `Recv(c, rows[Next()].Count)` runs even when a different arm
+wins. Only the chosen receive stores a value. A map or tree destination
+retains its container, key and subscripts across the wait and locates its
+slot when it stores the value. The first ready arm runs. If none is ready,
 the `else` arm runs when present, otherwise the pasroutine parks. `Sleep(ms)` parks
 the routine for that many milliseconds. `Yield` (also `Gosched`) lets
 other routines run. `Goid` (also `GId`) is 1 for the main routine. Each

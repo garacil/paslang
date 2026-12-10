@@ -2350,7 +2350,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	grep -q 'tree is a reserved word, not a unit.s name at 2:6 \[tree\]' $(BUILDDIR)/placebad_unitkw.err; \
 	grep -q 'the program.s name expected at 1:9 \[1\]' $(BUILDDIR)/placebad_progname.err; \
 	grep -q 'the for.s variable expected at 5:7 \[1\]' $(BUILDDIR)/placebad_forvar.err; \
-	grep -q 'a variable for ReadLn expected at 3:10 \[1\]' $(BUILDDIR)/placebad_readlnvar.err; \
+	grep -q 'ReadLn needs a variable, not a value at 3:10' $(BUILDDIR)/placebad_readlnvar.err; \
 	grep -q 'a property.s name expected at 5:14 \[1\]' $(BUILDDIR)/placebad_propname.err; \
 	grep -q 'read, write or json expected in a property, or its semicolon at 5:25 \[reed\]' $(BUILDDIR)/placebad_propword.err; \
 	grep -q 'inherited is for a method of a class: it calls the parent.s at 4:3' $(BUILDDIR)/placebad_inheritedout.err; \
@@ -6453,6 +6453,9 @@ check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -Fu $$d -o $$d/uvar testdata/unitvar/uvar.paslang; \
 	    timeout 60 $$runner $$d/uvar < testdata/unitvar/uvar.in > $$d/uvar.got; \
 	    diff -u testdata/unitvar/uvar.out $$d/uvar.got; \
+	    $(OUTDIR)/paslangc -target $$target -cpu $$cpu $$flags -Fu $$units -o $$d/places testdata/ioplace/places.paslang; \
+	    timeout 60 $$runner $$d/places < testdata/ioplace/input > $$d/places.got; \
+	    diff -u testdata/ioplace/places.out $$d/places.got; \
 	  done; \
 	  d=$(BUILDDIR)/unitvar-$$target-$$cpu-evidence; mkdir -p $$d; : > $$d/got; \
 	  for u in u1 u2 u3 u4 u5 u6; do \
@@ -6463,6 +6466,13 @@ check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -Fu $$d -o $$d/mp testdata/unitvar/mp.paslang; \
 	  timeout 60 $$runner $$d/mp < testdata/unitvar/evidence.in >> $$d/got; \
 	  diff -u testdata/unitvar/evidence.out $$d/got; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$d/selectplace scripts/bench/readplace/select/selectplace.paslang; \
+	  timeout 60 $$runner $$d/selectplace > $$d/selectplace.out; \
+	  grep -qx '500000 517800264' $$d/selectplace.out; \
+	  if grep -Eq '^[[:space:]]+(call|bl)[[:space:]]+p_f\.0_4_slot$$' $$d/selectplace.s; then echo "selectplace: index call remained"; exit 1; fi; \
+	  sed -nE '/^  (call|bl) rt_select$$/,/^[[:space:]]*\.loc /p' $$d/selectplace.s > $$d/after-select.s; \
+	  test -s $$d/after-select.s; \
+	  if grep -Eq 'testq %rax, %rax|cbnz x0,' $$d/after-select.s; then echo "selectplace: redundant winner dispatch"; exit 1; fi; \
 	  echo "ok unitvar $$profile"; \
 	done
 

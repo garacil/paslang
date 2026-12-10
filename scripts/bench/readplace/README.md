@@ -1,0 +1,104 @@
+# Read a request into the variable retained by a closure
+
+Each program reads newline-terminated ASCII requests from standard input in
+batches of 64. In the default mode every pass reads one line and saves a
+closure over that line. Once the batch is complete, the program calls the
+closures in input order. With the argument `fields`, it reads into a record
+field on each row and visits the retained records in the same order. Both
+modes score the length and first, middle and last bytes of every request,
+fold the scores in order and print the line count and checksum.
+
+Run from this directory on Linux amd64 with x86-64-v3 support. The commands
+use CPU 10. Choose a CPU available on the test machine.
+
+```sh
+python3 input.py 1 > /tmp/requests-64
+python3 input.py 512 > /tmp/requests-32768
+paslangc -cpu v3 -o /tmp/readplace-pas readplace.paslang
+GOAMD64=v3 go build -trimpath -o /tmp/readplace-go readplace.go
+rustc --edition 2021 -O -C target-cpu=x86-64-v3 -o /tmp/readplace-rust readplace.rs
+PASLANG_MAXPROCS=1 taskset -c 10 /tmp/readplace-pas < /tmp/requests-32768
+GOMAXPROCS=1 taskset -c 10 /tmp/readplace-go < /tmp/requests-32768
+taskset -c 10 /tmp/readplace-rust < /tmp/requests-32768
+```
+
+Append `fields` to an executable's arguments to run the field control.
+Expected outputs are `64 973712610` and `32768 826288598`. The inputs contain
+complete batches. The larger one replays 2,261,006 bytes in 512 batches.
+
+## Measurements on 2026-12-10 CET
+
+Whole-process median wall time in milliseconds on an AMD Ryzen 7 4800H,
+Linux 6.18.67, with one logical CPU. Each sample starts a new process with a
+regular file on standard input. Runs rotated between compilers after warmup.
+The 64-line cases used 90 samples per compiler and mode. The larger replay
+used 36. Go 1.27.4 and Rust 1.100.1 targeted x86-64-v3.
+
+| Input and destination | Paslang candidate | Paslang previous | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 64 lines, captured | 0.588 | incorrect output | 1.469 | 1.141 |
+| 64 lines, fields | 0.519 | 0.551 | 1.543 | 1.150 |
+| 32,768 lines, captured | 8.510 | incorrect output | 5.741 | 5.470 |
+| 32,768 lines, fields | 6.672 | 6.681 | 4.901 | 4.378 |
+
+The previous compiler produced a zero checksum in captured mode. Its field
+control uses a temporary string followed by an assignment, the spelling that
+compiler accepts. The candidate passes the checked field address directly
+to the reader. Both field versions produced the reference checksums.
+
+In the captured loop, the previous compiler passed a shared stack slot to
+the reader. The candidate passes the address of the string in the current
+pass's cell. The Go executable allocates a closure holding the returned string
+descriptor. Rust keeps an owned string in each boxed callable. The candidate
+also allocates the per-pass cell and closure environment and stores references
+through the runtime barriers. Closure creation costs are tracked in P748.
+
+In the larger replay, all three read the same bytes. Paslang's buffered reader
+scans a byte at a time for LF. Go's linked `ReadSlice` calls `IndexByte`, whose
+machine code compares multiple bytes at once. Rust's linked reader calls
+`memchr_aligned`, which inspects machine words. In a separate trace, paslang
+made 554 standard-input reads, Go 559, and Rust 278. Rust requested 8 KiB per
+read, compared with up to 4 KiB in Go and paslang. The field control retains
+the replay gap even without closure allocation.
+
+## Receiving into the selected record field
+
+The programs in `select/` alternate 250,000 integer messages between two
+capacity-one buffered channels, so exactly one arm can receive on each pass.
+Both destination indices have a side effect. Each increments a shared count
+and chooses a slot among 32 records. Paslang binds both destinations before
+selection in source order. The Go and Rust twins explicitly evaluate the two
+indices in that order. Each program checks the chosen row's value on every
+pass and prints `500000 517800264`. The previous compiler's control binds
+the indices, receives into a temporary and assigns the selected field.
+
+```sh
+cd select
+paslangc -cpu v3 -o /tmp/selectplace-pas selectplace.paslang
+GOAMD64=v3 go build -trimpath -o /tmp/selectplace-go selectplace.go
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --locked --release
+PASLANG_MAXPROCS=1 taskset -c 10 /tmp/selectplace-pas
+GOMAXPROCS=1 taskset -c 10 /tmp/selectplace-go
+taskset -c 10 target/release/selectplace
+```
+
+All five optimized executables ran in balanced order on the same logical
+CPU with 60 samples per build. Rust used crossbeam-channel 0.5.15. Times
+include launching and exiting the process.
+
+| 250,000 receipts | Median ms | 25th–75th percentile ms |
+| --- | ---: | ---: |
+| Paslang final lowering | 8.456 | 8.252–8.700 |
+| Paslang first structured lowering | 10.137 | 10.006–10.344 |
+| Paslang previous compiler, explicit temporaries | 8.824 | 8.609–9.071 |
+| Go | 22.922 | 22.578–23.318 |
+| Rust | 11.440 | 11.322–11.569 |
+
+The first structured lowering called the index routine twice, received into
+two temporary words and branched to copy the chosen word into its field.
+In the final executable the compiler inlines both index calls, checks and
+binds both field addresses before selection, then supplies those addresses
+to the selector. A ready buffered channel writes its integer directly to
+the selected field. The routine continues after `rt_select` without testing
+which arm ran. Go dispatches on the result of `runtime.selectgo`. Rust
+uses crossbeam's source-order selection.
