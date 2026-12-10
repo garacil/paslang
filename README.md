@@ -114,6 +114,41 @@ servers, each with a self-test of thousands of clients in one process.
 
 ## Benchmarks
 
+Paslang recorded the lowest median for ready channel receives, sustained socket echoes, small request batches and short owned strings. For long strings the result depends on ownership. Copying 4,096 long strings into 64 reusable buffers fell from 8.787 to 3.303 ms in paslang. Rust took 3.336 ms, a difference of 1% with overlapping middle halves. When every copy needed fresh storage, Rust was fastest.
+
+| Workload (median ms, lower is faster) | paslang | Go | Rust |
+| --- | ---: | ---: | ---: |
+| Process startup and one numeric pass (P777) | **0.413** | 1.566 | 1.149 |
+| 33,554,432 integer-to-Double conversions and additions (P777) | **24.628** | 26.301 | 25.101 |
+| 250,000 selected integers written into record fields (P759) | **8.456** | 22.922 | 11.440 |
+| 128,000 socket echoes, 4 processors (P777) | **278.924** | 320.792 | 376.623 |
+| About 400,000 requests to 16 parked handlers, 4 processors (P765) | **330.6** | 729.7 | 5,565.3 |
+| 64 request lines read into record fields (P779) | **0.439** | 1.496 | 0.782 |
+| 4,096 fresh 69-byte strings (P779) | **0.698** | 1.879 | 0.931 |
+| 4,096 long strings copied into reusable buffers (P779) | **3.303** | 3.517 | 3.336 |
+| 4,096 long strings retained by reference (P779) | **1.351** | 2.085 | 1.628 |
+| 4,096 long lines read from a regular file (P779) | 32.861 | 45.893 | **19.346** |
+| 4,096 fresh long strings (P779) | 28.090 | 15.400 | **3.773** |
+
+These December 7–10, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+
+### Data structures, hashing and parsing
+
+Each entry is paslang time divided by the reference time in the recorded native-CPU run. For example, 0.79 means 21% less time. An em dash means this comparison has no corresponding Rust result.
+
+| Workload | paslang / Go | paslang / Rust | Measurement |
+| --- | ---: | ---: | --- |
+| String-key map, insert and look up | 0.787 | 0.725 (GNU) | November 13, 40 alternating pairs |
+| 20 million integer appends and a full sum | 0.713 | — | November 13, peak memory was 57% of Go’s |
+| 100 million xoshiro256 outputs | 0.937 | 0.974 (GNU) | November 30, 40 alternating pairs |
+| Write and sum 32 MiB through pointers | 0.855 | 0.581 (musl) | December 1, plain build, 40 alternating pairs |
+| Parse the JSON corpus | 0.560 (Go v2) | — | P203, seven alternating rounds |
+| Parse 200,000 HTTP/1.1 requests | 0.69 | — | P479, nine alternating rounds |
+
+The [frozen profile results](https://github.com/garacil/paslang/wiki/Benchmark-Results-P525-405), [pointer and mixer measurements](scripts/bench/README.md) and [JSON and HTTP benchmark records](scripts/bench/run.py) give the programs, profiles and corresponding inputs.
+
+### Earlier Go comparisons
+
 These September 2026 measurements compare paslangc 1.0.147 and Go 1.27.1
 on a Ryzen 9 5950X. Each pair does the same work. The table gives the
 median ratio of paslang time to Go time over forty alternating rounds.
@@ -138,10 +173,12 @@ in-process clients took 0.57 and 0.55 of their Go counterparts' time.
 The wiki records timings, memory and workloads.
 [Benchmark results](https://github.com/garacil/paslang/wiki/Benchmarks)
 
+### Reproducing the benchmarks
+
 The goal is to beat Go and Rust on equal workloads while preserving
 correctness and safety. The benchmark harness checks complete output,
 time and peak memory against strict budgets. The ordinary Go suite keeps
-all 46 programs; Rust comparisons cover 12 programs and their 29 sections.
+all 47 programs and 224 sections. Rust comparisons cover 12 programs and their 29 sections.
 After reviewing the host's Go CPU level, run
 `make bench BENCH_GO_NATIVE_LEVEL=v3` and
 `make bench-rounds BENCH_GO_NATIVE_LEVEL=v3`, replacing `v3` with the

@@ -4,10 +4,10 @@ The goal is lower time and peak memory than each reference on equal work.
 A failing comparison exits nonzero. Matching output, a single fast sample
 or an old result does not establish an overall advantage.
 
-The ordinary Go suite has 46 programs and 221 sections. Rust has 12 audited standard-library
+The ordinary Go suite has 47 programs and 224 sections. Rust has 12 audited standard-library
 twins covering 29 sections:
 b1loop, b2str, b5map, b6smap, b7narrow, b8ptr, b10rot, b14sort, b24math,
-b26slice, b31map and b44fma. The other 34 programs and 192 sections still
+b26slice, b31map and b44fma. The other 35 programs and 195 sections still
 need audited Rust twins. An explicitly requested unsupported Rust section is
 refused before building. It is never counted as a win.
 
