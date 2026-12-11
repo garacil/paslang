@@ -1,0 +1,148 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program publishedcopy;
+
+const Width = 8; Batches = 24; Bytes = 1024;
+type
+  TGroup = array[0..Width-1] of string;
+  PGroup = ^TGroup;
+  THolder = record Stamp: Integer; Value: PGroup; end;
+var
+  snapshot: THolder;
+  saved: string;
+  pinned: ^Char;
+  joined: WaitGroup;
+{$ifdef READER}
+  request, ack: chan of Integer;
+{$endif}
+
+function Grow(N: Integer): Integer;
+var terms: array[0..63] of Integer;
+begin
+  terms[N mod 64] := N;
+  if N = 0 then Result := 0
+  else Result := Grow(N - 1) + terms[N mod 64];
+end;
+
+{$ifdef DIRECTREAD}
+procedure Observe;
+begin
+  saved := snapshot.Value^[0];
+end;
+{$endif}
+{$ifdef FIELDOVERLAY}
+procedure Observe;
+var mirror: PGroup absolute snapshot.Value;
+begin
+  saved := mirror^[0];
+end;
+{$endif}
+{$ifdef ALIASREAD}
+procedure Observe(var Holder: THolder);
+var other: THolder;
+begin
+  other := Holder;
+  saved := other.Value^[0];
+end;
+{$endif}
+{$ifdef READER}
+procedure Reader;
+begin
+  if Recv(request) <> 1 then Halt(1);
+  saved := snapshot.Value^[0];
+  Send(ack, 1);
+end;
+{$endif}
+
+procedure Run;
+var
+  templates: array[0..25] of string;
+  rows: TGroup;
+  retained: array of string;
+  i, batch, current, sum, charged, cycles, marker, top: Integer;
+  expected: Char;
+  all, relocate: Boolean;
+begin
+  all := ParamStr(1) = 'all';
+  relocate := ParamStr(2) = 'move';
+  if all then SetLength(retained, Width * Batches) else SetLength(retained, Width);
+  for i := 0 to High(templates) do templates[i] := StringOfChar(Chr(65 + i), Bytes);
+  snapshot.Value := @rows;
+  current := 0;
+  sum := 0;
+  charged := HeapStat(7);
+  cycles := HeapStat(0);
+  for batch := 0 to Batches - 1 do
+  begin
+    for i := 0 to Width - 1 do
+    begin
+      rows[i] := Copy(templates[current], 1, Bytes);
+      Inc(current);
+      if current = Length(templates) then current := 0;
+    end;
+    for i := 0 to Width - 1 do
+    begin
+      retained[(batch * Width + i) mod Length(retained)] := rows[i];
+{$ifdef INTERIOR}
+      if (batch = 0) and (i = 0) then pinned := @rows[i][7];
+{$endif}
+      sum := sum + Length(rows[i]) + Ord(rows[i][7]);
+    end;
+    if batch = 0 then
+    begin
+{$if defined(DIRECTREAD) or defined(FIELDOVERLAY)}
+      Observe;
+{$ifend}
+{$ifdef ALIASREAD}
+      Observe(snapshot);
+{$endif}
+{$ifdef READER}
+      Send(request, 1);
+      if Recv(ack) <> 1 then Halt(2);
+{$endif}
+      if relocate then
+      begin
+        if (HeapMaskOf(@marker) <> -1) or (MemSize(@marker) <= SizeOf(marker)) then Halt(3);
+        top := MemEnd(@marker) shr 8;
+        if Grow(96) <> 4656 then Halt(4);
+        if top = (MemEnd(@marker) shr 8) then Halt(5);
+        if GcCollect <> 1 then Halt(6);
+      end;
+    end;
+  end;
+  if not relocate and (cycles <> HeapStat(0)) then Halt(7);
+  WriteLn(HeapStat(7) - charged, ' ', sum);
+{$ifdef REVERSE}
+  if @rows <> snapshot.Value then Halt(8);
+{$else}
+  if snapshot.Value <> @rows then Halt(8);
+{$endif}
+  snapshot.Value := nil;
+{$if defined(DIRECTREAD) or defined(ALIASREAD) or defined(READER) or defined(FIELDOVERLAY)}
+  if (Length(saved) <> Bytes) or (saved[7] <> 'A') then Halt(9);
+  saved[7] := '#';
+{$ifend}
+{$ifdef INTERIOR}
+  if pinned^ <> 'A' then Halt(10);
+  pinned^ := '#';
+{$endif}
+  for i := 0 to Length(retained) - 1 do
+  begin
+    if all then expected := Chr(65 + i mod 26)
+    else expected := Chr(65 + ((Batches-1)*Width+i) mod 26);
+    if (Length(retained[i]) <> Bytes) or (retained[i][7] <> expected) then Halt(11);
+  end;
+  joined.Done;
+end;
+
+begin
+{$ifdef READER}
+  request := MakeChan();
+  ack := MakeChan();
+  pas Reader();
+{$endif}
+  joined.Add(1);
+  pas Run();
+  joined.Wait;
+  WriteLn('published copy ok');
+end.

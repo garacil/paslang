@@ -6500,6 +6500,7 @@ check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 .PHONY: check-exclusivecopy
 check-exclusivecopy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_exclusivecopy.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
+	@python3 -I scripts/check_publishedcopy.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/publishedcopy
 
 .PHONY: check-orderedsum
 check-orderedsum: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)

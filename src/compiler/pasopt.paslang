@@ -35,7 +35,13 @@ uses
 
 type
   PProgram = ^TProgram;
+  TRowIdentity = record
+    ProcIdx: LongInt;
+    Rows, Root: string;
+    Slot: PExpr;
+  end;
   TOwnerPass = record
+    Identity: TRowIdentity;
     Produce, Choice, Drain, Transfer: PStmt;
     BeforeStore, AfterStore: TStmtArray;
     Rows, Kept: string;
@@ -45,6 +51,7 @@ type
   private
     FProcs: TProcArray;
     FProg: PProgram;
+    FRowIdentities: array of TRowIdentity;
     FMax: LongInt;          { -inline: the largest body put in place, 0 none }
     FCur: LongInt;          { the routine being rewritten, -1 for the program's body }
     FN: LongInt;            { the count of bodies put in place: the hidden names carry it }
@@ -143,7 +150,13 @@ type
     function InlineS(S: PStmt): PStmt;
     function PrivateInteger(E: PExpr): Boolean;
     procedure RotateLoops(S: PStmt);
-    function PrivateArray(E: PExpr; Fixed: Boolean): Boolean;
+    function PrivateArray(E: PExpr; Fixed: Boolean; AllowReached: Boolean = False): Boolean;
+    function RowAddressOf(E: PExpr; const N: string): Boolean;
+    function IdentitySlot(E: PExpr; const H: TRowIdentity): Boolean;
+    function IdentityComparison(E: PExpr; const H: TRowIdentity): Boolean;
+    function ClosedHolder(S: PStmt; const H: TRowIdentity): Boolean;
+    function IsolatedHolder(const H: TRowIdentity): Boolean;
+    procedure FindRowIdentities;
     function Named(E: PExpr; const N: string): Boolean;
     function StringSlot(E: PExpr; const N, Counter: string): Boolean;
     function ArrayObservation(E: PExpr; const N, Counter: string): Boolean;
@@ -3331,7 +3344,7 @@ begin
   Result := False;
 end;
 
-function TOpt.PrivateArray(E: PExpr; Fixed: Boolean): Boolean;
+function TOpt.PrivateArray(E: PExpr; Fixed: Boolean; AllowReached: Boolean): Boolean;
 var i, t: LongInt;
 begin
   if (E = nil) or (E^.Kind <> ekVar) then Exit(False);
@@ -3342,7 +3355,7 @@ begin
     if SameId(E^.Name, FProcs[FCur].Locals[i].Name) then
       Exit((FProcs[FCur].Locals[i].Typ = t) and not FProcs[FCur].Locals[i].Alias and
         (FProcs[FCur].Locals[i].Init = '') and not SameId(E^.Name, 'result') and not SameId(E^.Name, FProcs[FCur].Name) and
-        not Reached(E^.Name));
+        (AllowReached or not Reached(E^.Name)));
   Result := False;
 end;
 
@@ -3356,6 +3369,126 @@ begin
   Result := (E <> nil) and (E^.Kind = ekIndex) and (E^.Typ = TyString) and
     Named(E^.L, N) and (TypKind(E^.L^.Typ) = tykArray) and
     (FProg^.Types[E^.L^.Typ].Elem = TyString) and ((Counter = '') or Named(E^.R, Counter));
+end;
+
+{ A pointer comparison observes the address, without reading any row. Keep
+  the parser's escape decision for the array itself (Go escape/assign.go,
+  addr). Only its string descriptors may participate in ownership transfer. }
+function TOpt.RowAddressOf(E: PExpr; const N: string): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekAddr) and (E^.Num = 0) and Named(E^.L, N);
+end;
+
+function TOpt.IdentitySlot(E: PExpr; const H: TRowIdentity): Boolean;
+begin
+  if (H.Slot = nil) or (E = nil) or (E^.Kind <> H.Slot^.Kind) or
+    (E^.Typ <> H.Slot^.Typ) then Exit(False);
+  if E^.Kind = ekVar then Exit(Named(E, H.Root));
+  Result := Named(E^.L, H.Root) and (E^.L^.Typ = H.Slot^.L^.Typ) and
+    (E^.Off = H.Slot^.Off) and SameId(E^.Name, H.Slot^.Name);
+end;
+
+function TOpt.IdentityComparison(E: PExpr; const H: TRowIdentity): Boolean;
+var other: PExpr;
+begin
+  if (H.Slot = nil) or (E = nil) or (E^.Kind <> ekBin) or
+    not (E^.Bin in [boEq, boNe]) then Exit(False);
+  if IdentitySlot(E^.L, H) then other := E^.R
+  else if IdentitySlot(E^.R, H) then other := E^.L
+  else Exit(False);
+  Result := (other <> nil) and ((other^.Kind = ekNil) or RowAddressOf(other, H.Rows));
+end;
+
+{ Prove uses of the entire record, including uses before publication and
+  after clearing. A whole-record copy, a different field (possibly an
+  overlay), a call argument or a dereference leaves ordinary sharing in
+  place. A select's bound places or assembler can observe unstated data. }
+function TOpt.ClosedHolder(S: PStmt; const H: TRowIdentity): Boolean;
+var i: SizeInt;
+begin
+  if S = nil then Exit(True);
+  if (S^.Kind in [skAsm, skSelect, skWith]) or SameId(S^.Name, H.Root) or
+    (S^.Name = 'rt_dumplocs') then Exit(False);
+  if NameUses(S^.Dest, H.Root) <> 0 then
+    if (S^.Kind <> skAssign) or not IdentitySlot(S^.Dest, H) or (S^.E = nil) or
+      not ((S^.E^.Kind = ekNil) or RowAddressOf(S^.E, H.Rows)) then Exit(False);
+  if ((NameUses(S^.E, H.Root) <> 0) and not IdentityComparison(S^.E, H)) or
+    (NameUses(S^.E2, H.Root) <> 0) then Exit(False);
+  for i := 0 to High(S^.Args) do if NameUses(S^.Args[i], H.Root) <> 0 then Exit(False);
+  if not ClosedHolder(S^.ThenSt, H) or not ClosedHolder(S^.ElseSt, H) or
+    not ClosedHolder(S^.Body, H) then Exit(False);
+  for i := 0 to High(S^.Stmts) do if not ClosedHolder(S^.Stmts[i], H) then Exit(False);
+  for i := 0 to High(S^.Arms) do if not ClosedHolder(S^.Arms[i].Body, H) then Exit(False);
+  Result := True;
+end;
+
+function TOpt.IsolatedHolder(const H: TRowIdentity): Boolean;
+var i: SizeInt; root: PExpr; found: Boolean;
+begin
+  root := H.Slot;
+  if root^.Kind = ekField then root := root^.L;
+  found := False;
+  for i := 0 to High(FProg^.Vars) do
+  begin
+    { absolute R.f is represented by the data symbol R+offset, even at
+      offset zero. A local field alias also has an entry in Vars. }
+    if FProg^.Vars[i].Alias and (SameId(FProg^.Vars[i].Sym, H.Root) or
+      SameId(Copy(FProg^.Vars[i].Sym, 1, Length(H.Root) + 1), H.Root + '+')) then Exit(False);
+    if SameId(FProg^.Vars[i].Name, H.Root) and (FProg^.Vars[i].Typ = root^.Typ) and
+      not FProg^.Vars[i].Ext and not FProg^.Vars[i].Pub and
+      (FProg^.Vars[i].Sym = '') then found := True;
+  end;
+  if not found then Exit(False);
+  for i := 0 to High(FProcs[FCur].Params) do
+    if SameId(FProcs[FCur].Params[i].Name, H.Root) then Exit(False);
+  for i := 0 to High(FProcs[FCur].Locals) do
+    if SameId(FProcs[FCur].Locals[i].Name, H.Root) then Exit(False);
+  if NamesS(FProg^.Body, H.Root) or NamesS(FProg^.InitBody, H.Root) or
+    NamesS(FProg^.FiniBody, H.Root) then Exit(False);
+  for i := 0 to High(FProcs) do
+    if (i <> FCur) and NamesS(FProcs[i].Body, H.Root) then Exit(False);
+  Result := ClosedHolder(FProcs[FCur].Body, H);
+end;
+
+{ Inspect original bodies before folding or inlining can change the
+  scope of a use. A program-private pointer, or a typed pointer field of
+  a program-private record, can identify the rows throughout this call.
+  A captured local and a separately compiled unit have no such proof. }
+procedure TOpt.FindRowIdentities;
+var i, j: SizeInt; h: TRowIdentity; body, st: PStmt; addr, slot, root: PExpr;
+begin
+  if FProg^.IsUnit or FProg^.Debug or FAnyAsm or HasAsmS(FProg^.Body) or
+    HasAsmS(FProg^.InitBody) or HasAsmS(FProg^.FiniBody) then Exit;
+  for i := 0 to High(FProcs) do
+  begin
+    body := FProcs[i].Body;
+    if (body = nil) or (body^.Kind <> skBlock) or FProcs[i].Boxing or
+      (FProcs[i].Nest <> 0) or (Length(FNested[i]) <> 0) then Continue;
+    FCur := i;
+    for j := 0 to High(body^.Stmts) do
+    begin
+      st := body^.Stmts[j];
+      if (st = nil) or (st^.Kind <> skAssign) then Continue;
+      addr := st^.E;
+      slot := st^.Dest;
+      if (addr = nil) or (addr^.Kind <> ekAddr) or (addr^.Num <> 0) or
+        not PrivateArray(addr^.L, True, True) or (slot = nil) or
+        (TypKind(slot^.Typ) <> tykPointer) or (FProg^.Types[slot^.Typ].Elem <> addr^.L^.Typ) then Continue;
+      root := slot;
+      if slot^.Kind = ekField then root := slot^.L;
+      if (root = nil) or (root^.Kind <> ekVar) or
+        ((slot^.Kind = ekField) and (TypKind(root^.Typ) <> tykRecord)) then Continue;
+      h.ProcIdx := i;
+      h.Rows := addr^.L^.Name;
+      h.Root := root^.Name;
+      h.Slot := slot;
+      if IsolatedHolder(h) then
+      begin
+        SetLength(FRowIdentities, Length(FRowIdentities) + 1);
+        FRowIdentities[High(FRowIdentities)] := h;
+      end;
+    end;
+  end;
 end;
 
 { A length or a loaded byte is independent of the descriptor. Any other
@@ -3391,8 +3524,10 @@ begin
   if (S = nil) or (S = P.Choice) or (S = P.Produce) or (S = P.Drain) then Exit(True);
   if (S^.Kind in [skAsm, skTry, skSelect, skWith, skBreak, skContinue]) or
     (S^.Name = 'rt_dumplocs') or SameId(S^.Name, P.Rows) or SameId(S^.Name, P.Kept) then Exit(False);
-  if (NameUses(S^.Dest, P.Rows) + NameUses(S^.Dest, P.Kept) +
-      NameUses(S^.E, P.Rows) + NameUses(S^.E2, P.Rows) <> 0) or
+  if (NameUses(S^.E, P.Rows) <> 0) and
+    not ((S^.Kind = skAssign) and IdentitySlot(S^.Dest, P.Identity) and
+      RowAddressOf(S^.E, P.Rows)) and not IdentityComparison(S^.E, P.Identity) then Exit(False);
+  if (NameUses(S^.Dest, P.Rows) + NameUses(S^.Dest, P.Kept) + NameUses(S^.E2, P.Rows) <> 0) or
     not ArrayObservation(S^.E, P.Kept, '') or not ArrayObservation(S^.E2, P.Kept, '') then Exit(False);
   for i := 0 to High(S^.Args) do
     if not ((i = 0) and (S^.Kind = skCall) and (S^.Name = 'rt_setlength') and
@@ -3409,7 +3544,7 @@ function TOpt.OwnedProducer(S: PStmt; const Counter: string): Boolean;
 var e, src: PExpr;
 begin
   if (S = nil) or (S^.Kind <> skAssign) or (S^.Dest = nil) or
-    (S^.Dest^.Kind <> ekIndex) or not PrivateArray(S^.Dest^.L, True) or
+    (S^.Dest^.Kind <> ekIndex) or not PrivateArray(S^.Dest^.L, True, True) or
     not Named(S^.Dest^.R, Counter) then Exit(False);
   e := S^.E;
   if (e = nil) or (e^.Kind <> ekCall) or (e^.Name <> 'rt_copy') or
@@ -3654,6 +3789,13 @@ begin
   dest := p.Produce^.Dest;
   t := dest^.L^.Typ;
   p.Rows := dest^.L^.Name;
+  if Reached(p.Rows) then
+  begin
+    for i := 0 to High(FRowIdentities) do
+      if (FRowIdentities[i].ProcIdx = FCur) and SameId(FRowIdentities[i].Rows, p.Rows) then
+        p.Identity := FRowIdentities[i];
+    if p.Identity.Slot = nil then Exit;
+  end;
   if (lo < FProg^.Types[t].Lo) or (hi > FProg^.Types[t].Hi) or not FindDrain(b, p) then Exit;
   { In particular ReadLn and for-in can write a counter by name.
     Outside the admitted producer no sibling needs to name the counter. }
@@ -4009,6 +4151,7 @@ begin
   ReachS(Prog.FiniBody, False);
   FProcNamed := FReach;
   FReach := nil;
+  FindRowIdentities;
   for i := 0 to High(Prog.Procs) do
     if (not Prog.Procs[i].IsExt) and (Prog.Procs[i].Body <> nil) then
     begin

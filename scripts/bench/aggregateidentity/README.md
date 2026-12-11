@@ -72,3 +72,16 @@ The string checksums were `4096 1389511872` for the ring and
 array address makes paslang take the fresh-copy path for each row.
 With 64 retained strings this charged 54,989,000 bytes during the
 copy and scoring loops. The original program reuses displaced buffers.
+
+## P785 string buffer reuse
+
+The published and private arrays use the same inputs, retained lengths and checksums as above. Each cell gives the median whole-process time in milliseconds and the first and third quartiles over 24 shuffled rounds, after two warm-ups. These runs used CPU 10 on the same Ryzen 7 4800H, one runtime processor, default collection and x86-64-v3 on 2026-12-11.
+
+| Array and retention | P783 | P785 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Published, last 64 | 33.493 (30.309–34.999) | 7.410 (5.944–9.245) | 28.399 (25.190–29.989) | 5.650 (5.442–8.550) |
+| Published, all 4,096 | 47.850 (45.735–50.144) | 49.357 (45.398–51.543) | 53.966 (51.106–58.715) | 44.915 (42.543–47.668) |
+| Private, last 64 | 7.978 (6.704–9.872) | 6.892 (5.698–9.804) | 28.357 (25.785–32.680) | 6.833 (4.967–8.216) |
+| Private, all 4,096 | 48.010 (45.225–51.016) | 48.758 (46.938–52.333) | 55.107 (52.918–58.168) | 43.984 (40.484–46.411) |
+
+With the address published and the last 64 copies retained, peak RSS fell from 18,736 to 3,504 KiB and median minor faults from 5,444 to 912. Separate runs with collection held above the measured work charged 54,989,000 and 1,744,096 bytes respectively. With all copies live, the corresponding charges were 54,989,000 and 54,989,000 bytes.
