@@ -191,12 +191,14 @@ const
     mappings of BitsStep. }
   PoolStep = 1048576;
   BitsStep = 262144;
-  { An mcache: tiny block, tiny offset, two spare words, then one entry
-    of four words (cursor, limit, span, free-slot bits) per span class.
-    The next MCacheEntries bytes, starting at offset 4384, record whether
-    each active run still needs clearing. rt_alloc sets the byte on refill. }
-  MCacheEntries = 136;
-  MCacheSize = 4608;
+  { Entries 0..135 start at 32. Their clearing flags, and those of
+    packed slots, occupy the gap at 4384. Entries 144..191 follow it.
+    A bootstrap emitter without the packed classes keeps its old stride. }
+  StandardEntries = 136;
+  PackedEntryStart = 144;
+  MCacheEntries = 192;
+  LegacyMCacheSize = 4608;
+  MCacheSize = 6208;
   { Objects up to this size with pointers keep their bits in the span. }
   MaxHeapBits = 512;
 
@@ -371,8 +373,8 @@ const
     (the central lists), the free page runs by length (bucket 0 for 128
     pages and more), the free bitmaps by length in words. }
   TCentral = 0;
-  TRuns = 1088;
-  TBits = 2112;
+  TRuns = MCacheEntries * 8;
+  TBits = TRuns + 1024;
   TablesSize = 4096;
   RunBuckets = 128;
 
@@ -546,6 +548,9 @@ var
   { Swept old spans with vacancies, one list per span class. An mcache
     owns a span until exhausted or returned at a stop. }
   OldPartial: array[0..MCacheEntries - 1] of Integer;
+  { Existing slots in each packed class. The heap lock or a stopped
+    world protects their counts across span creation and release. }
+  PackedSlots: array[0..(MCacheEntries - PackedEntryStart) div 2 - 1] of Integer;
   OldCapacity: Integer;
   DirtyScans, SweepVisits: Integer;
   { Upper word: workers that read pages in the last minor. Lower word:
@@ -1744,8 +1749,10 @@ begin
   WrW(h0 + HMapEnd, base + MapStep);
   AtomicAdd(PInt(h0 + HMapped), MapStep);
   WrW(h0 + HNProc, NProc);
-  WrW(h0 + HMCacheSize, MCacheSize);
-  n := ((NProc * MCacheSize) + 4095) and (-4096);
+  if (RdW(h0 + HRtCaps) and 128) <> 0 then n := MCacheSize
+  else n := LegacyMCacheSize;
+  WrW(h0 + HMCacheSize, n);
+  n := ((NProc * n) + 4095) and (-4096);
   { PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS }
   mc := SysMmap(0, n, 3, 34);
   if MapFailed(mc) then
@@ -2120,10 +2127,24 @@ end;
 
 function NewSpan(H0, NPages, ElemSize, SC: Integer): Integer;
 var
-  base, sp, i, bytes, bm, t, dirty, nw, gc: Integer;
+  base, sp, i, bytes, bm, t, dirty, nw, gc, bin, slots: Integer;
 begin
   Result := 0;
   gc := RdW(H0 + HGcOn);
+  if SC >= PackedEntryStart then
+  begin
+    { A cold class only needs one object. While all of its spans are
+      occupied, grow its capacity by at most a factor of two until a
+      full span is warranted. A sweep that releases its pages also
+      forgets their capacity, so isolated sizes stay inexpensive. }
+    bin := (SC - PackedEntryStart) shr 1;
+    slots := PackedSlots[bin];
+    if slots < 8 then
+    begin
+      if slots = 0 then slots := 1;
+      NPages := (slots * ElemSize + PageSize - 1) div PageSize;
+    end;
+  end;
   dirty := 0;
   if gc <> 0 then
     base := AllocRun(H0, NPages, dirty)
@@ -2176,6 +2197,7 @@ begin
   WrW(sp + SAll, RdW(H0 + HSpans));
   WrW(H0 + HSpans, sp);
   WrW(H0 + HNSpans, RdW(H0 + HNSpans) + 1);
+  if SC >= PackedEntryStart then Inc(PackedSlots[bin], RdW(sp + SNElems));
   Result := sp;
 end;
 
@@ -2881,32 +2903,37 @@ end;
 
 { Every P's mcache gives its runs back: a span's FreeIndex goes back to
   the entry's cursor, so the slots not handed out are free again. }
+procedure FlushCacheEntries(Ent, Limit: Integer);
+var sp: Integer;
+begin
+  while Ent < Limit do
+  begin
+    sp := PInt(Ent + 16)^;
+    if sp <> 0 then
+    begin
+      PInt(sp + SFreeIndex)^ := (PInt(Ent)^ - PInt(sp + SBase)^) div PInt(sp + SElemSize)^;
+      PInt(Ent)^ := 0;
+      PInt(Ent + 8)^ := 0;
+      PInt(Ent + 16)^ := 0;
+      PInt(Ent + 24)^ := 0;
+    end;
+    Ent := Ent + 32;
+  end;
+end;
+
 procedure FlushCaches(H0: Integer);
-var
-  mc, p, e, ent, sp, last: Integer;
+var mc, p, stride: Integer;
 begin
   mc := PInt(H0 + HMCaches)^;
+  stride := PInt(H0 + HMCacheSize)^;
   for p := 0 to PInt(H0 + HNProc)^ - 1 do
   begin
-    PInt(mc + p * MCacheSize)^ := 0;
-    PInt(mc + p * MCacheSize + 8)^ := 0;
-    ent := mc + p * MCacheSize + 32;
-    last := ent + (MCacheEntries - 1) * 32;
-    { An entry without a span has an empty run (cursor = limit) and
-      stays as it is. }
-    while ent <= last do
-    begin
-      sp := PInt(ent + 16)^;
-      if sp <> 0 then
-      begin
-        PInt(sp + SFreeIndex)^ := (PInt(ent)^ - PInt(sp + SBase)^) div PInt(sp + SElemSize)^;
-        PInt(ent)^ := 0;
-        PInt(ent + 8)^ := 0;
-        PInt(ent + 16)^ := 0;
-        PInt(ent + 24)^ := 0;
-      end;
-      ent := ent + 32;
-    end;
+    PInt(mc)^ := 0;
+    PInt(mc + 8)^ := 0;
+    FlushCacheEntries(mc + 32, mc + 32 + StandardEntries * 32);
+    if stride > LegacyMCacheSize then
+      FlushCacheEntries(mc + 32 + PackedEntryStart * 32, mc + 32 + MCacheEntries * 32);
+    mc := mc + stride;
   end;
 end;
 
@@ -4564,9 +4591,12 @@ end;
   becomes the free run of its pages. }
 procedure FreeSpan(H0, Sp: Integer);
 var
-  nw: Integer;
+  nw, sc: Integer;
 begin
   nw := RdW(Sp + SNWords);
+  sc := RdW(Sp + SClass);
+  if sc >= PackedEntryStart then
+    Dec(PackedSlots[(sc - PackedEntryStart) shr 1], RdW(Sp + SNElems));
   if (RdW(Sp + SGen) and GenOld) <> 0 then
     OldCapacity := OldCapacity - RdW(Sp + SNPages) * PageSize;
   IndexPages(H0, RdW(Sp + SBase), RdW(Sp + SNPages), 0);
@@ -8140,7 +8170,7 @@ end;
   The caller owns a stopped heap. }
 function WalkHeap(H0: Integer): Integer;
 var
-  sp, bad, base, np, i, t, cls, sc, esz, n, mc, p, e, cur, lim, span: Integer;
+  sp, bad, base, np, i, t, cls, sc, esz, n, mc, p, e, cur, lim, span, stride, entries: Integer;
 begin
   bad := 0;
   n := 0;
@@ -8183,12 +8213,16 @@ begin
   if n <> RdW(h0 + HNSpans) + OldCount then
     bad := bad + 1;
   mc := RdW(h0 + HMCaches);
+  stride := RdW(h0 + HMCacheSize);
+  entries := StandardEntries;
+  if stride > LegacyMCacheSize then entries := MCacheEntries;
   for p := 0 to RdW(h0 + HNProc) - 1 do
-    for e := 0 to MCacheEntries - 1 do
+    for e := 0 to entries - 1 do
     begin
-      cur := RdW(mc + p * MCacheSize + 32 + e * 32);
-      lim := RdW(mc + p * MCacheSize + 40 + e * 32);
-      span := RdW(mc + p * MCacheSize + 48 + e * 32);
+      if (e >= StandardEntries) and (e < PackedEntryStart) then Continue;
+      cur := RdW(mc + p * stride + 32 + e * 32);
+      lim := RdW(mc + p * stride + 40 + e * 32);
+      span := RdW(mc + p * stride + 48 + e * 32);
       if span <> 0 then
         if (cur < RdW(span + SBase)) or (cur > lim) or (lim > RdW(span + SLimit)) or
           (RdW(span + SClass) <> e) then

@@ -233,8 +233,14 @@ conservatively, word by word, and does not move what it finds that way.
 1. **Heap.** Arenas of 64 MiB mapped as needed, 8 KiB pages, a page-to-
    span table per arena (so any address answers "which span, which
    object"), Go's 68 size classes, span class = size class × 2 + noscan,
-   an alloc bitmap and a mark bitmap per span, a span of its own for an
-   object over 32 KiB. The 256 MiB cap goes; the limit is the machine's
+   an allocation bitmap and a mark bitmap per span. Most objects over
+   32 KiB occupy a span of their own. Fresh strings whose producer writes
+   the whole payload can share a span when the requested size, including
+   the ownership byte, falls in the first 128 bytes above a 4 KiB
+   boundary from 4 through 96 KiB. Each slot has its own mark bit.
+   The first allocation uses a short span. As more copies stay live,
+   the allocator packs several slots per span. Fully released spans
+   reduce the capacity used to size subsequent allocations. The 256 MiB cap goes; the limit is the machine's
    (as built, the heap grows in place up to 64 GiB, `HeapReserve`).
 2. **Allocation.** `rt_alloc(size, type)`. The fast path stays in
    assembly and takes no lock: the P's `mcache` span for the class, the

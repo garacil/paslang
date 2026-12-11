@@ -7947,6 +7947,13 @@ result. Repeated addresses into the same row then refer to that detached
 buffer. An address taken before the assignment can still refer to the
 bytes held by the result. The compiler preserves that buffer when its slot
 is replaced.
+
+When many fresh string copies have lengths near a page boundary, the
+allocator can place several copies in one run of heap pages. Each has its
+own slot. A pointer to a character keeps that copy alive, and `MemBase`,
+`MemSize` and `MemEnd` describe the slot containing the character.
+`Length` gives the number of bytes in the string itself.
+
 `SetLength(s, n)` sizes the string.
 A string no other variable holds keeps
 its block when it gets shorter or keeps its length, as Go's `s[:n]`

@@ -9,6 +9,7 @@ type
 
 var
   rows: array[0..159] of string;
+  ends: array[0..95] of PChar;
 
 { MemEnd includes allocator rounding. For dedicated string blocks,
   the bytes after the characters up to that end remain zero. Mark the
@@ -86,13 +87,126 @@ begin
   for i := 0 to Count - 1 do rows[i] := '';
 end;
 
+procedure CheckSparse;
+const classes = 24;
+var source: string; i, n, payload, occupied: Integer;
+begin
+  source := StringOfChar('S', classes * 4096 + 512);
+  occupied := HeapStat(5);
+  payload := 0;
+  for i := 1 to classes do
+  begin
+    n := i * 4096 + 3;
+    rows[i] := Copy(source, 2, n);
+    Inc(payload, n);
+  end;
+  { A single live copy per size must not tie up full multi-slot runs. }
+  if HeapStat(5) - occupied > 2 * payload then Halt(26);
+  for i := 1 to classes do
+  begin
+    if rows[i][Length(rows[i])] <> 'S' then Halt(27);
+    rows[i] := '';
+  end;
+end;
+
+function RetainEnds(N: Integer): Integer;
+var source, text: string; i: Integer; first, last: PChar;
+begin
+  source := StringOfChar('S', N + 1);
+  Result := 0;
+  for i := 0 to High(ends) do
+  begin
+    source[N + 1] := Chr(i);
+    text := Copy(source, 2, N);
+    first := @text[1];
+    last := @text[N];
+    if (MemBase(first) <> Integer(first) - 1) or
+       (MemBase(last) <> MemBase(first)) or
+       (MemSize(last) < N + 1) or
+       (MemEnd(first) <> MemBase(last) + MemSize(last)) then Halt(15);
+    if (i mod 4) >= 2 then
+    begin
+      last := PChar(MemEnd(first) - 1);
+      last^ := Chr(i);
+    end;
+    ends[i] := last;
+    Inc(Result, MemSize(last));
+  end;
+end;
+
+{ Keep either the last character or the last byte in its allocated
+  slot. No other reference survives RetainEnds. Marking must identify
+  the correct object even at the boundary between two occupied slots. }
+procedure CheckRetained(N: Integer);
+var bytes, occupied, live, i, offset: Integer;
+begin
+  bytes := RetainEnds(N);
+  GcCollect;
+  occupied := HeapStat(5);
+  live := HeapStat(1);
+  for i := 0 to High(ends) do
+  begin
+    offset := N;
+    if (i mod 4) >= 2 then offset := MemSize(ends[i]) - 1;
+    if (MemBase(ends[i]) <> Integer(ends[i]) - offset) or
+       (MemSize(ends[i]) < N + 1) then Halt(16);
+    if ends[i]^ <> Chr(i) then Halt(17);
+    if Odd(i) then ends[i] := nil;
+  end;
+  GcCollect;
+  { A few conservative register roots can retain individual slots. }
+  if (HeapStat(10) <> 0) and
+     (live - HeapStat(1) < (Length(ends) div 2 - 4) * N) then Halt(25);
+  for i := 0 to High(ends) div 2 do
+  begin
+    if ends[2 * i]^ <> Chr(2 * i) then Halt(18);
+    ends[2 * i] := nil;
+  end;
+  GcCollect;
+  { The first empty sweep keeps a small span available for reuse. }
+  GcCollect;
+  if HeapCheck <> 0 then Halt(19);
+  if (HeapStat(10) <> 0) and
+     (occupied - HeapStat(5) < Length(ends) div 2 * N) then Halt(20);
+  { A handful of bytes over 64 KiB used to charge a whole extra 8 KiB
+    heap page for every copy. Keep the bound independent of exact slots. }
+  if bytes > Length(ends) * (N + 1024) then Halt(21);
+end;
+
+procedure CheckEdges;
+const offsets: array[0..4] of Integer = (-1, 0, 3, 127, 128);
+var source, text: string; i, n, k, edge, slot: Integer;
+begin
+  source := StringOfChar('X', 96 * 1024 + 130);
+  for i := 1 to 24 do
+  begin
+    edge := i * 4096;
+    for k := 0 to High(offsets) do
+    begin
+      n := edge + offsets[k];
+      text := Copy(source, 2, n);
+      slot := MemSize(@text[n]);
+      if (slot < n + 1) or (text[n] <> 'X') then Halt(22);
+      if (offsets[k] = -1) and ((edge <= 32768) or not Odd(i)) and
+         (slot <> edge) then Halt(23);
+      if (offsets[k] >= 0) and (offsets[k] < 128) and
+         (slot > edge + 512) then Halt(24);
+    end;
+  end;
+end;
+
 var i: Integer;
 const
   Sizes: array[0..13] of Integer =
     (13, 14, 15, 16, 17, 69, 197, 4095, 4096, 8191, 8192, 32767, 32768, 65539);
 begin
+  CheckSparse;
   for i := 0 to High(Sizes) do
     if Sizes[i] <= 4096 then CheckSize(Sizes[i], 160)
     else CheckSize(Sizes[i], 32);
+  CheckRetained(65535);
+  CheckRetained(65539);
+  CheckRetained(73731);
+  CheckEdges;
   WriteLn('ok string allocation');
 end.

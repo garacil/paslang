@@ -59,3 +59,74 @@ The expected outputs are `4096 125195137` with the last 64 held and `4096 186870
 With the pointer and the 64-slot ring, paslang's peak resident memory fell from 16,576 to 3,504 KiB and median minor page faults fell from 4,967 to 928. The middle half of paslang's times was 5.173–5.844 ms. Rust's was 4.903–6.107 ms. In separate instrumented runs, collections fell from 13 to zero. With a high collection goal, the heap charged 1,995,744 bytes, down from 61,032,136. For the private 64-slot ring the heap charged 1,987,552 bytes on both compilers.
 
 When all results stay live, the 4,096 payloads contain 54,637,568 bytes. On paslang the corresponding heap slots occupy 60,936,192 bytes including their ownership headers and allocator rounding. The Rust allocator received 4,096 requests totalling 54,637,568 bytes. In a separate all-live control, reducing each of the 512 largest strings from 65,539 to 65,535 bytes let each fit in one fewer 8 KiB page in paslang. Peak resident memory fell from 61,360 to 59,184 KiB. This boundary cost remains even when no pointer escapes.
+
+## Copies at one allocation boundary
+
+The programs in `pages/` hold 512 independent copies of one requested length.
+They split the copies equally among the requested workers. Each worker fills
+its own results and waits until all workers have finished allocating. All 512
+strings are therefore live together. Each worker then scores the length and
+three bytes from each result. The ordinary `lifetime` and `escape` workloads
+above retain their original mixture of lengths.
+
+```sh
+out=build/lifetime-pages
+src=scripts/bench/readplace/lifetime/pages
+mkdir -p "$out"
+paslangc -target amd64 -cpu v3 -o "$out/paslang" "$src/pages.paslang"
+GOAMD64=v3 go build -trimpath -o "$out/go" "$src/pages.go"
+rustc --edition 2021 -O -C target-cpu=x86-64-v3 -o "$out/rust" "$src/pages.rs"
+for lang in paslang go rust; do
+    for workers in 1 4; do
+        for size in 65535 65539; do
+            PASLANG_MAXPROCS=$workers GOMAXPROCS=$workers "$out/$lang" "$size" "$workers"
+        done
+    done
+done
+```
+
+With a 65,539-byte payload the expected score is 33,655,808 with one worker
+and 33,658,112 with four. Reducing the payload by four bytes reduces either
+score by 2,048.
+
+### Measurements on December 11, 2026
+
+Whole-process medians in milliseconds on the Ryzen 7 4800H, Linux 6.18.67,
+x86-64-v3, Go 1.27.4 and Rust 1.100.1. The original workloads ran on CPU 10
+in 24 interleaved rounds per cell after two warm-ups. Each paslang executable
+linked its own release's runtime. The host allowed transparent huge pages.
+
+| Workload | P781 | P782 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Private, 4,096 live | 43.660 | 41.789 | 28.642 | 36.740 |
+| One published pointer, 4,096 live | 43.512 | 41.507 | 28.513 | 36.938 |
+| One published pointer, last 64 live | 5.347 | 5.207 | 19.445 | 5.211 |
+| Private, last 64 live | 5.328 | 5.441 | 19.419 | 5.138 |
+
+For the first row, the middle half moved from 43.008–44.340 to
+40.733–42.224 ms. The two paslang releases and Rust had overlapping middle
+halves in both 64-result workloads. The 4,096 private strings contained
+54,637,568 useful bytes and 4,096 ownership bytes. Their slots fell from
+60,936,192 to 54,968,320 bytes. With collection suppressed, the allocator
+charged 61,032,136 and 54,989,000 bytes respectively, including cache
+handouts. At the default goal each recorded four collections, with median
+cumulative pauses of 1.118 and 1.050 ms in separate instrumented runs.
+Median peak RSS fell from 61,360 to 58,160 KiB and minor faults from 15,546
+to 14,736.
+
+The fixed-length programs ran ten interleaved rounds per cell. They tested
+payloads one byte below and three above 4, 8, 16, 32, 40, 64 and 72 KiB,
+and the last matching and first fallback lengths in two packed ranges.
+At 65,539 bytes, the slot fell from 73,728 to 65,784 bytes.
+The 512 simultaneously live copies took 26.275→24.311 ms on one processor
+and 15.082→14.820 ms on four separate cores. The four-core middle halves
+overlapped. At 65,535 bytes the slot stayed at 65,536 bytes and the one-core
+medians were 25.132 and 25.143 ms. Separate ordinary `GetMem` workloads
+had overlapping paslang middle halves at all six tested length/worker pairs.
+
+Kernel page policy affected the cross-language ranking. In a separate
+24-round comparison of the original all-live workload, disabling transparent
+huge pages for the child process moved Go from 26.519 to 45.724 ms.
+P782 measured 41.399 and 41.566 ms and Rust 37.465 and 37.367 ms
+respectively. The executable and input for each language were identical
+across those two policies.
