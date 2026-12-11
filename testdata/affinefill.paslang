@@ -1,0 +1,240 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program affinefill;
+
+const Bottom = -5; Top = 2059; Mask = $7fffffff;
+type
+  TData = array[Bottom..Top] of Integer;
+  TSmall = array[0..16] of Int8;
+  TUnsigned = array[0..16] of UInt64;
+var
+  lastIndex, lastState, phase, ready, seen, released: Integer;
+  workers, watcher: WaitGroup;
+
+procedure Fill(var data: TData; first, last, seed: Integer);
+var i: Integer;
+begin
+  i := 73;
+  for i := first to last do
+  begin
+    seed := (seed * 33 + i + 17) and Mask;
+    data[i] := seed;
+  end;
+  lastIndex := i;
+  lastState := seed;
+end;
+
+{ A var state can denote an element not yet written by the loop. }
+procedure Aliased(var data: TData; var state: Integer);
+var i: Integer;
+begin
+  for i := 0 to 16 do
+  begin
+    state := (state * 33 + i + 17) and Mask;
+    data[i] := state;
+  end;
+end;
+
+{ Carry lost to a non-contiguous mask cannot be restored by regrouping. }
+procedure Holes(var data: TData; seed: Integer);
+var i: Integer;
+begin
+  for i := 0 to 16 do
+  begin
+    seed := (seed * 33 + i + 17) and $7575;
+    data[i] := seed;
+  end;
+end;
+
+procedure Narrow(var data: TSmall; seed: Int8);
+var i: Integer;
+begin
+  for i := 0 to 16 do
+  begin
+    seed := Int8((seed * 33 + i + 17) and $ff);
+    data[i] := seed;
+  end;
+end;
+
+procedure UnsignedFill(var data: TUnsigned; seed: UInt64);
+var i: Integer;
+begin
+  for i := 0 to 16 do
+  begin
+    seed := (seed * UInt64(33) + UInt64(i) + UInt64(17)) and not UInt64(16);
+    data[i] := seed;
+  end;
+end;
+
+procedure BeforeUpdate(var data: TData; seed: Integer);
+var i: Integer;
+begin
+  for i := 0 to 16 do
+  begin
+    data[i] := seed;
+    seed := (seed * 33 + i + 17) and Mask;
+  end;
+end;
+
+{ Explicit checked arithmetic observes the first overflow and the exact
+  last store completed. Later stores must leave their sentinel alone. }
+procedure Checked(var data: TData; seed: Integer);
+var i, product: Integer;
+begin
+  for i := 0 to 16 do
+  begin
+    if MulOverflow(seed, 33, product) then
+    begin
+      WriteLn('overflow ', i, ' ', seed);
+      Exit;
+    end;
+    seed := product + i + 17;
+    data[i] := seed;
+  end;
+end;
+
+{ A repeated fill with no calls in either loop must admit signal
+  preemption. The observer releases it from a second G on the same P. }
+procedure AsyncFill(var data: TData);
+var i, seed: Integer;
+begin
+  repeat
+    seed := 37;
+    for i := Bottom to Top do
+    begin
+      seed := (seed * 33 + i + 17) and Mask;
+      data[i] := seed;
+    end;
+    AtomicStore(phase, 1);
+  until AtomicLoad(released) <> 0;
+end;
+
+{ The same guard requests as orderedsum force a stack move or a yield
+  from the counted loop of a cooperatively preemptible routine. }
+procedure Cooperative(var data: TData; request: Integer);
+var i, seed: Integer;
+begin
+  seed := 37;
+  AtomicStore(phase, 1);
+  asm amd64 (request: in rax)
+    movq %rax, 16(%r14)
+  end;
+  asm arm64 (request: in x0)
+    str x0, [x28, #16]
+  end;
+  for i := Bottom to Top do
+  begin
+    seed := (seed * 33 + i + 17) and Mask;
+    data[i] := seed;
+  end;
+  AtomicStore(phase, 2);
+end;
+
+procedure Observe;
+begin
+  AtomicStore(ready, 1);
+  while AtomicLoad(phase) = 0 do Yield;
+  seen := AtomicLoad(phase);
+  AtomicStore(released, 1);
+  watcher.Done;
+end;
+
+procedure StartObserver;
+begin
+  AtomicStore(ready, 0);
+  AtomicStore(phase, 0);
+  AtomicStore(released, 0);
+  watcher.Add(1);
+  pas Observe;
+  while AtomicLoad(ready) = 0 do Yield;
+end;
+
+procedure Verify(const data: TData; first, last, seed: Integer);
+var i, expected: Integer;
+begin
+  for i := Bottom to Top do
+  begin
+    expected := -87;
+    if (i >= first) and (i <= last) then
+    begin
+      { Independent scalar form, with all words checked, including the
+        untouched guard words before and after the requested subrange. }
+      seed := ((seed shl 5) + seed + (i + 17)) and Mask;
+      expected := seed;
+    end;
+    if data[i] <> expected then Halt(1);
+  end;
+  if lastState <> seed then Halt(2);
+end;
+
+procedure ResetData(var data: TData);
+var i: Integer;
+begin
+  for i := Bottom to Top do data[i] := -87;
+end;
+
+procedure Worker;
+var data: TData; small: TSmall; unsignedData: TUnsigned;
+    i, n, k, first, last, seed, moves: Integer;
+begin
+  if ParamCount > 0 then
+  begin
+    if ParamStr(1) = 'below' then Fill(data, Bottom-1, Bottom+2, 7)
+    else Fill(data, Top-2, Top+1, 7);
+    Halt(7);
+  end;
+  for k := 0 to 2 do
+    for n := 0 to 7 do
+    begin
+      ResetData(data);
+      first := Bottom + 2;
+      last := first + k*1024+n - 1;
+      if n mod 2 = 0 then seed := 9223372036854775807
+      else seed := -9223372036854775807 - 1;
+      Fill(data, first, last, seed);
+      if last < first then begin if lastIndex <> 73 then Halt(3); end
+      else if lastIndex <> last then Halt(4);
+      Verify(data, first, last, seed);
+    end;
+  data[5] := 12;
+  Aliased(data, data[5]);
+  for i := 0 to 16 do WriteLn(data[i]);
+  Holes(data, 12);
+  for i := 0 to 16 do WriteLn(data[i]);
+  Narrow(small, -123);
+  for i := 0 to 16 do WriteLn(small[i]);
+  UnsignedFill(unsignedData, not UInt64(2));
+  for i := 0 to 16 do WriteLn(Int64(unsignedData[i]));
+  BeforeUpdate(data, 12);
+  for i := 0 to 16 do WriteLn(data[i]);
+  for i := 0 to 16 do data[i] := -87;
+  Checked(data, 9223372036854775);
+  for i := 0 to 16 do WriteLn(data[i]);
+
+  Fill(data, Bottom, Top, 37);
+  for i := Bottom to Bottom + 63 do WriteLn(data[i]);
+  ResetData(data);
+  moves := HeapStat(13);
+  Cooperative(data, -1315);
+  if HeapStat(13) <= moves then Halt(5);
+  Verify(data, Bottom, Top, 37);
+  ResetData(data);
+  StartObserver;
+  Cooperative(data, -1314);
+  watcher.Wait;
+  if seen <> 1 then Halt(6);
+  Verify(data, Bottom, Top, 37);
+  ResetData(data);
+  StartObserver;
+  AsyncFill(data);
+  watcher.Wait;
+  if seen <> 1 then Halt(8);
+  Verify(data, Bottom, Top, 37);
+  workers.Done;
+end;
+
+begin
+  workers.Add(1);
+  pas Worker;
+  workers.Wait;
+end.

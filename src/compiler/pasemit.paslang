@@ -295,6 +295,12 @@ type
     Lo, Hi, C: Int64;
   end;
 
+  TAffineFill = record
+    Elem: PExpr;
+    Seed: TSym;
+    Multiplier, Bias, Mask: Int64;
+  end;
+
   { One flag per word of a type: the word holds a heap pointer (P95a). }
   TGcBits = array of Boolean;
 
@@ -1015,6 +1021,8 @@ type
     procedure AccStep(S: PStmt; const R: string);
     function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string): Boolean;
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
+    function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
+    procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
     procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
     function PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
@@ -14319,6 +14327,174 @@ begin
   JumpCC('', Test);
 end;
 
+{ Match source-width integer arithmetic on a private seed, followed by
+  exactly one store at the ascending counter. A cast, checked operation,
+  non-contiguous mask or unproved array index uses the original body. }
+function TEmitter.AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
+var
+  update, putSt: PStmt;
+  e, index: PExpr;
+  base: TSym;
+  td: TTypeDef;
+begin
+  Result := False;
+  if S^.Down or FDebug or FCheckPtr or FFlat or (Length(FTryRec) <> 0) or
+    (Ctr.Typ <> TyInteger) or Ctr.Global or Ctr.ByRef or Ctr.Boxed or (Ctr.Up <> 0) or
+    LocAddrTaken(Ctr.Name) or (S^.Body = nil) or (S^.Body^.Kind <> skBlock) or
+    (Length(S^.Body^.Stmts) <> 2) then Exit;
+  update := S^.Body^.Stmts[0];
+  putSt := S^.Body^.Stmts[1];
+  if (update = nil) or (update^.Kind <> skAssign) or (update^.Track <> '') or
+    (update^.Dest = nil) or (update^.Dest^.Kind <> ekVar) or (update^.Dest^.Typ <> TyInteger) or
+    not TryFindSym(update^.Dest^.Name, F.Seed) or (F.Seed.Typ <> TyInteger) or
+    (F.Seed.Reg = '') or (F.Seed.Reg = Ctr.Reg) or F.Seed.Global or F.Seed.ByRef or
+    F.Seed.Boxed or (F.Seed.Up <> 0) or LocAddrTaken(F.Seed.Name) then Exit;
+  if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') or
+    (putSt^.E = nil) or (putSt^.E^.Kind <> ekVar) or (putSt^.E^.Typ <> TyInteger) or
+    not SameSym(putSt^.E^.Name, F.Seed.Name) then Exit;
+  F.Elem := putSt^.Dest;
+  if (F.Elem = nil) or (F.Elem^.Kind <> ekIndex) or (F.Elem^.Typ <> TyInteger) or
+    (F.Elem^.L = nil) or (F.Elem^.L^.Kind <> ekVar) or (TKind(F.Elem^.L^.Typ) <> tykArray) or
+    not TryFindSym(F.Elem^.L^.Name, base) or (base.Typ <> F.Elem^.L^.Typ) or
+    base.Boxed or base.InBox or (base.Up <> 0) then Exit;
+  td := FTypes[base.Typ];
+  index := F.Elem^.R;
+  if (td.Elem <> TyInteger) or (td.Hi - td.Lo < 3) or IsDyn(base.Typ) or
+    (index = nil) or (index^.Kind <> ekVar) or (index^.Typ <> TyInteger) or
+    not SameSym(index^.Name, Ctr.Name) or not IndexInRange(index, td.Lo, td.Hi) or
+    not OrdSimple(F.Elem, 0) then Exit;
+  e := update^.E;
+  if (e = nil) or (e^.Kind <> ekBin) or (e^.Typ <> TyInteger) or (e^.Bin <> boAnd) or
+    (e^.R^.Kind <> ekInt) then Exit;
+  F.Mask := e^.R^.Num;
+  if (F.Mask <= 0) or (F.Mask > $7fffffff) or ((F.Mask and (F.Mask + 1)) <> 0) then Exit;
+  e := e^.L;
+  F.Bias := 0;
+  if (e^.Kind = ekBin) and (e^.Typ = TyInteger) and (e^.Bin = boAdd) and
+    (e^.R^.Kind = ekInt) then
+  begin
+    F.Bias := e^.R^.Num and F.Mask;
+    e := e^.L;
+  end;
+  if (e^.Kind <> ekBin) or (e^.Typ <> TyInteger) or (e^.Bin <> boAdd) or
+    (e^.R^.Kind <> ekVar) or (e^.R^.Typ <> TyInteger) or not SameSym(e^.R^.Name, Ctr.Name) then Exit;
+  e := e^.L;
+  if (e^.Kind <> ekBin) or (e^.Typ <> TyInteger) or (e^.Bin <> boMul) or
+    (e^.R^.Kind <> ekInt) or (e^.L^.Kind <> ekVar) or (e^.L^.Typ <> TyInteger) or
+    not SameSym(e^.L^.Name, F.Seed.Name) then Exit;
+  F.Multiplier := e^.R^.Num and F.Mask;
+  Result := True;
+end;
+
+{ For s' = a*s + i + b, its difference d = s' - s obeys d' = a*d + 1.
+  Each of the next four words is s + factor*d + offset. They share the
+  same two inputs, and the next group's difference is a^4*d + factor[3].
+  Compute coefficients modulo 2^k. Intel SDM IMUL/LEA and Arm DDI 0487
+  C6.2.275 MADD give those same low bits (Go ssa/_gen/AMD64.rules and
+  ARM64.rules). Only complete, bounds-proved groups enter. The original
+  loop handles tails and the first failing index in source order. }
+procedure TEmitter.EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
+var
+  factor, offset: array[0..3] of Int64;
+  a, c, fourth: Int64;
+  j: LongInt;
+  top, cursor, seed, counter, outReg, coeff: string;
+begin
+  a := 0;
+  c := 0;
+  fourth := 1;
+  for j := 0 to 3 do
+  begin
+    a := (a * F.Multiplier + 1) and F.Mask;
+    c := (c * F.Multiplier + j) and F.Mask;
+    factor[j] := a;
+    offset[j] := c;
+    fourth := (fourth * F.Multiplier) and F.Mask;
+  end;
+  top := Lab;
+  EmitLoc(F.Elem^.PosLine);
+  EmitWordBase(F.Elem, 0);
+  cursor := OrdPool(0);
+  seed := UInt32Reg(F.Seed.Reg);
+  counter := UInt32Reg(Ctr.Reg);
+  if FArm then
+  begin
+    Line('  sub x1, ' + FChunkReg + ', ' + Ctr.Reg);
+    Line('  add x1, x1, #1');
+    Line('  cmp x1, #4');
+    JumpCC('lo', Body);
+    UInt32Imm('x2', F.Multiplier - 1);
+    Line('  madd w2, ' + seed + ', w2, ' + counter);
+    AddImmArm('x2', 'x2', F.Bias);
+    Line('  and ' + Ctr.Reg + ', x1, #3');
+    Line('  lsr x1, x1, #2');
+    for j := 1 to 3 do UInt32Imm('x' + IntToStr(j + 2), factor[j]);
+    UInt32Imm('x6', fourth);
+  end
+  else
+  begin
+    Line('  movq %' + FChunkReg + ', %rcx');
+    Line('  subq %' + Ctr.Reg + ', %rcx');
+    Line('  incq %rcx');
+    Line('  cmpq $4, %rcx');
+    JumpCC('lo', Body);
+    Line('  imull $' + IntToStr(F.Multiplier - 1) + ', ' + seed + ', %edx');
+    Line('  leal ' + IntToStr(F.Bias) + '(%rdx,%' + Ctr.Reg + '), %edx');
+    Line('  movl %ecx, ' + counter);
+    Line('  andl $3, ' + counter);
+    Line('  shrq $2, %rcx');
+  end;
+  AlignLoop;
+  Line(top + ':');
+  for j := 0 to 3 do
+  begin
+    if j = 3 then outReg := F.Seed.Reg
+    else if FArm then outReg := 'x0' else outReg := 'rax';
+    if FArm then
+    begin
+      if j = 0 then Line('  add w0, ' + seed + ', w2')
+      else
+      begin
+        coeff := 'w' + IntToStr(j + 2);
+        Line('  madd w0, w2, ' + coeff + ', ' + seed);
+        AddImmArm('x0', 'x0', offset[j]);
+      end;
+      Line('  and ' + UInt32Reg(outReg) + ', w0, #' + IntToStr(F.Mask));
+      Line('  str ' + outReg + ', [' + cursor + ', #' + IntToStr(8 * j) + ']');
+    end
+    else
+    begin
+      if j = 0 then Line('  leal (%' + F.Seed.Reg + ',%rdx), %eax')
+      else
+      begin
+        Line('  imull $' + IntToStr(factor[j]) + ', %edx, %eax');
+        Line('  leal ' + IntToStr(offset[j]) + '(%' + F.Seed.Reg + ',%rax), ' + UInt32Reg(outReg));
+      end;
+      Line('  andl $' + IntToStr(F.Mask) + ', ' + UInt32Reg(outReg));
+      Line('  movq %' + outReg + ', ' + IntToStr(j * 8) + '(%' + cursor + ')');
+    end;
+  end;
+  if FArm then
+  begin
+    Line('  madd w2, w6, w2, w5');
+    Line('  add ' + cursor + ', ' + cursor + ', #32');
+    Line('  subs x1, x1, #1');
+    JumpCC('ne', top);
+    Line('  sub ' + Ctr.Reg + ', ' + FChunkReg + ', ' + Ctr.Reg);
+  end
+  else
+  begin
+    Line('  imull $' + IntToStr(fourth) + ', %edx');
+    Line('  addl $' + IntToStr(factor[3]) + ', %edx');
+    Line('  addq $32, %' + cursor);
+    Line('  decq %rcx');
+    JumpCC('ne', top);
+    Line('  negq %' + Ctr.Reg);
+    Line('  addq %' + FChunkReg + ', %' + Ctr.Reg);
+  end;
+  JumpCC('', Test);
+end;
+
 { A single ordered addition. A promoted local holds each sum, and a
   fact or the run's bounds proof covers every indexed load. }
 function TEmitter.OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
@@ -14479,7 +14655,8 @@ var
   vs, sum: TSym;
   elem: PExpr;
   top, head, body, test, brk, ftop, fbody, ftest, fillx, oldfill, oldctr: string;
-  strip, fact, ordered: Boolean;
+  strip, fact, ordered, affine: Boolean;
+  recurrence: TAffineFill;
   proofs: array of TProof;
   fille: PExpr;
   nf, k: SizeInt;
@@ -14556,6 +14733,7 @@ begin
     ProofScanS(S^.Body);
     FProvOn := True;
     ordered := OrderedSum(S, vs, elem, sum);
+    affine := AffineFill(S, vs, recurrence);
     FProvOn := False;
     proofs := FProv;
     FProv := nil;
@@ -14569,7 +14747,7 @@ begin
     EmitExpr(S^.E2);
     { Signal-preemptible reductions need no guard between groups.
       A cooperative reduction still polls after at most 1024 elements. }
-    if ordered and FAsyncOK then
+    if (ordered or affine) and FAsyncOK then
     begin
       if FArm then
         Line('  mov ' + FChunkReg + ', x0')
@@ -14590,10 +14768,11 @@ begin
       FProvNarrow := IsNarrowId(vs.Typ);
       ProofTests(vs.Reg, FChunkReg, body);
     end;
-    if ordered then
+    if ordered or affine then
     begin
       FProvOn := True;
-      EmitOrderedSum(elem, sum, vs, body, test);
+      if affine then EmitAffineFill(recurrence, vs, body, test)
+      else EmitOrderedSum(elem, sum, vs, body, test);
       FProvOn := False;
     end
     else if Length(proofs) = 0 then

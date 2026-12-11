@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 )
 
-type group [64]uint64
+const width = 64
+
+type group [width]uint64
 type holder struct{ value *group }
 
 var published holder
@@ -58,13 +61,50 @@ func localStep(seed uint64) uint64 {
 	return result
 }
 
+func measurePhases(rounds int) {
+	const capacity = 128
+	rows := make([]group, capacity)
+	var scores [capacity]uint64
+	var fillTime, scoreTime time.Duration
+	digest := uint64(7)
+	for done := 0; done < rounds; {
+		count := min(capacity, rounds-done)
+		start := time.Now()
+		for lane := 0; lane < count; lane++ {
+			fill(&rows[lane], uint64(7+done+lane))
+		}
+		fillTime += time.Since(start)
+		start = time.Now()
+		for lane := 0; lane < count; lane++ {
+			scores[lane] = score(&rows[lane])
+		}
+		scoreTime += time.Since(start)
+		for lane := 0; lane < count; lane++ {
+			digest = ((digest ^ scores[lane]) * 16777619) & 0x7fffffff
+			for _, word := range rows[lane] {
+				digest = ((digest ^ word) * 16777619) & 0x7fffffff
+			}
+		}
+		done += count
+	}
+	fmt.Println(rounds, digest)
+	fmt.Printf("fill_ns %d score_ns %d\n", fillTime.Nanoseconds(), scoreTime.Nanoseconds())
+}
+
 func main() {
 	if len(os.Args) != 3 {
 		os.Exit(2)
 	}
 	mode := os.Args[1]
 	rounds, err := strconv.Atoi(os.Args[2])
-	if err != nil || rounds < 1 || rounds > 1000000 || (mode != "local" && mode != "global") {
+	if err != nil || rounds < 1 || rounds > 1000000 {
+		os.Exit(2)
+	}
+	if mode == "phases" {
+		measurePhases(rounds)
+		return
+	}
+	if mode != "local" && mode != "global" {
 		os.Exit(2)
 	}
 	seed := uint64(7)

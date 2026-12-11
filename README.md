@@ -141,12 +141,18 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 4,096 string copies, pointer to local rows, all copies held (P783) | 43.072 | **25.882** | 38.304 |
 | 4,096 string copies, pointer to local rows, last 64 copies held (P785) | 7.410 | 28.399 | **5.650** |
 | 4,096 string copies, pointer to local rows, all copies held (P785) | 49.357 | 53.966 | **44.915** |
+| 65,536 arrays of 64 integers, fill phase (P786) | 3.085 | 6.452 | **2.830** |
+| 65,536 arrays of 64 integers, score phase (P786) | 2.778 | 2.771 | **1.460** |
+| 65,536 arrays of 64 integers, pointer held locally (P786) | 6.019 | 9.960 | **3.640** |
+| 65,536 arrays of 64 integers, pointer held globally (P786) | 19.846 | 17.659 | **3.662** |
 
 These December 7–11, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
 The P783 programs check that a pointer to a local array keeps its identity while that array is in use. The numeric rows compare keeping that pointer in a local record with publishing it in a global record. [Source, checksums and allocation counts](scripts/bench/aggregateidentity/README.md)
 
 When a program publishes a string array’s address solely to compare it later, paslang reused displaced buffers and reduced the 64-slot ring from 33.493 to 7.410 ms. Rust took 5.650 ms. [P785 measurements and allocation counts](scripts/bench/aggregateidentity/README.md#p785-string-buffer-reuse)
+
+P786 times the integer fill and score in separate 128-array batches. The local and published rows time the full process, where each score seeds the next fill. [Programs, checksums and timing intervals](scripts/bench/aggregateidentity/README.md#p786-integer-array-fill)
 
 ### Data structures, hashing and parsing
 

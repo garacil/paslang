@@ -85,3 +85,26 @@ The published and private arrays use the same inputs, retained lengths and check
 | Private, all 4,096 | 48.010 (45.225–51.016) | 48.758 (46.938–52.333) | 55.107 (52.918–58.168) | 43.984 (40.484–46.411) |
 
 With the address published and the last 64 copies retained, peak RSS fell from 18,736 to 3,504 KiB and median minor faults from 5,444 to 912. Separate runs with collection held above the measured work charged 54,989,000 and 1,744,096 bytes respectively. With all copies live, the corresponding charges were 54,989,000 and 54,989,000 bytes.
+
+## P786 integer array fill
+
+Run each executable with `phases 65536` to time the 64-word fill and score separately. Each batch fills up to 128 distinct arrays from known seeds, then scores every array. Outside both intervals, every word and score contributes to a digest. The original `local` and `global` modes still feed each score into the next call. Their timings include startup and the identity check.
+
+Native x86-64-v3 on the Ryzen 7 4800H, CPU 10, one runtime processor, 2026-12-11. Medians in milliseconds, with first and third quartiles over 24 shuffled rounds, after two warm-ups.
+
+| Input or timed interval | P785 | P786 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 arrays of 64 integers, fill phase | 6.509 (6.471–6.601) | 3.085 (3.069–3.103) | 6.452 (6.422–6.521) | 2.830 (2.813–2.849) |
+| 65,536 arrays of 64 integers, score phase | 2.751 (2.716–2.790) | 2.778 (2.724–2.850) | 2.771 (2.737–2.827) | 1.460 (1.448–1.468) |
+| 65,536 arrays of 64 integers, pointer held locally | 9.858 (9.708–10.019) | 6.019 (5.972–6.208) | 9.960 (9.862–10.168) | 3.640 (3.580–3.737) |
+| 65,536 arrays of 64 integers, pointer held globally | 23.462 (23.290–23.638) | 19.846 (19.534–20.243) | 17.659 (17.188–18.420) | 3.662 (3.570–3.971) |
+
+The width controls use the same source with only the array width changed. Their entries are milliseconds spent in the fill phase.
+
+| Arrays × width | P785 | P786 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 × 4 | 1.058 | 1.048 | 1.098 | 0.791 |
+| 65,536 × 67 | 6.813 | 3.266 | 6.750 | 2.885 |
+| 4,096 × 1,027 | 6.711 | 2.784 | 7.091 | 2.586 |
+
+The scalar fallback handles any remaining elements. The original end-to-end programs perform the fill and the score in sequence. The batched phase timings use independent seeds and therefore cannot be added to reproduce the end-to-end times.
