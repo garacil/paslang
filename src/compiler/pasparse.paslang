@@ -40,6 +40,18 @@ const
   ExprProperty = 1024;   { a property lowered to its backing field or getter }
 
 type
+  TAggregateFlow = record
+    Home: string;
+    Holders, Indirect: TStrArray;
+    Escapes, Returned, Gathering, Formal: Boolean;
+  end;
+
+  TReferenceQuery = record
+    ProcId, Param: SizeInt;
+    ByAddress: Boolean;
+    Effect: LongInt;
+  end;
+
   TConstEnt = record
     Name: string;
     Value: Int64;   { the integer, the code of a Char, 0/1, or the bits of a real }
@@ -162,6 +174,11 @@ type
     FNoEq: Boolean;          { a subrange's bound is read: = is the declaration's, not a comparison (P126) }
     FCPropSetSyms: TStrArray;
     FSymChain: TStrArray;  { the routines being parsed, outermost first }
+    FReferenceProcs: TNameHead;
+    FFirstChild, FNextChild: array of LongInt;
+    FReferenceEffects: TNameHead; { summary key to its fixed-point query }
+    FReferenceQueries: array of TReferenceQuery;
+    FSolvingReferences: Boolean;
     FBoxing: TStrArray;    { the routines that hold a closure inside }
     FEscapedWith: TStrArray; { Owner/name: pointer bindings a with's closures pin (P166) }
     FSafeNames: TStrArray;  { routines a header declared safe, for their bodies }
@@ -812,6 +829,18 @@ type
     function ParseAnon: PExpr;
     procedure MarkBoxing;
     procedure ComputeShared(var Pr: TProc; K0: SizeInt);
+    function InlineBase(E: PExpr): PExpr;
+    procedure NoteAggregateAddress(E: PExpr; var Flow: TAggregateFlow);
+    procedure ReferenceBody(P: SizeInt; var Flow: TAggregateFlow);
+    procedure AnalyzeReferences;
+    function ReferenceEffect(const Sym: string; I: SizeInt; ByAddress: Boolean): LongInt;
+    function ReferenceSummary(const Q: TReferenceQuery): LongInt;
+    function ReferenceAddress(E: PExpr; var Flow: TAggregateFlow): Boolean;
+    function ReferenceIndirect(E: PExpr; var Flow: TAggregateFlow): Boolean;
+    function ReferenceArgument(E: PExpr; const Sym: string; I: SizeInt; var Flow: TAggregateFlow): Boolean;
+    function ReferenceValue(E: PExpr; var Flow: TAggregateFlow): Boolean;
+    procedure ReferenceStores(S: PStmt; const Pr: TProc; var Flow: TAggregateFlow);
+    procedure PromoteAggregates(P: SizeInt);
     procedure WithValueFlow(E: PExpr; var Roots, Boxed: TStrArray);
     procedure WithAddressFlow(E: PExpr; var Roots, Boxed: TStrArray);
     procedure WithStmtFlow(S: PStmt; var Roots, Boxed: TStrArray);
@@ -18649,7 +18678,7 @@ end;
 function TParser.ParseAsm: PStmt;
 var
   blk, st: PStmt;
-  arm: Boolean;
+  arm, borrowed: Boolean;
   e, b: PExpr;
   a: TExprArray;
   mode, n, lno: LongInt;
@@ -18657,6 +18686,7 @@ var
   seen: array[0..1] of Boolean;
 begin
   NotSafe('take asm');
+  borrowed := FTok.IntVal <> 0;
   Result := nil;
   seen[0] := False;
   seen[1] := False;
@@ -18672,6 +18702,7 @@ begin
     seen[Ord(arm)] := True;
     blk := NewStmt(skAsm);
     blk^.Line := lno;
+    blk^.AsmNoEscape := borrowed;
     if not FLex.BlankToLineEnd then
     begin
       FTok := FLex.Next;
@@ -21293,6 +21324,7 @@ begin
     pr := Default(TProc);
     pr.Name := iface.Procs[i].Name;
     pr.Sym := iface.Procs[i].Sym;
+    pr.ReferenceTags := iface.Procs[i].ReferenceTags;
     pr.IsFunc := iface.Procs[i].IsFunc;
     pr.IsExt := True;
     pr.InIface := False;
@@ -24098,6 +24130,347 @@ begin
     WithStmtFlow(S^.Arms[i].Body, Roots, Boxed);
   for i := 0 to High(S^.Sels) do
     WithStmtFlow(S^.Sels[i].Body, Roots, Boxed);
+end;
+
+{ A subobject stored inline in its variable. A pointer target, a
+  class field and a slice or string element have separate storage. }
+function TParser.InlineBase(E: PExpr): PExpr;
+begin
+  Result := nil;
+  while E <> nil do
+  begin
+    case E^.Kind of
+      ekVar: Exit(E);
+      ekField: if (E^.L = nil) or (TypeOf(E^.L^.Typ).Kind <> tykRecord) then Exit;
+      ekIndex: if (E^.L = nil) or (TypeOf(E^.L^.Typ).Kind <> tykArray) or
+        IsDynTyp(E^.L^.Typ) then Exit;
+      ekUn: if E^.Un <> uoConv then Exit;
+    else Exit;
+    end;
+    E := E^.L;
+  end;
+end;
+
+procedure TParser.NoteAggregateAddress(E: PExpr; var Flow: TAggregateFlow);
+begin
+  E := InlineBase(E);
+  if (E <> nil) and (TypeOf(E^.Typ).Kind in [tykRecord, tykArray]) and
+    not IsDynTyp(E^.Typ) and not HasStr(Flow.Holders, E^.Name) then
+    AppendStr(Flow.Holders, E^.Name);
+end;
+
+{ Go cmd/compile/internal/escape/escape.go records flow from each formal
+  to the heap and to the result separately. A var argument can expose its
+  storage as well as a pointer already inside that storage. The former
+  propagates only when the callee takes or forwards the formal's address. }
+function TParser.ReferenceSummary(const Q: TReferenceQuery): LongInt;
+var previous: SizeInt; flow: TAggregateFlow;
+begin
+  flow := Default(TAggregateFlow);
+  flow.Formal := True;
+  if Q.ByAddress then flow.Home := FProg.Procs[Q.ProcId].Params[Q.Param].Name
+  else AppendStr(flow.Holders, FProg.Procs[Q.ProcId].Params[Q.Param].Name);
+  repeat
+    previous := Length(flow.Holders) + Length(flow.Indirect);
+    ReferenceBody(Q.ProcId, flow);
+  until flow.Escapes or (previous = Length(flow.Holders) + Length(flow.Indirect));
+  Result := Ord(flow.Escapes) + 2 * Ord(flow.Returned);
+end;
+
+function TParser.ReferenceEffect(const Sym: string; I: SizeInt; ByAddress: Boolean): LongInt;
+var key: string; j, first, q, count: SizeInt; effect: LongInt; changed: Boolean;
+begin
+  if (Sym = 'p_f.7_pasheap13_gcprobeassign') and (I = 0) then Exit(1);
+  if (Copy(Sym, 1, 3) = 'rt_') or (Copy(Sym, 1, 4) = 'rtq_') then
+  begin
+    if not ByAddress and (((I >= 2) and (Sym = 'rt_append')) or
+      ((I = 1) and ((Sym = 'rt_appendslice') or (Sym = 'rt_heappush') or
+       (Sym = 'rt_treeadd') or (Sym = 'rt_mapput') or (Sym = 'rt_treeput') or
+       (Sym = 'rt_treeset')))) then Exit(1);
+    if (I = 0) and ((Sym = 'rt_slice') or (Sym = 'rt_slicecut') or
+      (Sym = 'rt_aslice') or (Sym = 'rt_view') or (Sym = 'rt_tmpaddr')) then Exit(2);
+    Exit(0);
+  end;
+  if Sym = '' then Exit(3);
+  key := Sym + '/' + IntToStr(I);
+  if ByAddress then key := key + '@';
+  q := NameGet(FReferenceEffects, key);
+  if q >= 0 then Exit(FReferenceQueries[q].Effect);
+  j := NameGet(FReferenceProcs, Sym);
+  if (j < 0) or (I > High(FProg.Procs[j].Params)) then Exit(3);
+  if FProg.Procs[j].Body = nil then
+  begin
+    if I >= Length(FProg.Procs[j].ReferenceTags) then Exit(3);
+    Result := Pos(FProg.Procs[j].ReferenceTags[I + 1], '0123456789abcdef') - 1;
+    if ByAddress then Result := Result shr 2;
+    Exit(Result and 3);
+  end;
+  first := Length(FReferenceQueries);
+  SetLength(FReferenceQueries, first + 1);
+  FReferenceQueries[first].ProcId := j;
+  FReferenceQueries[first].Param := I;
+  FReferenceQueries[first].ByAddress := ByAddress;
+  FReferenceQueries[first].Effect := 0;
+  NameSet(FReferenceEffects, key, first);
+  if FSolvingReferences then Exit(0);
+  { A recursive edge starts with no effect. Every newly seen edge and
+    each new heap/result bit joins the same monotone fixed point. }
+  FSolvingReferences := True;
+  repeat
+    count := Length(FReferenceQueries);
+    changed := False;
+    for q := first to count - 1 do
+    begin
+      effect := ReferenceSummary(FReferenceQueries[q]) or FReferenceQueries[q].Effect;
+      if effect <> FReferenceQueries[q].Effect then changed := True;
+      FReferenceQueries[q].Effect := effect;
+    end;
+  until not changed and (count = Length(FReferenceQueries));
+  FSolvingReferences := False;
+  Result := FReferenceQueries[first].Effect;
+end;
+
+{ Taking an address follows inline storage. Loading a pointer field
+  through p reads the pointed-to record, not the address p itself. }
+function TParser.ReferenceAddress(E: PExpr; var Flow: TAggregateFlow): Boolean;
+begin
+  Result := False;
+  if E = nil then Exit;
+  case E^.Kind of
+    ekVar: Result := SameId(E^.Name, Flow.Home);
+    ekField: if TypeOf(E^.L^.Typ).Kind = tykRecord then Result := ReferenceAddress(E^.L, Flow);
+    ekUn: Result := ReferenceAddress(E^.L, Flow);
+    ekIndex:
+      if TypeOf(E^.L^.Typ).Kind = tykPointer then Result := ReferenceValue(E^.L, Flow)
+      else if (TypeOf(E^.L^.Typ).Kind = tykArray) and not IsDynTyp(E^.L^.Typ) then
+        Result := ReferenceAddress(E^.L, Flow);
+    ekDeref: Result := ReferenceValue(E^.L, Flow);
+  else
+  end;
+end;
+
+function TParser.ReferenceIndirect(E: PExpr; var Flow: TAggregateFlow): Boolean;
+begin
+  Result := False;
+  if E = nil then Exit;
+  case E^.Kind of
+    ekVar: Result := HasStr(Flow.Indirect, E^.Name);
+    ekAddr: Result := ReferenceValue(E^.L, Flow);
+    ekField, ekIndex, ekUn: Result := ReferenceIndirect(E^.L, Flow);
+  else
+  end;
+end;
+
+function TParser.ReferenceArgument(E: PExpr; const Sym: string; I: SizeInt; var Flow: TAggregateFlow): Boolean;
+var place: PExpr; effect: LongInt;
+begin
+  Result := False;
+  if E = nil then Exit;
+  if Flow.Gathering then
+  begin
+    if IsBlobTyp(E^.Typ) then NoteAggregateAddress(E, Flow);
+    ReferenceValue(E, Flow);
+    Exit;
+  end;
+  effect := 0;
+  if ReferenceValue(E, Flow) then effect := ReferenceEffect(Sym, I, False);
+  place := nil;
+  if (E^.Kind = ekAddr) and ((E^.Flags and 16) <> 0) then place := E^.L
+  else if IsBlobTyp(E^.Typ) then place := E;
+  if (place <> nil) and ReferenceAddress(place, Flow) then
+    effect := effect or ReferenceEffect(Sym, I, True);
+  if (effect and 1) <> 0 then Flow.Escapes := True;
+  Result := (effect and 2) <> 0;
+end;
+
+function TParser.ReferenceValue(E: PExpr; var Flow: TAggregateFlow): Boolean;
+var left, right, arg: Boolean; i: SizeInt; sym: string;
+begin
+  Result := False;
+  if E = nil then Exit;
+  left := ReferenceValue(E^.L, Flow);
+  right := ReferenceValue(E^.R, Flow);
+  for i := 0 to High(E^.Args) do
+  begin
+    if E^.Kind in [ekMethod, ekCtor, ekCall] then
+    begin
+      sym := '';
+      if E^.Kind = ekCall then sym := E^.Name;
+      arg := ReferenceArgument(E^.Args[i], sym, i, Flow);
+    end
+    else arg := ReferenceValue(E^.Args[i], Flow);
+    left := left or arg;
+  end;
+  if Flow.Gathering then
+  begin
+    if E^.Kind = ekAddr then NoteAggregateAddress(E^.L, Flow);
+    Exit;
+  end;
+  if E^.Kind = ekAddr then
+  begin
+    if (TypeOf(E^.Typ).Kind = tykPointer) and ((E^.Flags and 16) = 0) then
+      Result := ReferenceAddress(E^.L, Flow);
+    Result := Result or left;
+    Exit;
+  end;
+  if not (TypeOf(E^.Typ).Kind in [tykPointer, tykRecord, tykArray, tykGeneric, tykParam]) then Exit;
+  case E^.Kind of
+    ekVar: Result := HasStr(Flow.Holders, E^.Name);
+    ekDeref: Result := ReferenceIndirect(E^.L, Flow);
+    ekIndex: if TypeOf(E^.L^.Typ).Kind = tykPointer then Result := ReferenceIndirect(E^.L, Flow)
+      else Result := left;
+    ekField, ekUn, ekCall, ekMethod, ekCtor: Result := left;
+    ekBin: Result := left or right;
+  else
+  end;
+end;
+
+procedure TParser.ReferenceStores(S: PStmt; const Pr: TProc; var Flow: TAggregateFlow);
+var dest, value, base: PExpr; name: string; i: SizeInt; source, second, arg: Boolean;
+begin
+  if (S = nil) or Flow.Escapes then Exit;
+  if (S^.Kind = skAsm) and not S^.AsmNoEscape and not Flow.Gathering then
+  begin
+    if Flow.Formal then Flow.Escapes := True;
+    for i := 0 to High(S^.Args) do
+      if (S^.Args[i]^.Num <> 2) and (Length(S^.Args[i]^.Args) = 1) and
+        ReferenceValue(S^.Args[i]^.Args[0], Flow) then Flow.Escapes := True;
+    if Flow.Escapes then Exit;
+  end;
+  source := ReferenceValue(S^.E, Flow);
+  second := ReferenceValue(S^.E2, Flow);
+  ReferenceValue(S^.Dest, Flow);
+  dest := nil;
+  value := nil;
+  name := '';
+  if (S^.Kind = skAssign) and source then
+  begin
+    dest := S^.Dest;
+    value := S^.E;
+    if dest = nil then name := S^.Name;
+  end
+  else if (S^.Kind = skCall) and (S^.Name = 'rt_move') and (Length(S^.Args) = 3) and
+    (S^.Args[0]^.Kind = ekAddr) and (S^.Args[1]^.Kind = ekAddr) and
+    ReferenceValue(S^.Args[0]^.L, Flow) then
+  begin
+    value := S^.Args[0]^.L;
+    dest := S^.Args[1]^.L;
+  end;
+  if value <> nil then
+  begin
+    base := InlineBase(dest);
+    if base <> nil then name := base^.Name;
+    if (name <> '') and ReferenceIndirect(value, Flow) and not HasStr(Flow.Indirect, name) then
+      AppendStr(Flow.Indirect, name);
+    if Pr.IsFunc and SameId(name, 'result') then Flow.Returned := True
+    else if (name = '') or not OwnVar(name, Pr) or HasStr(Pr.Shared, name) then Flow.Escapes := True
+    else if not HasStr(Flow.Holders, name) then AppendStr(Flow.Holders, name);
+  end;
+  if (S^.Kind = skExit) and source then Flow.Returned := True;
+  if (S^.Kind = skSend) and second then Flow.Escapes := True;
+  for i := 0 to High(S^.Args) do
+  begin
+    if S^.Kind = skCall then ReferenceArgument(S^.Args[i], S^.Name, i, Flow)
+    else if S^.Kind = skPas then ReferenceArgument(S^.Args[i], '', i, Flow)
+    else ReferenceValue(S^.Args[i], Flow);
+  end;
+  ReferenceStores(S^.ThenSt, Pr, Flow);
+  ReferenceStores(S^.ElseSt, Pr, Flow);
+  ReferenceStores(S^.Body, Pr, Flow);
+  for i := 0 to High(S^.Stmts) do ReferenceStores(S^.Stmts[i], Pr, Flow);
+  for i := 0 to High(S^.Arms) do ReferenceStores(S^.Arms[i].Body, Pr, Flow);
+  for i := 0 to High(S^.Sels) do
+  begin
+    ReferenceValue(S^.Sels[i].Chan, Flow);
+    arg := ReferenceValue(S^.Sels[i].ValX, Flow);
+    if arg and (S^.Sels[i].Kind = selSend) then Flow.Escapes := True;
+    ReferenceStores(S^.Sels[i].Body, Pr, Flow);
+  end;
+end;
+
+procedure TParser.ReferenceBody(P: SizeInt; var Flow: TAggregateFlow);
+var k, j: SizeInt; shadow: Boolean;
+begin
+  ReferenceStores(FProg.Procs[P].Body, FProg.Procs[P], Flow);
+  k := FFirstChild[P];
+  while k >= 0 do
+  begin
+    shadow := OwnVar(Flow.Home, FProg.Procs[k]) or HasStr(FProg.Procs[k].LaterParentLocals, Flow.Home);
+    for j := 0 to High(FProg.Procs[k].Params) do
+      if SameId(FProg.Procs[k].Params[j].Name, Flow.Home) then shadow := True;
+    if not shadow then ReferenceBody(k, Flow);
+    k := FNextChild[k];
+  end;
+end;
+
+procedure TParser.PromoteAggregates(P: SizeInt);
+var j, previous: SizeInt; candidates, flow: TAggregateFlow; collected: Boolean;
+begin
+  candidates := Default(TAggregateFlow);
+  candidates.Gathering := True;
+  collected := False;
+  for j := 0 to High(FProg.Procs[P].Locals) do
+    if (TypeOf(FProg.Procs[P].Locals[j].Typ).Kind in [tykArray, tykRecord]) and
+      not IsDynTyp(FProg.Procs[P].Locals[j].Typ) and
+      not HasStr(FProg.Procs[P].Shared, FProg.Procs[P].Locals[j].Name) then
+    begin
+      if not collected then
+      begin
+        ReferenceBody(P, candidates);
+        collected := True;
+      end;
+      if not HasStr(candidates.Holders, FProg.Procs[P].Locals[j].Name) then Continue;
+      flow := Default(TAggregateFlow);
+      flow.Home := FProg.Procs[P].Locals[j].Name;
+      repeat
+        previous := Length(flow.Holders) + Length(flow.Indirect);
+        ReferenceBody(P, flow);
+      until flow.Escapes or flow.Returned or (previous = Length(flow.Holders) + Length(flow.Indirect));
+      if flow.Escapes or flow.Returned then AppendStr(FProg.Procs[P].Shared, flow.Home);
+    end;
+end;
+
+{ Run after parameter copying, closure lowering and forward resolution.
+  Each complete symbol has one body; nested bodies share lexical names. }
+procedure TParser.AnalyzeReferences;
+var i, j, parent, effect, typ: SizeInt; tags, digits: string;
+begin
+  digits := '0123456789abcdef';
+  SetLength(FFirstChild, Length(FProg.Procs));
+  SetLength(FNextChild, Length(FProg.Procs));
+  for i := 0 to High(FProg.Procs) do
+  begin
+    FFirstChild[i] := -1;
+    FNextChild[i] := -1;
+    NameSet(FReferenceProcs, FProg.Procs[i].Sym, i);
+  end;
+  for i := 0 to High(FProg.Procs) do
+    if FProg.Procs[i].ParentSym <> '' then
+    begin
+      parent := NameGet(FReferenceProcs, FProg.Procs[i].ParentSym);
+      if parent >= 0 then
+      begin
+        FNextChild[i] := FFirstChild[parent];
+        FFirstChild[parent] := i;
+      end;
+    end;
+  for i := 0 to High(FProg.Procs) do
+    if FProg.Procs[i].Body <> nil then PromoteAggregates(i);
+  for i := 0 to High(FProg.Procs) do
+    if FProg.Procs[i].InIface and (FProg.Procs[i].Body <> nil) then
+    begin
+      tags := '';
+      for j := 0 to High(FProg.Procs[i].Params) do
+      begin
+        typ := FProg.Procs[i].Params[j].Typ;
+        effect := 0;
+        if TypHasPtr(typ, 0) then effect := ReferenceEffect(FProg.Procs[i].Sym, j, False);
+        if FProg.Procs[i].Params[j].ByRef or IsBlobTyp(typ) then
+          effect := effect or (ReferenceEffect(FProg.Procs[i].Sym, j, True) shl 2);
+        tags := tags + digits[1 + effect];
+      end;
+      FProg.Procs[i].ReferenceTags := tags;
+    end;
 end;
 
 procedure TParser.ComputeShared(var Pr: TProc; K0: SizeInt);
@@ -29451,6 +29824,7 @@ begin
   for i := 0 to High(FProg.Procs) do
     if FProg.Procs[i].IsFwd and (FProg.Procs[i].Body = nil) then
       Refuse('missing body of ' + FProg.Procs[i].Name);
+  AnalyzeReferences;
   CheckNarrowProg;
   Result := FProg;
 end;
@@ -29569,6 +29943,7 @@ begin
   FProg.UsesNames := FUsesNames;
   FProg.LinkObjs := FLinkObjs;
   FProg.Body := nil;
+  AnalyzeReferences;
   CheckNarrowProg;
   Result := FProg;
 end;

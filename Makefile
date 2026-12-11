@@ -1433,6 +1433,15 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
+	  p=$(BUILDDIR)/typedidentity-$$cpu; \
+	  $(OUTDIR)/paslangc -cpu $$cpu -checkptr -Fu $(BUILDDIR) -o $$p testdata/typedidentity.paslang; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=0 timeout 45 $$p; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=0 timeout 45 $$p grow; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=1 timeout 45 $$p move; \
+	  $(OUTDIR)/paslangc -cpu $$cpu -checkptr -Fu $(BUILDDIR) -o $(BUILDDIR)/typedrefs testdata/units/typedrefs.paslang; \
+	  p=$(BUILDDIR)/typedrefsuse-amd64-$$cpu; \
+	  $(OUTDIR)/paslangc -cpu $$cpu -checkptr -Fu $(BUILDDIR) -o $$p testdata/units/typedrefsuse.paslang; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=1 timeout 45 $$p; \
 	  p=$(BUILDDIR)/tlsdeadline-$$cpu; \
 	  $(OUTDIR)/paslangc -cpu $$cpu -Fu $(BUILDDIR) -o $$p testdata/tlsdeadline.paslang; \
 	  python3 -I scripts/check_tls_deadlines.py $$p; \
@@ -2942,6 +2951,8 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	  'vecsplatf:VSplatF32 takes a number at 10:8' \
 	  'vecred:VSumU8 takes a V128 or a V256, not Integer at 10:15' \
 	  'vecredint:Integer does not go into V128; x as T sees its bytes at 10:8' \
+	  'noescapestmt:noescape requires asm at 5' \
+	  'noescapeargs:noescape takes no arguments at 5' \
 	  'asmalone:asm arm64 alone: this is compiled for amd64, so write an asm amd64 block beside it at 9:3' \
 	  'asmreg:asm does not bind rsp: rsp and rbp hold the frame, r14 the running routine at 9:20' \
 	  'asmtype:asm binds V128 to no integer register at 9:20' \
@@ -6791,8 +6802,17 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base max; do \
-	  p=$(BUILDDIR)/tlsdeadline-$$cpu-arm; \
 	  model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
+	  p=$(BUILDDIR)/typedidentity-$$cpu-arm; \
+	  $(OUTDIR)/paslangc -target arm64 -cpu $$cpu -checkptr -Fu $(A64DIR) -o $$p testdata/typedidentity.paslang; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=0 timeout 45 $(QEMU_A64) -cpu $$model $$p; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=0 timeout 45 $(QEMU_A64) -cpu $$model $$p grow; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=1 timeout 45 $(QEMU_A64) -cpu $$model $$p move; \
+	  $(OUTDIR)/paslangc -target arm64 -cpu $$cpu -checkptr -Fu $(A64DIR) -o $(A64DIR)/typedrefs testdata/units/typedrefs.paslang; \
+	  p=$(BUILDDIR)/typedrefsuse-arm64-$$cpu; \
+	  $(OUTDIR)/paslangc -target arm64 -cpu $$cpu -checkptr -Fu $(A64DIR) -o $$p testdata/units/typedrefsuse.paslang; \
+	  PASLANG_MAXPROCS=1 PASLANG_GC=off PASLANG_GCVERIFY=1 timeout 45 $(QEMU_A64) -cpu $$model $$p; \
+	  p=$(BUILDDIR)/tlsdeadline-$$cpu-arm; \
 	  $(OUTDIR)/paslangc -target arm64 -cpu $$cpu -Fu $(A64DIR) -o $$p testdata/tlsdeadline.paslang; \
 	  python3 -I scripts/check_tls_deadlines.py $(QEMU_A64) -cpu $$model $$p; \
 	  p=$(BUILDDIR)/http2linger-$$cpu-arm; \

@@ -135,8 +135,14 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 4,096 long copies, all copies and one character pointer held (P781) | 44.309 | 45.893 | **37.780** |
 | 4,096 long copies, all held (P782) | 41.789 | **28.642** | 36.740 |
 | 4,096 long copies, last 64 and one older character pointer held (P782) | **5.207** | 19.445 | 5.211 |
+| 65,536 arrays of 64 integers, pointer held locally (P783) | 9.880 | 10.057 | **3.631** |
+| 65,536 arrays of 64 integers, pointer held globally (P783) | 23.714 | 17.562 | **3.621** |
+| 4,096 string copies, pointer to local rows, last 64 copies held (P783) | 27.454 | 19.667 | **4.991** |
+| 4,096 string copies, pointer to local rows, all copies held (P783) | 43.072 | **25.882** | 38.304 |
 
 These December 7–11, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+
+The P783 programs check that a pointer to a local array keeps its identity while that array is in use. The numeric rows compare keeping that pointer in a local record with publishing it in a global record. [Source, checksums and allocation counts](scripts/bench/aggregateidentity/README.md)
 
 ### Data structures, hashing and parsing
 

@@ -562,6 +562,10 @@ is seen through (`examples/pointers.paslang`).
   +4, a `Pointer` counts bytes; `Inc(PDWord(X))` and `Inc(PWord(X), 3)`
   step for good. `q - r` of one type is `(q - r) div size`; two types
   need one view. `=`, `<>`, `<`, `>` compare addresses.
+- **Identity across calls.** A typed pointer to a live local record or
+  fixed array still compares equal to the current address of that object
+  after stack growth or collection. This also applies when a global record
+  holds the reference or the pointer addresses a field or selected element.
 - **`safe`** before `program`, `unit` or a routine refuses arithmetic,
   views, conversions between pointer types, `Pointer(n)`, `p[i]`,
   `View`, an untyped `p^`, `GetMem` and `FreeMem`; `New`, a typed `p^`, `@x`, `nil`, arrays,

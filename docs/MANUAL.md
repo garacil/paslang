@@ -219,8 +219,12 @@ inside an `asm` block keep exactly the spelling in that block.
 Rebuild every application and library `.pi` and `.o` from older formats,
 including the matching CPU variants. The loader rejects older interfaces
 and names the unit to compile again; dependency checksums also reject a
-unit built against another interface. Rebuilding an unchanged interface
-with different implementation code keeps its interface checksum stable.
+unit built against another interface. The checksum also covers how an
+exported routine uses its parameters. If a routine that borrowed an array
+starts saving its address, recompile the units that call it. Changes that
+preserve the public declarations and parameter behavior keep the checksum
+stable. A caller reading an interface without parameter summaries assumes
+the routine may retain a reference.
 
 A cycle between units is permitted when at least one dependency is in an
 `implementation uses` clause. A cycle consisting entirely of interface imports
@@ -230,7 +234,8 @@ links, which contribute objects and initialization without importing names.
 Every unit initializer runs once; finalizers retain reverse completion order.
 The emitted public type graph omits private imports and body types that
 exported declarations do not reference. Private dependency changes preserve
-the public interface checksum when the exported types stay unchanged.
+the public interface checksum when exported declarations and parameter
+behavior stay unchanged.
 Dependency checksums record direct source imports and implicit core units,
 excluding the compiling unit itself. Each imported unit checks its own
 dependencies, including private and transitive ones used by the body.
@@ -2272,10 +2277,16 @@ begin
 end;
 ```
 
-`assembler` is a second spelling of `asm` at the head of a block
-(`assembler amd64 (...)`). The partner block is found by the word `asm`
-alone, so the block beside it is written `asm arm64 (...)`: two
-`assembler` blocks in a row are read as one block with no partner.
+`assembler` is a second spelling of `asm` at the head of either block
+in a machine pair, as in `assembler amd64 (...)`.
+
+Place `{$noescape}` immediately before the first `asm` of a machine
+pair when both implementations use their input pointers only during the
+block. The promise covers every path, including routines the assembly
+calls. No address derived from an input may be saved or returned to the
+caller. This lets a caller keep a borrowed local buffer on its stack.
+The SHA block functions use this contract for their input and state
+buffers.
 
 The lines go to the assembler as they are written, GNU as syntax (AT&T
 on amd64), one instruction or label a line, from the line after the
@@ -15492,6 +15503,12 @@ that carries a pointer through an `Integer` variable or an untyped
 `Pointer` and then stores it through an integer type hides it from the
 collector, as `*(*uintptr)(unsafe.Pointer(&x))` does in Go; it stores
 the pointer through a pointer type instead (`PPointer(a)^ := p`).
+A typed reference saved in a global record keeps the identity of the
+local aggregate it names. For example, after `saved.Group := @items`,
+`saved.Group = @items` stays true while the declaring routine runs,
+including across stack growth and collection. A pointer to a field or
+element of that aggregate keeps its offset within the same object.
+
 A number does not follow a stack either. A routine's stack moves when
 it grows: the pointers that its frames hold into it are adjusted, and
 an `Integer` that held the address of a local still names the stack

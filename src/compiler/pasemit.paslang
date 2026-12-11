@@ -704,6 +704,7 @@ type
     procedure CollectNamesE(E: PExpr; var L: TStrArray);
     procedure CollectNames(S: PStmt; var L: TStrArray);
     function FirstWrites(const L: TStmtArray; A, Z: SizeInt): TStrArray;
+    function LocalBytes(const Pr: TProc; I: SizeInt): LongInt;
     procedure ZeroLocals(const Pr: TProc; Loc0: LongInt);
     function HasChildren(const Pr: TProc): Boolean;
     function FirstNested(const Pr: TProc; const N, Alias: string): Boolean;
@@ -7177,6 +7178,14 @@ begin
   Result := FirstNested(Pr, 'result', Pr.Name);
 end;
 
+{ A published aggregate has a typed heap object of its own. Its only
+  frame word is the pointer to that object, including in the stack map. }
+function TEmitter.LocalBytes(const Pr: TProc; I: SizeInt): LongInt;
+begin
+  if (not Pr.Boxing) and InNames(Pr.Shared, Pr.Locals[I].Name) then Exit(8);
+  Result := Align8(SlotSize(Pr.Locals[I].Typ));
+end;
+
 { The locals of Pr start as zero, except one-word scalars the body
   writes before anything reads them (P96: the leading assignments;
   P112: WritesFirst, every path). A routine with nested routines zeroes
@@ -7211,7 +7220,7 @@ begin
   hi := 0;
   for i := 0 to High(Pr.Locals) do
   begin
-    sz := Align8(SlotSize(Pr.Locals[i].Typ));
+    sz := LocalBytes(Pr, i);
     { the offset the layout gave it, a slot a hidden variable may share
       (P378) }
     slot := -FLayOff[i];
@@ -8964,7 +8973,7 @@ begin
   for i := 0 to High(Pr.Locals) do
     if root[i] = i then
     begin
-      slot := slot + Align8(SlotSize(Pr.Locals[i].Typ));
+      slot := slot + LocalBytes(Pr, i);
       FLayOff[i] := -LongInt(slot);
     end;
   for i := 0 to High(Pr.Locals) do
@@ -28338,7 +28347,28 @@ var
 begin
   FBoxSlot := 0;
   if not Pr.Boxing then
+  begin
+    for i := 0 to High(Pr.Shared) do
+    begin
+      j := FindSym(Pr.Shared[i]).Typ;
+      box := FindSym(Pr.Shared[i]).Off;
+      if FArm then
+      begin
+        Imm('x0', TSize(j));
+        GcArg(GcWord(j), 'x1');
+        Line('  bl rt_alloc');
+        StFP('x0', box);
+      end
+      else
+      begin
+        Line('  movq $' + IntToStr(TSize(j)) + ', %rdi');
+        GcArg(GcWord(j), 'rsi');
+        Line('  call rt_alloc');
+        Line('  movq %rax, ' + IntToStr(box) + '(%rbp)');
+      end;
+    end;
     Exit;
+  end;
   box := FindSym('$box').Off;
   offs := nil;
   idx := nil;
@@ -45861,7 +45891,7 @@ begin
     FSym[n].Global := False;
     FSym[n].Typ := Pr.Locals[i].Typ;
     FSym[n].Up := 0;
-    FSym[n].ByRef := False;
+    FSym[n].ByRef := (not Pr.Boxing) and InNames(Pr.Shared, Pr.Locals[i].Name);
     FSym[n].Reg := '';
     Inc(n);
   end;
@@ -45882,9 +45912,7 @@ begin
   FStubMaps := nil;
   FResReg := '';
   FCurProc := Pr.Sym;
-  FBoxNames := nil;
-  if Pr.Boxing then
-    FBoxNames := Pr.Shared;
+  FBoxNames := Pr.Shared;
   IndexSymbols;
   FShProc := '';
   FPaProc := '';

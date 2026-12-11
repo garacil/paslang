@@ -21,7 +21,7 @@ def main():
         lines = open(path).read().split("\n")
         i = 0
         while i < len(lines):
-            m = re.match(r"^(\s*)asm (amd64|arm64)\b", lines[i])
+            m = re.match(r"^(\s*)(?:\{\$noescape\}\s+)?asm (amd64|arm64)\b", lines[i])
             if not m:
                 i += 1
                 continue

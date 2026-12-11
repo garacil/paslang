@@ -242,8 +242,10 @@ try:
             cycle = folder / 'public-cycle'
             copy_units(folder, cycle, ('ca', 'cb', 'cyclestate', 'wrapper'))
             data = (cycle / 'ca.pi').read_bytes()
-            assert data.count(b'UNIT ca\n') == data.count(b'LINK cb\n') == 1
-            data = data.replace(b'UNIT ca\n', b'UNIT ca\nUSE cb\n').replace(b'LINK cb\n', b'')
+            header, = [line for line in data.splitlines(keepends=True)
+                       if line.split()[:2] == [b'UNIT', b'ca']]
+            assert data.count(b'LINK cb\n') == 1
+            data = data.replace(header, header + b'USE cb\n').replace(b'LINK cb\n', b'')
             (cycle / 'ca.pi').write_bytes(data)
             run(tag + '-public-cycle-checksum', [*launch, pisum, cycle / 'ca.pi'], cycle)
             # Keep every dependency checksum consistent too: cycle

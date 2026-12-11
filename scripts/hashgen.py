@@ -47,7 +47,7 @@ def align_loops(text):
     out = []
     i = 0
     while i < len(lines):
-        m = re.match(r'^(\s*)asm (amd64|arm64)\b', lines[i])
+        m = re.match(r'^(\s*)(?:\{\$noescape\}\s+)?asm (amd64|arm64)\b', lines[i])
         if not m:
             out.append(lines[i])
             i += 1
@@ -2096,7 +2096,7 @@ var
   c: UInt32;
 begin
   c := Crc;
-  asm amd64 (P: in rsi; N: in rcx; c: inout rax)
+  {$noescape} asm amd64 (P: in rsi; N: in rcx; c: inout rax)
 {X86_CRC32C}
   end;
   asm arm64 (P: in x1; N: in x2; c: inout x0)
@@ -2547,7 +2547,7 @@ var
 begin
   k := @K256[0];
   bytes := N * 64;
-  asm amd64 (State: in rdi; Data: in rsi; N: in rdx; k: in rax)
+  {$noescape} asm amd64 (State: in rdi; Data: in rsi; N: in rdx; k: in rax)
 ''' + sha256_x86 + '''
   end;
   asm arm64 (State: in x0; Data: in x1; k: in x2; bytes: in x3)
@@ -2571,7 +2571,7 @@ var
 begin
   k := @K1[0];
   bytes := N * 64;
-  asm amd64 (State: in rdi; Data: in rsi; N: in rdx)
+  {$noescape} asm amd64 (State: in rdi; Data: in rsi; N: in rdx)
 ''' + sha1_x86 + '''
   end;
   asm arm64 (State: in x0; Data: in x1; k: in x2; bytes: in x3)
@@ -2598,7 +2598,7 @@ var
 begin
   k := @K512[0];
   bytes := N * 128;
-  asm arm64 (State: in x0; Data: in x1; bytes: in x2; k: in x3)
+  {$noescape} asm arm64 (State: in x0; Data: in x1; bytes: in x2; k: in x3)
 ''' + sha512_arm + '''
   end;
 end;
@@ -2606,7 +2606,7 @@ end;
 var
   wk: array[0..87] of Int64;
 begin
-  asm amd64 (State: in rdi; Data: in rsi; N: in rdx; @wk[0]: in rax)
+  {$noescape} asm amd64 (State: in rdi; Data: in rsi; N: in rdx; @wk[0]: in rax)
 ''' + sha512_avx2() + '''
   end;
 end;

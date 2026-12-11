@@ -320,7 +320,7 @@ def runtime_matrix(compiler, build, qemu, work, golden, expected):
                 interface = units / (unit + '.pi')
                 if not interface.is_file() or not (units / (unit + '.o')).is_file():
                     fail(unit + ': compiled .pi/.o control is missing')
-                if not re.search(r'^UNIT ' + unit + r'$', interface.read_text(), re.M):
+                if not has_unit_owner(interface.read_text(), unit):
                     fail(unit + ': interface has a different unit name')
                 symbols.extend(exported_symbol(interface, 'ordinary_' + mode) for mode in MODES)
             calls = []
@@ -349,6 +349,12 @@ def probe_source(body, *, uses='', declarations='', extra_params='', result='Int
             body + '\nend;\nbegin end.\n')
 
 
+def has_unit_owner(text, owner):
+    headers = [line for line in text.splitlines() if line.startswith('UNIT ')]
+    return len(headers) == 1 and re.fullmatch(
+        'UNIT ' + re.escape(owner) + r'(?: REF1(?: (?:-|[0-9a-f]+))*)?', headers[0]) is not None
+
+
 def bare_interface(harness, directory, units, target, owner, export, symbol):
     """Production serialization of a dependency-free parse-only interface."""
     source = directory / (owner + '-source.paslang')
@@ -356,8 +362,9 @@ def bare_interface(harness, directory, units, target, owner, export, symbol):
     interface = directory / (owner + '.pi')
     command([harness, 'forge-bare', source, units, target, symbol, owner,
              interface, export], directory, expected='forged interface\n')
-    rows = [line.split() for line in interface.read_text().splitlines()]
-    if [row for row in rows if row[:1] == ['UNIT']] != [['UNIT', owner]]:
+    text = interface.read_text()
+    rows = [line.split() for line in text.splitlines()]
+    if not has_unit_owner(text, owner):
         fail(owner + ': controlled interface UNIT differs')
     if any(row[:1] in (['USE'], ['DEP']) for row in rows):
         fail(owner + ': controlled interface acquired an implicit dependency')
@@ -677,7 +684,7 @@ def object_matrix(compiler, build, qemu, work):
                 interface = units / (unit + '.pi')
                 if not interface.is_file() or not (units / (unit + '.o')).is_file():
                     fail(unit + ': object matrix compiled .pi/.o is missing')
-                if not re.search(r'^UNIT ' + unit + r'$', interface.read_text(), re.M):
+                if not has_unit_owner(interface.read_text(), unit):
                     fail(unit + ': object matrix interface has another unit identity')
                 symbols.extend(exported_symbol(interface, 'ordinary_object_' + mode) for mode in MODES)
             source = folder / 'objectprovenance589.paslang'
