@@ -185,6 +185,7 @@ const
   { The heap is mapped in steps of this much. }
   MapStep = 4194304;
   { Linux madvise(2), as in Go runtime/mem_linux.go. }
+  AdviseDontNeed = 4;
   AdviseHugePage = 14;
   AdviseNoHugePage = 15;
   { Span records are carved from mappings of this much, bitmaps from
@@ -646,6 +647,12 @@ var
   GenTop: array [0..GenTopWords - 1] of Integer;
   { Mask for the PMD page size discovered when the heap is initialized. }
   MHugePageMask: Integer;
+  { Bytes assigned to fully overwritten packed spans in the last
+    chunk entered by the cursor. Protected by the heap lock. }
+  MPackedBytes, MPackedCache: Integer;
+  { First fresh chunk still eligible for advice. Once advised or
+    scavenged, a chunk never qualifies a second time. }
+  MNextHuge: Integer;
 
 function RdW(A: Integer): Integer;
 begin
@@ -711,7 +718,7 @@ begin
   n := Syscall(n, Addr, Len, Prot);
 end;
 
-procedure SysMadvise(Addr, Len, Advice: Integer);
+function SysMadvise(Addr, Len, Advice: Integer): Integer;
 var
   n: Integer;
 begin
@@ -719,7 +726,7 @@ begin
     n := 28
   else
     n := 233;
-  n := Syscall(n, Addr, Len, Advice);
+  Result := Syscall(n, Addr, Len, Advice);
 end;
 
 function NrFutex: Integer;
@@ -1741,6 +1748,9 @@ begin
   if base = 0 then
     Exit;
   MHugePageMask := BootHugePageMask;
+  MPackedBytes := 0;
+  MPackedCache := 0;
+  MNextHuge := base;
   SysMadvise(base, MapStep, AdviseNoHugePage);
   WrW(h0 + HTable, base - TableReserve);
   WrW(h0 + HBase, base);
@@ -1810,9 +1820,9 @@ begin
 end;
 
 { NPages fresh pages from the cursor, or 0. }
-function AllocPages(H0, NPages: Integer): Integer;
+function AllocPages(H0, NPages: Integer; PackedCopy: Boolean): Integer;
 var
-  oldEnd, newEnd, oldFull, newFull: Integer;
+  oldEnd, newEnd, eligibleEnd, chunk, first, last: Integer;
 begin
   Result := 0;
   oldEnd := RdW(H0 + HCursor);
@@ -1820,13 +1830,38 @@ begin
   if newEnd > RdW(H0 + HMapEnd) then
     if not MapMore(H0, newEnd - oldEnd) then
       Exit;
-  { A mapping can be several huge pages long even for one small
-    allocation. Let Linux use huge pages only for whole chunks the
-    heap has assigned to spans. Advise before their new pages fault. }
-  oldFull := oldEnd and MHugePageMask;
-  newFull := newEnd and MHugePageMask;
-  if newFull > oldFull then
-    SysMadvise(oldFull, newFull - oldFull, AdviseHugePage);
+  { Like Go runtime/mgcscavenge.go, use span density to predict
+    reuse of a whole huge page. Unlike sysMapOS in mem_linux.go, keep
+    sparse mappings on base pages. A packed span is for copies that
+    overwrite their slots. If these spans cover at least half the
+    preceding chunk, let the next such span fault its new chunk as a
+    huge page on the first write. Never advise a chunk beyond that
+    span, or extend the hint on behalf of an ordinary large object. }
+  chunk := -MHugePageMask;
+  eligibleEnd := newEnd and MHugePageMask;
+  { At an exact boundary the last byte still belongs to the previous
+    chunk. Count its coverage until the next span actually enters. }
+  first := (oldEnd - 1) and MHugePageMask;
+  last := (newEnd - 1) and MHugePageMask;
+  if first = last then
+  begin
+    if PackedCopy then Inc(MPackedBytes, newEnd - oldEnd);
+  end
+  else if PackedCopy then
+  begin
+    Inc(MPackedBytes, first + chunk - oldEnd);
+    if (MPackedBytes >= chunk div 2) and (last = first + chunk) and
+       (last + chunk <= RdW(H0 + HMapEnd)) then
+      eligibleEnd := last + chunk;
+    MPackedBytes := newEnd - last;
+  end
+  else
+    MPackedBytes := 0;
+  if eligibleEnd > MNextHuge then
+  begin
+    SysMadvise(MNextHuge, eligibleEnd - MNextHuge, AdviseHugePage);
+    MNextHuge := eligibleEnd;
+  end;
   WrW(H0 + HCursor, newEnd);
   Result := oldEnd;
 end;
@@ -2022,7 +2057,7 @@ end;
 
 { NP pages: the shortest free run that holds them (its rest stays a
   run), else fresh pages. Dirty is 1 when they held something. }
-function AllocRun(H0, NP: Integer; var Dirty: Integer): Integer;
+function AllocRun(H0, NP: Integer; PackedCopy: Boolean; var Dirty: Integer): Integer;
 var
   t, i, r, best, m: Integer;
 begin
@@ -2051,7 +2086,7 @@ begin
   end;
   if r = 0 then
   begin
-    Result := AllocPages(H0, NP);
+    Result := AllocPages(H0, NP, PackedCopy);
     Exit;
   end;
   UnlinkRun(H0, r);
@@ -2147,9 +2182,9 @@ begin
   end;
   dirty := 0;
   if gc <> 0 then
-    base := AllocRun(H0, NPages, dirty)
+    base := AllocRun(H0, NPages, SC >= PackedEntryStart, dirty)
   else
-    base := AllocPages(H0, NPages);
+    base := AllocPages(H0, NPages, SC >= PackedEntryStart);
   if base = 0 then
     Exit;
   sp := NewSpanRec(H0);
@@ -2561,6 +2596,14 @@ begin
   size := RdW(RdW(h0 + HClass2Size) + cls * 8);
   npages := RdW(RdW(h0 + HClass2Pages) + cls * 8);
   ProbeAllocLock(h0);
+  { As in Go runtime/mcache.go, each P refills its own cache.
+    Concurrent writers can fault the same huge page. Count only
+    consecutive packed refills from one P towards early advice. }
+  if (k >= PackedEntryStart) and (MPackedCache <> Integer(MC)) then
+  begin
+    MPackedCache := Integer(MC);
+    MPackedBytes := 0;
+  end;
   sp := 0;
   if gc then
   begin
@@ -2700,7 +2743,7 @@ begin
     e := Base + RdW(sp + SNPages) * PageSize;
     if e = RdW(h0 + HCursor) then
     begin
-      if AllocPages(h0, k) = e then
+      if AllocPages(h0, k, False) = e then
         Result := 1;
     end
     else if gc then
@@ -4742,7 +4785,7 @@ end;
   two hundred times took twice the time of the program that kept it. }
 procedure Scavenge(H0: Integer);
 var
-  target, t, i, b, r, len: Integer;
+  target, t, i, b, r, len, base, stop, lo, hi: Integer;
 begin
   target := RdW(H0 + HGoal);
   if target >= RdW(H0 + HFreeDirty) then
@@ -4763,12 +4806,29 @@ begin
     begin
       if RdW(r + SReleased) = 0 then
       begin
+        { A released hole may next hold a sparse object. Revoke
+          eligibility at chunk granularity, but discard only free
+          pages and any unused tail faulted by the last dense span.
+          Only the run itself contributes to release accounting. }
+        base := RdW(r + SBase);
         len := RdW(r + SNPages) * PageSize;
-        SysMadvise(RdW(r + SBase), len, 4);
-        WrW(r + SReleased, 1);
-        WrW(r + SNeedZero, 0);
-        WrW(H0 + HFreeDirty, RdW(H0 + HFreeDirty) - len);
-        WrW(H0 + HReleased, RdW(H0 + HReleased) + len);
+        stop := base + len;
+        lo := base and MHugePageMask;
+        hi := ((stop - 1) and MHugePageMask) - MHugePageMask;
+        { Later cursor growth must not promote a released hole in
+          the same chunk, even when the new span completes it. }
+        if hi > MNextHuge then MNextHuge := hi;
+        if hi > RdW(H0 + HMapEnd) then hi := RdW(H0 + HMapEnd);
+        if hi >= RdW(H0 + HCursor) then MPackedBytes := 0;
+        SysMadvise(lo, hi - lo, AdviseNoHugePage);
+        if stop = RdW(H0 + HCursor) then stop := hi;
+        if SysMadvise(base, stop - base, AdviseDontNeed) = 0 then
+        begin
+          WrW(r + SReleased, 1);
+          WrW(r + SNeedZero, 0);
+          WrW(H0 + HFreeDirty, RdW(H0 + HFreeDirty) - len);
+          WrW(H0 + HReleased, RdW(H0 + HReleased) + len);
+        end;
       end;
       r := RdW(r + SNext);
     end;

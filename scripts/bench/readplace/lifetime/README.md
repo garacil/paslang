@@ -130,3 +130,50 @@ huge pages for the child process moved Go from 26.519 to 45.724 ms.
 P782 measured 41.399 and 41.566 ms and Rust 37.465 and 37.367 ms
 respectively. The executable and input for each language were identical
 across those two policies.
+
+## P784 dense string copies on Linux
+
+On December 11, 2026 (UTC), the programs above ran on a Ryzen 7 4800H,
+Linux 6.18.67, x86-64-v3, with Go 1.27.4 and Rust 1.100.1. The host
+allowed transparent huge pages (THP) with 2 MiB chunks. Each cell gives
+the median whole-process time in milliseconds across 24 interleaved
+rounds after two warm-ups. One worker ran on CPU 10. Four workers used
+CPUs 8, 10, 12 and 14. Each executable ran unchanged with the host
+policy and with THP disabled by its launcher for that process only
+(`prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)`).
+
+| Workload | THP | Before (P786) | P784 | Go | Rust |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4,096 live | Host | 41.198 | 27.577 | 24.909 | 37.249 |
+| 4,096 live | Off | 42.379 | 42.046 | 46.300 | 38.530 |
+| Last 64 live | Host | 5.095 | 5.096 | 19.684 | 5.380 |
+| Last 64 live | Off | 5.331 | 5.462 | 22.467 | 5.240 |
+| 512 × 65,539 bytes, one worker | Host | 24.733 | 12.384 | 13.155 | 23.103 |
+| 512 × 65,539 bytes, one worker | Off | 24.620 | 24.387 | 27.449 | 23.678 |
+| 512 × 65,539 bytes, four workers | Host | 14.440 | 14.213 | 32.853 | 10.111 |
+| 512 × 65,539 bytes, four workers | Off | 14.116 | 13.987 | 16.382 | 9.949 |
+
+For the 4,096 live copies, the table below shows the middle half of
+the timings, median minor faults and median peak resident memory.
+The final column gives the range of maximum anonymous huge-page
+coverage observed in three separate samples of each process's
+`/proc/PID/smaps`. Linux can decline a huge-page request.
+
+| Program | THP | Middle half (ms) | Minor faults | Peak KiB | Huge MiB observed |
+| --- | --- | ---: | ---: | ---: | ---: |
+| P786 | Host | 40.604–43.120 | 14,736 | 58,160 | 0 |
+| P784 | Host | 26.662–29.272 | 3,253.5 | 59,248 | 40–46 |
+| Go | Host | 24.165–26.411 | 474 | 66,018 | 60–62 |
+| Rust | Host | 36.818–38.655 | 13,796 | 56,988 | 0 |
+| P786 | Off | 41.242–45.111 | 14,736 | 58,160 | 0 |
+| P784 | Off | 41.139–43.054 | 14,736.5 | 58,160 | 0 |
+| Go | Off | 45.442–47.806 | 15,031 | 60,804 | 0 |
+| Rust | Off | 36.819–38.944 | 13,796 | 56,988 | 0 |
+
+For a stream of packed copies from one processor, paslang now requests
+a huge page as the first span enters a fresh chunk after filling at
+least half the previous one with packed spans. The 64-result ring
+kept its 3,504 KiB peak. Switching processors resets the density
+count. In the four-worker test, applying early advice across caches
+took 27.292 ms in a separate trial. With the reset, the middle half
+was 13.621–14.686 ms, overlapping the previous 13.606–14.798 ms.

@@ -35,6 +35,71 @@ begin
 end.
 """
 
+# Packed copy spans are handed out a few slots at a time. Stop inside a
+# newly entered chunk, before the next span could finish it. No test
+# assumes that the kernel can actually supply a huge page.
+GROWTH_PROGRAM = """program growth;
+uses pasheap;
+const
+  Chunk = PMD_BYTES;
+  N = 65539;
+var
+  rows: array of string;
+  sparse, growth: array of Byte;
+  reply: string;
+
+procedure Fill;
+var
+  src: string;
+  i, last: Integer;
+begin
+  src := StringOfChar('a', N);
+  SetLength(rows, 10 * Chunk div N);
+  for i := 0 to High(rows) do
+  begin
+    rows[i] := Copy(src, 1, N);
+    last := Integer(@rows[i][N]);
+    if (i * N >= 6 * Chunk) and (last mod Chunk < Chunk div 8) then
+    begin
+      WriteLn(Integer(@rows[0][1]), ' ', last);
+      ReadLn(reply);
+      SetLength(sparse, 3 * Chunk + 16384);
+      sparse[High(sparse)] := 11;
+      WriteLn(Integer(@sparse[High(sparse)]));
+      ReadLn(reply);
+      if (sparse[0] <> 0) or (sparse[High(sparse)] <> 11) then Halt(2);
+      if (GcCollect <> 1) or (HeapCheck <> 0) then Halt(3);
+      if (rows[0][1] <> 'a') or (rows[i][N] <> 'a') then Halt(4);
+      Exit;
+    end;
+  end;
+  Halt(5);
+end;
+
+begin
+  if not GcConfigure(-1, 1048576) then Halt(1);
+  Fill;
+  rows := nil;
+  sparse := nil;
+  if (GcCollect <> 1) or (GcCollect <> 1) or (HeapCheck <> 0) then Halt(6);
+  WriteLn(HeapStat(4), ' ', HeapStat(6));
+  ReadLn(reply);
+  { Too large for the sparse tail alone. Reuse the dropped copies. }
+  SetLength(sparse, 4 * Chunk);
+  if (sparse[0] <> 0) or (sparse[High(sparse)] <> 0) then Halt(7);
+  sparse[High(sparse)] := 17;
+  WriteLn(Integer(@sparse[0]), ' ', HeapStat(4), ' ', HeapStat(6));
+  ReadLn(reply);
+  { Extend the cursor past the partially released chunk. }
+  SetLength(growth, 8 * Chunk);
+  growth[High(growth)] := 29;
+  WriteLn(Integer(@growth[0]));
+  ReadLn(reply);
+  if growth[High(growth)] <> 29 then Halt(9);
+  if (sparse[High(sparse)] <> 17) or (HeapCheck <> 0) then Halt(8);
+end.
+"""
+
 TIMER_PROGRAM = """program timerusage;
 var reply: string; p: Integer;
 function TimerMapping: Integer;
@@ -176,9 +241,72 @@ def check_image(argv, large, sparse=None):
                 p.communicate(timeout=5)
 
 
+def check_growth(argv, pmd, workers):
+    env = dict(os.environ, PASLANG_MAXPROCS=str(workers))
+    page = os.sysconf('SC_PAGE_SIZE')
+    with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as p:
+        def snapshot():
+            if not select.select([p.stdout], [], [], 30)[0]:
+                raise RuntimeError(f'{argv}: heap growth timed out')
+            line = p.stdout.readline()
+            if not line:
+                raise RuntimeError(f'{argv}: exit {p.wait(timeout=5)}: {p.stderr.read()!r}')
+            return list(map(int, line.split()))
+
+        def advance():
+            p.stdin.write(b'\n')
+            p.stdin.flush()
+
+        try:
+            first, last = snapshot()
+            if last - first < 5 * pmd or last % pmd >= pmd // 8:
+                raise RuntimeError(f'{argv}: unexpected packed span addresses {first}, {last}')
+            if 'hg' not in vm_pages(p.pid, [last])[0][0]:
+                raise RuntimeError(f'{argv}: dense growth reached {last:#x} before huge-page advice')
+            advance()
+            tail, = snapshot()
+            if 'nh' not in vm_pages(p.pid, [tail])[0][0]:
+                raise RuntimeError(f'{argv}: speculative advice reached the sparse tail')
+            advance()
+            released, free = snapshot()
+            if not 6 * pmd <= released <= free:
+                raise RuntimeError(f'{argv}: dropped {released} of {free} free bytes')
+            # Full chunks in the middle held only the dropped strings.
+            start = (first // pmd + 1) * pmd
+            count = (last // pmd * pmd - start) // page
+            if present_pages(p.pid, start, count):
+                raise RuntimeError(f'{argv}: dropped strings still resident')
+            advance()
+            base, remaining, unused = snapshot()
+            if not (first - pmd <= base < last and
+                    4 * pmd <= released - remaining < 5 * pmd and
+                    free - unused == released - remaining):
+                raise RuntimeError(f'{argv}: reuse at {base:#x}, {released, free, remaining, unused}')
+            if 'nh' not in vm_pages(p.pid, [base + pmd])[0][0]:
+                raise RuntimeError(f'{argv}: sparse reuse retained huge-page advice')
+            if present_pages(p.pid, base, 4 * pmd // page) > 4:
+                raise RuntimeError(f'{argv}: sparse reuse populated untouched pages')
+            advance()
+            fresh, = snapshot()
+            if fresh <= tail or fresh // pmd != tail // pmd:
+                raise RuntimeError(f'{argv}: missed the released tail {tail:#x} at {fresh:#x}')
+            if 'nh' not in vm_pages(p.pid, [tail])[0][0]:
+                raise RuntimeError(f'{argv}: cursor growth promoted a released hole')
+            out, err = p.communicate(b'\n', timeout=30)
+            if p.returncode or out or err:
+                raise RuntimeError(f'{argv}: exit={p.returncode}, output={out!r}, error={err!r}')
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=5)
+
+
 def check(compiler, sdk, work, qemu, pmd):
     source = work / 'heapusage.paslang'
     source.write_text(PROGRAM.replace('PMD_BYTES', str(pmd)))
+    growth = work / 'growth.paslang'
+    growth.write_text(GROWTH_PROGRAM.replace('PMD_BYTES', str(pmd)))
     timer_source = work / 'timerusage.paslang'
     timer_source.write_text(TIMER_PROGRAM)
     for target, units, launch in (('amd64', sdk, []), ('arm64', sdk / 'a64', [str(qemu)])):
@@ -189,6 +317,12 @@ def check(compiler, sdk, work, qemu, pmd):
         sparse = sparse_addresses(image)
         for large in (False, True):
             check_image(launch + [str(image)], large, sparse)
+        if pmd == 2097152:
+            dense = work / f'{target}-growth'
+            subprocess.run([compiler, '-target', target, '-cpu', 'base', '-Fu', units,
+                            '-o', dense, growth], check=True, timeout=90)
+            for workers in (1, 4):
+                check_growth(launch + [str(dense)], pmd, workers)
         timer = work / f'{target}-timer'
         subprocess.run([compiler, '-target', target, '-cpu', 'base', '-Fu', units,
                         '-o', timer, timer_source], check=True, timeout=90)

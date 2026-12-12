@@ -145,6 +145,11 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 65,536 arrays of 64 integers, score phase (P786) | 2.778 | 2.771 | **1.460** |
 | 65,536 arrays of 64 integers, pointer held locally (P786) | 6.019 | 9.960 | **3.640** |
 | 65,536 arrays of 64 integers, pointer held globally (P786) | 19.846 | 17.659 | **3.662** |
+| 4,096 private string copies, all held, host THP policy (P784) | 27.577 | **24.909** | 37.249 |
+| 4,096 private string copies, all held, THP disabled (P784) | 42.046 | 46.300 | **38.530** |
+| 4,096 private string copies, last 64 held (P784) | **5.096** | 19.684 | 5.380 |
+| 512 copies of 65,539 bytes, one worker (P784) | **12.384** | 13.155 | 23.103 |
+| 512 copies of 65,539 bytes, four workers (P784) | 14.213 | 32.853 | **10.111** |
 
 These December 7–11, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
@@ -153,6 +158,8 @@ The P783 programs check that a pointer to a local array keeps its identity while
 When a program publishes a string array’s address solely to compare it later, paslang reused displaced buffers and reduced the 64-slot ring from 33.493 to 7.410 ms. Rust took 5.650 ms. [P785 measurements and allocation counts](scripts/bench/aggregateidentity/README.md#p785-string-buffer-reuse)
 
 P786 times the integer fill and score in separate 128-array batches. The local and published rows time the full process, where each score seeds the next fill. [Programs, checksums and timing intervals](scripts/bench/aggregateidentity/README.md#p786-integer-array-fill)
+
+P784 measures Linux transparent huge pages (THP) on the same input with the host policy and with THP disabled for the process. The host allowed huge pages. The 4,096 live copies took 33% less time than before, with a 1,088 KiB increase in peak memory. [Page faults, memory and timing intervals](scripts/bench/readplace/lifetime/README.md#p784-dense-string-copies-on-linux)
 
 ### Data structures, hashing and parsing
 

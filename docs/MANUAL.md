@@ -15314,9 +15314,22 @@ The linked map table is in code-address order; the runtime retains its
 defensive startup sorting for compatible objects that need it.
 
 The main routine starts with a 1 MiB moving stack on both targets.
-The heap uses base pages for a partially assigned huge-page chunk.
-Once the allocator has assigned the whole chunk to spans, it makes
-that range eligible for Linux transparent huge pages.
+
+The heap starts with base pages. The allocator normally asks Linux to
+use transparent huge pages once it has assigned a whole chunk to spans.
+For dense string copies it can ask earlier. When packed spans from one
+processor's cache cover at least half the preceding chunk, the allocator
+makes the next chunk eligible as soon as a packed span enters it, before
+the first write. A switch between caches resets the count. The kernel
+can still use base pages. If the copies stop early, at most one partially
+assigned chunk can have extra resident pages.
+
+When the collector returns a free run to Linux, it requests base pages
+for the affected chunks. A later sparse allocation can reuse the hole
+without bringing the entire chunk back into memory. Release statistics
+count the free bytes successfully discarded, excluding unused space
+past the allocation cursor.
+
 At process entry, the runtime asks Linux to use base pages for its
 sparse collector and scheduler tables. A small program can touch a few
 words in several tables without allocating a huge page for each one.
