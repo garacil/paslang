@@ -1927,6 +1927,10 @@ AtomicStore(lock, 0);
 
 ### Vectors: V128 and V256
 
+Ordinary `for` loops that combine integers from an array with `+`, `xor`,
+`and` or `or` can use vectors automatically. The section on `for` loops
+explains when this is safe. You can also use vector types directly.
+
 `V128` and `V256` are 16 and 32 bytes that the vector words work on lane
 by lane, in the machine's vector registers: lanes of 8, 16, 32 or 64
 bits, as the word's name says. Everything a record can do they do: a
@@ -2567,11 +2571,35 @@ second, as they do in Go and in Rust, which keep the loop
 gets no delay now and calls `Sleep`. A `for x in` with no body, a
 `while` and a `repeat` stay loops: the last two work their condition
 out at every pass and may never end. In ordinary compiled code the
-scheduler can interrupt the routine by signal (§19). A simple counted
-loop such as `for i := 0 to n do x := x xor i` compares the counter
-directly with the saved limit. The comparison comes before the next
-step, so a loop ending at `High(Integer)` or `Low(Integer)` stops
-without stepping past that value.
+scheduler can interrupt the routine by signal (§19).
+A simple counted loop compares the counter directly
+with the saved limit before stepping. This allows either endpoint to be
+the extreme value of its type.
+
+The compiler recognizes an integer reduction when the only statement in
+the loop combines a private accumulator with the counter or one array
+element. For example, `for i := a to b do x := x xor i` can use just the
+two endpoints. The XOR from zero through `n` repeats the pattern `n`,
+`1`, `n + 1`, `0` according to the low two bits of `n`. Combining two
+such results cancels the values outside the interval. Integer addition,
+`and` and `or` also have exact formulas. In a routine that the scheduler
+can interrupt by signal, the cost of these reductions is independent
+of the number of counter values.
+
+For `for i := a to b do x := x + data[i]`, the compiler can read several
+integers at once after proving the range safe. It combines four independent
+vectors, then any remaining complete vectors and finally the individual
+elements left over. The same applies to `xor`, `and` and `or`. The target
+selected by `-cpu` determines the vector width. On amd64 the compiler
+uses SSE2 or AVX2, and on arm64 it uses NEON. Integer sums wrap at the
+accumulator's width. A sum that widens each element or adds floating-point
+values keeps its original order.
+
+Both forms support `to` and `downto`. An empty range leaves the counter
+and accumulator unchanged. A completed loop leaves the counter at the
+limit. If the range check fails, the scalar loop reports the first invalid
+index in traversal order. The compiler skips these transformations with
+`-debug` or `-checkptr`, or when an alias could observe intermediate writes.
 
 The compiler can split an innermost `for` into groups of up to 1,024
 iterations to check array bounds at both ends or to process a safe

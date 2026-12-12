@@ -138,12 +138,22 @@ crossed a 64-byte fetch boundary in either hot loop.
 | `x := x xor i` | 507.485 | 471.473 | 471.790 | 80.033 |
 | `x := x + (i and x)` | 940.195 | 940.261 | 940.456 | 939.202 |
 
-The scalar XOR loop now steps, combines, compares and branches in four
+In P756 the scalar XOR loop stepped, combined, compared and branched in four
 instructions. Removing the extra work every 1,024 iterations cut its
 median by 7.1%, bringing it level with Go. Rust's vector loop combines
 16 values per iteration. The second loop depends on the preceding sum
 at every step. Its median changed by less than 0.01% and the middle
 halves of the two paslang samples overlap.
+
+## Integer reductions (P757)
+
+[Integer reductions](reductions/README.md) repeats the original XOR with a
+runtime limit, then measures 20,000 varying intervals and 100,000 sums of
+a changing array. In the batch, paslang used the endpoints and took
+0.080 ms against 38.101 ms in Rust and 237.731 ms in Go. A Rust formula
+written by hand took 0.035 ms. For array sums, paslang and Rust emitted
+four AVX2 accumulators and their middle halves overlapped. The runner
+checks every answer and keeps the individual timings and binaries.
 
 ## Collector comparison (P698)
 

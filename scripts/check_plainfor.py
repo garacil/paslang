@@ -34,20 +34,23 @@ def direct(code, name, arm, condition):
         raise ValueError(f'{name} must compare directly with its bound: {hot}')
     if any(re.match(r'cmp|j|b\b|[ct]bn?z|bl |call|ldr|str', op) or '(' in op for op in hot[:-1]):
         raise ValueError(f'{name} has an extra test, branch or memory access: {hot}')
-    if name in ('fold', 'back', 'total', 'xor') and len(hot) != 3:
+    if name in ('subup', 'subdown') and len(hot) != 3:
         raise ValueError(f'{name} expects a step, one operation and a compare: {hot}')
 
 
 def check_shape(assembly, arm):
-    for name, cc in [('fold', 'lt'), ('back', 'gt'), ('total', 'lt'),
+    for name, cc in [('subup', 'lt'), ('subdown', 'gt'),
                      ('countup', 'le'), ('countdown', 'ge')]:
         direct(routine(assembly, name), name, arm, cc)
+    for name in ('fold', 'back', 'total'):
+        if '.p2align 5' in routine(assembly, name):
+            raise ValueError(f'{name} should use the endpoints')
     head = 'csel x26,' if arm else 'cmovbq '
     test = r'^  cmp x\d+, #4095\n  b\.hi (\.L\d+)$' if arm else r'^  cmpq \$4095, %r\w+\n  ja (\.L\d+)$'
     for name in ('indexed', 'mixed'):
         code = routine(assembly, name)
         guards = re.findall(test, code, re.M)
-        if code.count(head) != 1 or len(guards) != 3 or guards[1] != guards[2] or guards[0] == guards[1]:
+        if head in code or len(guards) != 3 or guards[1] != guards[2] or guards[0] == guards[1]:
             raise ValueError(f'{name} needs one run with two endpoint tests and the checked fallback')
     code = routine(assembly, 'cooperative')
     guard = 'cmp sp, x10\n  b.ls ' if arm else 'cmpq 16(%r14), %rsp\n  jbe '
@@ -75,7 +78,11 @@ def main():
             binary = build / f'{arch}-{cpu}-{name}'
             source = Path('scripts/bench/plainfor') / (name + '.paslang')
             subprocess.run([*compile_cmd, '-o', binary, source], check=True)
-            direct(routine(binary.with_suffix('.s').read_text(), 'main'), name, arm, 'lt')
+            code = routine(binary.with_suffix('.s').read_text(), 'main')
+            if name == 'carry':
+                direct(code, name, arm, 'lt')
+            elif '.p2align 5' in code:
+                raise ValueError('the XOR benchmark should use the endpoints')
         print(f'ok plain counted loops {arch}/{cpu}', flush=True)
 
 

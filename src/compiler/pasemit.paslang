@@ -1019,6 +1019,10 @@ type
     procedure CondBranch(E: PExpr; const Target: string; WhenTrue: Boolean);
     function CmpCounter(Lim: PExpr): Boolean;
     function CmpCounterR(Lim: PExpr; const R: string): Boolean;
+    function Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr): Boolean;
+    procedure JoinReduction(const Acc: TSym; Op: TBinOp);
+    procedure FoldEndpoints(Op: TBinOp);
+    function CounterReduction(S: PStmt; const Ctr: TSym): Boolean;
     function ForAcc(S: PStmt): Boolean;
     procedure ForCmp(S: PStmt; const Vs: TSym);
     procedure ForStep(S: PStmt; const Vs: TSym; Held: Boolean = False);
@@ -1031,6 +1035,10 @@ type
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
     function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
     procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
+    function ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp): Boolean;
+    procedure EmitArrayReduction(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Down: Boolean; const Body, Test: string);
+    procedure ReduceNeon(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size: LongInt; Down: Boolean);
+    procedure ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down: Boolean);
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
     procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
     function PointerRun(S: PStmt; const Ctr: TSym; out Walk: TPointerRun): Boolean;
@@ -13587,6 +13595,221 @@ begin
     Result := CmpCounterR(Lim, 'rax');
 end;
 
+{ Only the counter and a private accumulator change. In particular an
+  alias through the input array must never observe intermediate stores.
+  As in Go's ssacompile/prove.go, rely on the induction variable only
+  inside its loop. The parser saves a nonconstant limit before entry. }
+function TEmitter.Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr): Boolean;
+var
+  putSt: PStmt;
+  e: PExpr;
+begin
+  Result := False;
+  if FDebug or FCheckPtr or not IsIntId(Ctr.Typ) then Exit;
+  putSt := S^.Body;
+  if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
+    putSt := putSt^.Stmts[0];
+  if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') or
+    (putSt^.Dest = nil) or (putSt^.Dest^.Kind <> ekVar) then Exit;
+  e := putSt^.E;
+  if (e = nil) or (e^.Kind <> ekBin) or not (e^.Bin in [boAdd, boAnd, boOr, boXor]) or
+    (e^.L = nil) or (e^.L^.Kind <> ekVar) or (e^.R = nil) or
+    not SameSym(e^.L^.Name, putSt^.Dest^.Name) or
+    not TryFindSym(putSt^.Dest^.Name, Acc) or (Acc.Typ <> putSt^.Dest^.Typ) or
+    (Acc.Typ <> e^.Typ) or (Acc.Typ <> e^.L^.Typ) or
+    not IsIntId(Acc.Typ) or
+    SamePlace(Acc, Ctr) or not PromoCand(Acc) or not PromoCand(Ctr) then Exit;
+  Op := e^.Bin;
+  Arg := e^.R;
+  Result := True;
+end;
+
+{ Join a nonempty fold in x0 or rax to the original seed. Only the low
+  bits of a modular sum matter. A promoted narrow value stays canonical. }
+procedure TEmitter.JoinReduction(const Acc: TSym; Op: TBinOp);
+var
+  dest, ins: string;
+begin
+  dest := Acc.Reg;
+  if dest = '' then
+  begin
+    if FArm then dest := 'x2' else dest := 'rdx';
+    LoadWordVar(Acc, dest);
+  end;
+  if FArm then
+  begin
+    case Op of
+      boAdd: ins := 'add';
+      boAnd: ins := 'and';
+      boOr: ins := 'orr';
+    else ins := 'eor';
+    end;
+    Line('  ' + ins + ' ' + dest + ', ' + dest + ', x0');
+  end
+  else
+  begin
+    case Op of
+      boAdd: ins := 'addq';
+      boAnd: ins := 'andq';
+      boOr: ins := 'orq';
+    else ins := 'xorq';
+    end;
+    Line('  ' + ins + ' %rax, %' + dest);
+  end;
+  CanonReg(dest, Acc.Typ);
+  if Acc.Reg = '' then StoreWordVar(Acc, dest);
+end;
+
+{ The inclusive endpoints A and B arrive in x0/x1 or rax/rcx.
+  XOR through N cycles through N, 1, N+1, 0. Select N or 1 by parity,
+  then toggle bit zero by bit one. Aligned groups of four cancel even
+  across zero. For addition, subtract A*(A-1)/2 from B*(B+1)/2.
+  Halve the even factor before multiplying, without forming B+1 at
+  High(Integer) or dividing a wrapped product. For AND/OR the highest
+  differing bit and every bit below it take both values in the interval.
+  The common prefix survives. Handle equal endpoints before BSR. }
+procedure TEmitter.FoldEndpoints(Op: TBinOp);
+var
+  same: string;
+begin
+  if Op = boXor then
+  begin
+    if FArm then
+    begin
+      Line('  sub x0, x0, #1');
+      Line('  mov x3, #1');
+      Line('  eor x2, x0, x1');
+      Line('  tst x0, #1');
+      Line('  csel x0, x0, x3, eq');
+      Line('  tst x1, #1');
+      Line('  csel x1, x1, x3, eq');
+      Line('  ubfx x2, x2, #1, #1');
+      Line('  eor x0, x0, x1');
+      Line('  eor x0, x0, x2');
+    end
+    else
+    begin
+      Line('  decq %rax');
+      Line('  movl $1, %esi');
+      Line('  movq %rax, %rdx');
+      Line('  xorq %rcx, %rdx');
+      Line('  testq %rsi, %rax');
+      Line('  cmovneq %rsi, %rax');
+      Line('  testq %rsi, %rcx');
+      Line('  cmovneq %rsi, %rcx');
+      Line('  shrq $1, %rdx');
+      Line('  andq %rsi, %rdx');
+      Line('  xorq %rcx, %rax');
+      Line('  xorq %rdx, %rax');
+    end;
+  end
+  else if Op = boAdd then
+  begin
+    if FArm then
+    begin
+      Line('  sub x2, x0, #1');
+      Line('  asr x0, x0, #1');
+      Line('  orr x2, x2, #1');
+      Line('  and x3, x1, #1');
+      Line('  add x3, x3, x1, asr #1');
+      Line('  orr x1, x1, #1');
+      Line('  mul x2, x2, x0');
+      Line('  mul x0, x1, x3');
+      Line('  sub x0, x0, x2');
+    end
+    else
+    begin
+      Line('  leaq -1(%rax), %rdx');
+      Line('  sarq $1, %rax');
+      Line('  orq $1, %rdx');
+      Line('  imulq %rax, %rdx');
+      Line('  movq %rcx, %rax');
+      Line('  movq %rcx, %rsi');
+      Line('  sarq $1, %rax');
+      Line('  andq $1, %rsi');
+      Line('  orq $1, %rcx');
+      Line('  addq %rsi, %rax');
+      Line('  imulq %rcx, %rax');
+      Line('  subq %rdx, %rax');
+    end;
+  end
+  else
+  begin
+    same := Lab;
+    if FArm then
+    begin
+      Line('  eor x1, x1, x0');
+      Line('  cbz x1, ' + same);
+      Line('  clz x1, x1');
+      Line('  mov x2, #-2');
+      Line('  eor x1, x1, #63');
+      Line('  lsl x2, x2, x1');
+      if Op = boAnd then Line('  and x0, x0, x2')
+      else Line('  orn x0, x0, x2');
+    end
+    else
+    begin
+      Line('  xorq %rax, %rcx');
+      JumpCC('eq', same);
+      BsrQ('rcx', 'rcx');
+      Line('  movq $-2, %rdx');
+      Line('  shlq %cl, %rdx');
+      if Op = boAnd then Line('  andq %rdx, %rax')
+      else
+      begin
+        Line('  notq %rdx');
+        Line('  orq %rdx, %rax');
+      end;
+    end;
+    Line(same + ':');
+  end;
+end;
+
+function TEmitter.CounterReduction(S: PStmt; const Ctr: TSym): Boolean;
+var
+  acc, lim: TSym;
+  arg: PExpr;
+  op: TBinOp;
+  skip, last: string;
+begin
+  Result := False;
+  if not FAsyncOK or not Reduction(S, Ctr, acc, op, arg) or (arg^.Kind <> ekVar) or
+    (arg^.Typ <> Ctr.Typ) or not SameSym(arg^.Name, Ctr.Name) then Exit;
+  if (S^.E2^.Kind <> ekInt) and ((S^.E2^.Kind <> ekVar) or
+    not TryFindSym(S^.E2^.Name, lim) or lim.ByRef or lim.Boxed or (lim.Up <> 0) or
+    (lim.Typ <> Ctr.Typ) or SamePlace(lim, Ctr) or SamePlace(lim, acc)) then Exit;
+  skip := Lab;
+  EmitExpr(S^.E);
+  if FArm then
+  begin
+    last := 'x1';
+    if S^.Down then
+    begin
+      Line('  mov x1, x0');
+      last := 'x0';
+    end;
+  end
+  else
+  begin
+    last := 'rcx';
+    if S^.Down then
+    begin
+      Line('  movq %rax, %rcx');
+      last := 'rax';
+    end;
+  end;
+  if S^.E2^.Kind = ekInt then LoadImmR(last, S^.E2^.Num)
+  else LoadWordVar(lim, last);
+  if FArm then Line('  cmp x0, x1')
+  else Line('  cmpq %rcx, %rax');
+  JumpCC('gt', skip);
+  StoreWordVar(Ctr, last);
+  FoldEndpoints(op);
+  JoinReduction(acc, op);
+  Line(skip + ':');
+  Result := True;
+end;
+
 function TEmitter.ForAcc(S: PStmt): Boolean;
 var
   body: PStmt;
@@ -13600,6 +13823,11 @@ begin
   if (S = nil) or (S^.Name = '') or (S^.E = nil) or (S^.E2 = nil) then
     Exit;
   ctr := FindSym(S^.Name);
+  if CounterReduction(S, ctr) then
+  begin
+    Result := True;
+    Exit;
+  end;
   if ctr.ByRef or (ctr.Up > 0) or (TSize(ctr.Typ) <> 8) then
     Exit;
   if IsNarrowId(ctr.Typ) then
@@ -14537,6 +14765,257 @@ begin
   JumpCC('', Test);
 end;
 
+{ Reuse the scalar index proof, including the saved length of a slice.
+  Extension commutes with the three bitwise operations. For addition
+  the packed lane must have the accumulator's width. }
+function TEmitter.ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp): Boolean;
+var
+  base: TSym;
+  td: TTypeDef;
+begin
+  Result := False;
+  if (Length(FVPromo) <> 0) or not Reduction(S, Ctr, Acc, Op, Elem) then Exit;
+  if (Elem^.Kind = ekUn) and (Elem^.Un = uoConv) and (Elem^.Typ = TyInteger) then
+    Elem := Elem^.L;
+  if (Elem = nil) or (Elem^.Kind <> ekIndex) or not IsIntId(Elem^.Typ) or
+    (Elem^.L = nil) or (Elem^.L^.Kind <> ekVar) or (Elem^.R = nil) or
+    (Elem^.R^.Kind <> ekVar) or (Elem^.R^.Typ <> Ctr.Typ) or
+    not SameSym(Elem^.R^.Name, Ctr.Name) or not TryFindSym(Elem^.L^.Name, base) or
+    (base.Typ <> Elem^.L^.Typ) or base.Boxed or base.InBox or (base.Up <> 0) or
+    ((Elem^.Typ <> Acc.Typ) and ((Op = boAdd) or (Acc.Typ <> TyInteger))) then Exit;
+  td := FTypes[base.Typ];
+  if (td.Elem <> Elem^.Typ) or not OrdSimple(Elem, 0) then Exit;
+  if IsDyn(base.Typ) then
+    Result := SliceProven(Elem)
+  else
+    Result := (TKind(base.Typ) = tykArray) and not IsStr(base.Typ) and
+      (td.Hi - td.Lo >= 16 div TSize(td.Elem) - 1) and IndexInRange(Elem^.R, td.Lo, td.Hi);
+end;
+
+{ Pack four independent reductions as rustc does for core/slice/iter/macros.rs.
+  The load group is like Go's crypto/internal/fips140/subtle/xor_arm64.s.
+  Each complete group advances the cursor, never a partial vector. The
+  scalar loop keeps its original index and seed on a failed proof.
+  At Test, Ctr is the last consumed element. ForRunTail steps towards
+  any remaining scalar elements or the next cooperative poll. }
+procedure TEmitter.EmitArrayReduction(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Down: Boolean; const Body, Test: string);
+var
+  key, cursor, top, tail, oneVec, finish, left, right: string;
+  size, width, shift: LongInt;
+begin
+  size := TSize(Elem^.Typ);
+  width := 16;
+  if not FArm and HasFeat(CpuFeatBit('avx2', False)) then width := 32;
+  shift := Pow2Log(width div size);
+  case Op of
+    boAdd: key := 'add' + IntToStr(size * 8);
+    boAnd: key := 'and';
+    boOr: key := 'or';
+  else key := 'xor';
+  end;
+  top := Lab;
+  tail := Lab;
+  oneVec := Lab;
+  finish := Lab;
+  EmitLoc(Elem^.PosLine);
+  EmitWordBase(Elem, 0);
+  cursor := OrdPool(0);
+  left := FChunkReg;
+  right := Ctr.Reg;
+  if Down then
+  begin
+    left := Ctr.Reg;
+    right := FChunkReg;
+  end;
+  if FArm then
+  begin
+    Line('  sub x1, ' + left + ', ' + right);
+    Line('  add x1, x1, #1');
+    Line('  and x2, x1, #' + IntToStr((width div size) - 1));
+    Line('  lsr x1, x1, #' + IntToStr(shift));
+    Line('  cbz x1, ' + Body);
+    Line('  and x3, x1, #3');
+    Line('  lsr x1, x1, #2');
+    if Down then Line('  add ' + cursor + ', ' + cursor + ', #' + IntToStr(size));
+    ReduceNeon(key, cursor, top, tail, oneVec, finish, size, Down);
+    if Down then Line('  add ' + Ctr.Reg + ', ' + FChunkReg + ', x2')
+    else Line('  sub ' + Ctr.Reg + ', ' + FChunkReg + ', x2');
+    if Acc.Typ <> Elem^.Typ then CanonReg('x0', Elem^.Typ);
+  end
+  else
+  begin
+    Line('  movq %' + left + ', %rcx');
+    Line('  subq %' + right + ', %rcx');
+    Line('  incq %rcx');
+    Line('  movl %ecx, %edx');
+    Line('  andl $' + IntToStr((width div size) - 1) + ', %edx');
+    Line('  shrq $' + IntToStr(shift) + ', %rcx');
+    JumpCC('eq', Body);
+    Line('  movl %ecx, %eax');
+    Line('  andl $3, %eax');
+    if Down then Line('  addq $' + IntToStr(size) + ', %' + cursor);
+    Line('  shrq $2, %rcx');
+    ReduceX86(key, cursor, top, tail, oneVec, finish, size, width, Down);
+    Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
+    if Down then Line('  addq %rdx, %' + Ctr.Reg)
+    else Line('  subq %rdx, %' + Ctr.Reg);
+    if Acc.Typ <> Elem^.Typ then CanonReg('rax', Elem^.Typ);
+  end;
+  JoinReduction(Acc, Op);
+  JumpCC('', Test);
+end;
+
+{ Arm DDI 0487 C7.2 ADD/AND/ORR/EOR, EXT, MOVI and LDP. The byte
+  rotation pairs the lower half with the upper half at each step. }
+procedure TEmitter.ReduceNeon(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size: LongInt; Down: Boolean);
+var
+  ins, arr, init: string;
+  k: LongInt;
+begin
+  arr := '.' + VecArr(VecLane(Key));
+  ins := '  ' + VecNeon(Key) + ' ';
+  if Key = 'and' then init := '#255' else init := '#0';
+  Line('  movi v0.16b, ' + init);
+  Line('  cbz x1, ' + Tail);
+  for k := 1 to 3 do Line('  movi v' + IntToStr(k) + '.16b, ' + init);
+  AlignLoop;
+  Line(Top + ':');
+  if Down then Line('  sub ' + Cursor + ', ' + Cursor + ', #64');
+  Line('  ldp q4, q5, [' + Cursor + ']');
+  Line('  ldp q6, q7, [' + Cursor + ', #32]');
+  for k := 0 to 3 do
+    Line(ins + 'v' + IntToStr(k) + arr + ', v' + IntToStr(k) + arr + ', v' + IntToStr(k + 4) + arr);
+  if not Down then Line('  add ' + Cursor + ', ' + Cursor + ', #64');
+  Line('  subs x1, x1, #1');
+  JumpCC('ne', Top);
+  Line(ins + 'v0' + arr + ', v0' + arr + ', v1' + arr);
+  Line(ins + 'v2' + arr + ', v2' + arr + ', v3' + arr);
+  Line(ins + 'v0' + arr + ', v0' + arr + ', v2' + arr);
+  Line(Tail + ':');
+  Line('  cbz x3, ' + Finish);
+  Line(OneVec + ':');
+  if Down then Line('  ldr q4, [' + Cursor + ', #-16]!')
+  else Line('  ldr q4, [' + Cursor + '], #16');
+  Line(ins + 'v0' + arr + ', v0' + arr + ', v4' + arr);
+  Line('  subs x3, x3, #1');
+  JumpCC('ne', OneVec);
+  Line(Finish + ':');
+  k := 8;
+  while k >= Size do
+  begin
+    Line('  ext v1.16b, v0.16b, v0.16b, #' + IntToStr(k));
+    Line(ins + 'v0' + arr + ', v0' + arr + ', v1' + arr);
+    k := k div 2;
+  end;
+  Line('  fmov x0, d0');
+end;
+
+{ Intel SDM vol. 2, packed integer operations, MOVDQU and PSRLDQ.
+  SSE2 needs an unaligned load before its two-operand operation.
+  VEX arithmetic can read unaligned input directly. }
+procedure TEmitter.ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down: Boolean);
+var
+  ins, init, reg, r, mem, step: string;
+  k: LongInt;
+  wide: Boolean;
+begin
+  wide := Width = 32;
+  if Key = 'and' then init := 'cmpeq32' else init := 'xor';
+  if wide then
+  begin
+    reg := '%ymm';
+    ins := '  ' + VecAvx(Key) + ' ';
+    init := '  ' + VecAvx(init) + ' ';
+  end
+  else
+  begin
+    reg := '%xmm';
+    ins := '  ' + VecSse(Key) + ' ';
+    init := '  ' + VecSse(init) + ' ';
+  end;
+  { Neither vector initialization changes the flags from the shift. }
+  for k := 0 to 3 do
+  begin
+    r := reg + IntToStr(k);
+    if wide then Line(init + r + ', ' + r + ', ' + r)
+    else Line(init + r + ', ' + r);
+    if k = 0 then JumpCC('eq', Tail);
+  end;
+  step := '$' + IntToStr(4 * Width) + ', %' + Cursor;
+  AlignLoop;
+  Line(Top + ':');
+  if Down then Line('  subq ' + step);
+  for k := 0 to 3 do
+  begin
+    mem := IntToStr(k * Width) + '(%' + Cursor + ')';
+    r := reg + IntToStr(k);
+    if wide then Line(ins + mem + ', ' + r + ', ' + r)
+    else
+    begin
+      Line('  movdqu ' + mem + ', %xmm4');
+      Line(ins + '%xmm4, ' + r);
+    end;
+  end;
+  if not Down then Line('  addq ' + step);
+  Line('  decq %rcx');
+  JumpCC('ne', Top);
+  if wide then
+  begin
+    Line(ins + '%ymm1, %ymm0, %ymm0');
+    Line(ins + '%ymm3, %ymm2, %ymm2');
+    Line(ins + '%ymm2, %ymm0, %ymm0');
+  end
+  else
+  begin
+    Line(ins + '%xmm1, %xmm0');
+    Line(ins + '%xmm3, %xmm2');
+    Line(ins + '%xmm2, %xmm0');
+  end;
+  Line(Tail + ':');
+  Line('  testl %eax, %eax');
+  JumpCC('eq', Finish);
+  Line(OneVec + ':');
+  step := '$' + IntToStr(Width) + ', %' + Cursor;
+  if Down then Line('  subq ' + step);
+  if wide then Line(ins + '(%' + Cursor + '), %ymm0, %ymm0')
+  else
+  begin
+    Line('  movdqu (%' + Cursor + '), %xmm4');
+    Line(ins + '%xmm4, %xmm0');
+  end;
+  if not Down then Line('  addq ' + step);
+  Line('  decl %eax');
+  JumpCC('ne', OneVec);
+  Line(Finish + ':');
+  if wide then
+  begin
+    Line('  vextracti128 $1, %ymm0, %xmm1');
+    Line(ins + '%xmm1, %xmm0, %xmm0');
+  end;
+  k := 8;
+  while k >= Size do
+  begin
+    if wide then
+    begin
+      Line('  vpsrldq $' + IntToStr(k) + ', %xmm0, %xmm1');
+      Line(ins + '%xmm1, %xmm0, %xmm0');
+    end
+    else
+    begin
+      Line('  movdqu %xmm0, %xmm1');
+      Line('  psrldq $' + IntToStr(k) + ', %xmm1');
+      Line(ins + '%xmm1, %xmm0');
+    end;
+    k := k div 2;
+  end;
+  if wide then
+  begin
+    Line('  vmovq %xmm0, %rax');
+    Line('  vzeroupper');
+  end
+  else Line('  movq %xmm0, %rax');
+end;
+
 { A single ordered addition. A promoted local holds each sum, and a
   fact or the run's bounds proof covers every indexed load. }
 function TEmitter.OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
@@ -14700,7 +15179,8 @@ var
   elem: PExpr;
   top, head, body, test, brk, ftop, fbody, ftest, fillx, oldfill, oldctr: string;
   bound: string;
-  strip, fact, ordered, affine, walking: Boolean;
+  strip, fact, ordered, affine, walking, packedFold, grouped: Boolean;
+  foldOp: TBinOp;
   walk: TPointerRun;
   recurrence: TAffineFill;
   proofs: array of TProof;
@@ -14770,14 +15250,16 @@ begin
     FProvNarrow := IsNarrowId(vs.Typ);
     ProofScanS(S^.Body);
     FProvOn := True;
-    ordered := OrderedSum(S, vs, elem, sum);
+    packedFold := ArrayReduction(S, vs, elem, sum, foldOp);
+    ordered := (not packedFold) and OrderedSum(S, vs, elem, sum);
     affine := AffineFill(S, vs, recurrence);
     FProvOn := False;
     proofs := FProv;
     FProv := nil;
     FProvCtr := '';
     walking := (Length(proofs) = 0) and PointerRun(S, vs, walk);
-    strip := (not FAsyncOK) or (Length(proofs) <> 0) or ordered or affine or walking;
+    grouped := packedFold or ordered or affine;
+    strip := (not FAsyncOK) or (Length(proofs) <> 0) or grouped or walking;
     if not strip then
     begin
       if PlainOrd(S^.E2, limit) then
@@ -14818,7 +15300,7 @@ begin
     EmitExpr(S^.E2);
     { Signal-preemptible reductions need no guard between groups.
       A cooperative reduction still polls after at most 1024 elements. }
-    if (ordered or affine) and FAsyncOK then
+    if grouped and FAsyncOK then
     begin
       if FArm then
         Line('  mov ' + FChunkReg + ', x0')
@@ -14839,10 +15321,11 @@ begin
       FProvNarrow := IsNarrowId(vs.Typ);
       ProofTests(vs.Reg, FChunkReg, body);
     end;
-    if ordered or affine then
+    if grouped then
     begin
       FProvOn := True;
-      if affine then EmitAffineFill(recurrence, vs, body, test)
+      if packedFold then EmitArrayReduction(elem, sum, vs, foldOp, S^.Down, body, test)
+      else if affine then EmitAffineFill(recurrence, vs, body, test)
       else EmitOrderedSum(elem, sum, vs, body, test);
       FProvOn := False;
     end
