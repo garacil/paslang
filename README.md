@@ -23,8 +23,10 @@ Source files use the `.paslang` extension.
 Run `paslangc` or `paslangc -h` to see the compiler release, concise
 usage summary and build example. Use `paslangc --help <topic>` for a
 focused reference and `paslangc -v` for version, target and processor
-metadata. Help is plain
-text; errors go to standard error with a failing exit status.
+metadata. Help is plain text. Errors go to standard error with a failing
+exit status. For an invalid assignment such as `F(1) := 2`, the compiler
+explains why the destination cannot be written and points to its line
+and column.
 [Compiler help](docs/HELP.md)
 
 ## What the language has

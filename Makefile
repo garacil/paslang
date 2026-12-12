@@ -1475,6 +1475,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	@python3 -I scripts/check_sqlite_sync.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_accept_registration.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_reproducible.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
+	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" amd64
 	@python3 -I scripts/check_output_names.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_int_prefix.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_httpunixproxy.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
@@ -2880,7 +2881,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	echo "==== 1.0.116 rejects: bits, operands, Booleans, declarations ===="; \
 	$(OUTDIR)/paslangc testdata/units/visu.paslang; \
 	$(OUTDIR)/paslangc testdata/units/visd.paslang; \
-	for f in 'notplace:+= needs a variable at 22:8' \
+	for f in 'notplace:cannot assign to the result of a call at 22:3' \
 	  'narrow:Integer needs a conversion to Byte at 22:3' \
 	  'realnand:nand does not take a real at 22:8' \
 	  'realrol:rol does not take a real at 22:8' \
@@ -2917,9 +2918,9 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	  'viewbig:a view of 2 bytes on Byte of 1 at 23:8' \
 	  'viewrec:a view of 16 bytes on a record of 8 at 23:9' \
 	  'viewval:a view of this value as array[0..7] of Byte needs a variable at 23:10' \
-	  'viewwrite:a view that is written needs a variable whose place calls no routine at 23:3' \
-	  'incexpr:Inc needs a variable at 23:7' \
-	  'parenplace:a variable is expected before := at 23:11' \
+	  'viewwrite:cannot assign to an expression at 23:3' \
+	  'incexpr:Inc needs a variable, got an expression at 23:7' \
+	  'parenplace:cannot assign to an expression at 23:3' \
 	  'saferawview:safe code does not reach through an untyped Pointer at 23:8' \
 	  'realconv:a real becomes Integer through Trunc or Round; x as Integer sees its bits at 22:15' \
 	  'realbyte:a real becomes Byte through Trunc or Round; x as Byte sees its bits at 22:13' \
@@ -6818,6 +6819,7 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 
 check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
+	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(A64DIR)" arm64 $(QEMU_A64)
 	@set -e; \
 	for cpu in base max; do \
 	  model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \

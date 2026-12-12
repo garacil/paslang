@@ -11,6 +11,31 @@ b26slice, b31map and b44fma. The other 35 programs and 195 sections still
 need audited Rust twins. An explicitly requested unsupported Rust section is
 refused before building. It is never counted as a win.
 
+## Assignment diagnostics (P763)
+
+On 2026-12-12 the [build probe](build.py) generated 32 functions with
+seeds 763000 through 763023. For the rejection case, add an integer
+identity function `F` before the first function and insert `F(1) := 2`
+immediately before the final print, using each language's spelling.
+The valid case uses the original generator and its checksum.
+
+Median wall time in milliseconds on a Ryzen 7 4800H, Linux amd64, CPUs
+2–5. Each round shuffled the eight compiler and input combinations.
+Two warmups preceded the 24 rounds. The clock covers compiler invocation
+through link or rejection. Running the valid binaries and verifying
+their output took place outside the clock.
+
+| Input | Previous paslang | paslang | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Valid program | 158.601 | 157.133 | 202.603 | 218.867 |
+| Invalid destination | 65.165 | 56.291 | 55.789 | 58.727 |
+
+Both paslang builds used `-cpu v3`. Go 1.27.4 used `GOAMD64=v3` and a
+warm build cache. Rust 1.100.1 used optimization level 3 and
+`target-cpu=x86-64-v3`. The middle halves of the rejection times for
+paslang and Go overlap. Each valid paslang build produced identical
+assembly, object and executable bytes before and after the change.
+
 ## Channel selection and integer-to-Double conversion
 
 - **P762 and P772.** Two buffered channels alternate a million integer receives into a Double. The comparison records the sum, native amd64 timings and the size of the select routine on both targets. [Selected receives](selectrecv/README.md)

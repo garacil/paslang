@@ -831,6 +831,18 @@ Each instruction is one machine instruction on a register (`rolb`,
 `rorw`, `sarq`; `ror`, `asr` on arm64); a byte or a halfword rotation
 on arm64 is two shifts and an `orr`.
 
+An assignment needs a writable destination. If `F` returns an integer,
+`F(1) := 2` and `(F(1)) += 2` both try to change a temporary value.
+The compiler reports `cannot assign to the result of a call` at the
+line and column where the destination starts. To keep the result and
+change it, write `x := F(1)` and then update `x`.
+
+A pointer returned by a function can still point to a variable.
+`Ptr()^ := 2` writes to that variable. Likewise, `Values()[0] += 1`
+updates the first element when `Values` returns a dynamic array.
+A record or fixed array returned by value is a copy. Store it in a
+variable before changing its fields or elements.
+
 Every binary operator has a compound assignment, `x op= e`, which is
 `x := x op e` with the same rules: `i += 5`, `s += 'lang'`, `d /= 4`,
 `q *= 3`, `m xor= k`, `x rol= 3`, `mask andnot= bit`, `i div= 2`. So
