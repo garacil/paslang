@@ -2167,6 +2167,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	echo ok debug; \
 	echo "==== debug console ===="; \
 	$(OUTDIR)/paslangc -debug -Fu $(BUILDDIR) -o $(BUILDDIR)/debug2 testdata/debug2.paslang; \
+	python3 -IB scripts/check_debug_attach.py $(BUILDDIR)/debug2 --debug-attach; \
 	DEBUG2_ENV=yes timeout 60 $(BUILDDIR)/debug2 --debug-mode one two < testdata/debug2.in > $(BUILDDIR)/debug2.got 2>&1; \
 	diff -u testdata/debug2.out $(BUILDDIR)/debug2.got; \
 	DEBUG2_ENV=yes timeout 60 $(BUILDDIR)/debug2 --debug-mode < testdata/debug2run.in > $(BUILDDIR)/debug2run.got 2>&1; \
@@ -8236,6 +8237,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	echo ok debug-arm; \
 	echo "==== debug console arm64 ===="; \
 	$(OUTDIR)/paslangc -target arm64 -debug -Fu $(BUILDDIR)/a64 -o $(BUILDDIR)/debug2-arm testdata/debug2.paslang; \
+	python3 -IB scripts/check_debug_attach.py $(QEMU_A64) $(BUILDDIR)/debug2-arm --debug-attach; \
 	DEBUG2_ENV=yes timeout 120 $(QEMU_A64) $(BUILDDIR)/debug2-arm --debug-mode one two < testdata/debug2.in > $(BUILDDIR)/debug2-arm.got 2>&1; \
 	diff -u testdata/debug2.out $(BUILDDIR)/debug2-arm.got; \
 	s=@paslang-debug2attach-arm-$$$$; \

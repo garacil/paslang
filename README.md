@@ -106,8 +106,10 @@ text; errors go to standard error with a failing exit status.
   commands (break, step, next, continue, print, backtrace, list), and
   Ctrl-C stops it; `./prog --debug-listen <socket>` waits for a console
   that `./prog --debug-attach <socket>` or `pasdbg` opens from another
-  terminal. Underneath, a line protocol on a Unix socket: routines,
-  frames, variables and their values, breakpoints, stepping.
+  terminal. The [attached console](docs/MANUAL.md#the-console) reports
+  the end of the program even if it exits before acknowledging a
+  `continue`, `step` or `next` command. The Unix socket protocol exposes
+  routines, frames, variables, breakpoints and stepping.
 
 `examples/` has HTTP, DNS, FTP, NTP, WebSocket, chat, terminal and proxy
 servers, each with a self-test of thousands of clients in one process.

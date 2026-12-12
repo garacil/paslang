@@ -22,6 +22,12 @@ The line replay compares captured loop variables with direct record-field
 input. A buffered-channel workload checks the evaluated indices and every
 value delivered into a field. [Programs and measurements](readplace/README.md)
 
+## Attached debugger
+
+[The final resume reply](debugattach/README.md) measures the time from
+the peer's decision to close or acknowledge `continue` until the console
+reports that the program ended. The driver checks the full transcript.
+
 ## First network poll and socket echo
 
 The firstpoll programs time two successive 64-byte echoes on separate Unix

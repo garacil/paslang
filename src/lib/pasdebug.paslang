@@ -1243,6 +1243,7 @@ end;
 
 type
   TStrs = array of string;
+  TReply = (replyFailed, replyOk, replyClosed);
 
 var
   KC: Integer;           { the connection to the program's debugger }
@@ -1299,26 +1300,45 @@ begin
   end;
 end;
 
-{ A request and its reply: the lines before "ok", True; the lines up to
-  an "error: ...", which they end with, False. }
-function Ask(const Req: string; out Lines: TStrs): Boolean;
+{ Keep a failed send and a server error distinct from a missing reply
+  after a complete send, as in Go's net/rpc/client.go (send and input).
+  Resume wakes the routine before replying, so it can finish first. }
+function Request(const Req: string; out Lines: TStrs): TReply;
 var
   l: string;
+  n: Integer;
 begin
-  Result := False;
+  Result := replyFailed;
   Lines := nil;
   if KGone then
     Exit;
-  if TcpWrite(KC, Req + #10) < 0 then
+  if TcpWrite(KC, Req + #10) <> Length(Req) + 1 then
   begin
     KGone := True;
     Exit;
+  end;
+  { TcpReadLine also returns False for a reset or a truncated line.
+    Only a zero-byte first read is EOF before any reply. Keep the
+    bytes for the normal line reader, including fragmented replies. }
+  if Length(KBuf) = 0 then
+  begin
+    SetLength(KBuf, 1024);
+    n := PasIoRead(KC, @KBuf[1], Length(KBuf), 0);
+    if n <= 0 then
+    begin
+      KBuf := '';
+      KGone := True;
+      if n = 0 then
+        Result := replyClosed;
+      Exit;
+    end;
+    SetLength(KBuf, n);
   end;
   while TcpReadLine(KC, KBuf, l) do
   begin
     if l = 'ok' then
     begin
-      Result := True;
+      Result := replyOk;
       Exit;
     end;
     SetLength(Lines, Length(Lines) + 1);
@@ -1327,6 +1347,11 @@ begin
       Exit;
   end;
   KGone := True;
+end;
+
+function Ask(const Req: string; out Lines: TStrs): Boolean;
+begin
+  Result := Request(Req, Lines) = replyOk;
 end;
 
 procedure Show(const Lines: TStrs);
@@ -1659,13 +1684,18 @@ begin
         else
           line := 'next';
         Interrupted := False;
-        if Ask(line + ' g' + IntToStr(KCur), ls) then
-        begin
-          KLast := line;
-          WaitStop(0);
-        end
-        else
-          Show(ls);
+        case Request(line + ' g' + IntToStr(KCur), ls) of
+          replyOk:
+            begin
+              KLast := line;
+              WaitStop(0);
+            end;
+          replyClosed:
+            { The in-process console reports completion in finalization. }
+            if not Owned then
+              WriteLn('the program ended');
+          replyFailed: Show(ls);
+        end;
       end;
     end
     else if cmd = 'stop' then

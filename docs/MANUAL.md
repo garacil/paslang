@@ -16220,6 +16220,13 @@ the program ended
 | `quit` | `q` | leaves: under `--debug-mode` the program ends; otherwise it runs on without its breaks |
 | `help` | `h` | the commands |
 
+After `continue`, `step` or `next`, an attached console prints
+`the program ended` once if the program exits. The program can finish
+before the debugger sends `ok`. Once the console has sent the whole
+command, it treats an end of stream before any reply as completion.
+A rejected command leaves the console at the prompt. A new stop shows
+the source line, and `run` reconnects to the restarted program.
+
 An empty line repeats `continue`, `step`, `next` or `list`. Any other
 line, or `raw` and a request, goes to the program's debugger as it is.
 While the program runs, Ctrl-C stops every routine at its next
