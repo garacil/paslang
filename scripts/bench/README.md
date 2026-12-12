@@ -107,6 +107,44 @@ between them. `make check` reads the assembly paslangc writes for
 `empty.paslang` on both machines (`check-forgone`,
 `scripts/check_forgone.py`): its main block has no branch back.
 
+## Counted loops with a body (P756)
+
+[`plainfor/`](plainfor/) compares two loops from 0 through a runtime
+limit of 2,000,000,000. Each starts with `x = 1`. The timer covers the
+loop and the program prints its final value. The runner checks every
+result, discards one warm-up per binary and rotates the execution order.
+On an x86-64-v3 host with an installed SDK, run from the repository root
+on an otherwise quiet machine.
+
+```sh
+out=$PWD/build/plainfor-bench
+src=scripts/bench/plainfor
+mkdir -p "$out/paslang" "$out/go" "$out/rust"
+for case_name in xor carry; do
+  paslangc -cpu v3 -o "$out/paslang/$case_name" "$src/$case_name.paslang"
+  GOAMD64=v3 go build -o "$out/go/$case_name" "$src/$case_name.go"
+  rustc --edition=2021 -O -C target-cpu=x86-64-v3 -o "$out/rust/$case_name" "$src/$case_name.rs"
+done
+python3 -I "$src/compare.py" "$out" --cpu 2 --rounds 16
+```
+
+Median milliseconds on 2026-12-12, Ryzen 7 4800H, logical CPU 2, HPET,
+16 measured runs per binary. The original comparison also rotated the
+previous paslang build into the same rounds. Neither paslang nor Go
+crossed a 64-byte fetch boundary in either hot loop.
+
+| Update | Before P756 | P756 | Go 1.27.4-X:nodwarf5 | Rust 1.100.1 |
+|---|---:|---:|---:|---:|
+| `x := x xor i` | 507.485 | 471.473 | 471.790 | 80.033 |
+| `x := x + (i and x)` | 940.195 | 940.261 | 940.456 | 939.202 |
+
+The scalar XOR loop now steps, combines, compares and branches in four
+instructions. Removing the extra work every 1,024 iterations cut its
+median by 7.1%, bringing it level with Go. Rust's vector loop combines
+16 values per iteration. The second loop depends on the preceding sum
+at every step. Its median changed by less than 0.01% and the middle
+halves of the two paslang samples overlap.
+
 ## Collector comparison (P698)
 
 The [collector benchmarks](gc/README.md) measure object replacement in Paslang,

@@ -295,6 +295,12 @@ type
     Lo, Hi, C: Int64;
   end;
 
+  TPointerRun = record
+    PutSt: PStmt;
+    LoadExpr: PExpr;  { nil for a byte fill }
+    Ptr, Acc: TSym;
+  end;
+
   TAffineFill = record
     Elem: PExpr;
     Seed: TSym;
@@ -554,6 +560,7 @@ type
     FRunL: TStmtArray;      { the run's statements, FRunL[FRunA..FRunZ] }
     FKeepAs: LongInt;       { IsleBack weighs a variable as kept (1) or free (0), -1 as it is }
     FRunA, FRunZ: SizeInt;
+    FWeighLimits: Boolean;  { count the limit once per pass in a plain loop }
     FScanLoop: LongInt;     { the place of the run's loop it is in, -1 none }
     FIslePos: array of LongInt;  { island K's place in the run }
     FIsleLoA, FIsleLoB: array of LongInt;  { the run's loop around it, from A to B, -1 none }
@@ -1017,15 +1024,16 @@ type
     procedure ForStep(S: PStmt; const Vs: TSym; Held: Boolean = False);
     function LimitPlain(Lim: PExpr): Boolean;
     procedure ForChunk(S: PStmt; const R, CH, L, T: string);
-    procedure AccCmp(S: PStmt; const R: string);
+    procedure AccCmp(S: PStmt; const R, Bound: string);
     procedure AccStep(S: PStmt; const R: string);
-    function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string): Boolean;
+    function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym): Boolean;
+    procedure EmitByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string);
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
     function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
     procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
     procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
-    function PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
+    function PointerRun(S: PStmt; const Ctr: TSym; out Walk: TPointerRun): Boolean;
     procedure EmitFor(S: PStmt);
     procedure ForEnter(S: PStmt; const Skip: string);
     procedure JumpCC(const CC, L: string);
@@ -1049,7 +1057,9 @@ type
     function HasLoop(S: PStmt): Boolean;
     function PureIntE(E: PExpr): Boolean;
     function PureIntS(S: PStmt): Boolean;
-    function HasInnerFor(S: PStmt): Boolean;
+    function MayNeedRun(S: PStmt): Boolean;
+    function HasInnerFor(S: PStmt; RunsOnly: Boolean = True): Boolean;
+    function DirectLimit(E: PExpr): Boolean;
     function HasContinue(S: PStmt): Boolean;
     function RunLimit(E: PExpr; Body: PStmt): Boolean;
     function RunStep(St: PStmt; const N: string; out C: Int64): Boolean;
@@ -1058,6 +1068,7 @@ type
     function EmitLoopRun(S: PStmt): Boolean;
     procedure RunEnd(E: PExpr; const V: string; Up: Boolean);
     function WritesVar(S: PStmt; const N: string): Boolean;
+    procedure ForBackEdge(S: PStmt; const Counter, Bound, Top: string);
     procedure ForRunTail(S: PStmt; const Vs: TSym; const Top, Brk: string);
     function NamesVar(E: PExpr; const N: string): Boolean;
     function InPlaceSpine(E: PExpr; const N: string): Boolean;
@@ -1141,7 +1152,7 @@ type
     function PromoExprOK(E: PExpr): Boolean;
     function PromoLValOK(D: PExpr): Boolean;
     function PromoStmtOK(S: PStmt; InLoop: Boolean): Boolean;
-    procedure StartPromoScan;
+    procedure StartPromoScan(WeighLimits: Boolean);
     function PromoPlaceIndex(const S: TSym): SizeInt;
     procedure IndexPromoPlace(const S: TSym; I: SizeInt);
     procedure PromoAdd(const N: string; W: Boolean; Weight: LongInt);
@@ -13583,7 +13594,7 @@ var
   e: PExpr;
   neg, addK: Boolean;
   k: Int64;
-  head, top, bodyL, brk, skip, ctrR: string;
+  head, top, bodyL, brk, skip, ctrR, limit: string;
 begin
   Result := False;
   if (S = nil) or (S^.Name = '') or (S^.E = nil) or (S^.E2 = nil) then
@@ -13646,14 +13657,29 @@ begin
     Line('  movq %rax, %rcx');
     LoadPlain(acc, 'rax');
   end;
-  { The loop of EmitFor: stop on the limit, a preemption test a run; a
-    loop that does not run changes nothing. }
-  AccCmp(S, ctrR);
+  { A cooperative loop polls once per run. In signal-preemptible
+    code keep the final limit itself in the run register (P756). }
+  limit := '';
+  if FAsyncOK and not ((S^.E2^.Kind = ekInt) and DirectLimit(S^.E2)) then
+  begin
+    if FArm then
+      limit := 'x3'
+    else
+      limit := 'rdx';
+    if S^.E2^.Kind = ekInt then
+      LoadImmR(limit, S^.E2^.Num)
+    else
+      LoadPlain(ls, limit);
+  end;
+  AccCmp(S, ctrR, limit);
   if S^.Down then
     JumpCC('lt', skip)
   else
     JumpCC('gt', skip);
-  JumpCC('', head);
+  if FAsyncOK then
+    JumpCC('', bodyL)
+  else
+    JumpCC('', head);
   AlignLoop;
   Line(top + ':');
   AccStep(S, ctrR);
@@ -13676,7 +13702,6 @@ begin
       Line('  sub x0, x0, x1')
     else
       Line('  add x0, x0, x1');
-    Line('  cmp x1, x3');
   end
   else
   begin
@@ -13686,37 +13711,44 @@ begin
       Line('  subq %rcx, %rax')
     else
       Line('  addq %rcx, %rax');
-    Line('  cmpq %rdx, %rcx');
   end;
+  if not FAsyncOK then
+  begin
+    if FArm then limit := 'x3' else limit := 'rdx';
+  end;
+  AccCmp(S, ctrR, limit);
   if S^.Down then
     JumpCC('gt', top)
   else
     JumpCC('lt', top);
-  AccCmp(S, ctrR);
-  if S^.Down then
-    JumpCC('le', brk)
-  else
-    JumpCC('ge', brk);
-  AccStep(S, ctrR);
-  Line(head + ':');
-  EmitStackCheck(head, '16');
-  if FArm then
+  if not FAsyncOK then
   begin
-    if S^.E2^.Kind = ekInt then
-      LoadImmR('x4', S^.E2^.Num)
+    AccCmp(S, ctrR, '');
+    if S^.Down then
+      JumpCC('le', brk)
     else
-      LoadPlain(FindSym(S^.E2^.Name), 'x4');
-    ForChunk(S, 'x1', 'x3', 'x4', 'x5');
-  end
-  else
-  begin
-    if S^.E2^.Kind = ekInt then
-      LoadImmR('rsi', S^.E2^.Num)
+      JumpCC('ge', brk);
+    AccStep(S, ctrR);
+    Line(head + ':');
+    EmitStackCheck(head, '16');
+    if FArm then
+    begin
+      if S^.E2^.Kind = ekInt then
+        LoadImmR('x4', S^.E2^.Num)
+      else
+        LoadPlain(FindSym(S^.E2^.Name), 'x4');
+      ForChunk(S, 'x1', 'x3', 'x4', 'x5');
+    end
     else
-      LoadPlain(FindSym(S^.E2^.Name), 'rsi');
-    ForChunk(S, 'rcx', 'rdx', 'rsi', '');
+    begin
+      if S^.E2^.Kind = ekInt then
+        LoadImmR('rsi', S^.E2^.Num)
+      else
+        LoadPlain(FindSym(S^.E2^.Name), 'rsi');
+      ForChunk(S, 'rcx', 'rdx', 'rsi', '');
+    end;
+    JumpCC('', bodyL);
   end;
-  JumpCC('', bodyL);
   Line(brk + ':');
   StorePlain(acc);
   if FArm then
@@ -13729,9 +13761,16 @@ end;
 
 { ForAcc's counter in R against the limit, a constant or a plain
   variable: the flags of counter - limit. }
-procedure TEmitter.AccCmp(S: PStmt; const R: string);
+procedure TEmitter.AccCmp(S: PStmt; const R, Bound: string);
 begin
-  if FArm then
+  if Bound <> '' then
+  begin
+    if FArm then
+      Line('  cmp ' + R + ', ' + Bound)
+    else
+      Line('  cmpq %' + Bound + ', %' + R);
+  end
+  else if FArm then
   begin
     if (S^.E2^.Kind = ekInt) and (S^.E2^.Num >= 0) and (S^.E2^.Num <= 4095) then
       Line('  cmp ' + R + ', #' + IntToStr(S^.E2^.Num))
@@ -14154,12 +14193,10 @@ end;
   The promoted offset is invariant and cannot alias a byte in the output.
   Keep a crossing run scalar: a fault on the next page must expose every
   earlier store and both induction variables at that iteration. }
-function TEmitter.ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string): Boolean;
+function TEmitter.ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym): Boolean;
 var
   valueExpr, idx, offset: PExpr;
   bias: TSym;
-  table, sym: string;
-  i: SizeInt;
 begin
   Result := False;
   if (Ctr.Typ <> TyInteger) or ((not FArm) and RdiLent) or
@@ -14185,8 +14222,14 @@ begin
         (bias.Reg = '') then Exit;
   end;
   if (idx^.Kind <> ekVar) or not SameSym(idx^.Name, Ctr.Name) then Exit;
-  { ForChunk's final conditional move/select preserves the distance flags. }
-  JumpCC('lo', Body);
+  Result := True;
+end;
+
+procedure TEmitter.EmitByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string);
+var
+  table, sym: string;
+  i: SizeInt;
+begin
   if FArm then
   begin
     Line('  and x0, ' + ptr.Reg + ', #4095');
@@ -14228,7 +14271,6 @@ begin
     Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
   end;
   JumpCC('', Test);
-  Result := True;
 end;
 
 { Reduce 1024 consecutive UInt32s into a machine integer, modulo 2^64.
@@ -14599,7 +14641,7 @@ begin
   JumpCC('', Test);
 end;
 
-function TEmitter.PointerRun(S: PStmt; const Ctr: TSym; const Body, Test: string): Boolean;
+function TEmitter.PointerRun(S: PStmt; const Ctr: TSym; out Walk: TPointerRun): Boolean;
 var
   putSt, step: PStmt;
   rhs, loadExpr: PExpr;
@@ -14620,8 +14662,11 @@ begin
     (step^.E = nil) or (step^.E^.Kind <> ekInt) or
     not TryFindSym(step^.Dest^.Name, ptr) or (TKind(ptr.Typ) <> tykPointer) or
     (ptr.Reg = '') then Exit;
-  if not S^.Down and (step^.E^.Num = 1) and ByteRun(putSt, Ctr, ptr, Body, Test) then
+  Walk.PutSt := putSt;
+  Walk.Ptr := ptr;
+  if not S^.Down and (step^.E^.Num = 1) and ByteRun(putSt, Ctr, ptr) then
   begin
+    Walk.LoadExpr := nil;
     Result := True;
     Exit;
   end;
@@ -14637,8 +14682,8 @@ begin
     (putSt^.Dest^.Typ <> TyInteger) or (rhs^.Typ <> TyInteger) or
     ((rhs^.R <> loadExpr) and (rhs^.R^.Typ <> TyInteger)) or
     not TryFindSym(putSt^.Dest^.Name, acc) or (acc.Reg = '') then Exit;
-  JumpCC('lo', Body);
-  SumDWordRun(putSt, loadExpr, ptr, acc, Ctr, Body, Test);
+  Walk.LoadExpr := loadExpr;
+  Walk.Acc := acc;
   Result := True;
 end;
 
@@ -14646,16 +14691,17 @@ end;
   stops on the limit and never passes it: a loop up to High(Integer)
   ends, and the counter holds the limit after a loop that ran to its
   end, as in FPC (P100; it held the limit plus one, and a narrow counter
-  took two branches a pass). An innermost loop of a promoted region runs
-  in runs of 1024 with the preemption test once a run: an element costs
-  a step, a compare with the run's end and a branch, as in Go, whose
-  loops sysmon preempts by signal. The run's end is in FChunkReg. }
+  took two branches a pass). As in Go's ssacompile/looprotate.go, one
+  comparison at the bottom suffices. Only a cooperative poll, a proof or
+  a grouped operation needs a separate end in FChunkReg (P756). }
 procedure TEmitter.EmitFor(S: PStmt);
 var
-  vs, sum: TSym;
+  vs, sum, limit: TSym;
   elem: PExpr;
   top, head, body, test, brk, ftop, fbody, ftest, fillx, oldfill, oldctr: string;
-  strip, fact, ordered, affine: Boolean;
+  bound: string;
+  strip, fact, ordered, affine, walking: Boolean;
+  walk: TPointerRun;
   recurrence: TAffineFill;
   proofs: array of TProof;
   fille: PExpr;
@@ -14713,15 +14759,7 @@ begin
   end;
   strip := FPromoOn and (FChunkReg <> '') and (vs.Reg <> '') and
     (not HasLoop(S^.Body)) and (not WritesVar(S^.Body, S^.Name));
-  JumpCC('', head);
-  AlignLoop;
-  Line(top + ':');
-  { P327: the test of a counter at its home against a constant or a
-    plain variable leaves it in rax or x0, and the back edge is the only
-    way to the top (continue goes to the test): the step reads it there,
-    one load a pass where b27call's loop had two, Go's one from its
-    spill slot }
-  ForStep(S, vs, (not strip) and (vs.Reg = '') and LimitPlain(S^.E2));
+  bound := '';
   if strip then
   begin
     { The indexes the body takes at counter + c whose range a run's head
@@ -14738,6 +14776,39 @@ begin
     proofs := FProv;
     FProv := nil;
     FProvCtr := '';
+    walking := (Length(proofs) = 0) and PointerRun(S, vs, walk);
+    strip := (not FAsyncOK) or (Length(proofs) <> 0) or ordered or affine or walking;
+    if not strip then
+    begin
+      if PlainOrd(S^.E2, limit) then
+      begin
+        bound := limit.Reg;
+        if bound = '' then
+        begin
+          bound := FChunkReg;
+          LoadPlain(limit, bound);
+        end;
+      end
+      else if (S^.E2^.Kind = ekInt) and not DirectLimit(S^.E2) then
+      begin
+        bound := FChunkReg;
+        LoadImmR(bound, S^.E2^.Num);
+      end;
+    end;
+  end
+  else if FArm and (vs.Reg <> '') and PlainOrd(S^.E2, limit) then
+    bound := limit.Reg;
+  JumpCC('', head);
+  AlignLoop;
+  Line(top + ':');
+  { P327: the test of a counter at its home against a constant or a
+    plain variable leaves it in rax or x0, and the back edge is the only
+    way to the top (continue goes to the test): the step reads it there,
+    one load a pass where b27call's loop had two, Go's one from its
+    spill slot }
+  ForStep(S, vs, (not strip) and (vs.Reg = '') and LimitPlain(S^.E2));
+  if strip then
+  begin
     Line(body + ':');
     EmitStmt(S^.Body);
     Line(test + ':');
@@ -14775,10 +14846,17 @@ begin
       else EmitOrderedSum(elem, sum, vs, body, test);
       FProvOn := False;
     end
-    else if Length(proofs) = 0 then
+    else if walking then
     begin
-      if not PointerRun(S, vs, body, test) then JumpCC('', body);
+      { ForChunk's final conditional move/select preserves the distance flags. }
+      JumpCC('lo', body);
+      if walk.LoadExpr = nil then
+        EmitByteRun(walk.PutSt, vs, walk.Ptr, body, test)
+      else
+        SumDWordRun(walk.PutSt, walk.LoadExpr, walk.Ptr, walk.Acc, vs, body, test);
     end
+    else if Length(proofs) = 0 then
+      JumpCC('', body)
     else
     begin
       ftop := Lab;
@@ -14807,11 +14885,16 @@ begin
     EmitStackCheck(head, '16');
     EmitStmt(S^.Body);
     Line(test + ':');
-    ForCmp(S, vs);
-    if S^.Down then
-      JumpCC('gt', top)
+    if bound <> '' then
+      ForBackEdge(S, vs.Reg, bound, top)
     else
-      JumpCC('lt', top);
+    begin
+      ForCmp(S, vs);
+      if S^.Down then
+        JumpCC('gt', top)
+      else
+        JumpCC('lt', top);
+    end;
   end;
   Line(brk + ':');
   PopLoop;
@@ -14858,19 +14941,24 @@ begin
   StoreVar(S^.Name);
 end;
 
+procedure TEmitter.ForBackEdge(S: PStmt; const Counter, Bound, Top: string);
+begin
+  if FArm then
+    Line('  cmp ' + Counter + ', ' + Bound)
+  else
+    Line('  cmpq %' + Bound + ', %' + Counter);
+  if S^.Down then
+    JumpCC('gt', Top)
+  else
+    JumpCC('lt', Top);
+end;
+
 { The end of a pass in a run: on to Top while the counter is short of
   the run's end, out to Brk at the limit, else a step towards the next
   run's head, which follows. }
 procedure TEmitter.ForRunTail(S: PStmt; const Vs: TSym; const Top, Brk: string);
 begin
-  if FArm then
-    Line('  cmp ' + Vs.Reg + ', ' + FChunkReg)
-  else
-    Line('  cmpq %' + FChunkReg + ', %' + Vs.Reg);
-  if S^.Down then
-    JumpCC('gt', Top)
-  else
-    JumpCC('lt', Top);
+  ForBackEdge(S, Vs.Reg, FChunkReg, Top);
   ForCmp(S, Vs);
   if S^.Down then
     JumpCC('le', Brk)
@@ -15272,9 +15360,28 @@ begin
   Result := False;
 end;
 
-{ S holds a for without a loop inside, which EmitFor runs in runs, or
-  a while or a repeat that counts, which EmitLoopRun runs so (P283). }
-function TEmitter.HasInnerFor(S: PStmt): Boolean;
+{ Before register allocation a scalar integer body cannot use a
+  bounds proof, a pointer walk or an array reduction. EmitFor makes
+  the final decision for other bodies with the registers known. }
+function TEmitter.MayNeedRun(S: PStmt): Boolean;
+begin
+  Result := (not FAsyncOK) or not PureIntS(S^.Body);
+end;
+
+{ A variable or a constant encodable in the compare itself. }
+function TEmitter.DirectLimit(E: PExpr): Boolean;
+begin
+  Result := E^.Kind = ekVar;
+  if E^.Kind = ekInt then
+    if FArm then
+      Result := (E^.Num >= 0) and (E^.Num <= 4095)
+    else
+      Result := Fits32(E^.Num);
+end;
+
+{ LoopOwn still gives an innermost loop its own region. Only reserve
+  a register in that region if some loop can use a run end. }
+function TEmitter.HasInnerFor(S: PStmt; RunsOnly: Boolean): Boolean;
 var
   i: SizeInt;
   leaf: PExpr;
@@ -15283,21 +15390,27 @@ begin
   Result := False;
   if S = nil then
     Exit;
-  Result := True;
   if (S^.Kind = skFor) and (not HasLoop(S^.Body)) then
+  begin
+    Result := (not RunsOnly) or MayNeedRun(S);
     Exit;
+  end;
   if CountedLoop(S, leaf, up) then
+  begin
+    Result := (not RunsOnly) or (not FAsyncOK) or not DirectLimit(leaf^.R);
     Exit;
-  if HasInnerFor(S^.ThenSt) or HasInnerFor(S^.ElseSt) or HasInnerFor(S^.Body) then
+  end;
+  Result := True;
+  if HasInnerFor(S^.ThenSt, RunsOnly) or HasInnerFor(S^.ElseSt, RunsOnly) or HasInnerFor(S^.Body, RunsOnly) then
     Exit;
   for i := 0 to High(S^.Stmts) do
-    if HasInnerFor(S^.Stmts[i]) then
+    if HasInnerFor(S^.Stmts[i], RunsOnly) then
       Exit;
   for i := 0 to High(S^.Arms) do
-    if HasInnerFor(S^.Arms[i].Body) then
+    if HasInnerFor(S^.Arms[i].Body, RunsOnly) then
       Exit;
   for i := 0 to High(S^.Sels) do
-    if HasInnerFor(S^.Sels[i].Body) then
+    if HasInnerFor(S^.Sels[i].Body, RunsOnly) then
       Exit;
   Result := False;
 end;
@@ -15500,15 +15613,10 @@ begin
   Rest[k] := E^.R;
 end;
 
-{ A while or a repeat that counts runs in runs of 1024 passes with one
-  preemption test a run, as a for does (P283, P100): the test at the end
-  of a pass compares the variable with the run's end in FChunkReg, then
-  the rest of the condition; past the run's end the whole condition is
-  tested, then the guard word, and the next run's end is worked out
-  (RunEnd). The first run's end is worked out on the way in, with no
-  preemption test (the next run's head has it): a loop of a few passes
-  pays what it paid before, three instructions and a compare, and each
-  pass after the first saves the guard's compare and branch. }
+{ A counted while or repeat needs runs only to poll cooperatively or
+  to hoist a bound that costs more than a compare. Test the rest of the
+  condition in source order. At a run boundary test the full condition
+  before polling and computing another end (P283, P756). }
 function TEmitter.EmitLoopRun(S: PStmt): Boolean;
 var
   leaf: PExpr;
@@ -15521,7 +15629,7 @@ begin
   Result := False;
   if (not FPromoOn) or (FChunkReg = '') then
     Exit;
-  if not CountedLoop(S, leaf, up) then
+  if not CountedLoop(S, leaf, up) or (FAsyncOK and DirectLimit(leaf^.R)) then
     Exit;
   vs := FindSym(leaf^.L^.Name);
   if vs.Reg = '' then
@@ -18609,6 +18717,12 @@ begin
     n := 0;
     park := 'rdx';
   end;
+  { A second flat emission can assign the pointer base to a register
+    that the first body left unused. A different expression plan must
+    not then park its left operand there (P756, idxscale.Ptr). Exclude
+    occupied registers as in Go ssacompile/regalloc.go, allocReg. }
+  if FFlat and (FFlatTry = 1) and RegTaken(FFlatForce, park) then
+    Exit;
   EmitExpr(E^.L);
   if FArm then
   begin
@@ -35351,8 +35465,9 @@ begin
   end;
 end;
 
-procedure TEmitter.StartPromoScan;
+procedure TEmitter.StartPromoScan(WeighLimits: Boolean);
 begin
+  FWeighLimits := WeighLimits;
   FPromo := nil;
   New(FFatWritten);
   New(FPromoGlobals);
@@ -35807,8 +35922,12 @@ begin
       PromoScanE(S^.Args[i], w);
   end;
   PromoScanE(S^.E, w);
-  { An innermost for compares with its limit once a run (EmitFor). }
-  if (S^.Kind = skFor) and (not HasLoop(S^.Body)) then
+  { Count the limit at loop frequency when the run register has
+    become available for variables. With runs the limit can borrow
+    their register. In a region with calls favour the values that live
+    across them: promoting the limit can force extra spills at every
+    call (as in pasheap.ProbeOldEdge). }
+  if (not FWeighLimits) and (S^.Kind = skFor) and (not HasLoop(S^.Body)) then
     PromoScanE(S^.E2, Weight)
   else
     PromoScanE(S^.E2, w);
@@ -37156,7 +37275,7 @@ end;
   vector variables (EmitRegion). }
 function TEmitter.LoopOwn(S: PStmt): Boolean;
 begin
-  Result := HasLoop(S) and PromoStmtOK(S, False) and (HasInnerFor(S) or VecInS(S));
+  Result := HasLoop(S) and PromoStmtOK(S, False) and (HasInnerFor(S, False) or VecInS(S));
 end;
 
 { S, if a and b then s with no else, a calling nothing and b calling,
@@ -37822,7 +37941,12 @@ begin
   FRunToEnd := False;
   run := FStraight;
   FStraight := False;
-  StartPromoScan;
+  inner := False;
+  { a region with islands keeps no run's end: a call would take it }
+  for k := A to Z do
+    if HasInnerFor(L[k]) and (Length(FIsles) = 0) then
+      inner := True;
+  StartPromoScan((not inner) and (Length(FIsles) = 0));
   FDescStore := False;
   if run then
   begin
@@ -37901,17 +38025,9 @@ begin
     FVCand := nil;
   end;
   base := FScratchOff - FPinned;
-  { An innermost for keeps the end of its run of 1024 in a register of
-    its own (EmitFor), set aside first: it saves a compare and a branch
-    at every pass of the hottest loop, more than any variable's load.
-    It is r11 on amd64 and x26 on arm64. }
+  { Reserve r11 or x26 for a run end only where a loop may need it. }
   FChunkReg := '';
   FChunkSave := 0;
-  inner := False;
-  { a region with islands keeps no run's end: a call would take it }
-  for k := A to Z do
-    if HasInnerFor(L[k]) and (Length(FIsles) = 0) then
-      inner := True;
   nfMax := 3;
   nkMax := 8;
   if inner then
@@ -44781,7 +44897,7 @@ begin
     eight times a loop level), the heaviest into the registers nothing
     saves }
   SetLength(wt, Length(own));
-  StartPromoScan;
+  StartPromoScan(not inner);
   if Pr.Body^.Kind = skBlock then
   begin
     for i := 0 to High(Pr.Body^.Stmts) do

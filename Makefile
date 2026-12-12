@@ -1429,7 +1429,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -3429,7 +3429,10 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	sed -n '/^p_f[.]0_8_deeploop:/,/cfi_endproc/p' $(BUILDDIR)/regs_s.s > $(BUILDDIR)/regs_p.s; \
 	test $$(grep -c 'movq %rsi, %rax' $(BUILDDIR)/regs_p.s) -eq 0; \
 	sed -n '/^p_f[.]0_7_selloop:/,/cfi_endproc/p' $(BUILDDIR)/regs_s.s > $(BUILDDIR)/regs_c.s; \
-	test $$(grep -c cmov $(BUILDDIR)/regs_c.s) -ge 2; \
+	: SelLoop selects a3 when a1 exceeds a2. Its limit is 100 and needs no conditional move for a run end; \
+	grep -q '^  cmovgq ' $(BUILDDIR)/regs_c.s; \
+	grep -A1 -F '  cmpq $$100, %r' $(BUILDDIR)/regs_c.s | grep -q '^  jl '; \
+	test $$(grep -c '^  cmovbq ' $(BUILDDIR)/regs_c.s) -eq 0; \
 	echo ok regs
 	@set -e; \
 	: P530: the Huffman codes of the deflater are whole for every table of frequencies, within their limit and with a length for each symbol, testdata/flatelen is what scripts/gen_flatelen.py writes; \
@@ -6439,6 +6442,10 @@ check-forgone: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  echo "ok forgone $$profile"; \
 	done
 
+.PHONY: check-plainfor
+check-plainfor: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
+	@python3 -I scripts/check_plainfor.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/plainfor-tests
+
 # P755: the variable a for, a for x in, a ReadLn or the recv of a select
 # names. What the four refuse, each with its words, for both machines: a
 # field, a member of a with's record or of Self, a part of a variable
@@ -7172,8 +7179,11 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	grep -qE 'add x[0-9]+, x17, x[0-9]+, lsl #3' $(BUILDDIR)/leaform-off8-arm.s || { echo "leaform-arm.s: Off8 is not a move and one add"; exit 1; }; \
 	if grep -q 'mul ' $(BUILDDIR)/leaform-off8-arm.s; then echo "leaform-arm.s: Off8 multiplies"; exit 1; fi; \
 	awk '/^p_f[.]0_4_base:/,/cfi_endproc/' $(BUILDDIR)/leaform-arm.s | grep -qE 'add x[0-9]+, x[0-9]+, x[0-9]+, lsl #2' || { echo "leaform-arm.s: Base is not one add"; exit 1; }; \
-	test $$(awk '/^p_f[.]0_4_loop:/,/cfi_endproc/' $(BUILDDIR)/leaform-arm.s | grep -cE 'add x(19|2[0-6]), x(19|2[0-6]), x(19|2[0-6]), lsl #[123]') -eq 4 || { echo "leaform-arm.s: the loop of Loop has not four adds with a shift"; exit 1; }; \
-	if awk '/^p_f[.]0_4_loop:/,/cfi_endproc/' $(BUILDDIR)/leaform-arm.s | grep -q 'mul '; then echo "leaform-arm.s: Loop multiplies"; exit 1; fi; \
+	: Loop keeps its sums in registers, including caller-saved registers in a frameless routine. Check all four shifts in order; \
+	awk '/^p_f[.]0_4_loop:/,/cfi_endproc/' $(BUILDDIR)/leaform-arm.s > $(BUILDDIR)/leaform-loop-arm.s; \
+	shifts=$$(sed -nE 's/^  add (x([0-8]|19|2[0-6])), \1, x([0-8]|19|2[0-6]), lsl #([123])$$/\4/p' $(BUILDDIR)/leaform-loop-arm.s | tr -d '\n'); \
+	test "$$shifts" = 3213 || { echo "leaform-arm.s: expected four in-place adds with shifts 3, 2, 1, 3 in Loop"; exit 1; }; \
+	if grep -q 'mul ' $(BUILDDIR)/leaform-loop-arm.s; then echo "leaform-arm.s: Loop multiplies"; exit 1; fi; \
 	awk '/^p_f[.]0_4_back:/,/cfi_endproc/' $(BUILDDIR)/leaform-arm.s > $(BUILDDIR)/leaform-back-arm.s; \
 	test $$(grep -cE 'ldr x[0-9]+, \[x[0-9]+, #-(8|16)\]' $(BUILDDIR)/leaform-back-arm.s) -eq 2 || { echo "leaform-arm.s: Back does not load at p - 8 and p - 16"; exit 1; }; \
 	if grep -qE 'sub x[0-9]+, x[0-9]+, #(8|16)$$' $(BUILDDIR)/leaform-back-arm.s; then echo "leaform-arm.s: Back subtracts before it loads"; exit 1; fi; \

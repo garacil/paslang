@@ -2566,16 +2566,22 @@ second, as they do in Go and in Rust, which keep the loop
 (`scripts/bench/emptyfor`); a program that counted to pass the time
 gets no delay now and calls `Sleep`. A `for x in` with no body, a
 `while` and a `repeat` stay loops: the last two work their condition
-out at every pass and may never end. No loop tests for preemption at
-its passes (1.1.147): a signal stops a routine that runs too long
-wherever it is (§19). A `for` whose body calls nothing and holds no
-other loop still runs in runs of 1024 passes, where the indexes it
-proves need no check, and so does a `while` or a `repeat` that counts
-(1.1.137): its condition,
-or the first test of a `while`'s `and` or of a `repeat`'s `or`,
-compares an integer variable with a limit no pass changes, and the
-body, with no loop and no `continue` in it, steps that variable towards
-the limit by a constant of 1 to 1023 once a pass, at its top level.
+out at every pass and may never end. In ordinary compiled code the
+scheduler can interrupt the routine by signal (§19). A simple counted
+loop such as `for i := 0 to n do x := x xor i` compares the counter
+directly with the saved limit. The comparison comes before the next
+step, so a loop ending at `High(Integer)` or `Low(Integer)` stops
+without stepping past that value.
+
+The compiler can split an innermost `for` into groups of up to 1,024
+iterations to check array bounds at both ends or to process a safe
+range of a pointer walk together. Routines that require cooperative
+preemption, including those with inline assembly, keep their scheduler
+checks. A counted `while` or `repeat` can also use groups to evaluate
+an invariant expression less often. A simple variable or a constant
+that fits in the comparison needs no such calculation. The remaining
+conditions still run in source order with the usual short circuit.
+
 A loop keeps a variable of its routine in a register; a global only in
 the main block, and only one no routine names: another routine may
 write it while the loop runs, and the loop reads it from memory at every
@@ -15280,8 +15286,9 @@ loop that calls nothing, gets the signal `SIGURG` on its thread, which
 stops it at the instruction it is at, keeps every register, the flags
 and the vector registers on its stack, and parks it (1.1.147, as Go's
 asynchronous preemption does), and a cycle of the collector stops its
-routines the same way. So no loop tests anything at its passes. A
-routine is stopped so only in code paslangc compiled with no `asm` in
+routines the same way. Loops in routines eligible for signal preemption
+need no scheduler check on each iteration. A routine can be interrupted
+this way only in code paslangc compiled with no `asm` in
 it, outside the runtime's own units (`pasheap`, `pasroutines`,
 `pasdebug`), past the test of the stack at a routine's entry, while it
 runs and holds no runtime lock (`PASLANG_ASYNCPREEMPTOFF=1`, below,
@@ -15739,12 +15746,13 @@ string's against `1..Length`, a `View`'s against its `n`; a pointer's
 `-checkptr`, which holds `p[i]` to `p`'s own object (§6). There is no
 switch to turn it off, and a constant index of a
 static array is checked when the program is compiled, so it costs
-nothing when it is in range. A `for` whose body calls nothing checks
-`a[i]`, `a[i + 1]` or `a[i - 1]` (a static array's, or a slice's the
-loop does not assign) once for every 1024 passes: when the whole run is
-in range it runs without the checks, as Go's compiler leaves out the
-ones it can prove, and otherwise with them, so the program still stops
-at the first index out of range, at its line. A `for` from a constant
+nothing when it is in range. For an index such as `a[i]`, `a[i + 1]`
+or `a[i - 1]`, the compiler can check both ends of a range of counter
+values before entering a group of iterations. This works for static
+arrays and for slices whose length stays fixed. If both ends are in
+range, the loop omits the individual checks. Otherwise it checks each
+access in order, so the program still stops at the first index out of
+range, at its line. A `for` from a constant
 of at least 1 to `Length(s)` of a string variable whose body only
 stores `s[i]` from values that call nothing checks `s` once before the
 loop, making its characters its own, and its stores check nothing: the

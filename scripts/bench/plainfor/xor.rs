@@ -1,0 +1,12 @@
+// The loop of xor.paslang.
+use std::time::Instant;
+
+fn main() {
+    let n: i64 = 2_000_000_000 + (std::env::args().count() as i64 - 1);
+    let mut x: i64 = 1;
+    let t0 = Instant::now();
+    for i in 0..=n {
+        x = x ^ i;
+    }
+    println!("x {} ns {}", x, t0.elapsed().as_nanos());
+}

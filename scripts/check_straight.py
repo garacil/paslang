@@ -8,10 +8,10 @@
 TryWrite's locals, which every path writes before anything reads them,
 the try's handler and finally part too, start as they are: its prologue
 stores no zero; TryRead's handler may read a before the body writes it,
-and its prologue zeroes that one alone. MoveLoop's Move is a statement
-of its loop's region, no island, so the loop runs in chunks of 1024 as
-a loop without calls does: its for and the one that fills the source,
-two run ends worked out. AndSplit tests the and's part that calls
+and its prologue zeroes that one alone. MoveLoop's Move stays in the
+loop region. Both counters stay in registers across the loop body,
+including the copy, and neither loop needs a run end (P756).
+AndSplit tests the and's part that calls
 nothing in the region, before the island that calls Probe: its first
 test against 2 reads a register. Dead stores before its first call
 only what that call or a later read needs, x dead there: at most 3
@@ -77,9 +77,19 @@ def main():
     n = sum(1 for l in prologue(body(lines, 'p_f.0_7_tryread')) if zero.search(l))
     if n != 1:
         raise SystemExit(f'{path}: TryRead zeroes {n} words at its entry, one expected')
-    n = sum(1 for l in body(lines, 'p_f.0_8_moveloop') if chunk.search(l))
-    if n < 2:
-        raise SystemExit(f'{path}: MoveLoop works out {n} run ends, 2 expected (Move an island?)')
+    move = '\n'.join(body(lines, 'p_f.0_8_moveloop')).split('  .cfi_endproc')[0]
+    if chunk.search(move):
+        raise SystemExit(f'{path}: MoveLoop computes a redundant run end')
+    # Both aligned loops step a promoted counter and compare that same
+    # register at the bottom. The second keeps it across the copy.
+    step = r'add (x\d+), \1, #1' if arm else r'incq (%r\w+)'
+    test = r'cmp \1, (?:#63|x\d+)\n  b\.lt ' if arm else r'cmpq (?:\$63|%r\w+), \1\n  jl '
+    loops = move.split('  .p2align 5\n')[1:]
+    if len(loops) != 2 or not all(re.search(step + r'\n.*?  ' + test, loop, re.S) for loop in loops):
+        raise SystemExit(f'{path}: MoveLoop must keep its two counters in registers')
+    copy = 'bl rt_memcpy' if arm else 'call rt_memcpy'
+    if copy not in loops[1]:
+        raise SystemExit(f'{path}: missing the copy in the second loop')
     first = None
     for l in body(lines, 'p_f.0_8_andsplit'):
         m = two.match(l)
@@ -96,7 +106,7 @@ def main():
             n += 1
     if n > most:
         raise SystemExit(f'{path}: Dead stores {n} words before its first call, at most {most}')
-    print('check_straight: TryWrite and TryRead zeroes, MoveLoop in chunks, AndSplit in registers, Dead stores')
+    print('check_straight: TryWrite and TryRead zeroes, MoveLoop in registers, AndSplit in registers, Dead stores')
 
 
 if __name__ == '__main__':
