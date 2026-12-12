@@ -156,7 +156,9 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 
 These December 7–12, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
-Paslang calculated each XOR from the endpoints of the interval. Rust processed 16 counters per iteration and Go processed one. Across 20,000 intervals, the ordinary paslang loop took 0.080 ms. A separate Rust program with the formula written by hand took 0.035 ms. For array sums, both paslang and Rust used four AVX2 accumulators. Their middle halves overlapped at 7.673–8.352 ms for paslang and 7.358–10.712 ms for Rust. [Integer reductions, manual control and reproduction commands](scripts/bench/reductions/README.md)
+For the 20,000 XOR intervals, paslang calculated the result from the endpoints in **0.080 ms**. Rust processed 16 counters per iteration and Go processed one. A separate Rust program with the formula written by hand took **0.035 ms**.
+
+For array sums, both paslang and Rust used four AVX2 accumulators. Paslang recorded the lowest time in 13 of the 20 rounds and Rust in seven. Their middle halves overlapped at 7.673–8.352 ms for paslang and 7.358–10.712 ms for Rust. [All 20 rounds (CSV)](scripts/bench/reductions/samples.csv) · [Source code and quartile calculation](scripts/bench/reductions/README.md#check-the-published-numbers)
 
 The P783 programs check that a pointer to a local array keeps its identity while that array is in use. The numeric rows compare keeping that pointer in a local record with publishing it in a global record. [Source, checksums and allocation counts](scripts/bench/aggregateidentity/README.md)
 

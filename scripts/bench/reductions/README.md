@@ -8,6 +8,7 @@ ordinary source loops. A fourth program measures a formula written by hand.
 
 Median milliseconds on Linux amd64, December 12, 2026. Each cell also shows
 the first and third quartiles in brackets. Lower is faster.
+[Check the numbers against the 20 rounds](#check-the-published-numbers).
 
 | Timed work | paslang P756 | paslang P757 | Go | Rust |
 | --- | ---: | ---: | ---: | ---: |
@@ -33,9 +34,50 @@ avoid the traversal in any of the three languages.
 
 **Array sum.** Each of 100,000 passes changes one value and sums the first
 2,048 to 2,063 signed 64-bit elements. Initialization is outside the timer.
-The total is 217,799,070,229,924,126. The new paslang median was 6.56 times
-faster than P756. The middle halves of the paslang and Rust samples overlap.
-Treat their array results as comparable on this machine.
+The total is 217,799,070,229,924,126. The median fell from 54.086 ms
+to 8.239 ms, a 6.56× speedup over P756. The middle halves of the paslang
+and Rust samples overlap. Treat their array results as comparable on this
+machine.
+
+## Check the published numbers
+
+[Download the 20 measured rounds](samples.csv). Each row contains the
+elapsed nanoseconds for all 13 executables in one round. The runner
+rotates their execution order. The CSV keeps the columns in a fixed order
+and omits the warm-up. Each workload has two paslang columns for
+[P756](https://github.com/garacil/paslang/commit/de3dc38c3eec1b680d97e51664ac4b074d4c76f8)
+and [P757](https://github.com/garacil/paslang/commit/257f964d8a6bcdd8879a6e58fad033ca56d1d9d8).
+
+| Column prefix | paslang | Go | Rust |
+| --- | --- | --- | --- |
+| `xor_` | [Single interval](../plainfor/xor.paslang) | [Go loop](../plainfor/xor.go) | [Rust loop](../plainfor/xor.rs) |
+| `batch_` | [Varying intervals](batch.paslang) | [Go loop](batch.go) | [Rust loop](batch.rs) |
+| `sums_` | [Changing array](sums.paslang) | [Go loop](sums.go) | [Rust loop](sums.rs) |
+
+The extra column `formula_rust` times the [manual formula](formula.rs)
+on the same inputs as `batch_`. In the batch, paslang took less time than
+the ordinary Rust loop in all 20 rounds. The manual Rust formula took
+less time than paslang in 16. For array sums, paslang had the lowest
+time in 13 rounds and Rust in seven.
+
+To recalculate the first quartile, median and third quartile in milliseconds,
+run this from the repository root with Python 3.8 or later. It reads the
+recorded samples and requires no compiler.
+
+```sh
+python3 - <<'PYTHON'
+import csv
+from decimal import Decimal
+from statistics import quantiles
+
+with open("scripts/bench/reductions/samples.csv", newline="") as stream:
+    samples = list(csv.DictReader(stream))
+for name in samples[0]:
+    if name != "round":
+        ms = [Decimal(row[name]) / 1_000_000 for row in samples]
+        print(name, *quantiles(ms, method="inclusive"))
+PYTHON
+```
 
 ## What the compilers emitted
 
@@ -59,9 +101,8 @@ and REA analysis with Ghidra show how the programs differ.
 The machine was an AMD Ryzen 7 4800H with HPET as the Linux clock source.
 Both paslang builds used `-cpu native`. Go 1.27.4-X:nodwarf5 used
 `GOAMD64=v3` and rustc 1.100.1 (20ddd0171) used `--edition=2021 -O -C
-target-cpu=native`. P756 is [de3dc38](https://github.com/garacil/paslang/commit/de3dc38c3eec1b680d97e51664ac4b074d4c76f8).
-The runner records the compiler versions directly. The performance figures
-apply to amd64. The arm64 checks use QEMU for correctness.
+target-cpu=native`. The runner records the compiler versions directly.
+The performance figures apply to amd64. The arm64 checks use QEMU for correctness.
 
 On an otherwise idle x86-64-v3 Linux machine with Go, Rust, Python 3 and
 `taskset`, build paslang and run from the repository root. Choose an available
