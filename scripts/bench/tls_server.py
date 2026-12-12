@@ -69,7 +69,7 @@ def benchmark(args, folder, proof):
         binary = folder / ('paslang-' + cpu)
         units = ['-Fu', args.units.resolve()] if args.units else []
         run([compiler, '-cpu', cpu, *units, '-o', binary, ROOT / 'testdata/tlsserver13.paslang'])
-        linked = binary.with_suffix('.link').read_text().splitlines()
+        linked = binary.with_name(binary.name + '.link').read_text().splitlines()
         objects = [Path(line) for line in linked if line.endswith(('pastls.o', 'pascipher.o'))]
         require(sorted(obj.name for obj in objects) == ['pascipher.o', 'pastls.o'],
                 'missing linked TLS or cipher object')

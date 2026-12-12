@@ -479,6 +479,34 @@ begin
   CpuHostProc := CpuProcName(k);
 end;
 
+{ Like Go's cmd/go/internal/work/build.go, keep an explicit executable
+  target intact. Our saved intermediates share a directory with other
+  builds, so each needs the complete target name too. Only an unlinked
+  build can name one of its files in place of the common base. }
+function OutputBase(const Path: string; IsUnit, CompileOnly: Boolean): string;
+var
+  dir: string;
+begin
+  Result := Path;
+  if IsUnit or CompileOnly then
+  begin
+    if HasSuffix(Path, '.o') or HasSuffix(Path, '.s') or HasSuffix(Path, '.paslang') or
+       (IsUnit and HasSuffix(Path, '.pi')) then
+      Result := ChangeExt(Path, '');
+  end
+  else if HasSuffix(Path, '.o') or HasSuffix(Path, '.s') or
+          HasSuffix(Path, '.ld') or HasSuffix(Path, '.link') then
+    Die('reserved output suffix for executable: ' + Path);
+  dir := DirName(Path);
+  if dir = '.' then
+  begin
+    if Path[1] <> '/' then
+      Result := JoinPath('build', BaseName(Result));
+  end
+  else if not EnsureDir(dir) then
+    Die('cannot create ' + dir);
+end;
+
 procedure CompileUnit(const SrcPath, OutBase: string; const UPath: TStrArray; arm: Boolean);
 var
   src, asmText, sPath, oPath, piPath, piText, dir: string;
@@ -512,19 +540,19 @@ begin
   if (dir <> '.') and (dir <> 'build') then
     if not EnsureDir(dir) then
       Die('cannot create ' + dir);
-  sPath := ChangeExt(OutBase, '.s');
-  oPath := ChangeExt(OutBase, '.o');
+  sPath := OutBase + '.s';
+  oPath := OutBase + '.o';
   if not WriteFile(sPath, asmText) then
     Die('cannot write ' + sPath);
   Assemble(sPath, oPath, arm);
-  piPath := ChangeExt(oPath, '.pi');
+  piPath := OutBase + '.pi';
   piText := FormatIface(prog);
   if not WriteFile(piPath, piText) then
     Die('cannot write ' + piPath);
 end;
 
 var
-  srcPath, outPath, sPath, oPath, src, piPath, piText, topic, hostDesc: string;
+  srcPath, outPath, base, sPath, oPath, src, piPath, piText, topic, hostDesc: string;
   installDir, pkgDir, uSrc, uBase, stamp, uname, trimArg, compilerPath: string;
   i: LongInt;
   prog: TProgram;
@@ -810,9 +838,9 @@ begin
       else
         uBase := JoinPath('build', uname);
       CompileUnit(uSrc, uBase, pkgPath, arm);
-      if not CopyFile(ChangeExt(uBase, '.pi'), JoinPath(installDir, uname + '.pi')) then
+      if not CopyFile(uBase + '.pi', JoinPath(installDir, uname + '.pi')) then
         Die('cannot install ' + uname + '.pi');
-      if not CopyFile(ChangeExt(uBase, '.o'), JoinPath(installDir, uname + '.o')) then
+      if not CopyFile(uBase + '.o', JoinPath(installDir, uname + '.o')) then
         Die('cannot install ' + uname + '.o');
       stamp := stamp + 'UNIT ' + uname + #10;
     end;
@@ -848,25 +876,16 @@ begin
     else
       outPath := DefaultProgramOutput;
   end;
-  if DirName(outPath) = '.' then
-  begin
-    sPath := 'build/' + ChangeExt(BaseName(outPath), '.s');
-    oPath := 'build/' + ChangeExt(BaseName(outPath), '.o');
-  end
-  else
-  begin
-    if not EnsureDir(DirName(outPath)) then
-      Die('cannot create ' + DirName(outPath));
-    sPath := ChangeExt(outPath, '.s');
-    oPath := ChangeExt(outPath, '.o');
-  end;
+  base := OutputBase(outPath, prog.IsUnit, compileOnly);
+  sPath := base + '.s';
+  oPath := base + '.o';
   if not WriteFile(sPath, asmText) then
     Die('cannot write ' + sPath);
   Assemble(sPath, oPath, arm);
 
   if prog.IsUnit then
   begin
-    piPath := ChangeExt(oPath, '.pi');
+    piPath := base + '.pi';
     piText := FormatIface(prog);
     if not WriteFile(piPath, piText) then
       Die('cannot write ' + piPath);
@@ -890,7 +909,7 @@ begin
       pages no one may write, and the runtime halves it by the order of
       the code. The table of the regions whose faults go through a pad
       (P568) stands beside it, in pasfault. }
-    ldPath := ChangeExt(oPath, '.ld');
+    ldPath := base + '.ld';
     if not WriteFile(ldPath,
       'SECTIONS' + #10 + '{' + #10 + '  paslines :' + #10 + '  {' + #10 +
       '    __start_paslines = .;' + #10 + '    *(paslines.*)' + #10 +
@@ -956,8 +975,8 @@ begin
     linkText := '';
     for u := 0 to High(ldArgs) do
       linkText := linkText + ldArgs[u] + #10;
-    if not WriteFile(ChangeExt(oPath, '.link'), linkText) then
-      Die('cannot write ' + ChangeExt(oPath, '.link'));
+    if not WriteFile(base + '.link', linkText) then
+      Die('cannot write ' + base + '.link');
     if reportInputs then
       AddBuildFile(ldBin);
     if Run(ldBin, ldArgs) <> 0 then

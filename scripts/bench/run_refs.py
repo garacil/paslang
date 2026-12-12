@@ -145,9 +145,10 @@ def paslang_inputs(arguments, executable, env=None, cwd=None):
     paths = [(Path(path) if Path(path).is_absolute() else root / path).resolve()
              for path in directories]
     executable = Path(executable)
-    if not executable.is_absolute():
-        executable = root / executable
-    link = executable.with_suffix(".link")
+    # paslangc keeps the entire executable name, including CPU and mode
+    # suffixes. A bare -o name places the recipe under build/.
+    directory = executable.parent if executable.parent != Path(".") else Path("build")
+    link = root / directory / (executable.name + ".link")
     lines = link.read_text().splitlines()
     if len(lines) < 6 or lines[0] != "-o" or lines[2:4] != ["--gc-sections", "-T"]:
         raise RuntimeError("malformed Paslang link-input record: " + str(link))

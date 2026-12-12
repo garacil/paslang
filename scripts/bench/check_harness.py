@@ -133,13 +133,13 @@ def input_resolution_checks(folder):
     stored_object.write_text("controlled linked unit")
     interface.symlink_to(stored_interface.resolve())
     unit_object.symlink_to(stored_object.resolve())
-    program = work / "program"
-    generated = work / "program.o"
+    recipe = unit_directory / "program.1.link"
+    generated = work / "build/program.1.o"
     generated.write_text("generated program object version one")
-    program.with_suffix(".link").write_text("\n".join(
-        ["-o", "program", "--gc-sections", "-T", "program.ld", "program.o", "build/unit.o"]) + "\n")
-    arguments = [str(compiler), "-cpu", "base", "-o", "program", "main.paslang"]
-    original = run_refs.paslang_inputs(arguments, "program", env={}, cwd=work)
+    recipe.write_text("\n".join(
+        ["-o", "program.1", "--gc-sections", "-T", "build/program.1.ld", "build/program.1.o", "build/unit.o"]) + "\n")
+    arguments = [str(compiler), "-cpu", "base", "-o", "program.1", "main.paslang"]
+    original = run_refs.paslang_inputs(arguments, "program.1", env={}, cwd=work)
     unit = original["units"][0]
     require(len(original["units"]) == 1 and unit["name"] == "unit" and
             unit["interface"]["path"] == str(stored_interface.resolve()) and
@@ -147,7 +147,7 @@ def input_resolution_checks(folder):
             "relative SDK links lost the unit name or resolved input path")
     generated.write_text("changed generated program object")
     (unit_directory / "unrelated-benchmark.o").write_text("another benchmark's output")
-    require(run_refs.paslang_inputs(arguments, "program", env={}, cwd=work) == original,
+    require(run_refs.paslang_inputs(arguments, "program.1", env={}, cwd=work) == original,
             "generated/unrelated benchmark objects invalidated library reuse")
     shadow = work / "earlier-unit-directory"
     shadow.mkdir()
@@ -155,7 +155,7 @@ def input_resolution_checks(folder):
     (shadow / "unit.o").write_text("different earlier object")
     try:
         run_refs.paslang_inputs([*arguments[:-1], "-Fu", str(shadow), arguments[-1]],
-                               "program", env={}, cwd=work)
+                               "program.1", env={}, cwd=work)
     except RuntimeError as error:
         require("stale executable" in str(error), "changed unit resolution lost its diagnostic")
     else:
@@ -164,15 +164,15 @@ def input_resolution_checks(folder):
     sha = unit_directory / "v3+sha" / "unit.o"
     sha.parent.mkdir()
     sha.write_text("controlled SHA unit")
-    program.with_suffix(".link").write_text("\n".join(
-        ["-o", "program", "--gc-sections", "-T", "program.ld", "program.o", "build/v3+sha/unit.o"]) + "\n")
+    recipe.write_text("\n".join(
+        ["-o", "program.1", "--gc-sections", "-T", "build/program.1.ld", "build/program.1.o", "build/v3+sha/unit.o"]) + "\n")
     arguments[2] = "native"
-    current = run_refs.paslang_inputs(arguments, "program", env={}, cwd=work)["units"][0]
+    current = run_refs.paslang_inputs(arguments, "program.1", env={}, cwd=work)["units"][0]
     require(current["object"]["path"] == str(sha.resolve()) and
             current["cpu_object_selection"]["sha"]["not_older_than_fallback"],
             "native SHA object was not recorded as the actual input")
     os.utime(sha, ns=(0, 0))
-    stale = run_refs.paslang_inputs(arguments, "program", env={}, cwd=work)["units"][0]
+    stale = run_refs.paslang_inputs(arguments, "program.1", env={}, cwd=work)["units"][0]
     require(not stale["cpu_object_selection"]["sha"]["not_older_than_fallback"],
             "stale SHA object did not invalidate reuse evidence")
 
@@ -416,7 +416,8 @@ out.write_text('#!'+sys.executable+'\n'+body)
 out.chmod(0o755)
 if kind=='paslangc':
     unit=Path(os.environ['PASLANG_LIB'])/'fixture.o'
-    out.with_suffix('.link').write_text('\n'.join(['-o',str(out),'--gc-sections','-T',str(out.with_suffix('.ld')),str(out.with_suffix('.o')),str(unit)])+'\n')
+    out.with_name(out.name + '.link').write_text('\n'.join([
+        '-o', str(out), '--gc-sections', '-T', str(out) + '.ld', str(out) + '.o', str(unit)]) + '\n')
 '''
 
 

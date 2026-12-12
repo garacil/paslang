@@ -16692,6 +16692,25 @@ The release identifier comes from the same version as `-v`. Help and version out
 build options without a source file report an error and exit 1.
 See the [help guide](HELP.md) for the output and topic contract.
 
+The compiler appends each suffix to the **whole executable name**.
+For example, `-o bin/app-1.2` writes `bin/app-1.2.s` (assembly),
+`bin/app-1.2.o` (object), `bin/app-1.2.ld` (linker script) and
+`bin/app-1.2.link` (linker arguments). A concurrent build of
+`bin/app-1.3` has its own files. The compiler rejects executable names
+ending in `.s`, `.o`, `.ld` or `.link` to protect those files.
+
+For a bare name or a name prefixed with `./`, the executable stays in
+the current directory and its four files go under `build/`. The default
+`a.out` therefore has `build/a.out.s`, `build/a.out.o`, `build/a.out.ld`
+and `build/a.out.link`. With any other directory the files are beside
+the executable.
+
+A unit or a program built with `-c` writes assembly and an object.
+A unit also writes its interface. A final `.o`, `.s`, `.paslang` or,
+for a unit, `.pi` in the output path is replaced with each of these
+suffixes. Other dots stay in the name. For example, `-c -o obj/math.2.o`
+on a unit produces `obj/math.2.s`, `obj/math.2.o` and `obj/math.2.pi`.
+
 The program is linked statically, with only the routines it reaches:
 every routine sits in a section of its own and the linker drops the
 ones nothing names (1.1.1), and so does every global variable and typed
@@ -16735,7 +16754,17 @@ diagnostics and debug information record the relative name. For
 interactive debugging, start from the source root or configure the
 debugger's source lookup there. Compile errors still report the input
 path passed to the compiler. The generated `.link` recipe records the
-actual linker arguments for a local rebuild.
+actual linker arguments for a local rebuild, one per line. Keep the
+object, script and linked units in place. From the original working
+directory, use the target linker and preserve each argument as written.
+The following Bash commands relink the amd64 example above.
+
+```bash
+mapfile -t args < bin/app-1.2.link
+ld "${args[@]}"
+```
+
+For an arm64 cross-build on amd64 use `aarch64-linux-gnu-ld`.
 
 ```bash
 paslangc -target amd64 -cpu base -tune generic -trimpath . -build-inputs -o app src/main.paslang > app.sha256

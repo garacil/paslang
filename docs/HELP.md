@@ -49,7 +49,10 @@ Documentation:
 The `x.y.z` placeholder is the actual compiler release from the same
 `PaslangVersion` used by `-v`. The ARM compiler reports `linux/arm64` as
 its default target. The example uses an explicit output name; without `-o`, a program is written to
-`a.out`. Unit output defaults to `build/<name>.pi` and
+`a.out`. The compiler appends `.s`, `.o`, `.ld` and `.link` to the whole
+executable name. For example, `-o app.2` produces `build/app.2.link`.
+See the [command reference](MANUAL.md#22-command-reference) for output
+directories and reserved suffixes. Unit output defaults to `build/<name>.pi` and
 `build/<name>.o` (`build/a64/` for ARM).
 
 `paslangc -v` and `paslangc --version` print a first line of

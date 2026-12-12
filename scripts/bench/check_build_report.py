@@ -122,9 +122,9 @@ def _stub_tool_main():
         # Controlled external-unit inputs; the generated program's own .o/.ld
         # are outputs and must not be included as library provenance.
         unit = Path(os.environ['PASLANG_LIB']) / 'sysutils.o'
-        executable.with_suffix('.link').write_text('\n'.join([
-            '-o', str(executable), '--gc-sections', '-T', str(executable.with_suffix('.ld')),
-            str(executable.with_suffix('.o')), str(unit)]) + '\n')
+        executable.with_name(executable.name + '.link').write_text('\n'.join([
+            '-o', str(executable), '--gc-sections', '-T', str(executable) + '.ld',
+            str(executable) + '.o', str(unit)]) + '\n')
 
 
 def invoke(module, arguments):
