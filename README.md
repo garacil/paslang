@@ -164,7 +164,7 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | XOR over 20,000 varying intervals (P757) | **0.079584** | 237.731 | 38.101 |
 | 100,000 array sums, 205,551,227 integers (P757) | **8.239** | 101.340 | 10.225 |
 
-These December 7–13, 2026 measurements used GNU/Linux on amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+These December 7–13, 2026 measurements used GNU/Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
 With four readers sharing one CPU and a scheduler limit of four, paslang cut the median time from 167.308 to 109.780 ms. A limit of one was faster still at 85.321 ms. The limit applies to paslang and Go. Rust used four native threads throughout. This test times an application queue with a barrier in each round. [Page queue benchmark and samples](scripts/bench/gc/README.md#four-readers-on-one-cpu-p787)
 
@@ -475,8 +475,19 @@ and `rpm2cpio`.
 
 ## Documentation
 
-The [wiki](https://github.com/garacil/paslang/wiki) has all of it, one page a
-chapter, with the installation, the examples and the benchmarks.
+For the options supported by your installed compiler, run `paslangc -v`
+to identify the build and `paslangc --help flags` to read its reference
+offline. The [online text manual](https://raw.githubusercontent.com/garacil/paslang/main/doc/paslang.txt)
+follows `main` and may describe features added after your release.
+
+To read the manual that came with a binary package, open `MANUAL.md`
+or `manual/index.html` under `/usr/share/doc/paslang/`. For a relocatable
+archive, look under `share/doc/paslang/` inside the unpacked directory.
+If the manual and compiler disagree, [report the difference](#support-and-contributions)
+with the manual section, its source and the compiler version.
+
+The [wiki](https://github.com/garacil/paslang/wiki) covers installation,
+examples and benchmarks. The following files are in the source tree.
 
 | File | What |
 |---|---|

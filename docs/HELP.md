@@ -48,6 +48,21 @@ Documentation:
 Report bugs to: garacilb@gmail.com
 ```
 
+The text manual linked above follows the development branch. To check
+the binary you are using, run `paslangc -v` and `paslangc --help flags`
+with the same executable. For example, from the top of an unpacked
+release archive, use the following commands even if another compiler
+is on your search path.
+
+```sh
+./bin/paslangc -v
+./bin/paslangc --help flags
+```
+
+The archive's matching manual is in `share/doc/paslang/MANUAL.md`.
+For a documentation error, email the address above with the section,
+the compiler version and the command that gave a different result.
+
 The `x.y.z` placeholder is the actual compiler release from the same
 `PaslangVersion` used by `-v`. The ARM compiler reports `linux/arm64` as
 its default target. The example uses an explicit output name; without `-o`, a program is written to
