@@ -8,7 +8,8 @@ and arm64, with a garbage collector and direct system calls.
 
 [Download the latest release](https://github.com/garacil/paslang/releases/latest) ·
 [Installation](https://github.com/garacil/paslang/wiki/Installation) ·
-[Programmer's manual](docs/MANUAL.md)
+[Programmer's manual](docs/MANUAL.md) ·
+[Plain text](doc/paslang.txt)
 
 ```paslang
 program hello;
@@ -420,6 +421,9 @@ chapter, with the installation, the examples and the benchmarks.
 | File | What |
 |---|---|
 | [docs/MANUAL.md](docs/MANUAL.md) | The programmer's manual; every program in it lives in `examples/` and runs under `make check` |
+| [doc/paslang.txt](doc/paslang.txt) | Complete English manual in UTF-8 plain text, with contents and a subject index |
+| [doc/paslang.texi](doc/paslang.texi) | Texinfo source generated from the programmer's manual and the GNU Free Documentation License |
+| [doc/paslang.info](doc/paslang.info) | GNU Info edition. Open it with `info -f ./doc/paslang.info` |
 | [docs/SQLITE_GUIDE.md](docs/SQLITE_GUIDE.md) | SQLite connections, transactions, WAL, callbacks and concurrent access |
 | [docs/manual/index.html](docs/manual/index.html) | The manual, SQLite guide and design chapters as one page (`make manual`) |
 | [docs/HELP.md](docs/HELP.md) | `paslangc --help`: the manual inside the compiler |
@@ -429,6 +433,12 @@ chapter, with the installation, the examples and the benchmarks.
 | [docs/KERNELS.md](docs/KERNELS.md) | Kernels: one body per machine, chosen by `-cpu` |
 | [docs/VISION.md](docs/VISION.md) | Pascal's essence on Go's engine |
 | [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) | What does not change |
+
+Edit `docs/MANUAL.md` and run `python3 scripts/manual_texi.py` to rebuild
+the Texinfo, Info and plain text editions. The generator checks the code
+listings and sample output against the Markdown. Run
+`python3 scripts/manual_texi.py --check` to compare all three editions
+byte for byte. The checked-in files were built with GNU Texinfo 7.3.
 
 ## Author
 
