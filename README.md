@@ -8,6 +8,7 @@ and arm64, with a garbage collector and direct system calls.
 
 [Download the latest release](https://github.com/garacil/paslang/releases/latest) ·
 [Installation](https://github.com/garacil/paslang/wiki/Installation) ·
+[Pascal dialects and Go](docs/VISION.md#paslang-gnu-pascal-free-pascal-and-go) ·
 [Programmer's manual](docs/MANUAL.md) ·
 [Plain text](doc/paslang.txt) ·
 [Support and contributions](#support-and-contributions)

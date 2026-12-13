@@ -1,17 +1,74 @@
 # Vision
 
-paslang is a **new Pascal** whose execution model is Go’s: thousands of
-lightweight threads (G) multiplexed on a few OS threads (M), with a
-logical processor (P) as the right to run user code.
+paslang is a self-hosted Pascal compiler for concurrent services on
+GNU/Linux amd64 and arm64. A Pascal unit can start a procedure with
+`pas`, wait on a typed channel and handle an exception in the same
+routine, even if a different worker thread resumes it.
 
-The goal is **the useful richness of Pascal**, running on **Go’s technology**:
-G/M/P, `morestack`, park instead of block, channels. We implement Go’s
-engine **under Pascal**, not a toy subset forever.
+## paslang, GNU Pascal, Free Pascal and Go
+
+Consider a server that sends a record from a request handler to a
+writer. The handler may wait for the writer to take the record. While
+it waits, its worker can serve other requests. The compiler knows the
+record layout and which fields contain pointers. The runtime keeps the
+waiting routine and its data alive.
+
+| Project | Source and types | Execution model |
+|---|---|---|
+| [GNU Pascal](https://www.gnu-pascal.de/gpc/Highlights.html) | Extended Pascal modules and [Borland-style units](https://www.gnu-pascal.de/gpc/Units.html). [Integer sizes](https://www.gnu-pascal.de/gpc/Summary-of-Integer-Types.html) depend on the target. | Uses the GCC back end. Its manual covers Pascal dialects, portability and interoperability. |
+| [Free Pascal](https://www.freepascal.org/) | Object Pascal units and classes. [`Integer`](https://www.freepascal.org/docs-html/current/ref/refsu4.html) aliases `LongInt` in ObjFPC mode. [String representation](https://www.freepascal.org/docs-html/current/ref/refsu9.html) depends on the declaration and compiler settings. | Generates native code for many platforms. On Unix, [`cthreads`](https://www.freepascal.org/docs-html/current/rtl/cthreads/index.html) supplies a POSIX thread manager. |
+| [Go](https://go.dev/ref/spec) | Packages, byte strings, slices and typed channels. | The [Go compiler](https://go.dev/src/cmd/compile/README) lowers channel operations to runtime calls. The [runtime](https://go.dev/src/runtime/HACKING) schedules goroutines on worker threads. |
+| paslang | Separately compiled Pascal units, nested procedures, signed 64-bit `Integer`, UTF-8 strings, slices and `chan of T`. | Its own compiler emits assembly for GNU `as` and links with GNU `ld`. The runtime schedules pasroutines, grows their stacks and parks them on channel waits. |
+
+A library could provide queues and locks. Growing the stack of a
+nested Pascal procedure also requires the compiler to identify the
+link to its enclosing procedure's frame. When the stack moves, that
+link must still reach the right variables. The [emitter](../src/compiler/pasemit.paslang)
+and [collector](GC.md) agree on the stack layout and the pointer maps
+at calls. This contract extends across unit boundaries. Pascal source
+examples and tests for scope, records and unit visibility can be shared
+across compilers. Compiled unit files and runtime layouts are specific
+to each implementation.
+
+Go provided design ideas and some adapted code. Examples include the
+hash and string kernels in [pashash](../src/lib/pashash.paslang) and
+[passtr](../src/lib/passtr.paslang), and conversion of floating-point
+numbers in [SysUtils](../src/rtl/sysutils.paslang). See [LICENSE-GO](../LICENSE-GO).
+The Free Pascal reference guides the language syntax. The compiler and
+runtime build without a Free Pascal or Go installation.
+
+### Try two examples
+
+From the repository root with an installed SDK, run the following
+commands. Restricting the scheduler to one logical processor lets the
+examples exercise progress while other routines wait.
+
+```sh
+set -eu
+mkdir -p build/concurrency
+for source in examples/pasroutines/cond testdata/chanany; do
+    program=build/concurrency/${source##*/}
+    paslangc -o "$program" "$source.paslang"
+    PASLANG_MAXPROCS=1 "$program" > "$program.out"
+    cmp "$source.out" "$program.out"
+done
+```
+
+- [cond](../examples/pasroutines/cond.paslang) waits for both workers to
+  arrive under a mutex. One broadcast lets them add 1 and 2. The wait
+  group completes before the program prints `3`. The
+  [same example in Go and Rust](../scripts/bench/cond/README.md)
+  compares the cost of running the complete program.
+- [chanany](../testdata/chanany.paslang) sends a record twice. Editing
+  the sender's string gives `7 seven ab` and then `8 Seven`. The
+  [expected output](../testdata/chanany.out) also checks a fixed array,
+  a slice, `select` and zero values after closing the channels. Passing
+  a slice copies its descriptor. Its elements can still be shared.
 
 ## Essence (do not lose it)
 
-paslang must still **feel like Pascal**. Go supplies the engine, not a
-new personality.
+paslang must still **feel like Pascal**. Its runtime follows Go's
+scheduler design.
 
 Keep:
 
@@ -60,10 +117,8 @@ codegen, and stdlib ourselves — better and tighter, Go-minded.
 
 ## Living Pascal (compatibility north star)
 
-There is no current ISO that describes the Pascal we want. ISO 7185 and
-Extended Pascal (10206) are museum pieces: 16-bit `Integer`,
-ShortString, DOS-shaped files. We do **not** implement them as the
-language.
+paslang follows the Object Pascal tradition. It does not aim for
+conformance with ISO 7185 or ISO 10206.
 
 The living language is **Object Pascal** as programmers write it now
 (units, classes, generics, `try`/`except`, `WriteLn`). The readable
@@ -136,15 +191,15 @@ If a builtin cannot honour G/M/P, it does not ship.
 
 | Object | Role |
 |---|---|
-| **G** | goroutine: contiguous stack that grows via `morestack` |
-| **M** | OS thread (pthread). Owns `g0` (scheduler stack) |
+| **G** | pasroutine with a contiguous stack that grows via `morestack` |
+| **M** | OS worker thread. Owns `g0` (scheduler stack) |
 | **P** | logical processor: `runq[256]`, work steal |
 
 - `g` lives in a register: amd64 **r14**, arm64 **x28**.
 - Every function prologue compares SP to `g.stackguard` and may call
   `morestack`.
-- Park = save gobuf, switch to `g0`, `schedule`. Never `pthread_create`
-  per `pas`.
+- Parking saves the routine state and returns control to the scheduler
+  on `g0`. The runtime creates additional workers with Linux `clone`.
 - Wait = event: channel, timer, epoll. Stdlib `read`/`connect` go
   through netpoll so an M in a real syscall **drops its P**.
 

@@ -799,7 +799,7 @@ routine's at a time.
 
 ## Sync types
 
-`mutex` (32 bytes), `rwmutex` (88), `waitgroup` (24), `cond` (16), and
+`mutex` (32 bytes), `rwmutex` (88), `waitgroup` (24), `cond` (40), and
 `once` (32) are reserved words for the records of the core unit
 `pasroutines` (`TPasMutex`, `TPasRWMutex`, `TPasWaitGroup`, `TPasCond`,
 `TPasOnce`). Their zero value is ready, so they live where declared:
@@ -820,7 +820,15 @@ A waiter parks the G, so the M stays free: the mutex is
 Go's `sync.Mutex` and parks without a lock (`WaitPush`, `WaitTake`,
 `WaitFront`, `ParkMarked`); the others park on the record's queue under
 a spin word (`QWait`, `ParkUnlock`, `QWake1`, `ReadyG`).
-`testdata/sync1.paslang`, `testdata/sync2.paslang`.
+
+A condition variable records two ticket counters, a queue lock and the
+head and tail of the queue. A waiter reserves its ticket before releasing
+the mutex. If a broadcast has already covered that ticket when the waiter
+takes the queue lock, it skips parking and reacquires the mutex.
+See [the implementation](../src/lib/pasroutines.paslang),
+[the size checks](../testdata/typeargkeywords.paslang), the
+[broadcast example](../examples/pasroutines/cond.paslang) and the
+[sync1](../testdata/sync1.paslang) and [sync2](../testdata/sync2.paslang) tests.
 
 ## Sockets
 
