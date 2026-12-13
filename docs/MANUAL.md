@@ -15549,6 +15549,8 @@ workers. `GcProbeCardWork(Workers, Busiest)` reads two integers from
 the last young collection. The first counts workers that scanned at
 least one dirty page. The second gives the most pages scanned by one
 worker. Both are zero until a young collection has scanned pages.
+`HeapStat(15)` gives the worker limit. The actual reader count can be
+lower if the first workers finish the queue before the others run.
 
 An integer store through a pointer, `p^ := n` or `StoreLE64(p, n)`, is
 one machine store, as Go and Rust compile theirs. The collector follows

@@ -321,6 +321,8 @@ inputs; building and installing the compiler does not require them.
 compiler self-reproduction and arm64 checks under QEMU. The check targets
 preserve the prepared SDK's base objects and optimized CPU-level variants;
 they verify their contents and variant freshness before returning.
+The [remembered-page test](testdata/gccardwork.paslang) checks that four
+workers can share the scan even when they take turns on one CPU.
 
 `make installcheck` also compiles a base-target client outside the source
 tree and checks long environment-variable names through the installed SDK.

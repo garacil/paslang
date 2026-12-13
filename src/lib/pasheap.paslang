@@ -79,6 +79,7 @@ function PasGcCas(Destination, Expected, Value: Pointer): Boolean;
 procedure GcProbeAssign(Value, Destination: Pointer);
 procedure GcProbeGlobalAssign(Value, Destination: Pointer);
 procedure GcProbeGateFirstStop;
+procedure GcProbeGateCardWorkers;
 procedure PasGcChannelShade(Value: Integer);
 procedure GcProbeTrackGlobals;
 procedure GcProbeAuditMinors;
@@ -557,6 +558,10 @@ var
   { Upper word: workers that read pages in the last minor. Lower word:
     pages read by its busiest worker. Publish both measurements together. }
   CardWorkerReport: Integer;
+  { One shared young mark only. Each of the first ProbeCardJobs claims
+    must come from a different worker before any can claim again. }
+  ProbeCardWait: procedure(H0: Integer);
+  ProbeCardJobs, ProbeCardLeft: Integer;
   GcProbeReads, GcProbeDeferred: Integer;
   ConcurrentProbe, ProbeContinue: Integer;
   ProbeAllocYield, ProbeSteady, BackgroundPolicy: Boolean;
@@ -4219,6 +4224,39 @@ begin
   ScanStack(W, G, RdW(G + GStackLo), RdW(G + GStackHi));
 end;
 
+{ Test the shared root queue (Go runtime/mgcmark.go, gcNextMarkRoot)
+  even on one CPU. Wait after scanning a real word. The last arrival
+  releases all readers, as in sync.WaitGroup. A helper can be between
+  its epoch check and its futex wait when WakeIdle picks it. Recheck
+  for new idle helpers and wake a picked sleeper again on timeout.
+  Neither changes the epoch or counts as an arrival. }
+procedure WaitCardWorkers(H0: Integer);
+var left, deadline, epoch, i, m: Integer;
+begin
+  if (HelpOpen = 0) or (CardWordCount < ProbeCardJobs) then Exit;
+  left := AtomicAdd(@ProbeCardLeft, -1);
+  if left = 0 then
+  begin
+    FutexWake(Integer(@ProbeCardLeft));
+    Exit;
+  end;
+  deadline := Nanotime + 4000000000;
+  repeat
+    FutexWait(Integer(@ProbeCardLeft), left, 10000000);
+    left := AtomicLoad(ProbeCardLeft);
+    if left = 0 then Exit;
+    if Nanotime >= deadline then Die('probe: missing remembered page worker');
+    epoch := AtomicLoad(PInt(H0 + HMarkEpoch)^);
+    WakeIdle(H0, epoch);
+    m := RdW(H0 + HAllM);
+    for i := 0 to MCount(H0) - 1 do
+    begin
+      if AtomicLoad(PInt(m + MEpoch)^) = -epoch then FutexWake(m + MFutex);
+      m := m + MRecSize;
+    end;
+  until False;
+end;
+
 { Jobs 0 through 3 scan fixed roots. A minor distributes remembered
   bitmap words next. The remaining jobs scan the selected routines. }
 procedure MarkJob(H0, W, J: Integer);
@@ -4287,7 +4325,10 @@ begin
     end;
   end
   else if GenMinor and (J - 4 < CardWordCount) then
-    MarkCardWord(W, J - 4)
+  begin
+    MarkCardWord(W, J - 4);
+    if J - 4 < ProbeCardJobs then ProbeCardWait(H0);
+  end
   else
   begin
     if GenMinor then J := J - CardWordCount;
@@ -5593,6 +5634,14 @@ end;
 procedure GcProbeGateFirstStop;
 begin
   ProbeFirstStopGate := True;
+end;
+
+procedure GcProbeGateCardWorkers;
+begin
+  { Only a program that asks for this test links the waiting code. }
+  ProbeCardWait := @WaitCardWorkers;
+  ProbeCardLeft := RdW(GcHeapState + HGcWant);
+  ProbeCardJobs := ProbeCardLeft;
 end;
 
 { Keep the language's ordinary string sharing and value semantics.
@@ -7473,6 +7522,7 @@ begin
       visitedParked := True;
     end;
     TraceProbeShared(H0, w, cardJobs);
+    ProbeCardJobs := 0;
     cardJobs := 0;
     traced := traced + Nanotime - started;
     Start := Nanotime;

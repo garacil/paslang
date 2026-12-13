@@ -937,6 +937,19 @@ An explicit `GcCollect` requests a full collection. It returns after one
 that began after the call has ended, as Go's `runtime.GC`: a collection
 that was running may have marked what the caller dropped just before.
 
+The worker limit in `HeapStat(15)` is an upper bound. On a busy machine
+one worker can finish scanning the queue before the others run. The
+`gccardwork` test uses `GcProbeGateCardWorkers` to check that each worker
+can take a job even on one CPU. During the next shared young mark with
+enough jobs, each of the first readers waits after scanning its first
+bitmap word. The last arrival releases them all. The probe leaves the
+queue, page counts and reachability checks intact.
+
+The test requests this once for sparse writes and once for dense writes.
+The other ten collections run freely. In the test's `measure` output,
+the first two mark times include the wait. Ordinary collections and
+the `cards` benchmark run without this synchronization.
+
 Most words of a remembered page point to old objects. The reader finds
 the span of each word and tests its generation where it reads the word,
 without a call, and only a pointer into a span that holds young objects

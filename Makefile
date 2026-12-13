@@ -1662,6 +1662,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	[ "$$sz" -lt 240000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
 	grep -q '^\.section pasgcmaps\.p_f[.]7_pastree10_pastreeget,"awo"' $(BUILDDIR)/pastree.s || { echo "pastree.s has no map section per routine"; exit 1; }; \
+	if nm $(BUILDDIR)/hello | grep -q "_waitcardworkers$$"; then echo "hello links the card worker probe"; exit 1; fi; \
 	echo ok deadcode; \
 	echo "==== gctypes descriptors ===="; \
 	grep -q 'gctype TNode size 32 words 1 mask 0x0000000000000009' $(BUILDDIR)/gctypes.s; \
@@ -8019,6 +8020,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	: every routine of an arm64 program starts on 32 bytes, P267; \
 	bad=$$(nm -n $(BUILDDIR)/hello-arm | grep -E ' [Tt] (p_|rt_)' | while read a t n; do if [ $$((0x$$a % 32)) -ne 0 ]; then echo $$n; fi; done | wc -l); \
 	test "$$bad" -eq 0 || { echo "hello-arm: $$bad routines do not start on 32 bytes"; exit 1; }; \
+	if nm $(BUILDDIR)/hello-arm | grep -q "_waitcardworkers$$"; then echo "hello-arm links the card worker probe"; exit 1; fi; \
 	echo ok hello-arm; \
 	echo "==== slice arm64 ===="; \
 	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/slice-arm testdata/slice.paslang; \

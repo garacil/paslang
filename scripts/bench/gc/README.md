@@ -879,3 +879,54 @@ Go's for another reason: the goal is twice what was alive after the last
 collection, and after a young one that counts the cache that was dropped,
 which only a full one frees. Every cycle of Go is a full one. P768
 tracks it.
+
+## Sharing a page queue on a busy processor (P766)
+
+`cardgate` isolates the queue and the wait after the first claim. Four
+readers share 64 jobs of 64 pages per round. Each job reads one integer
+every 8 KiB. A reader must finish one job and meet the other three
+readers before taking another. Each of the 2,048 rounds has its own
+counter and gate. All three programs check the sum 17,184,063,488.
+The timer covers starting the readers, processing the queue and joining
+them. The separate `gccardwork` regression exercises actual collection,
+including the edges from old pages to new objects.
+
+On 2026-12-13 UTC a Ryzen 7 4800H ran four readers with a fixed processor
+limit of four in paslang and Go. Rust used four threads. These are medians
+in milliseconds from 20 interleaved runs after two warmups per binary.
+
+| Available CPUs | paslang 1.3.155 | paslang 1.3.156 | Go 1.27.4 | Rust 1.100.1 |
+|---|---:|---:|---:|---:|
+| One (CPU 2) | 148.973 | 152.288 | 112.232 | 104.696 |
+| Four (CPUs 0, 2, 4, 6) | 69.328 | 69.089 | 83.020 | 71.484 |
+
+The two paslang builds have overlapping middle halves on each setting.
+The four-core result favors paslang. With four workers competing for one
+CPU, Rust finishes first. The three binaries claim jobs with `lock xadd`.
+Go and Rust inline it and paslang calls `rt_xadd`. Rust advances the index
+by 1,024 words per load. Go and paslang scale the index on each pass.
+Paslang and Go use a wait group per round and Rust uses a barrier.
+
+A second series pinned the same four readers to CPU 2 and varied only
+the scheduler limit in paslang and Go. At a limit of one, the medians
+were 78.508 ms for paslang, 89.707 ms for Go and 104.741 ms for Rust.
+With four logical processors on that CPU the medians were 152.164,
+112.841 and 105.044 ms. Rust kept four threads in both runs. The
+paslang process spent a median 8.316 ms in the kernel at a limit of
+one and 51.559 ms at four. P787 tracks this slowdown under forced
+oversubscription. The collector test still asks for four processors
+in every case.
+
+```sh
+src=scripts/bench/gc/cardgate
+out=build/cardgate
+mkdir -p "$out"
+paslangc -cpu v3 -o "$out/pas" "$src.paslang"
+GOAMD64=v3 go build -o "$out/go" "$src.go"
+rustc -C opt-level=3 -C target-cpu=x86-64-v3 -o "$out/rust" "$src.rs"
+for cpus in 2 0,2,4,6; do
+    for language in pas go rust; do
+        PASLANG_MAXPROCS=4 GOMAXPROCS=4 taskset -c "$cpus" "$out/$language"
+    done
+done
+```
