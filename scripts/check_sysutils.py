@@ -48,6 +48,14 @@ timeout_scale = int(os.environ.get("PASLANG_TEST_TIMEOUT_SCALE", "1"))
 QEMU_FACTOR = 5
 
 
+def gc_mode(environment):
+    if environment is stress:
+        return "stress"
+    if environment is off:
+        return "off"
+    return "default"
+
+
 def run(command, environment=base_env, timeout=120, input_data=None):
     timeout *= timeout_scale
     if qemu[0] in command:
@@ -60,9 +68,9 @@ def run(command, environment=base_env, timeout=120, input_data=None):
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         output, _ = process.communicate()
-        raise RuntimeError(f"timeout: {command}\n{output.decode(errors='replace')}")
+        raise RuntimeError(f"timeout (GC {gc_mode(environment)}): {command}\n{output.decode(errors='replace')}")
     if process.returncode:
-        raise RuntimeError(f"exit {process.returncode}: {command}\n{output.decode(errors='replace')}")
+        raise RuntimeError(f"exit {process.returncode} (GC {gc_mode(environment)}): {command}\n{output.decode(errors='replace')}")
     return output
 
 
@@ -319,9 +327,10 @@ for target in ("amd64", "arm64"):
                             # at this query, not before the entire IO suite.
                             expected_output = stat_model(Path(arguments[0]), arguments[1] == '1')
                         launch = [str(environment_launcher)] if name == 'sysenvironment' else []
-                        output = run([*affinity, *launch, *runner, str(binary), *arguments], environment,
-                                     input_data=input_data)
+                        command = [*affinity, *launch, *runner, str(binary), *arguments]
+                        output = run(command, environment, input_data=input_data)
                         if output != expected_output:
-                            raise RuntimeError(f"unexpected {binary} {arguments}:\n{output[:4096].decode(errors='replace')}")
+                            raise RuntimeError(f"unexpected output (GC {gc_mode(environment)}) from {command}:\n"
+                                               f"{output[:4096].decode(errors='replace')}")
     print(f"ok SysUtils {target} (inline 0/40, single/all CPUs, GC stress/off, errors/files/metadata/cwd/{len(paths)} paths)", flush=True)
 shutil.rmtree(work)

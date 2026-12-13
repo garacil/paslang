@@ -2,7 +2,7 @@
   Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
   GPL version 3 or later; see COPYING. No warranty. }
 program syspipes;
-uses sysutils, paslinux;
+uses sysutils, paslinux, pasheap;
 const Readers = 64;
 var
   pipes: array[0..Readers - 1, 0..1] of Int32;
@@ -10,6 +10,52 @@ var
   joined: waitgroup;
   phase, i, token, completed, flagCall, count: Integer;
   data: TBytes;
+
+{ Like Go's runtime/netpoll.go netpollWaiters, rt_npollwait counts
+  routines waiting on the poller. Read the scheduler's own word here,
+  without adding instrumentation to the I/O path. }
+function PollWaiters: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq rt_npollwait(%rip), %rax
+  end;
+  asm arm64 (Result: out x0)
+    adrp x0, rt_npollwait
+    add x0, x0, :lo12:rt_npollwait
+    ldar x0, [x0]
+  end;
+end;
+
+{ Only the pipe users and the GC coordinator can wait on the poller
+  here. Exclude the coordinator as rt_msleepin does. The observations
+  are live, so let an in-flight syscall or a GC wake settle. No pipe
+  can make progress until main supplies or drains a byte. }
+procedure WaitForIO(Parked, Blocked: Integer);
+var deadline, waiting, retaken, coordinator: Integer;
+begin
+  deadline := Nanotime + 15000000000;
+  repeat
+    coordinator := AtomicLoad(GcpCoordinatorWaits);
+    waiting := PollWaiters - coordinator;
+    retaken := HeapStat(21);
+    if (waiting = Parked) and (retaken = Blocked) and
+       (coordinator = AtomicLoad(GcpCoordinatorWaits)) then Exit;
+    if Nanotime > deadline then
+    begin
+      WriteLn('expected ', Parked, ' parked and ', Blocked, ' blocked, got ',
+        waiting, ' parked, ', retaken, ' retaken, ', HeapStat(20), ' Ms, ', HeapStat(22), ' Ps');
+      Halt(4);
+    end;
+    Sleep(1);
+  until False;
+end;
+
+procedure CheckReaders(Parked, Blocked: Integer);
+begin
+  WaitForIO(Parked, Blocked);
+  GcCollect;
+  WaitForIO(Parked, Blocked);
+end;
 
 procedure Reader(Index: Integer);
 var buffer: TBytes; transferred: Integer; error: TSysError;
@@ -44,26 +90,28 @@ begin
   if Amd64 then flagCall := 72 else flagCall := 25;
   started := MakeChan();
   data := BytesOf('*');
+  { Force P handoffs first. Even a delayed EAGAIN can leave another
+    M slot allocated (HeapStat(20)) long after its syscall returned.
+    The second phase must park all readers with those slots present. }
   for phase := 1 to 2 do
   begin
     for i := 0 to Readers - 1 do
     begin
       if OsPipe(Integer(@pipes[i, 0])) <> 0 then Halt(2);
-      if phase = 1 then
+      if phase = 2 then
         if Syscall(flagCall, pipes[i, 0], 4, ONonblock) <> 0 then Halt(3);
     end;
     joined.Add(Readers);
     for i := 0 to Readers - 1 do pas Reader(i);
     for i := 0 to Readers - 1 do token := Recv(started);
-    Sleep(100);
-    GcCollect;
-    if (phase = 1) and (HeapStat(20) > HeapStat(22)) then Halt(4);
+    if phase = 1 then CheckReaders(0, Readers) else CheckReaders(Readers, 0);
     for i := 0 to Readers - 1 do
     begin
       if FileWrite(pipes[i, 1], data, 1) <> 1 then Halt(5);
       FileClose(pipes[i, 1]);
     end;
     joined.Wait;
+    WaitForIO(0, 0);
     for i := 0 to Readers - 1 do FileClose(pipes[i, 0]);
   end;
   { A full nonblocking pipe forces the WRITE interest, not READ. }
@@ -76,10 +124,11 @@ begin
   until count = -11;
   joined.Add(1);
   pas PressuredWrite(pressure[1]);
-  Sleep(20);
+  WaitForIO(1, 0);
   drained := OsRead(pressure[0], Integer(@fill[0]), SizeOf(fill));
   if drained <> SizeOf(fill) then Halt(8);
   joined.Wait;
+  WaitForIO(0, 0);
   FileClose(pressure[1]);
   SetLength(data, capacity + 1);
   if not TryFileRead(pressure[0], data, 0, Length(data), count, error) then Halt(17);
