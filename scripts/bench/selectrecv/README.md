@@ -15,7 +15,7 @@ GOAMD64=v3 go build -o ./select-go selectrecv.go
 RUSTFLAGS='-C target-cpu=x86-64-v3' cargo build --locked --release
 ```
 
-On 2026-12-08, Ryzen 7 4800H, Linux amd64, CPU 10, one runtime
+On 2026-12-08, Ryzen 7 4800H, GNU/Linux amd64, CPU 10, one runtime
 processor, nine processes per implementation in interleaved order,
 wall time including startup and output verification:
 

@@ -56,6 +56,15 @@ try:
                  b'  paslangc -o app source.paslang',b'  ./app',b'Common options:',b'Help:',b'Documentation:'):
         assert line in short.splitlines(),line
     assert ('Default target: linux/'+target).encode() in short
+    root = Path(__file__).resolve().parents[1]
+    contact = re.search(rb'<([^<>\s]+@[^<>\s]+)>', (root/'AUTHORS').read_bytes())[1]
+    report = b'Report bugs to: ' + contact
+    assert short.splitlines()[-1] == report
+    assert b'native GNU/Linux programs' in short
+    example = (root/'docs/HELP.md').read_bytes().split(b'```text\n', 1)[1].split(b'```', 1)[0]
+    assert short == example.replace(b'x.y.z', short_version[1]).replace(b'linux/amd64', b'linux/'+target.encode())
+    for name in ('README.md', 'docs/MANUAL.md'):
+        assert contact in (root/name).read_bytes(), name
     assert b'(default: a.out)' in short and b'--help <topic>' in short
     for label,args in [('short',['-h']),('index',['--help','index']),('short-topic',['--help','short'])]:
         run(label,args,expected=short)
@@ -75,6 +84,7 @@ try:
     topics = ['flags','types','lang','runtime','lib','limits','examples']
     all_text = run('all',['--help']).stdout
     assert all_text.startswith(short + b'\n'), 'full help lost the release overview'
+    assert all_text.splitlines()[-1] == report
     assert re.findall(rb'^## ([a-z]+)$',all_text,re.M) == [t.encode() for t in topics]
     run('all-topic',['--help','all'],expected=all_text)
     for topic in topics:

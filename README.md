@@ -3,13 +3,14 @@
 A **new Pascal** on a Go-shaped engine. Lightweight pasroutines share OS
 threads, grow their stacks on demand and park while waiting for pollable
 I/O. Blocking kernel calls release scheduler capacity so other pasroutines
-can run. The self-hosted compiler emits native Linux executables for amd64
+can run. The self-hosted compiler emits native GNU/Linux executables for amd64
 and arm64, with a garbage collector and direct system calls.
 
 [Download the latest release](https://github.com/garacil/paslang/releases/latest) ·
 [Installation](https://github.com/garacil/paslang/wiki/Installation) ·
 [Programmer's manual](docs/MANUAL.md) ·
-[Plain text](doc/paslang.txt)
+[Plain text](doc/paslang.txt) ·
+[Support and contributions](#support-and-contributions)
 
 ```paslang
 program hello;
@@ -163,7 +164,7 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | XOR over 20,000 varying intervals (P757) | **0.079584** | 237.731 | 38.101 |
 | 100,000 array sums, 205,551,227 integers (P757) | **8.239** | 101.340 | 10.225 |
 
-These December 7–13, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+These December 7–13, 2026 measurements used GNU/Linux on amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
 With four readers sharing one CPU and a scheduler limit of four, paslang cut the median time from 167.308 to 109.780 ms. A limit of one was faster still at 85.321 ms. The limit applies to paslang and Go. Rust used four native threads throughout. This test times an application queue with a barrier in each round. [Page queue benchmark and samples](scripts/bench/gc/README.md#four-readers-on-one-cpu-p787)
 
@@ -258,7 +259,51 @@ Rust time/quartile comparisons fail; those losses remain open under P613.
 These are retained measurements of that candidate, not a timing run of the
 current release.
 
+## Support and contributions
+
+Email Germán Luis Aracil Boned at [garacilb@gmail.com](mailto:garacilb@gmail.com)
+for help, bug reports, manual corrections and patches. You can download
+the sources and contribute by email without a GitHub account or JavaScript.
+
+- **Report a bug.** Include `paslangc -v`, the host and target, a minimal
+  program, the command you ran, the result you expected and the output
+  you got. For a manual error, give the section and suggested wording.
+- **Send a patch.** Start from the checkout below. After committing one
+  focused change locally, run `git format-patch -1 --stdout > change.patch`.
+  Review the file and attach it to a plain text email. Describe the change,
+  include a regression test when applicable and list the checks you ran.
+  Identify any borrowed material, its source and license. Preserve its
+  notices and confirm that you have permission to contribute the change.
+- **Report a sensitive issue.** Contact the maintainer directly with a
+  brief summary to arrange a private exchange. Leave credentials, personal
+  data and confidential files out of the initial message and public reports.
+
+The maintainer reviews reports and patches, coordinates fixes with
+contributors and other projects, and maintains tests, manuals and releases.
+Send suspected license violations to the same address with the relevant
+version and distribution details. The maintainer follows up with the
+rights holders.
+
 ## Building
+
+Obtain the current development sources with Git and record the revision
+when reporting a problem.
+
+```sh
+git clone --depth 1 https://github.com/garacil/paslang.git
+cd paslang
+git rev-parse HEAD
+```
+
+Alternatively, download the [source archive of main](https://codeload.github.com/garacil/paslang/tar.gz/refs/heads/main)
+and unpack it in a fresh directory. Both routes follow development.
+For versioned binary packages see [releases](https://github.com/garacil/paslang/releases).
+
+```sh
+curl -fL https://codeload.github.com/garacil/paslang/tar.gz/refs/heads/main -o paslang-main.tar.gz
+tar -xzf paslang-main.tar.gz
+cd paslang-main
+```
 
 paslang runs on GNU/Linux, kernel 6.13 or newer, on amd64 or arm64.
 Build with GNU Make and GNU binutils (`/usr/bin/as` and `/usr/bin/ld`).
@@ -374,6 +419,21 @@ archive for each architecture, with compilers and debuggers built for
 `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
 [Latest release](https://github.com/garacil/paslang/releases/latest) ·
 [Previous versions and their packages](https://github.com/garacil/paslang/releases)
+
+To fetch a relocatable archive without a browser, start in an empty
+directory. Choose `amd64` or `arm64`. To retrieve an older package,
+replace `latest/download` with `download/` followed by the release tag.
+
+```sh
+arch=amd64
+base=https://github.com/garacil/paslang/releases/latest/download
+curl -fL "$base/SHA256SUMS" -o SHA256SUMS
+package=$(awk -v arch="$arch" '$2 ~ ("-linux-" arch "[.]tar[.]gz$") {print $2}' SHA256SUMS)
+curl -fL "$base/$package" -o "$package"
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+Check that the result names your archive and says `OK` before unpacking it.
 
 Distribution packages install `paslangc` and `pasdbg` in `/usr/bin`, the
 units in `/usr/lib/paslang`, the manual in `/usr/share/doc/paslang` and

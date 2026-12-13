@@ -46,7 +46,7 @@ as program completion.
 
 ## Reproduce
 
-From the repository root with a native paslang SDK on Linux x86-64-v3,
+From the repository root with a native paslang SDK on GNU/Linux x86-64-v3,
 choose two logical CPUs on separate cores. Run on an idle machine.
 
 ```sh

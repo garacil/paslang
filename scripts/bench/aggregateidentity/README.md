@@ -15,7 +15,7 @@ checksums are shared with the string-copy lifetime benchmark. The
 holder is cleared while the declaring frame is still live. The original
 three programs are in [the string-copy benchmark](../readplace/lifetime/).
 
-Build and run from the repository root on Linux amd64 with x86-64-v3 support.
+Build and run from the repository root on GNU/Linux amd64 with x86-64-v3 support.
 
 ```sh
 out=build/aggregate-identity
@@ -39,7 +39,7 @@ done
 
 ## Measurements on December 11, 2026
 
-Whole-process milliseconds on a Ryzen 7 4800H, Linux amd64, using CPU 10
+Whole-process milliseconds on a Ryzen 7 4800H, GNU/Linux amd64, using CPU 10
 and one runtime processor. Each program ran twice to warm up and then
 24 times in shuffled order. Values are medians, with the first and third
 quartiles in parentheses. Both paslang applications used their own SDK

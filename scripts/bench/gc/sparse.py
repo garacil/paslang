@@ -1,4 +1,4 @@
-"""Compare anonymous resident memory at the same sparse-population cuts on Linux."""
+"""Compare anonymous resident memory at the same sparse-population cuts on GNU/Linux."""
 import itertools
 import json
 import os

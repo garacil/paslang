@@ -6,7 +6,7 @@ ordinary source loops. A fourth program measures a formula written by hand.
 
 ## Results
 
-Median milliseconds on Linux amd64, December 12, 2026. Each cell also shows
+Median milliseconds on GNU/Linux amd64, December 12, 2026. Each cell also shows
 the first and third quartiles in brackets. Lower is faster.
 [Check the numbers against the 20 rounds](#check-the-published-numbers).
 
@@ -104,7 +104,7 @@ Both paslang builds used `-cpu native`. Go 1.27.4-X:nodwarf5 used
 target-cpu=native`. The runner records the compiler versions directly.
 The performance figures apply to amd64. The arm64 checks use QEMU for correctness.
 
-On an otherwise idle x86-64-v3 Linux machine with Go, Rust, Python 3 and
+On an otherwise idle x86-64-v3 GNU/Linux machine with Go, Rust, Python 3 and
 `taskset`, build paslang and run from the repository root. Choose an available
 logical CPU and a fresh output directory.
 

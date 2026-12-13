@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
 # GPL version 3 or later. See COPYING.
 
-"""Compare the object replacement and parked-routine workloads on Linux."""
+"""Compare the object replacement and parked-routine workloads on GNU/Linux."""
 import argparse
 import json
 import os

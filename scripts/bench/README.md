@@ -11,6 +11,11 @@ b26slice, b31map and b44fma. The other 35 programs and 195 sections still
 need audited Rust twins. An explicitly requested unsupported Rust section is
 refused before building. It is never counted as a win.
 
+## Command help (P789)
+
+[Help output](helptext/README.md) compares starting a process and
+writing the same short help text to a pipe in paslang, Go and Rust.
+
 ## Assignment diagnostics (P763)
 
 On 2026-12-12 the [build probe](build.py) generated 32 functions with
@@ -19,7 +24,7 @@ identity function `F` before the first function and insert `F(1) := 2`
 immediately before the final print, using each language's spelling.
 The valid case uses the original generator and its checksum.
 
-Median wall time in milliseconds on a Ryzen 7 4800H, Linux amd64, CPUs
+Median wall time in milliseconds on a Ryzen 7 4800H, GNU/Linux amd64, CPUs
 2–5. Each round shuffled the eight compiler and input combinations.
 Two warmups preceded the 24 rounds. The clock covers compiler invocation
 through link or rejection. Running the valid binaries and verifying
@@ -62,7 +67,7 @@ finished. [Workload and measurements](firstpoll/README.md)
 
 ## Routine ID reservation (P702)
 
-On Linux amd64, this comparison uses the instructions that reserve one 64-bit
+On GNU/Linux amd64, this comparison uses the instructions that reserve one 64-bit
 ID in the linked Paslang scheduler, Go's `atomic.Uint64.Add(1)` and Rust's
 `AtomicU64::fetch_add(1, SeqCst) + 1`. Each sequence runs in the same loop
 with a fresh aligned counter. The driver sums the 24 million returned IDs
@@ -106,7 +111,7 @@ nothing is no loop: the counter takes the limit when the first value
 does not pass it, and what is timed is the two readings of the clock
 around the statement.
 
-Build the five programs and run them on one logical CPU of a Linux
+Build the five programs and run them on one logical CPU of a GNU/Linux
 amd64 host; `compare.py` fails when paslang is behind any of the others.
 
 ```sh
@@ -400,7 +405,7 @@ the expected sum in every run.
 Both compilers emit the same 238 amd64 instructions from the entry of
 `pas_main` through the completed walks, allowing for the label of the
 identical node type descriptor. The output routines differ after the
-walk. The Linux amd64 compiler from the original release archive also emits the
+walk. The GNU/Linux amd64 compiler from the original release archive also emits the
 same instructions through the walks on both profiles.
 [Original v1.1.1 release](https://github.com/garacil/paslang/releases/tag/v1.1.1)
 

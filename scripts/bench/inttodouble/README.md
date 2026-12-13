@@ -19,7 +19,7 @@ The timed loop contains neither instrumentation nor a volatile access.
 Disassembly confirms all three compilers still convert every sample in
 each pass and preserve the sequential order of the additions.
 
-Build on Linux amd64 from this directory.
+Build on GNU/Linux amd64 from this directory.
 
 ```sh
 paslangc -cpu v3 -o ./isolated-pas inttodouble.paslang

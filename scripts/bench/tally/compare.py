@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build and time the same inclusive XOR with a global counter on Linux/amd64."""
+"""Build and time the same inclusive XOR with a global counter on GNU/Linux amd64."""
 import argparse
 import csv
 from datetime import datetime, timezone

@@ -10,7 +10,7 @@ Each program constructs 104 immutable template strings in memory. It fills 64 re
 
 In `long` mode, lengths repeat every eight strings in the order 4,095, 4,096, 8,191, 8,192, 16,387, 65,539, 17 and 197 bytes. The byte value cycles through A–Z. Four batches reproduce the 256 lines of the P778 long-line replay. In `short` mode every template is 69 bytes. The workload takes no input and prints the row count and checksum once.
 
-## Reproduction on Linux amd64
+## Reproduction on GNU/Linux amd64
 
 Build from this directory on a machine that supports x86-64-v3. The commands require paslangc and its installed SDK, Go, Rust, a C compiler and Python 3. Use a fresh output directory for each measurement.
 

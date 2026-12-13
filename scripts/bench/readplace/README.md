@@ -8,7 +8,7 @@ field on each row and visits the retained records in the same order. Both
 modes score the length and first, middle and last bytes of every request,
 fold the scores in order and print the line count and checksum.
 
-Run from this directory on Linux amd64 with x86-64-v3 support. The commands
+Run from this directory on GNU/Linux amd64 with x86-64-v3 support. The commands
 use CPU 10. Choose a CPU available on the test machine.
 
 ```sh
@@ -63,7 +63,7 @@ the replay gap even without closure allocation.
 
 ## P778 buffered line input on 2026-12-10
 
-The same Linux host and compiler targets ran the published and new readers in balanced order. Each table entry is a whole-process median in milliseconds from 50 runs after warmup. The receiver ran on CPU 10 with one processor. The pipe producer ran on CPU 12. Every process returned the independently calculated checksum.
+The same GNU/Linux host and compiler targets ran the published and new readers in balanced order. Each table entry is a whole-process median in milliseconds from 50 runs after warmup. The receiver ran on CPU 10 with one processor. The pipe producer ran on CPU 12. Every process returned the independently calculated checksum.
 
 | Input and destination | Previous | New | Go | Rust |
 | --- | ---: | ---: | ---: | ---: |

@@ -48,7 +48,7 @@ under QEMU cover correctness and the emitted instructions.
 
 ## Reproduce
 
-Run from the repository root on Linux amd64 with an x86-64-v3 CPU.
+Run from the repository root on GNU/Linux amd64 with an x86-64-v3 CPU.
 Choose a logical CPU available to the process and a fresh output directory.
 
 ```sh

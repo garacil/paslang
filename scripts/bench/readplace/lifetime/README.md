@@ -2,7 +2,7 @@
 
 The three programs build 104 templates, make 4,096 owned copies, and score every batch of 64 in order. With `ring` they retain the most recent 64 results. With `all` they retain all 4,096. A final traversal scores the retained strings a second time. Both workloads request 54,637,568 bytes of payload copies. Lengths range from 17 to 65,539 bytes.
 
-From the repository root, build and run on Linux amd64 with x86-64-v3 support:
+From the repository root, build and run on GNU/Linux amd64 with x86-64-v3 support:
 
 ```sh
 out=build/lifetime

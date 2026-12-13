@@ -17,7 +17,7 @@ framing or escape sequences. On an amd64 compiler it reads:
 
 ```text
 paslangc x.y.z - modern Pascal compiler
-Compile .paslang source into native Linux programs and units.
+Compile .paslang source into native GNU/Linux programs and units.
 Default target: linux/amd64
 
 Usage:
@@ -43,7 +43,9 @@ Help:
   Topics: flags, types, lang, runtime, lib, limits, examples
 
 Documentation:
+  https://raw.githubusercontent.com/garacil/paslang/main/doc/paslang.txt
   https://github.com/garacil/paslang/wiki
+Report bugs to: garacilb@gmail.com
 ```
 
 The `x.y.z` placeholder is the actual compiler release from the same

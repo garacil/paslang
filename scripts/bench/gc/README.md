@@ -13,7 +13,7 @@ contains the total time the runtime reports the world stopped during that
 cycle and the elapsed time of the collection call. Each program checks the
 cycle counter and joins every routine before exit.
 
-## Running on Linux amd64 with x86-64-v3 support
+## Running on GNU/Linux amd64 with x86-64-v3 support
 
 Run from the repository root with the Paslang SDK, Go, Rust and Python 3
 installed. Choose one logical CPU from each of four different physical cores
@@ -934,7 +934,7 @@ done
 ## Four readers on one CPU (P787)
 
 The same `cardgate` programs ran on 2026-12-13 UTC on an AMD Ryzen 7
-4800H with Linux amd64 and the HPET clock source. Each row gives the
+4800H with GNU/Linux amd64 and the HPET clock source. Each row gives the
 median elapsed milliseconds from [24 interleaved rounds](cardgate.csv)
 after two warmups per binary. The earlier paslang binary is the one
 measured in P766. All four readers worked in every run and the sum

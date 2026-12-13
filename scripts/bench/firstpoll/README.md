@@ -8,7 +8,7 @@ a checksum of 130. The timings include socket creation, dispatch and copying
 the reply. Rust uses two native threads per exchange. Go uses goroutines and
 converts each endpoint to a net.Conn. Paslang uses pasroutines.
 
-On Linux amd64 with x86-64-v3 support, build with an installed SDK and run
+On GNU/Linux amd64 with x86-64-v3 support, build with an installed SDK and run
 the binaries separately on the same allowed CPU. Replace CPU 10 with an
 available CPU on the machine.
 
@@ -25,7 +25,7 @@ The computation control uses the ordered integer-to-Double sweep with one
 pass. A separate service run uses 64 socketpairs, each exchanging 2,000
 messages. [Ordered sweep](../inttodouble/README.md) · [Service benchmarks](../gc/README.md)
 
-## Linux measurements on 2026-12-09
+## GNU/Linux measurements on 2026-12-09
 
 The table gives medians on a Ryzen 7 4800H running Linux 6.18.67, with
 x86-64-v3 code from paslangc 1.3.140 and 1.3.139, Go 1.27.4 and Rust
