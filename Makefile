@@ -6253,7 +6253,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	  diff -u testdata/zippassword.out $$zip_bin.vgot; \
 	done; done; \
 	echo ok zippassword
-	@python3 -I scripts/check_environment_names.py --compiler $(OUTDIR)/paslangc --library $(BUILDDIR) --target amd64
+	@python3 -I scripts/check_environment_work.py --compiler $(OUTDIR)/paslangc --library $(BUILDDIR) --target amd64
 	@python3 -I scripts/check_sdk_state.py verify --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 
 # The arm64 tests run under QEMU's user mode built here, from the signed
@@ -8460,7 +8460,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	  diff -u testdata/zippassword.out $$zip_bin.vgot; \
 	done; done; \
 	echo ok zippassword-arm
-	@python3 -I scripts/check_environment_names.py --compiler $(OUTDIR)/paslangc --library $(A64DIR) --target arm64 --qemu $(QEMU_A64)
+	@python3 -I scripts/check_environment_work.py --compiler $(OUTDIR)/paslangc --library $(A64DIR) --target arm64 --qemu $(QEMU_A64)
 	@python3 -I scripts/check_sdk_state.py verify --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
 
 install: all installdirs

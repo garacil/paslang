@@ -328,6 +328,11 @@ workers can share the scan even when they take turns on one CPU.
 tree and checks long environment-variable names through the installed SDK.
 It clears inherited `PASLANG_LIB` overrides and verifies the linked unit
 paths. Release checks apply the same test to every packaged SDK.
+The environment check removes its temporary directory on success. On
+failure it prints the directory containing the diagnostic files. To keep
+the files from a successful run, pass `--json PATH` to
+[`check_environment_names.py`](scripts/check_environment_names.py).
+The named report includes the location of the retained files.
 
 Compiled units use `PASLANGI36`. Rebuild application and library `.pi`/`.o`
 files made with an earlier format; the compiler names the unit to rebuild.

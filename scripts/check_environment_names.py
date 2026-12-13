@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 LOOKUP = '.rela.text.p_f.8_paslinux24_lookupprocessenvironment'
@@ -54,6 +55,26 @@ def main():
     parser.add_argument('--qemu-amd64', type=Path)
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
+    work = Path(tempfile.mkdtemp(prefix='paslang-environment-names-'))
+    try:
+        receipt = check(args, work)
+        if not args.json:
+            shutil.rmtree(work)
+    except BaseException:
+        print(f'environment names {args.target} failed. Work directory: {work}', file=sys.stderr)
+        # Input validation can fail before the first JSON snapshot.
+        try:
+            (work / 'error.txt').write_text(traceback.format_exc())
+        except OSError as error:
+            print(f'Could not save error.txt: {error}', file=sys.stderr)
+        raise
+    message = f'ok environment names {args.target}; selected base SDK'
+    if args.json:
+        message += f'; receipt {receipt}'
+    print(message)
+
+
+def check(args, work):
     compiler, library = args.compiler.resolve(strict=True), args.library.resolve(strict=True)
     qemu = args.qemu.resolve(strict=True) if args.qemu else None
     qemu_amd64 = args.qemu_amd64.resolve(strict=True) if args.qemu_amd64 else None
@@ -66,7 +87,6 @@ def main():
     require(args.target != 'amd64' or not host_arm or qemu_amd64, 'AMD64 programs need --qemu-amd64 on this host')
     require(args.target != 'arm64' or host_arm or qemu, 'ARM programs need --qemu on this host')
     require(not args.mutation_controls or args.target == 'amd64', 'the native-profile leak mutant is AMD64-specific')
-    work = Path(tempfile.mkdtemp(prefix='paslang-environment-names-'))
     result_path = args.json.resolve() if args.json else work / 'result.json'
     require(not result_path.exists(), 'refuse to replace an earlier result receipt')
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -254,7 +274,7 @@ def main():
         state['ok'] = state['ok'] and state['compiler_unchanged'] and state['library_inputs_unchanged']
         save()
     require(state['ok'], 'compiler or shared SDK changed during the check')
-    print('ok environment names ' + args.target + '; selected base SDK; receipt ' + str(result_path))
+    return result_path
 
 
 if __name__ == '__main__':
