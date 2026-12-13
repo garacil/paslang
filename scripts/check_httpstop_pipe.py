@@ -35,12 +35,55 @@ def load(path):
         sys.argv = argv
 
 
+def check_socket_cleanup(source):
+    """Fail each socket case at readiness, including a real bound Unix listener."""
+    module = load(source)
+    module.BIN, module.RUN = '/bin/false', []
+    with tempfile.TemporaryDirectory(prefix='') as root:
+        saved = tempfile.tempdir
+        try:
+            tempfile.tempdir = root
+            for case, args in ((module.by_path, (False,)), (module.passed, (socket.AF_UNIX, False)),
+                               (module.idle, ()), (module.exhausted, ()), (module.nopoller, ()),
+                               (module.quick, ())):
+                output = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(output):
+                        case(*args, case.__name__)
+                except SystemExit as error:
+                    require(error.code == 1 and 'not listening' in output.getvalue(), output.getvalue())
+                else:
+                    raise RuntimeError(case.__name__ + ' accepted a failed server')
+                require(not os.listdir(root), case.__name__ + ' left temporary files')
+
+            # The automatic cleanup must not turn a leaking stop into a pass.
+            output = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(output), module.socket_path('leak') as path:
+                    Path(path).touch()
+            except SystemExit as error:
+                require(error.code == 1 and 'not empty' in output.getvalue(), output.getvalue())
+            else:
+                raise RuntimeError('accepted a leftover socket file')
+            require(not os.listdir(root), 'leak control left temporary files')
+        finally:
+            tempfile.tempdir = saved
+
+        server = source.with_name('check_httpsystemd.py')
+        failed = subprocess.run([sys.executable, '-I', server, '/bin/false'],
+                                env=dict(os.environ, TMPDIR=root), capture_output=True, timeout=10)
+        require(failed.returncode != 0 and b'not ready' in failed.stderr, repr(failed))
+        require(not os.listdir(root), 'systemd check left temporary files')
+    print('ok HTTP socket directories removed after seven failed starts')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-parent', type=Path)
     args = parser.parse_args()
     folder = Path(tempfile.mkdtemp(prefix='httpstop-pipe-', dir=args.evidence_parent))
     source = Path(__file__).resolve().with_name('httpstop_check.py')
+    check_socket_cleanup(source)
     text = source.read_text()
     stub = folder / 'child.py'
     stub.write_text('#!' + sys.executable + '\n' + r'''import os, signal, stat, sys, time

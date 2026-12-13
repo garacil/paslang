@@ -30,6 +30,7 @@ and looks at what is left of its sockets (P573).
 
 RUNNER is what runs the binary when it is not this machine's (an emulator and its options).
 Exit status 1 at the first that fails."""
+from contextlib import contextmanager
 import os
 import resource
 import select
@@ -160,58 +161,61 @@ def get(c):
     return data
 
 
+@contextmanager
+def socket_path(what):
+    with tempfile.TemporaryDirectory() as directory:
+        yield os.path.join(directory, 's.sock')
+        # Cleanup on failure must not hide a leak on a successful stop.
+        if os.listdir(directory):
+            fail(what, 'the socket directory is not empty')
+
+
 def by_path(remove, what):
-    d = tempfile.mkdtemp()
-    path = d + '/s.sock'
-    p = start(['unix', path])
-    until_listening(p, what)
-    ask(p, socket.AF_UNIX, path, what)
-    if remove:
-        os.unlink(path)
-    stop(p, what)
-    if os.path.exists(path):
-        fail(what, 'the socket file is still there')
-    os.rmdir(d)
+    with socket_path(what) as path:
+        p = start(['unix', path])
+        until_listening(p, what)
+        ask(p, socket.AF_UNIX, path, what)
+        if remove:
+            os.unlink(path)
+        stop(p, what)
+        if os.path.exists(path):
+            fail(what, 'the socket file is still there')
     print('ok', what)
 
 
 def passed(family, remove, what):
-    d = tempfile.mkdtemp()
-    path = d + '/s.sock'
-    s = socket.socket(family, socket.SOCK_STREAM)
-    if family == socket.AF_UNIX:
-        s.bind(path)
-        addr = path
-    else:
-        s.bind(('127.0.0.1', 0))
-        addr = s.getsockname()
-    s.listen(16)
-    p = start(['systemd'], s)
-    until_listening(p, what)
-    ask(p, family, addr, what)
-    if remove:
-        os.unlink(path)
-    stop(p, what)
-    if not remove:
-        # the socket is the unit's: it still listens, and the next run serves on it
-        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
-            fail(what, 'the socket no longer listens after the program stopped')
-        c = socket.socket(family, socket.SOCK_STREAM)
-        c.settimeout(WAIT)
-        try:
-            c.connect(addr)
-        except OSError as e:
-            fail(what, 'a connection after the stop: %s' % e)
+    with socket_path(what) as path, socket.socket(family, socket.SOCK_STREAM) as s:
+        if family == socket.AF_UNIX:
+            s.bind(path)
+            addr = path
+        else:
+            s.bind(('127.0.0.1', 0))
+            addr = s.getsockname()
+        s.listen(16)
         p = start(['systemd'], s)
         until_listening(p, what)
-        r = get(c)
-        if not r.startswith(b'HTTP/1.1 200') or b'hola' not in r:
-            abort(p, what, 'the second run answered %r' % r[:60])
-        stop(p, what)
-        if family == socket.AF_UNIX:
+        ask(p, family, addr, what)
+        if remove:
             os.unlink(path)
-    s.close()
-    os.rmdir(d)
+        stop(p, what)
+        if not remove:
+            # the socket is the unit's: it still listens, and the next run serves on it
+            if s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
+                fail(what, 'the socket no longer listens after the program stopped')
+            c = socket.socket(family, socket.SOCK_STREAM)
+            c.settimeout(WAIT)
+            try:
+                c.connect(addr)
+            except OSError as e:
+                fail(what, 'a connection after the stop: %s' % e)
+            p = start(['systemd'], s)
+            until_listening(p, what)
+            r = get(c)
+            if not r.startswith(b'HTTP/1.1 200') or b'hola' not in r:
+                abort(p, what, 'the second run answered %r' % r[:60])
+            stop(p, what)
+            if family == socket.AF_UNIX:
+                os.unlink(path)
     print('ok', what)
 
 
@@ -245,16 +249,14 @@ def quiet(p, what, switches, ticks=TICKS):
 
 
 def idle(what):
-    d = tempfile.mkdtemp()
-    path = d + '/s.sock'
-    p = start(['unix', path])
-    until_listening(p, what)
-    # one connection served: the acceptor has been round its loop and waits again
-    ask(p, socket.AF_UNIX, path, what)
-    time.sleep(0.3)
-    quiet(p, what, SWITCHES)
-    stop(p, what)
-    os.rmdir(d)
+    with socket_path(what) as path:
+        p = start(['unix', path])
+        until_listening(p, what)
+        # one connection served: the acceptor has been round its loop and waits again
+        ask(p, socket.AF_UNIX, path, what)
+        time.sleep(0.3)
+        quiet(p, what, SWITCHES)
+        stop(p, what)
     print('ok', what)
 
 
@@ -303,63 +305,59 @@ def idle_syscall(what):
 
 
 def exhausted(what):
-    d = tempfile.mkdtemp()
-    path = d + '/s.sock'
-    p = start(['unix', path], files=FILES)
-    until_listening(p, what)
-    ask(p, socket.AF_UNIX, path, what)
-    # connections that ask nothing, more than the program may hold open: the rest wait in the listener's queue
-    held = []
-    for k in range(2 * FILES):
-        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        c.setblocking(False)
-        try:
-            c.connect(path)
-        except OSError:
+    with socket_path(what) as path:
+        p = start(['unix', path], files=FILES)
+        until_listening(p, what)
+        ask(p, socket.AF_UNIX, path, what)
+        # connections that ask nothing, more than the program may hold open: the rest wait in the listener's queue
+        held = []
+        for k in range(2 * FILES):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.setblocking(False)
+            try:
+                c.connect(path)
+            except OSError:
+                c.close()
+                break
+            held.append(c)
+        if len(held) < FILES:
+            abort(p, what, 'only %d connections were taken into the queue' % len(held))
+        time.sleep(0.5)
+        # it tries again every few milliseconds (any number of switches) and must not spin
+        spent = quiet(p, what, None, RETRY_TICKS)
+        if p.poll() is not None:
+            fail(what, 'the program ended, status %d' % p.returncode)
+        for c in held:
             c.close()
-            break
-        held.append(c)
-    if len(held) < FILES:
-        abort(p, what, 'only %d connections were taken into the queue' % len(held))
-    time.sleep(0.5)
-    # it tries again every few milliseconds (any number of switches) and must not spin
-    spent = quiet(p, what, None, RETRY_TICKS)
-    if p.poll() is not None:
-        fail(what, 'the program ended, status %d' % p.returncode)
-    for c in held:
-        c.close()
-    time.sleep(0.5)
-    ask(p, socket.AF_UNIX, path, what)
-    stop(p, what)
-    os.rmdir(d)
+        time.sleep(0.5)
+        ask(p, socket.AF_UNIX, path, what)
+        stop(p, what)
     print('ok %s (a second of trying again cost %d ticks of CPU of %d)' % (what, spent[1], RETRY_TICKS))
 
 
 def nopoller(what):
-    d = tempfile.mkdtemp()
-    path = d + '/s.sock'
-    p = start(['unix', path])
-    until_listening(p, what)
-    ask(p, socket.AF_UNIX, path, what)
-    time.sleep(0.3)
-    # the highest descriptor of an idle server is the last it opened, its acceptor's poller: with that number
-    # as the limit every descriptor before it can be made and that one cannot
-    top = max(int(x) for x in os.listdir('/proc/%d/fd' % p.pid))
-    stop(p, what)
-    p = start(['unix', path], files=top)
-    until_listening(p, what)
-    time.sleep(0.5)
-    # accept4 takes its descriptor before it looks for a connection, so at the limit it answers EMFILE and never
-    # EAGAIN: with the limit lifted the acceptor is the one that waits with no poller
-    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
-    resource.prlimit(p.pid, resource.RLIMIT_NOFILE, (hard, hard))
-    ask(p, socket.AF_UNIX, path, what)
-    time.sleep(0.3)
-    if max(int(x) for x in os.listdir('/proc/%d/fd' % p.pid)) >= top:
-        abort(p, what, 'the server has its descriptor %d all the same' % top)
-    spent = quiet(p, what, None, RETRY_TICKS)
-    stop(p, what)
-    os.rmdir(d)
+    with socket_path(what) as path:
+        p = start(['unix', path])
+        until_listening(p, what)
+        ask(p, socket.AF_UNIX, path, what)
+        time.sleep(0.3)
+        # the highest descriptor of an idle server is the last it opened, its acceptor's poller: with that number
+        # as the limit every descriptor before it can be made and that one cannot
+        top = max(int(x) for x in os.listdir('/proc/%d/fd' % p.pid))
+        stop(p, what)
+        p = start(['unix', path], files=top)
+        until_listening(p, what)
+        time.sleep(0.5)
+        # accept4 takes its descriptor before it looks for a connection, so at the limit it answers EMFILE and never
+        # EAGAIN: with the limit lifted the acceptor is the one that waits with no poller
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        resource.prlimit(p.pid, resource.RLIMIT_NOFILE, (hard, hard))
+        ask(p, socket.AF_UNIX, path, what)
+        time.sleep(0.3)
+        if max(int(x) for x in os.listdir('/proc/%d/fd' % p.pid)) >= top:
+            abort(p, what, 'the server has its descriptor %d all the same' % top)
+        spent = quiet(p, what, None, RETRY_TICKS)
+        stop(p, what)
     print('ok %s (a second of trying again cost %d ticks of CPU of %d)' % (what, spent[1], RETRY_TICKS))
 
 
@@ -367,19 +365,17 @@ def quick(what):
     if RUN:
         print('--', what, '(not under an emulator)')
         return
-    d = tempfile.mkdtemp()
-    path = d + '/s.sock'
-    p = start(['unix', path])
-    until_listening(p, what)
-    ask(p, socket.AF_UNIX, path, what)
-    t = time.monotonic()
-    for k in range(QUICK):
+    with socket_path(what) as path:
+        p = start(['unix', path])
+        until_listening(p, what)
         ask(p, socket.AF_UNIX, path, what)
-    t = time.monotonic() - t
-    if t > QUICKTIME:
-        abort(p, what, '%d connections took %.2f s; at most %.2f' % (QUICK, t, QUICKTIME))
-    stop(p, what)
-    os.rmdir(d)
+        t = time.monotonic()
+        for k in range(QUICK):
+            ask(p, socket.AF_UNIX, path, what)
+        t = time.monotonic() - t
+        if t > QUICKTIME:
+            abort(p, what, '%d connections took %.2f s; at most %.2f' % (QUICK, t, QUICKTIME))
+        stop(p, what)
     print('ok', what)
 
 
