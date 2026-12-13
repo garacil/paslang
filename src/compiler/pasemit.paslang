@@ -13595,10 +13595,10 @@ begin
     Result := CmpCounterR(Lim, 'rax');
 end;
 
-{ Only the counter and a private accumulator change. In particular an
-  alias through the input array must never observe intermediate stores.
-  As in Go's ssacompile/prove.go, rely on the induction variable only
-  inside its loop. The parser saves a nonconstant limit before entry. }
+{ Match the single assignment shared by counter and array reductions.
+  Each caller checks which stores the body could observe. As in Go's
+  ssacompile/prove.go, rely on the induction variable only inside its
+  loop. The parser saves a nonconstant limit before entry. }
 function TEmitter.Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr): Boolean;
 var
   putSt: PStmt;
@@ -13617,8 +13617,7 @@ begin
     not SameSym(e^.L^.Name, putSt^.Dest^.Name) or
     not TryFindSym(putSt^.Dest^.Name, Acc) or (Acc.Typ <> putSt^.Dest^.Typ) or
     (Acc.Typ <> e^.Typ) or (Acc.Typ <> e^.L^.Typ) or
-    not IsIntId(Acc.Typ) or
-    SamePlace(Acc, Ctr) or not PromoCand(Acc) or not PromoCand(Ctr) then Exit;
+    not IsIntId(Acc.Typ) or SamePlace(Acc, Ctr) then Exit;
   Op := e^.Bin;
   Arg := e^.R;
   Result := True;
@@ -13775,6 +13774,13 @@ begin
   Result := False;
   if not FAsyncOK or not Reduction(S, Ctr, acc, op, arg) or (arg^.Kind <> ekVar) or
     (arg^.Typ <> Ctr.Typ) or not SameSym(arg^.Name, Ctr.Name) then Exit;
+  { Unlike general register promotion (Go's ssagen.canSSAName), this
+    fold reads just two distinct integers. A global, even one imported
+    from a unit, has a fixed home. No call, indirect access or early
+    exit can observe it between iterations. Store the final values
+    only after both bounds have run and the range is known nonempty. }
+  if ((not Ctr.Global) and not PromoCand(Ctr)) or
+    ((not acc.Global) and not PromoCand(acc)) then Exit;
   if (S^.E2^.Kind <> ekInt) and ((S^.E2^.Kind <> ekVar) or
     not TryFindSym(S^.E2^.Name, lim) or lim.ByRef or lim.Boxed or (lim.Up <> 0) or
     (lim.Typ <> Ctr.Typ) or SamePlace(lim, Ctr) or SamePlace(lim, acc)) then Exit;
@@ -14774,7 +14780,9 @@ var
   td: TTypeDef;
 begin
   Result := False;
-  if (Length(FVPromo) <> 0) or not Reduction(S, Ctr, Acc, Op, Elem) then Exit;
+  { An element may alias either variable. Keep both private here. }
+  if (Length(FVPromo) <> 0) or not Reduction(S, Ctr, Acc, Op, Elem) or
+    not PromoCand(Acc) or not PromoCand(Ctr) then Exit;
   if (Elem^.Kind = ekUn) and (Elem^.Un = uoConv) and (Elem^.Typ = TyInteger) then
     Elem := Elem^.L;
   if (Elem = nil) or (Elem^.Kind <> ekIndex) or not IsIntId(Elem^.Typ) or

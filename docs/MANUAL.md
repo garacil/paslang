@@ -2589,7 +2589,7 @@ with the saved limit before stepping. This allows either endpoint to be
 the extreme value of its type.
 
 The compiler recognizes an integer reduction when the only statement in
-the loop combines a private accumulator with the counter or one array
+the loop combines an accumulator with the counter or one array
 element. For example, `for i := a to b do x := x xor i` can use just the
 two endpoints. The XOR from zero through `n` repeats the pattern `n`,
 `1`, `n + 1`, `0` according to the low two bits of `n`. Combining two
@@ -2597,6 +2597,14 @@ such results cancels the values outside the interval. Integer addition,
 `and` and `or` also have exact formulas. In a routine that the scheduler
 can interrupt by signal, the cost of these reductions is independent
 of the number of counter values.
+
+For these endpoint formulas, the counter and accumulator can be
+distinct globals of a program or a unit. The compiler evaluates the
+limit first and the starting value second. It writes the final values
+only if the range is nonempty. If the body calls a routine, that
+routine sees the current counter and the loop respects any change it
+makes. Use synchronization to share a global with another pasroutine.
+An unsynchronized reader cannot rely on seeing intermediate values.
 
 For `for i := a to b do x := x + data[i]`, the compiler can read several
 integers at once after proving the range safe. It combines four independent
@@ -2622,15 +2630,13 @@ an invariant expression less often. A simple variable or a constant
 that fits in the comparison needs no such calculation. The remaining
 conditions still run in source order with the usual short circuit.
 
-A loop keeps a variable of its routine in a register; a global only in
-the main block, and only one no routine names: another routine may
-write it while the loop runs, and the loop reads it from memory at every
-pass (1.1.147). A loop that calls keeps them there too (1.1.240, P384):
-a statement that calls runs with the loop's variables in memory, and a
-variable in a register every routine keeps for its caller (`rbx`,
-`r12`, `r13` and `r15` on amd64, `x19` to `x26` on arm64) stays in it
-across the call unless the statement assigns it; what the loop wrote
-of the others is stored before the call and they are loaded after it.
+For general loops, the compiler can keep a local variable in a
+register. It can do the same for a program global in the main block
+when no routine names it and nobody takes its address. A variable in
+a callee-saved register (`rbx`, `r12`, `r13` and `r15` on amd64, `x19`
+to `x26` on arm64) can stay there across a call unless the statement
+assigns it. The compiler saves other modified values before a call
+and reloads them afterwards.
 A `try` keeps those registers too, so a routine that catches a raise
 from one of the routines it calls still returns them as its caller
 left them. A loop of integer arithmetic alone lends one more register, `r8`,

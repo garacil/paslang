@@ -158,12 +158,15 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 512 copies of 65,539 bytes, one worker (P784) | **12.384** | 13.155 | 23.103 |
 | 512 copies of 65,539 bytes, four workers (P784) | 14.213 | 32.853 | **10.111** |
 | XOR of 0 through 2,000,000,000 (P757, includes timer overhead) | **0.001467** | 482.859 | 68.468 |
+| XOR of 0 through 2,000,000,000 with a global counter (P760, includes timer overhead) | **0.001466** | 3777.537 | 70.170 |
 | XOR over 20,000 varying intervals (P757) | **0.079584** | 237.731 | 38.101 |
 | 100,000 array sums, 205,551,227 integers (P757) | **8.239** | 101.340 | 10.225 |
 
 These December 7–13, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
 With four readers sharing one CPU and a scheduler limit of four, paslang cut the median time from 167.308 to 109.780 ms. A limit of one was faster still at 85.321 ms. The limit applies to paslang and Go. Rust used four native threads throughout. This test times an application queue with a barrier in each round. [Page queue benchmark and samples](scripts/bench/gc/README.md#four-readers-on-one-cpu-p787)
+
+With a counter from a separately compiled unit, paslang reduced the XOR median from 3773.828 ms to 0.001466 ms. The program's own counter took 0.001397 ms. Both use the same endpoint formula and both times are close to the cost of reading the clock. [Global counter programs and 18 rounds](scripts/bench/tally/README.md)
 
 For the 20,000 XOR intervals, paslang calculated the result from the endpoints in **0.080 ms**. Rust processed 16 counters per iteration and Go processed one. A separate Rust program with the formula written by hand took **0.035 ms**.
 

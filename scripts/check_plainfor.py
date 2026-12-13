@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check direct counted loops, index proofs and cooperative polls (P756)."""
+"""Check counted loops, global counters, index proofs and cooperative polls."""
 from pathlib import Path
 import re
 import subprocess
@@ -58,6 +58,30 @@ def check_shape(assembly, arm):
         raise ValueError('missing cooperative poll or run end')
 
 
+def global_counters(cmd, runner, binary, arm, mode):
+    folder = binary.parent / (binary.name + '-global')
+    folder.mkdir(exist_ok=True)
+    bench = Path('scripts/bench/tally')
+    subprocess.run([*cmd, '-c', '-o', folder / 'tallyu', bench / 'tallyu.paslang'], check=True)
+    program = folder / 'globalfor'
+    subprocess.run([*cmd, '-Fu', folder, '-o', program, 'scripts/fixtures/globalfor.paslang'],
+                   check=True)
+    actual = subprocess.check_output([*runner, program], timeout=60, text=True)
+    if actual != '6 4\n6 3\n6 -2\n6 5\n-3 -4\n-3 7\nok\n':
+        raise ValueError(f'{program} changed a global counter or accumulator: {actual!r}')
+    # Keep both routines separate for inspection. Each XOR uses two
+    # endpoint selects. The two main-block loops share one routine.
+    if mode == 'inline0':
+        assembly = program.with_suffix('.s').read_text()
+        select = 'csel ' if arm else 'cmovneq '
+        for name, count in [('main', 4), ('unitfold', 2), ('ownfold', 2)]:
+            code = routine(assembly, name)
+            if '.p2align 5' in code or code.count(select) != count:
+                raise ValueError(f'{program} {name} did not fold the global counter')
+        if '.p2align 5' not in routine(assembly, 'aliased'):
+            raise ValueError(f'{program} folded an accumulator that aliases the counter')
+
+
 def main():
     cc, native_units, arm_units, qemu, build = map(Path, sys.argv[1:])
     build.mkdir(parents=True, exist_ok=True)
@@ -74,6 +98,7 @@ def main():
                 raise ValueError(f'{binary} changed a counter or result')
             if mode == 'inline0':
                 check_shape(binary.with_suffix('.s').read_text(), arm)
+            global_counters([*compile_cmd, *flags], runner, binary, arm, mode)
         for name in ('xor', 'carry'):
             binary = build / f'{arch}-{cpu}-{name}'
             source = Path('scripts/bench/plainfor') / (name + '.paslang')
