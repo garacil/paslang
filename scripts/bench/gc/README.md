@@ -913,8 +913,8 @@ were 78.508 ms for paslang, 89.707 ms for Go and 104.741 ms for Rust.
 With four logical processors on that CPU the medians were 152.164,
 112.841 and 105.044 ms. Rust kept four threads in both runs. The
 paslang process spent a median 8.316 ms in the kernel at a limit of
-one and 51.559 ms at four. P787 tracks this slowdown under forced
-oversubscription. The collector test still asks for four processors
+one and 51.559 ms at four. [P787](#four-readers-on-one-cpu-p787) addresses the extra time
+spent with four Ps on one CPU. The collector test still asks for four processors
 in every case.
 
 ```sh
@@ -930,3 +930,45 @@ for cpus in 2 0,2,4,6; do
     done
 done
 ```
+
+## Four readers on one CPU (P787)
+
+The same `cardgate` programs ran on 2026-12-13 UTC on an AMD Ryzen 7
+4800H with Linux amd64 and the HPET clock source. Each row gives the
+median elapsed milliseconds from [24 interleaved rounds](cardgate.csv)
+after two warmups per binary. The earlier paslang binary is the one
+measured in P766. All four readers worked in every run and the sum
+was 17,184,063,488. The limit selects Ps in paslang and Go. Rust always
+uses four threads.
+
+| Affinity and scheduler limit | paslang before | paslang P787 | Go 1.27.4 | Rust 1.100.1 |
+|---|---:|---:|---:|---:|
+| 1 CPU, limit 4 | 167.308 | 109.780 | 126.782 | 117.126 |
+| 1 CPU, limit 1 | 87.854 | 85.321 | 95.017 | 114.085 |
+| 4 CPUs, limit 4 | 74.191 | 74.522 | 85.311 | 77.298 |
+
+With four Ps on one CPU the median fell by 34%. The process spent
+23.437 ms in the kernel, down from 62.991 ms. These CPU times include
+startup and teardown. On four cores the middle halves of the elapsed
+times overlapped at 71.819–76.777 ms before and 73.002–76.810 ms after.
+
+Two controls isolated the wait. In a separate run with the previous
+compiler, removing the barrier cut the median on one CPU with four Ps
+from 154.863 to 81.550 ms. With contiguous words the corresponding
+times were 8.522 and 4.049 ms. Both controls kept the sum. Without the
+barrier one reader could take the whole queue.
+
+An idle thread used to ask for the time before every search of other
+queues. Like Go, paslang now waits until it finds a nonempty timer heap.
+On a single CPU it also cuts the search from 32 passes to one and skips
+the delay before trying to take another P's next routine. The final
+check after the thread stops counting itself as a searcher still runs.
+A separate trace on one CPU with four Ps counted 149 `clock_gettime`
+calls, down from 5,889, and 4,129 `futex` calls, up from 202. Tracing
+changes how often the threads switch. The table uses untraced runs.
+
+Build as above for x86-64-v3. Set both `PASLANG_MAXPROCS` and
+`GOMAXPROCS` to the row's limit. Pin the process to CPU 2 for the
+single-CPU rows and to 0, 2, 4 and 6 for the four-core row. Rotate
+which binary goes first after every round. The CSV records each
+program's second output field in nanoseconds.

@@ -15311,6 +15311,14 @@ with systemd `CPUQuota=125%` starts with two Ps by default.
 `PASLANG_MAXPROCS=4` in that service selects four Ps while Linux still
 enforces the quota and affinity.
 
+If the startup affinity mask allows one CPU, an idle thread makes one
+pass over the queues while counted as searching. It then drops that
+count and checks again before sleeping. It can take the next routine
+from another queue without waiting for its owner to run in parallel.
+An explicit limit of four still gives the program four Ps. When checking
+other Ps for work, the scheduler reads the clock only if it finds timers
+and reuses the timestamp for that pass.
+
 Each P belongs to at most one M. Only the first M starts with the
 program; others start as work requires them. The current
 G is in a register (`r14` on amd64, `x28` on arm64) and every routine

@@ -47859,6 +47859,10 @@ begin
     one routine after another changes its runnext at every one, and
     the routine that left it is in the queue. Until P727 an exchange
     took whatever was there. }
+  { With just one CPU in the startup mask, the owner cannot take its
+    runnext during a busy wait. Go's runtime/proc.go runqgrab delays
+    for a running owner. Here skip the delay on one CPU and keep the
+    same compare and exchange, including the retry on change. }
   Line('rt_runqsteal:');
   Line('  pushq %rbx');
   Line('  pushq %r12');
@@ -47920,6 +47924,8 @@ begin
   Line('  movq 24(%r12), %rax');
   Line('  testq %rax, %rax');
   Line('  jz .qs_fail');
+  Line('  cmpq $1, rt_bootcpus(%rip)');
+  Line('  je .qs_claim');
   Line('  movl $10, %edx');
   Line('.qs_w0:');
   Line('  movl $20, %ecx');
@@ -47931,6 +47937,7 @@ begin
   Line('  jne .qs_chg');
   Line('  decl %edx');
   Line('  jnz .qs_w0');
+  Line('.qs_claim:');
   Line('  xorl %ecx, %ecx');
   Line('  lock cmpxchgq %rcx, 24(%r12)');
   Line('  jne .qs_chg');
@@ -47999,9 +48006,12 @@ begin
   Line('  call rt_runqget');
   Line('  testq %rax, %rax');
   Line('  jnz .fr_done');
+  { Go's runtime/proc.go stealWork and runtime/time.go timers.check
+    read the clock at the first nonempty timer heap and reuse that
+    time for the rest of the pass. On HPET even a vDSO clock read can
+    enter the kernel. Keep zero until a victim actually has timers. }
   Line('.fr_steal0:');
-  Line('  call rt_now');
-  Line('  pushq %rax');
+  Line('  pushq $0');
   Line('  movq rt_nproc(%rip), %r12');
   Line('  xorq %r15, %r15');
   Line('.fr_st:');
@@ -48017,6 +48027,15 @@ begin
   Line('  cmpq $0, 2152(%rsi)');
   Line('  je .fr_sq');
   Line('  movq (%rsp), %rax');
+  Line('  testq %rax, %rax');
+  Line('  jnz .fr_time');
+  Line('  pushq %rdi');
+  Line('  pushq %rsi');
+  Line('  call rt_now');
+  Line('  popq %rsi');
+  Line('  popq %rdi');
+  Line('  movq %rax, (%rsp)');
+  Line('.fr_time:');
   Line('  cmpq %rax, 2168(%rsi)');
   Line('  ja .fr_sq');
   Line('  movq %rsi, %rdi');
@@ -48261,22 +48280,20 @@ begin
   Line('  jne .ml_spin');
   Line('  cmpq $2, rt_nspinning(%rip)');
   Line('  jae .ml_idle');
-  Line('  lock incq rt_nspinning(%rip)');
-  Line('  movq $1, 56(%r13)');
-  Line('  movq $0, rt_needspin(%rip)');
+  Line('  call rt_spinup');
   { rbx counts the rounds: rt_findrunnable keeps its own loop counters
     in r12 and r15, so those would be overwritten (two Ms spun for ever
     in the idle test and the program burned two cores while it waited). }
+  { With a single CPU, make one pass as a spinner. A producer cannot
+    run in parallel. Keep the final look after dropping the count and
+    the idle handoff below, even when the program requested more Ps. }
   Line('.ml_spin:');
-  Line('  movq $32, %rbx');
+  Line('  movq rt_bootcpus(%rip), %rbx');
+  Line('  cmpq $1, %rbx');
+  Line('  je .ml_sp');
+  Line('  movl $32, %ebx');
   Line('.ml_sp:');
   Line('  call rt_findrunnable');
-  { No look of this loop has leave any more, so this store, which was
-    here before, writes what is already there. It stays for its eight
-    bytes: without them every routine after this one sits eight bytes
-    earlier, and b17conc fanin took 1.05 of the time on 2 processors
-    (the amd64 runtime's routines are not aligned: P731). }
-  Line('  movq $0, 72(%r13)');
   Line('  testq %rax, %rax');
   Line('  jnz .ml_run');
   Line('  pause');
@@ -48292,9 +48309,7 @@ begin
   Line('  movq $0, 72(%r13)');
   Line('  testq %rax, %rax');
   Line('  jz .ml_idle');
-  Line('  lock incq rt_nspinning(%rip)');
-  Line('  movq $1, 56(%r13)');
-  Line('  movq $0, rt_needspin(%rip)');
+  Line('  call rt_spinup');
   Line('.ml_run:');
   Line('  cmpq $0, 56(%r13)');
   Line('  je .ml_go');
@@ -48385,22 +48400,26 @@ begin
     Go's becomeSpinning. .ml_need holds rt_glock and is not on
     rt_midle yet; .ml_pneed holds rt_pollerm. }
   Line('.ml_need:');
-  Line('  lock incq rt_nspinning(%rip)');
-  Line('  movq $1, 56(%r13)');
-  Line('  movq $0, rt_needspin(%rip)');
+  Line('  call rt_spinup');
   Line('  leaq rt_glock(%rip), %rdi');
   Line('  call rt_unlock');
   Line('  call rt_gcidle');
   Line('  lock decq rt_nidle(%rip)');
   Line('  jmp .ml_spin');
   Line('.ml_pneed:');
-  Line('  lock incq rt_nspinning(%rip)');
-  Line('  movq $1, 56(%r13)');
-  Line('  movq $0, rt_needspin(%rip)');
+  Line('  call rt_spinup');
   Line('  call rt_gcidle');
   Line('  movq $0, rt_pollerm(%rip)');
   Line('  lock decq rt_nidle(%rip)');
   Line('  jmp .ml_spin');
+  Line('');
+  { As on arm64, become a spinner before clearing the mark. Keep
+    rax, which may hold the routine found on the last look. }
+  Line('rt_spinup:');
+  Line('  lock incq rt_nspinning(%rip)');
+  Line('  movq $1, 56(%r13)');
+  Line('  movq $0, rt_needspin(%rip)');
+  Line('  ret');
   Line('');
   { Take this M off rt_midle if a waker has not already. }
   Line('rt_munidle:');
@@ -55309,8 +55328,8 @@ begin
   Line('.cf_ret:');
   Line('  ret');
   Line('');
-  { Go's runtime/proc.go chooses a positive GOMAXPROCS before
-    consulting affinity. At boot argv and envp already exist, but the
+  { As in Go's runtime/proc.go a positive override takes precedence
+    over affinity. At boot argv and envp already exist, but the
     heap and scheduler do not. Read the first matching variable and
     accept only a complete decimal value within the M table's capacity. }
   Line('rt_maxprocs:');
@@ -55381,14 +55400,18 @@ begin
   Line('  syscall');
   Line('  movq %rax, rt_allm+80(%rip)');
   Line('  call rt_asyncinit');
+  { Keep the startup CPU count separate from the requested P count,
+    like Go's numCPUStartup in runtime/proc.go. Only the default P
+    count is subject to the cgroup limit. }
+  Line('  call rt_ncpu');
+  Line('  movq %rax, rt_bootcpus(%rip)');
   Line('  call rt_maxprocs');
   Line('  testl %eax, %eax');
   Line('  jnz .boot_nproc');
-  Line('  call rt_ncpu');
   { The parser uses fixed storage and raw startup syscalls. Give its
     ordinary Pascal prologues a G with a zero guard until the real main
     stack is installed. No scheduler or allocator has started yet. }
-  Line('  movq %rax, %rdi');
+  Line('  movq rt_bootcpus(%rip), %rdi');
   Line('  leaq .boot_cgroup(%rip), %rsi');
   Line('  leaq .boot_mounts(%rip), %rdx');
   Line('  leaq rt_g(%rip), %r14');
@@ -60682,6 +60705,8 @@ begin
     Line('rt_zerobase:');
     Line('  .quad 0');
     Line('rt_syssp:');
+    Line('  .quad 0');
+    Line('rt_bootcpus:');
     Line('  .quad 0');
     Line('rt_nproc:');
     Line('  .quad 0');
@@ -66912,6 +66937,9 @@ begin
   Line('  cbz x9, .qs_fail');
   Line('  ldr x0, [x20, #24]');
   Line('  cbz x0, .qs_fail');
+  LdS('rt_bootcpus', 'x9');
+  Line('  cmp x9, #1');
+  Line('  b.eq .qs_claim');
   Line('  mov w11, #10');
   Line('.qs_w0:');
   Line('  mov w10, #20');
@@ -66924,6 +66952,7 @@ begin
   Line('  b.ne .qs_chg');
   Line('  subs w11, w11, #1');
   Line('  b.ne .qs_w0');
+  Line('.qs_claim:');
   Line('  add x9, x20, #24');
   Line('.qs_rn:');
   Line('  ldaxr x12, [x9]');
@@ -66995,9 +67024,9 @@ begin
   Line('  ldr x0, [x21, #8]');
   Line('  bl rt_runqget');
   Line('  cbnz x0, .fr_done');
+  { One timestamp per pass, only if another P has timers. }
   Line('.fr_steal0:');
-  Line('  bl rt_now');
-  Line('  str x0, [sp, #-16]!');
+  Line('  str xzr, [sp, #-16]!');
   LdS('rt_nproc', 'x20');
   Line('  mov x22, xzr');
   Line('.fr_st:');
@@ -67012,8 +67041,15 @@ begin
   Line('  b.eq .fr_next');
   Line('  ldr x9, [x1, #2152]');
   Line('  cbz x9, .fr_sq');
-  Line('  ldr x9, [x1, #2168]');
   Line('  ldr x10, [sp]');
+  Line('  cbnz x10, .fr_time');
+  Line('  stp x0, x1, [sp, #-16]!');
+  Line('  bl rt_now');
+  Line('  mov x10, x0');
+  Line('  ldp x0, x1, [sp], #16');
+  Line('  str x10, [sp]');
+  Line('.fr_time:');
+  Line('  ldr x9, [x1, #2168]');
   Line('  cmp x9, x10');
   Line('  b.hi .fr_sq');
   Line('  mov x0, x1');
@@ -67278,6 +67314,9 @@ begin
   Line('  b.hs .ml_idle');
   Line('  bl rt_spinup');
   Line('.ml_spin:');
+  LdS('rt_bootcpus', 'x19');
+  Line('  cmp x19, #1');
+  Line('  b.eq .ml_sp');
   Line('  mov x19, #32');
   Line('.ml_sp:');
   Line('  bl rt_findrunnable');
@@ -70409,9 +70448,11 @@ begin
   Line('  str x0, [x9, #80]');
   { the table of code where a signal may stop a routine (P293) }
   Line('  bl rt_asyncinit');
+  Line('  bl rt_ncpu');
+  StS('x0', 'rt_bootcpus');
   Line('  bl rt_maxprocs');
   Line('  cbnz x0, .boot_nproc');
-  Line('  bl rt_ncpu');
+  LdS('rt_bootcpus', 'x0');
   { See the fixed-storage startup call on amd64. }
   LeaS('.boot_cgroup', 'x1');
   LeaS('.boot_mounts', 'x2');

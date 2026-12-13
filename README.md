@@ -127,6 +127,9 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 250,000 selected integers written into record fields (P759) | **8.456** | 22.922 | 11.440 |
 | 128,000 socket echoes, 4 processors (P777) | **278.924** | 320.792 | 376.623 |
 | About 400,000 requests to 16 parked handlers, 4 processors (P765) | **330.6** | 729.7 | 5,565.3 |
+| Four page readers, 1 CPU, limit 4 (P787) | **109.780** | 126.782 | 117.126 |
+| Four page readers, 1 CPU, limit 1 (P787) | **85.321** | 95.017 | 114.085 |
+| Four page readers, 4 CPUs, limit 4 (P787) | **74.522** | 85.311 | 77.298 |
 | 64 request lines read into record fields (P779) | **0.439** | 1.496 | 0.782 |
 | 4,096 fresh 69-byte strings (P779) | **0.698** | 1.879 | 0.931 |
 | 4,096 long strings copied into reusable buffers (P779) | **3.303** | 3.517 | 3.336 |
@@ -158,7 +161,9 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | XOR over 20,000 varying intervals (P757) | **0.079584** | 237.731 | 38.101 |
 | 100,000 array sums, 205,551,227 integers (P757) | **8.239** | 101.340 | 10.225 |
 
-These December 7–12, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+These December 7–13, 2026 measurements used Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+
+With four readers sharing one CPU and a scheduler limit of four, paslang cut the median time from 167.308 to 109.780 ms. A limit of one was faster still at 85.321 ms. The limit applies to paslang and Go. Rust used four native threads throughout. This test times an application queue with a barrier in each round. [Page queue benchmark and samples](scripts/bench/gc/README.md#four-readers-on-one-cpu-p787)
 
 For the 20,000 XOR intervals, paslang calculated the result from the endpoints in **0.080 ms**. Rust processed 16 counters per iteration and Go processed one. A separate Rust program with the formula written by hand took **0.035 ms**.
 

@@ -144,6 +144,43 @@ def check_one_p(compiler, units, working, cpu, launch, allowed):
                                  f'{deadlock.stdout!r}, {deadlock.stderr!r}')
 
 
+def check_oversubscribed(compiler, units, working, cpu, launch, pin):
+    source = Path(__file__).resolve().parent / 'fixtures/oversubscribed.paslang'
+    program = working / f'{cpu}-oversubscribed'
+    run([compiler, '-target', cpu, '-cpu', 'base', '-Fu', str(units),
+         '-o', str(program), str(source)])
+    command = pin + ['env', 'PASLANG_MAXPROCS=4', 'PASLANG_ASYNCPREEMPTOFF=1'] + launch
+    expect(command + [str(program), 'timers'], 4, f'{cpu} four Ps with timers')
+
+    # With no timers, fail on a remote clock read (91), the delay
+    # before claiming runnext (92) or a second spin pass (93).
+    # Probe the executed paths independently of clock speed or load.
+    native = cpu == 'amd64'
+    asm = program.with_suffix('.s').read_text()
+    start = asm.index('.fr_steal0:\n')
+    end = asm.index('.fr_sq:\n', start)
+    clock = '  call rt_now\n' if native else '  bl rt_now\n'
+    if asm[start:end].count(clock) != 1:
+        raise SystemExit(f'{cpu}: expected one remote timer clock site')
+
+    def fail(code):
+        if native:
+            return f'  movl ${code}, %edi\n  jmp rt_exit\n'
+        return f'  mov x0, #{code}\n  b rt_exit\n'
+
+    asm = asm[:start] + asm[start:end].replace(clock, fail(91)) + asm[end:]
+    delay = asm.index('.qs_w0:\n') + len('.qs_w0:\n')
+    asm = asm[:delay] + fail(92) + asm[delay:]
+    repeat = '  jnz .ml_sp\n' if native else '  cbnz x19, .ml_sp\n'
+    pos = asm.index(repeat, asm.index('.ml_sp:\n'))
+    skip = '  jz .spin_done\n' if native else '  cbz x19, .spin_done\n'
+    asm = asm[:pos] + skip + fail(93) + '.spin_done:\n' + asm[pos + len(repeat):]
+    probe = working / f'{cpu}-no-timers'
+    link_variant(program, probe, '' if native else 'aarch64-linux-gnu-', asm)
+    expect(command + [str(probe)], 4, f'{cpu} four Ps without timers')
+    print(f'ok {cpu} four Ps on one CPU, wait group wakes with and without timers')
+
+
 def check_target(compiler, build, working, cpu, launch):
     native = cpu == 'amd64'
     cc_prefix = '' if native else 'aarch64-linux-gnu-'
@@ -198,6 +235,7 @@ def check_target(compiler, build, working, cpu, launch):
         expect(clean_launch + [str(candidate)], expected, f'{cpu} {name}')
     check_cgroups(launch + [str(working / f'{cpu}-wide-mask')], membership, mountinfo, fixtures)
     check_one_p(compiler, units, working, cpu, clean_launch, allowed)
+    check_oversubscribed(compiler, units, working, cpu, launch, pin)
 
 
 if __name__ == '__main__':
