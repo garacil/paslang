@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).absolute().parent.parent
 import uint32_model
 import check_uint32_codegen
 sys.path.insert(0, str(ROOT / "scripts/bench"))

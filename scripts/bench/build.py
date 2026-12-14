@@ -36,7 +36,7 @@ from reference_caps import (rust_configuration, rust_build_args, rust_binary_met
                             require_rust_capabilities, rust_runtime_environment)
 from run_refs import paslang_inputs
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).absolute().parent
 ROOT = HERE.parents[1]
 OUT = ROOT / 'build/bench/compile'
 N = 3000

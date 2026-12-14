@@ -29,7 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).absolute().parent.parent
 EXPECT = ROOT / "testdata" / "json" / "model.expect"
 SCHEMAS = 150
 SEED = 205

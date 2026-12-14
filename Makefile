@@ -55,6 +55,11 @@ BUILDDIR := ./build
 # paslangc writes for itself, built with as and ld (scripts/bootstrap_seed.py).
 BOOT_MIN := 1.1.156
 SEED_DIR := bootstrap
+ifneq ($(srcdir),.)
+# Keep generated seeds and Python caches out of the source tree.
+SEED_DIR := $(BUILDDIR)/bootstrap
+export PYTHONDONTWRITEBYTECODE := 1
+endif
 # The processor bin/paslangc is built for (P264, Reglas 14 and 15): the
 # machine building it, as every program is by default; make
 # SELF_CPU=<processor, level or features> another, base for any machine
@@ -1065,8 +1070,15 @@ all: $(OUTDIR)/paslangc $(if $(AMD64),core libs) $(if $(ARM64),core-arm64 libs-a
 # The book in one page, docs/manual/index.html, from the canonical
 # Markdown (MANUAL.md, SQLITE_GUIDE.md, TYPES.md, QUAD.md, GC.md, KERNELS.md, VISION.md).
 manual:
+ifeq ($(srcdir),.)
 	python3 -I scripts/check_helpdoc.py --sync .
 	python3 scripts/manual_html.py
+else
+	mkdir -p $(BUILDDIR)/docs
+	$(INSTALL_DATA) docs/MANUAL.md $(BUILDDIR)/docs/
+	python3 -I scripts/check_helpdoc.py --sync $(BUILDDIR) .
+	python3 scripts/manual_html.py $(BUILDDIR)/docs
+endif
 
 libs: $(OUTDIR)/paslangc core $(LIB_UNITS) | $(BUILDDIR)
 	@set -e; \
@@ -1196,9 +1208,9 @@ $(OUTDIR)/paslangc: $(PASLANG_SRC) $(CORE_UNITS) | $(OUTDIR) $(BUILDDIR)
 	  fi; \
 	done; \
 	if [ -z "$$boot" ]; then \
-	  echo "paslangc from the seed $(SEED_DIR)/seed-$(MACHINE).tar.xz with as and ld"; \
+	  echo "paslangc from the seed $(srcdir)/bootstrap/seed-$(MACHINE).tar.xz with as and ld"; \
 	  rm -rf "$(BUILDDIR)/seed"; \
-	  python3 scripts/bootstrap_seed.py build --seed "$(SEED_DIR)/seed-$(MACHINE).tar.xz" --out "$(BUILDDIR)/seed"; \
+	  python3 scripts/bootstrap_seed.py build --seed "$(srcdir)/bootstrap/seed-$(MACHINE).tar.xz" --out "$(BUILDDIR)/seed"; \
 	  boot="$(BUILDDIR)/seed/paslangc"; \
 	fi; \
 	echo "stage paslangc via $$boot"; \
@@ -1219,6 +1231,7 @@ $(OUTDIR)/paslangc: $(PASLANG_SRC) $(CORE_UNITS) | $(OUTDIR) $(BUILDDIR)
 # arm64, with the link line, packed by scripts/bootstrap_seed.py into
 # bootstrap/. Written again when BOOT_MIN moves past the seeds' version.
 bootstrap-seed: $(OUTDIR)/paslangc
+	mkdir -p $(SEED_DIR)
 	python3 scripts/bootstrap_seed.py make --compiler "$(OUTDIR)/paslangc" --arch amd64 \
 	  --out "$(SEED_DIR)/seed-amd64.tar.xz" -- $(CORE_UNITS) $(SELF_UNITS) cmd/paslangc/paslangc.paslang
 	python3 scripts/bootstrap_seed.py make --compiler "$(OUTDIR)/paslangc" --arch arm64 \
@@ -1442,6 +1455,7 @@ check-sha-sdk: libs
 	grep -qw sha256rnds2 $$bin.kernel
 
 check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+	@python3 -IB scripts/check_build_tree.py amd64
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
@@ -1502,8 +1516,8 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	@python3 -I scripts/check_tls_interop_ready.py
 	@python3 -I scripts/check_tls_server.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/bench/check_peak.py
-	@python3 -I scripts/bench/check_servers.py
-	@python3 -I scripts/bench/check_reference_caps.py
+	@python3 -IB scripts/bench/check_servers.py
+	@python3 -IB scripts/bench/check_reference_caps.py
 	@python3 -I scripts/bench/check_reference_policy.py
 	@python3 -I scripts/bench/check_metadata_scope.py
 	@python3 -I scripts/bench/check_build_report.py
@@ -1856,30 +1870,30 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	: the copies, clears, comparisons and hashes of the runtime across the edges of their pieces, the hashes against xxhsum when it is there, P271; \
 	if command -v xxhsum > /dev/null; then python3 -I scripts/rtlong_model.py testdata/rtlong.paslang | diff -u testdata/rtlong.out -; fi; \
 	: pashash is what scripts/hashgen.py writes from its template, P270; \
-	python3 -I scripts/hashgen.py --check; \
+	python3 -IB scripts/hashgen.py --check; \
 	: paspdfenc is what scripts/gen_pdfenc.py writes and testdata/pdftext.txt what scripts/gen_pdf_tests.py writes, P476; \
 	python3 -I scripts/gen_pdfenc.py --check; \
 	python3 -I scripts/gen_pdf_tests.py --check; \
 	python3 -I scripts/gen_pdf_bidi.py --check; \
 	: paspdfafm is what scripts/gen_pdfafm.py writes and testdata/pdfform.txt what scripts/gen_pdf_forms.py writes, P437; \
-	python3 -I scripts/gen_pdfafm.py --check; \
-	python3 -I scripts/gen_pdf_forms.py --check; \
+	python3 -IB scripts/gen_pdfafm.py --check; \
+	python3 -IB scripts/gen_pdf_forms.py --check; \
 	: testdata/pdffont.txt is what scripts/gen_pdffont.py writes, P495; \
-	python3 -I scripts/gen_pdffont.py --check; \
+	python3 -IB scripts/gen_pdffont.py --check; \
 	: pasfontnames is what scripts/gen_fontnames.py writes from Apple TrueType post chapter and Adobe note 5176, P512 and P513; \
 	python3 -I scripts/gen_fontnames.py --check; \
 	: testdata/pdfdup.txt is what scripts/gen_pdfdup.py writes, P514; \
-	python3 -I scripts/gen_pdfdup.py --check; \
+	python3 -IB scripts/gen_pdfdup.py --check; \
 	: testdata/pdfcodes.txt is what scripts/gen_pdfcodes.py writes, P517; \
-	python3 -I scripts/gen_pdfcodes.py --check; \
+	python3 -IB scripts/gen_pdfcodes.py --check; \
 	: testdata/pdfactual.txt is what scripts/gen_pdfactual.py writes, P516; \
-	python3 -I scripts/gen_pdfactual.py --check; \
+	python3 -IB scripts/gen_pdfactual.py --check; \
 	: testdata/pdfgap.txt is what scripts/gen_pdfgap.py writes, P518; \
-	python3 -I scripts/gen_pdfgap.py --check; \
+	python3 -IB scripts/gen_pdfgap.py --check; \
 	: testdata/pdfwork.txt is what scripts/gen_pdfwork.py writes, P520; \
-	python3 -I scripts/gen_pdfwork.py --check; \
+	python3 -IB scripts/gen_pdfwork.py --check; \
 	: testdata/pdfannot.txt is what scripts/gen_pdfannot.py writes, P521; \
-	python3 -I scripts/gen_pdfannot.py --check; \
+	python3 -IB scripts/gen_pdfannot.py --check; \
 	grep -q 'call p_f[.]6_passtr14_pasfindbytecpu$$' $(BUILDDIR)/longslice.s || { echo "longslice.s does not call the AVX2 front of IndexByte"; exit 1; }; \
 	grep -q 'call p_f[.]6_passtr17_pascomparebytecpu$$' $(BUILDDIR)/longslice.s || { echo "longslice.s does not call the AVX2 front of CompareByte"; exit 1; }; \
 	grep -q 'call p_f[.]6_passtr15_pasfindbytebase$$' $(BUILDDIR)/longslice-base.s || { echo "longslice-base.s does not call the base front of IndexByte"; exit 1; }; \
@@ -3878,9 +3892,9 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	: P561: scripts/unit_audit.py reports what every unit of CORE_UNITS and LIB_UNITS stands on and scripts/mutunit.py lists the mutants of any unit and both must run on this tree and name every unit; \
 	python3 -I scripts/unit_audit.py --tree . > $(BUILDDIR)/unit_audit.txt; \
 	for u in $(CORE_UNITS) $(LIB_UNITS); do b=$$(basename $$u .paslang); grep -q "^$$b " $(BUILDDIR)/unit_audit.txt || { echo "unit_audit.py says nothing of $$b"; exit 1; }; done; \
-	python3 -I scripts/mutunit.py pascodec --list > $(BUILDDIR)/mutunit_list.txt; \
+	python3 -IB scripts/mutunit.py pascodec --list > $(BUILDDIR)/mutunit_list.txt; \
 	n=$$(tail -1 $(BUILDDIR)/mutunit_list.txt | cut -d' ' -f1); [ "$$n" -gt 1000 ] || { echo "mutunit.py lists only $$n mutants of pascodec"; exit 1; }; \
-	python3 -I scripts/mutunit.py pashtml --routine EntityIndex --list > $(BUILDDIR)/mutunit_list2.txt; \
+	python3 -IB scripts/mutunit.py pashtml --routine EntityIndex --list > $(BUILDDIR)/mutunit_list2.txt; \
 	grep -q 'rel@' $(BUILDDIR)/mutunit_list2.txt; \
 	echo ok unitaudit
 	@set -e; \
@@ -5084,7 +5098,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	echo ok line-tables; \
 	: a sleeping routine takes its record and first stack, P342; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/sleepers testdata/sleepers.paslang; \
-	python3 -I scripts/check_routinemem.py $(BUILDDIR)/sleepers --limit=1440; \
+	python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers --limit=1440; \
 	echo ok routinemem; \
 	: a function of one expression goes in as its expression, P266: the output of every routine a call, and Branchy one compare and a select, P307, with no call of Less; \
 	$(OUTDIR)/paslangc -inline 0 -o $(BUILDDIR)/exprinline0 testdata/exprinline.paslang; \
@@ -6282,7 +6296,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 QEMU_A64 := $(BUILDDIR)/qemu-aarch64
 
 $(BUILDDIR)/qemu-aarch64: scripts/build_qemu.py $(wildcard scripts/qemu/*.patch) | $(BUILDDIR)
-	python3 scripts/build_qemu.py $(BUILDDIR) docs/ref/qemu/qemu-11.1.1.tar.xz
+	python3 scripts/build_qemu.py $(BUILDDIR) $(or $(wildcard docs/ref/qemu/qemu-11.1.1.tar.xz),$(BUILDDIR)/qemu-11.1.1.tar.xz)
 
 # P231: compare full pages, scalar tails and checked pointer walks on each CPU.
 .PHONY: check-pointer-walks
@@ -6833,6 +6847,7 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	done
 
 check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
+	@python3 -IB scripts/check_build_tree.py arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(A64DIR)" arm64 $(QEMU_A64)
@@ -7438,7 +7453,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	echo ok line-tables-arm; \
 	: P342 on arm64: a sleeping routine takes its record and first stack; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/sleepers-arm testdata/sleepers.paslang; \
-	python3 -I scripts/check_routinemem.py $(BUILDDIR)/sleepers-arm --limit=2560 --qemu=$(QEMU_A64); \
+	python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers-arm --limit=2560 --qemu=$(QEMU_A64); \
 	echo ok routinemem-arm; \
 	: P333 on arm64: the runtime of execrace, the exec lock around a new thread and an execve; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/execrace-arm testdata/execrace.paslang; \
@@ -8481,60 +8496,70 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 
 NOTICES := AUTHORS COPYING COPYING.DOC COPYING.LESSER COPYING.RUNTIME LICENSE-GO LICENSE-UNICODE NOTICE
 
+# Standard installations must work by discovery alone. A split SDK
+# needs the same explicit unit path that clients pass with -Fu.
+SDK_LIB = $(DESTDIR)$(libdir)/paslang
+ifeq ($(abspath $(bindir)/../lib),$(abspath $(libdir)))
+SDK_DISCOVERY := --installed
+else
+SDK_FU = -Fu "$(SDK_LIB)$(if $(AMD64),,/aarch64)"
+SDK_FU_ARM = -Fu "$(SDK_LIB)/aarch64"
+endif
+
 install: all installdirs
 	$(NORMAL_INSTALL)
-	$(INSTALL_DATA) $(addprefix $(srcdir)/,$(NOTICES)) "$(DESTDIR)$(docdir)/"
-	$(INSTALL_PROGRAM) $(OUTDIR)/paslangc $(DESTDIR)$(bindir)/paslangc
-	$(INSTALL_PROGRAM) $(OUTDIR)/pasdbg $(DESTDIR)$(bindir)/pasdbg
+	$(INSTALL_DATA) $(NOTICES) "$(DESTDIR)$(docdir)/"
+	$(INSTALL_PROGRAM) $(OUTDIR)/paslangc "$(DESTDIR)$(bindir)/paslangc"
+	$(INSTALL_PROGRAM) $(OUTDIR)/pasdbg "$(DESTDIR)$(bindir)/pasdbg"
 	if [ -x $(OUTDIR)/paslangc-arm64 ]; then \
-	  $(INSTALL_PROGRAM) $(OUTDIR)/paslangc-arm64 $(DESTDIR)$(bindir)/paslangc-arm64; \
+	  $(INSTALL_PROGRAM) $(OUTDIR)/paslangc-arm64 "$(DESTDIR)$(bindir)/paslangc-arm64"; \
 	fi
 	$(PRE_INSTALL)
 	: P418, passqlite was a unit of the core up to 1.1.246 and is the library unit sqlite now, its old files go so that uses passqlite finds none; \
-	rm -f $(DESTDIR)$(libdir)/paslang/passqlite.pi $(DESTDIR)$(libdir)/paslang/passqlite.o \
-	  $(DESTDIR)$(libdir)/paslang/$(LVL_X64)/passqlite.o \
-	  $(DESTDIR)$(libdir)/paslang/aarch64/passqlite.pi $(DESTDIR)$(libdir)/paslang/aarch64/passqlite.o \
-	  '$(DESTDIR)$(libdir)/paslang/aarch64/$(LVL_A64)/passqlite.o'
-	: the amd64 units, built on amd64, AMD64: every core unit, passtr too, P143: a list written out left it behind; \
+	rm -f "$(SDK_LIB)/passqlite.pi" "$(SDK_LIB)/passqlite.o" \
+	  "$(SDK_LIB)/$(LVL_X64)/passqlite.o" \
+	  "$(SDK_LIB)/aarch64/passqlite.pi" "$(SDK_LIB)/aarch64/passqlite.o" \
+	  "$(SDK_LIB)/aarch64/$(LVL_A64)/passqlite.o"
+	set -e; : the amd64 units, built on amd64, AMD64: every core unit, passtr too, P143: a list written out left it behind; \
 	if [ -n '$(AMD64)' ]; then \
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); \
-	    $(INSTALL_DATA) $(BUILDDIR)/$$b.pi $(BUILDDIR)/$$b.o $(DESTDIR)$(libdir)/paslang/; \
+	    $(INSTALL_DATA) $(BUILDDIR)/$$b.pi $(BUILDDIR)/$$b.o "$(SDK_LIB)/"; \
 	  done; \
 	fi
-	: the level builds, P143; \
+	set -e; : the level builds, P143; \
 	if [ -n '$(AMD64)' ]; then \
-	  mkdir -p $(DESTDIR)$(libdir)/paslang/$(LVL_X64); \
+	  mkdir -p "$(SDK_LIB)/$(LVL_X64)"; \
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); \
-	    $(INSTALL_DATA) $(BUILDDIR)/$(LVL_X64)/$$b.o $(DESTDIR)$(libdir)/paslang/$(LVL_X64)/; \
+	    $(INSTALL_DATA) $(BUILDDIR)/$(LVL_X64)/$$b.o "$(SDK_LIB)/$(LVL_X64)/"; \
 	  done; \
-	  mkdir -p $(DESTDIR)$(libdir)/paslang/$(LVL_X64_SHA); \
+	  mkdir -p "$(SDK_LIB)/$(LVL_X64_SHA)"; \
 	  for u in $(SHA_UNITS); do \
 	    b=$$(basename $$u .paslang); \
-	    $(INSTALL_DATA) $(BUILDDIR)/$(LVL_X64_SHA)/$$b.o $(DESTDIR)$(libdir)/paslang/$(LVL_X64_SHA)/; \
+	    $(INSTALL_DATA) $(BUILDDIR)/$(LVL_X64_SHA)/$$b.o "$(SDK_LIB)/$(LVL_X64_SHA)/"; \
 	  done; \
 	fi
-	: the arm64 units when make built them, ARM64; \
+	set -e; : the arm64 units when make built them, ARM64; \
 	if [ -n '$(ARM64)' ]; then \
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); \
-	    $(INSTALL_DATA) $(A64DIR)/$$b.pi $(A64DIR)/$$b.o $(DESTDIR)$(libdir)/paslang/aarch64/; \
+	    $(INSTALL_DATA) $(A64DIR)/$$b.pi $(A64DIR)/$$b.o "$(SDK_LIB)/aarch64/"; \
 	  done; \
-	  mkdir -p '$(DESTDIR)$(libdir)/paslang/aarch64/$(LVL_A64)'; \
+	  mkdir -p "$(SDK_LIB)/aarch64/$(LVL_A64)"; \
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); \
-	    $(INSTALL_DATA) '$(A64DIR)/$(LVL_A64)'/$$b.o '$(DESTDIR)$(libdir)/paslang/aarch64/$(LVL_A64)/'; \
+	    $(INSTALL_DATA) '$(A64DIR)/$(LVL_A64)'/$$b.o "$(SDK_LIB)/aarch64/$(LVL_A64)/"; \
 	  done; \
 	fi
 	$(POST_INSTALL)
-	$(DESTDIR)$(bindir)/paslangc -o $(BUILDDIR)/paslang-install-hello $(srcdir)/testdata/hello.paslang
+	env -u PASLANG_LIB "$(DESTDIR)$(bindir)/paslangc" $(SDK_FU) -o $(BUILDDIR)/paslang-install-hello testdata/hello.paslang
 	$(BUILDDIR)/paslang-install-hello
 	: the program and what the compile wrote beside it, so a root install leaves nothing of root in build/
 	rm -f $(BUILDDIR)/paslang-install-hello $(BUILDDIR)/paslang-install-hello.s $(BUILDDIR)/paslang-install-hello.o $(BUILDDIR)/paslang-install-hello.ld $(BUILDDIR)/paslang-install-hello.link
-	: an arm64 program from amd64 when the arm64 units were asked for, since on arm64 hello was one; \
+	set -e; : an arm64 program from amd64 when the arm64 units were asked for, since on arm64 hello was one; \
 	if [ -n '$(AMD64)' ] && [ -n '$(ARM64)' ]; then \
-	  $(DESTDIR)$(bindir)/paslangc -target arm64 -o $(BUILDDIR)/paslang-install-a64 $(srcdir)/testdata/heapspan.paslang; \
+	  env -u PASLANG_LIB "$(DESTDIR)$(bindir)/paslangc" -target arm64 $(SDK_FU_ARM) -o $(BUILDDIR)/paslang-install-a64 testdata/heapspan.paslang; \
 	  rm -f $(BUILDDIR)/paslang-install-a64 $(BUILDDIR)/paslang-install-a64.s $(BUILDDIR)/paslang-install-a64.o $(BUILDDIR)/paslang-install-a64.ld $(BUILDDIR)/paslang-install-a64.link; \
 	fi
 
@@ -8580,7 +8605,7 @@ package: all compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	  done; \
 	  cp $(PKGDOCS) $$d/share/doc/paslang/; \
 	  cp docs/manual/index.html $$d/share/doc/paslang/manual/; \
-	  cp -r examples $$d/share/paslang/examples; \
+	  cp -rH --no-preserve=mode examples $$d/share/paslang/examples; \
 	  rm -rf $$d/share/paslang/examples/build; \
 	  tar -C $(BUILDDIR)/pkg --owner=0 --group=0 --numeric-owner -czf $$d.tar.gz $$n; \
 	  echo "$$d.tar.gz"; \
@@ -8608,49 +8633,67 @@ release-assets: distpkg
 	cp $(BUILDDIR)/pkg/paslang-$$v-linux-*.tar.gz $(BUILDDIR)/pkg/dist/* $(BUILDDIR)/pkg/release/; \
 	cd $(BUILDDIR)/pkg/release && sha256sum * > SHA256SUMS && cat SHA256SUMS
 
+# Use the same unit sets as install. A local library or an extra CPU
+# profile in the SDK directory belongs to its owner.
+SDK_UNITS := $(basename $(notdir $(CORE_UNITS) $(LIB_UNITS)))
+SDK_SHA_UNITS := $(basename $(notdir $(SHA_UNITS)))
 uninstall:
 	for f in $(NOTICES); do rm -f "$(DESTDIR)$(docdir)/$$f"; done
 	@rmdir "$(DESTDIR)$(docdir)" 2>/dev/null || :
-	rm -f $(DESTDIR)$(bindir)/paslangc $(DESTDIR)$(bindir)/paslangc-arm64 $(DESTDIR)$(bindir)/pasdbg
-	rm -rf $(DESTDIR)$(libdir)/paslang
+	rm -f "$(DESTDIR)$(bindir)/paslangc" "$(DESTDIR)$(bindir)/pasdbg"
+	if [ -x $(OUTDIR)/paslangc-arm64 ]; then rm -f "$(DESTDIR)$(bindir)/paslangc-arm64"; fi
+	@set -e; d="$(SDK_LIB)"; \
+	if [ -n '$(AMD64)' ]; then \
+	  for u in $(SDK_UNITS); do rm -f "$$d/$$u.pi" "$$d/$$u.o" "$$d/$(LVL_X64)/$$u.o"; done; \
+	  for u in $(SDK_SHA_UNITS); do rm -f "$$d/$(LVL_X64_SHA)/$$u.o"; done; \
+	  rmdir "$$d/$(LVL_X64)" "$$d/$(LVL_X64_SHA)" 2>/dev/null || :; \
+	fi; \
+	if [ -n '$(ARM64)' ]; then \
+	  for u in $(SDK_UNITS); do rm -f "$$d/aarch64/$$u.pi" "$$d/aarch64/$$u.o" "$$d/aarch64/$(LVL_A64)/$$u.o"; done; \
+	  rmdir "$$d/aarch64/$(LVL_A64)" "$$d/aarch64" 2>/dev/null || :; \
+	fi; \
+	rmdir "$$d" 2>/dev/null || :
 
 installdirs:
-	mkdir -p "$(DESTDIR)$(docdir)" $(DESTDIR)$(bindir) $(DESTDIR)$(libdir)/paslang
+	mkdir -p "$(DESTDIR)$(docdir)" "$(DESTDIR)$(bindir)" "$(SDK_LIB)"
 	if [ -n '$(AMD64)' ]; then \
-	  mkdir -p $(DESTDIR)$(libdir)/paslang/$(LVL_X64); \
+	  mkdir -p "$(SDK_LIB)/$(LVL_X64)"; \
 	fi
 	if [ -n '$(ARM64)' ]; then \
-	  mkdir -p $(DESTDIR)$(libdir)/paslang/aarch64 '$(DESTDIR)$(libdir)/paslang/aarch64/$(LVL_A64)'; \
+	  mkdir -p "$(SDK_LIB)/aarch64" "$(SDK_LIB)/aarch64/$(LVL_A64)"; \
 	fi
 
-installcheck:
+installcheck: | $(BUILDDIR)
 	@python3 -I scripts/check_notices.py --installed "$(DESTDIR)$(docdir)" \
-	  $(if $(AMD64),--library "$(DESTDIR)$(libdir)/paslang") \
-	  $(if $(ARM64),--library "$(DESTDIR)$(libdir)/paslang/aarch64") \
+	  $(if $(AMD64),--library "$(SDK_LIB)") \
+	  $(if $(ARM64),--library "$(SDK_LIB)/aarch64") \
 	  --units $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	if [ -n '$(AMD64)' ]; then \
-	  python3 -I scripts/check_environment_names.py --installed --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(DESTDIR)$(libdir)/paslang" --target amd64; \
+	  python3 -I scripts/check_environment_names.py $(SDK_DISCOVERY) --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(SDK_LIB)" --target amd64; \
 	fi; \
 	if [ -n '$(ARM64)' ]; then \
 	  if [ -z '$(AMD64)' ]; then \
-	    python3 -I scripts/check_environment_names.py --installed --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(DESTDIR)$(libdir)/paslang/aarch64" --target arm64; \
+	    python3 -I scripts/check_environment_names.py $(SDK_DISCOVERY) --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(SDK_LIB)/aarch64" --target arm64; \
 	  elif [ -x "$(QEMU_A64)" ]; then \
-	    python3 -I scripts/check_environment_names.py --installed --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(DESTDIR)$(libdir)/paslang/aarch64" --target arm64 --qemu "$(QEMU_A64)"; \
+	    python3 -I scripts/check_environment_names.py $(SDK_DISCOVERY) --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(SDK_LIB)/aarch64" --target arm64 --qemu "$(QEMU_A64)"; \
 	  else \
 	    echo 'check_environment_names: installed arm64 execution skipped, QEMU is not built'; \
 	  fi; \
 	fi
-	env -u PASLANG_LIB $(DESTDIR)$(bindir)/paslangc -cpu base -o $(BUILDDIR)/paslang-installcheck $(srcdir)/testdata/hello.paslang
+	env -u PASLANG_LIB "$(DESTDIR)$(bindir)/paslangc" $(SDK_FU) -cpu base -o $(BUILDDIR)/paslang-installcheck testdata/hello.paslang
 	$(BUILDDIR)/paslang-installcheck
 	rm -f $(BUILDDIR)/paslang-installcheck $(BUILDDIR)/paslang-installcheck.s $(BUILDDIR)/paslang-installcheck.o $(BUILDDIR)/paslang-installcheck.ld $(BUILDDIR)/paslang-installcheck.link
-	env -u PASLANG_LIB $(DESTDIR)$(bindir)/paslangc -cpu base -o $(BUILDDIR)/paslang-installcheck-who $(srcdir)/examples/pasroutines/who.paslang
+	env -u PASLANG_LIB "$(DESTDIR)$(bindir)/paslangc" $(SDK_FU) -cpu base -o $(BUILDDIR)/paslang-installcheck-who examples/pasroutines/who.paslang
 	$(BUILDDIR)/paslang-installcheck-who
 	rm -f $(BUILDDIR)/paslang-installcheck-who $(BUILDDIR)/paslang-installcheck-who.s $(BUILDDIR)/paslang-installcheck-who.o $(BUILDDIR)/paslang-installcheck-who.ld $(BUILDDIR)/paslang-installcheck-who.link
 
 mostlyclean:
 
 distclean: clean
+	@set -e; for f in $(source_links); do \
+	  if [ -L "$$f" ] && [ "$$(readlink "$$f")" = "$(srcdir)/$$f" ]; then rm -f "$$f"; fi; \
+	done
 	rm -f config.mk config.status config.log
 
 maintainer-clean:

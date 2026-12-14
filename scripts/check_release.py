@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-repo = Path(__file__).resolve().parents[1]
+repo = Path(__file__).absolute().parents[1]
 assets = repo / 'build/pkg/release'
 # A relocated compiler must resolve its own SDK, never the caller's build tree.
 base = {key: value for key, value in os.environ.items()
@@ -107,6 +107,14 @@ for record in records:
     manual = list(directory.rglob('manual/index.html'))
     if len(manual) != 1 or digest(manual[0]) != digest(repo / 'docs/manual/index.html'):
         raise RuntimeError(f'package manual is not current: {name}')
+    # A read-only source tree must still produce a self-contained archive
+    # that an unprivileged user can unpack and remove.
+    examples = compiler.parents[1] / 'share/paslang/examples'
+    if examples.is_symlink() or digest(examples / 'hello.paslang') != digest(repo / 'examples/hello.paslang'):
+        raise RuntimeError(f'package examples are missing or refer to the source tree: {name}')
+    for folder in (examples, *examples.rglob('*')):
+        if folder.is_dir() and not folder.stat().st_mode & 0o200:
+            raise RuntimeError(f'cannot clean up packaged directory: {folder}')
     documentation = compiler.parents[1] / 'share/doc/paslang'
     for source in ('README.md', 'docs/MANUAL.md', 'docs/HELP.md', 'docs/TYPES.md',
                    'docs/GC.md', 'docs/QUAD.md', 'docs/KERNELS.md',

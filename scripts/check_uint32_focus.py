@@ -11,7 +11,7 @@ Actual inline0 ELF selection is checked independently of exact output/status.
 import argparse,hashlib,json,os,re,shutil,sys,tempfile
 from pathlib import Path
 sys.dont_write_bytecode=True
-ROOT=Path(__file__).resolve().parent.parent
+ROOT=Path(__file__).absolute().parent.parent
 import check_uint32_tune_codegen as tune
 sys.path.insert(0,str(ROOT/'scripts/bench'))
 import metadata_scope as scope

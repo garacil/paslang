@@ -20,7 +20,7 @@ program_name = _symbols['program_name']
 procedure_symbol = _symbols['procedure_symbol']
 
 
-repo = Path(__file__).resolve().parents[1]
+repo = Path(__file__).absolute().parents[1]
 compiler, build, qemu = (Path(s).resolve() for s in sys.argv[1:])
 work = Path(tempfile.mkdtemp(prefix='inline-place-', dir=build))
 base = {k: v for k, v in os.environ.items() if not k.startswith('PASLANG_GC')}

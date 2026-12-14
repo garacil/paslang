@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-repo = Path(__file__).resolve().parents[1]
+repo = Path(__file__).absolute().parents[1]
 compiler = Path(sys.argv[1]).resolve()
 build = Path(sys.argv[2]).resolve()
 qemu = Path(sys.argv[3]).resolve()

@@ -5,7 +5,7 @@
 # version 3 or (at your option) any later version; see the file COPYING.
 """Generate shared manual defaults from source and check the compiled help.
 
-  scripts/check_helpdoc.py --sync TREE
+  scripts/check_helpdoc.py --sync TREE [SOURCE]
   scripts/check_helpdoc.py PASLANGC MANUAL [RUNNER ...]
 
 The compiler and runtime define the values. Their help prints the same
@@ -122,12 +122,12 @@ def check(compiler, manual_path, runner):
 
 def main():
     args = sys.argv[1:]
-    if len(args) < 2 or (args[0] == '--sync' and len(args) != 2):
+    if len(args) < 2 or (args[0] == '--sync' and len(args) > 3):
         raise SystemExit(__doc__)
     try:
         if args[0] == '--sync':
             root = Path(args[1])
-            update_manual(root, source_values(root))
+            update_manual(root, source_values(Path(args[-1])))
             return 0
         compiler, manual, *runner = args
         return check(compiler, manual, runner)

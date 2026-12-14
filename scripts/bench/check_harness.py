@@ -553,7 +553,8 @@ def cli_checks(folder):
     here.mkdir(parents=True)
     for name in ('run.py', 'rounds.py', 'run_refs.py', 'peak.py', 'reference_policy.py', 'reference_caps.py',
                  'metadata_scope.py', 'check_metadata_scope.py', 'go_cpu_probe.go', 'go_cpu_probe.s'):
-        shutil.copy(Path(bench.HERE) / name, here / name)
+        # The CLI checks edit their own copy even with read-only sources.
+        shutil.copyfile(Path(bench.HERE) / name, here / name)
     (here / 'rust').mkdir()
     for name in ('b1loop', 'b8ptr'):
         for suffix in ('paslang', 'go', 'rs'):

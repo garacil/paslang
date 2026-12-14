@@ -60,6 +60,46 @@ and library units. On amd64, configure with `--enable-arm64` to build
 the arm64 units as well. Use `bin/paslangc` from the checkout if you
 skip installation.
 
+To keep the source directory read-only, run its `configure` script
+from an empty build directory. For example, from the parent of the
+`paslang` checkout, run
+
+```sh
+mkdir paslang-obj
+cd paslang-obj
+../paslang/configure --prefix="$HOME/.local"
+make all
+make install
+make installcheck
+```
+
+Another build directory can use the same sources with different options.
+`--srcdir=../paslang` sets the source directory explicitly. By default
+`configure` checks the script directory, the current directory and its
+parent. Run `./config.status` to recreate the configuration in the
+original build directory. The source links there include the Makefile.
+Keep the sources available while using the build directory.
+
+For a staged installation, use the same absolute `DESTDIR` and directory
+overrides throughout. From the build directory above, run
+
+```sh
+make install prefix=/usr DESTDIR="$PWD/stage"
+make installcheck prefix=/usr DESTDIR="$PWD/stage"
+make uninstall prefix=/usr DESTDIR="$PWD/stage"
+```
+
+The staged tools are in `stage/usr/bin` and their units are in
+`stage/usr/lib/paslang`. The compiler finds this layout after relocation.
+If you set `bindir` and `libdir` independently and move the units away
+from this layout, pass `-Fu` with the actual unit directory when compiling
+a client. For arm64 use its `aarch64` subdirectory.
+
+Run `make uninstall` without overrides to remove the original installation.
+It leaves unrelated files in the SDK directory. Run `make distclean`
+to remove `bin/`, `build/`, the configuration and the links created by
+`configure`. An in-tree build keeps the source Makefile.
+
 Use `./configure --version` to identify the sources before building.
 The last field on the first line is the release number. Compare it
 with the same field from `bin/paslangc --version` and

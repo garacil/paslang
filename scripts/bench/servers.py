@@ -43,7 +43,7 @@ import sys
 import tempfile
 import time
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).absolute().parent
 sys.path.insert(0, str(HERE))
 import metadata_scope  # noqa: E402
 from run import memory_once  # noqa: E402

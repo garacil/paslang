@@ -339,6 +339,27 @@ After that build, `-o all` lets the install step reuse its outputs.
 The default prefix is `/usr/local`. Use `./configure --prefix=...`
 to choose another prefix. A prefix you can write to needs no `sudo`.
 
+To build from read-only sources, start at the source root and use a
+separate, empty directory. This example installs under your home directory.
+
+```sh
+src=$PWD
+mkdir ../paslang-obj
+cd ../paslang-obj
+"$src/configure" --prefix="$HOME/.local"
+make all
+make install
+make installcheck
+```
+
+`configure` finds the sources beside the script or accepts `--srcdir=DIR`.
+It links the inputs into the build directory. Each build has its own
+`bin/`, `build/` and configuration. Run `./config.status` to repeat the
+configuration. Use `make uninstall` to remove the installed files and
+`make distclean` to remove build products, configuration and input links.
+See [Getting started](docs/MANUAL.md#1-getting-started) for staging
+and directory overrides.
+
 For the full two-target checks on amd64, install the cross binutils,
 Python 3, `gdb`, `cc` and Go for the test helpers and oracles.
 QEMU's build also uses `meson`, `ninja` and GLib development headers.

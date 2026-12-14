@@ -10,6 +10,9 @@ set -eu
 build_dir=$1
 qemu=$2
 shift 2
+# Resolve the scripts link for inputs only. Both compiler stages and their
+# temporary files must stay in the directory from which make ran the check.
+srcdir=$(CDPATH= cd -P -- "$(dirname "$0")/.." && pwd -P)
 # the rest: the core units, in the Makefile's order (CORE_UNITS)
 # One directory, emptied on each run and removed when the check passes:
 # a failure stays for inspection, nothing accumulates in the build tree.
@@ -21,7 +24,7 @@ mkdir -p "$work_dir/build"
 
 # Nothing in the build, its scripts or its tests runs Free Pascal: the
 # word as a command, in the Makefile, configure and the scripts.
-if grep -n -E '(^|[[:space:];|&(])fpc([[:space:]]|$)|"fpc"|\<HOSTC\>' Makefile configure scripts/*.sh scripts/*.py \
+if grep -n -E '(^|[[:space:];|&(])fpc([[:space:]]|$)|"fpc"|\<HOSTC\>' Makefile "$srcdir/configure" scripts/*.sh scripts/*.py \
     | grep -v '^scripts/check_bootstrap.sh:'; then
     echo 'the build still names fpc as a command (Regla 15)'; exit 1
 fi
@@ -32,7 +35,7 @@ for f in src/lib/*.paslang src/compiler/*.paslang src/rtl/*.paslang cmd/paslangc
 done
 
 # amd64: the seed gives the boot compiler with as and ld alone.
-python3 scripts/bootstrap_seed.py build --seed bootstrap/seed-amd64.tar.xz --out "$work_dir/seed" \
+python3 scripts/bootstrap_seed.py build --seed "$srcdir/bootstrap/seed-amd64.tar.xz" --out "$work_dir/seed" \
     > "$work_dir/seed.log" 2>&1 || { cat "$work_dir/seed.log"; exit 1; }
 for stage in 1 2; do
     boot="$work_dir/seed/paslangc"
@@ -57,7 +60,7 @@ done
 
 # arm64: its seed with the arm64 as and ld; under qemu, the compiler it
 # gives compiles the core units and hello for arm64, and hello runs.
-python3 scripts/bootstrap_seed.py build --seed bootstrap/seed-arm64.tar.xz --out "$work_dir/seed-arm" \
+python3 scripts/bootstrap_seed.py build --seed "$srcdir/bootstrap/seed-arm64.tar.xz" --out "$work_dir/seed-arm" \
     --as /usr/bin/aarch64-linux-gnu-as --ld /usr/bin/aarch64-linux-gnu-ld --run "$qemu" \
     > "$work_dir/seed-arm.log" 2>&1 || { cat "$work_dir/seed-arm.log"; exit 1; }
 mkdir -p "$work_dir/core-arm"

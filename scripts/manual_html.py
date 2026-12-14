@@ -34,7 +34,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / 'docs'
-OUT = DOCS / 'manual' / 'index.html'
+# An external build synchronizes its own copy of MANUAL.md.
+OUTPUT_DOCS = Path(sys.argv[1]) if len(sys.argv) > 1 else DOCS
+OUT = OUTPUT_DOCS / 'manual' / 'index.html'
 
 PARTS = [
     ('manual', 'MANUAL.md', 'The programmer\'s manual'),
@@ -443,7 +445,8 @@ def main():
     sections = []
     nav = []
     for part, name, label in PARTS:
-        md = (DOCS / name).read_text(encoding='utf-8')
+        directory = OUTPUT_DOCS if name == 'MANUAL.md' else DOCS
+        md = (directory / name).read_text(encoding='utf-8')
         # Each chapter ends with the license notice; the page has it once.
         md = md.split(NOTICE_MARK)[0]
         toc = []
