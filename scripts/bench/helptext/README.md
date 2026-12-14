@@ -51,3 +51,19 @@ flushes the buffer. Go reads the pair from `os.Args` and calls
 owned arguments, releases unused storage and calls `Stdout::write_all`.
 The elapsed times include each runtime's startup and the launcher.
 They cannot isolate the cost of any one instruction or library call.
+
+## Replaying a distribution notice
+
+To measure the same three programs with a real notice, run this from
+the same directory after building the programs above.
+
+~~~sh
+python3 compare.py "$out" --cpu 10 --rounds 300 --notice ../../../LICENSE-GO
+~~~
+
+On 14 December 2026 on the machine above with the same compiler versions,
+each program wrote all 1,453 bytes with one write. The launch-to-exit
+medians were 532 µs for paslang, 1,184 µs for Rust and 1,625 µs for Go.
+The driver reads the file once outside the timed interval. Each child
+receives the same bytes in its first argument. These timings include
+process startup and do not measure file reads or installation.

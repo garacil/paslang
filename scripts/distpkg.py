@@ -60,7 +60,8 @@ LONG = [
     "-debug carries its own debugger, and pasdbg is its terminal.",
 ]
 LICENSE = ["GPL-3.0-or-later", "GPL-3.0-or-later WITH AdditionRef-paslang-Runtime-Library-exception-1.0",
-           "GFDL-1.3-no-invariants-or-later", "BSD-3-Clause", "Unicode-3.0"]
+           "GFDL-1.3-no-invariants-or-later", "BSD-3-Clause", "Unicode-3.0",
+           "BSD-2-Clause", "MIT", "LGPL-2.1-or-later", "SunPro"]
 COPYRIGHT = """Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: paslang
 Upstream-Contact: Germán Luis Aracil Boned <garacilb@gmail.com>
@@ -70,26 +71,72 @@ Files: *
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 License: GPL-3+
 
-Files: src/lib/* src/compiler/pasemit.paslang
-Comment: the runtime library: the units, and the runtime paslangc writes
- into every program it compiles.
+Files: src/lib/* src/rtl/*
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
-License: GPL-3+ with paslang Runtime Library exception
+License: GPL-3+
+Comment: The additional permission in COPYING.RUNTIME applies only
+ to the portions identified by its definition and the file notices.
+ In pasemit this concerns the emitted runtime. See NOTICE for the
+ upstream portions and their separate terms. The package installs
+ these texts in /usr/share/doc/paslang.
 
-Files: src/lib/pashash.paslang
-Comment: the SHA-1, SHA-256, SHA-512 and CRC kernels follow the assembly
- of Go 1.23.
+Files: src/compiler/pasemit.paslang src/lib/pasmap.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2012-2021 Yann Collet
+License: GPL-3+ and BSD-2-clause
+Comment: See NOTICE for xxHash and COPYING.RUNTIME for the additional
+ permission on the emitted runtime.
+
+Files: src/lib/pashash.paslang src/lib/pasflate.paslang src/lib/pasnist.paslang
+ src/lib/pased25519.paslang src/lib/pasfield25519.paslang src/lib/pasnum.paslang
+ src/lib/pastime.paslang src/rtl/sysutils.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2009, 2016, 2017, 2019 The Go Authors
+License: GPL-3+ and BSD-3-clause
+
+Files: src/lib/passtr.paslang
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
  2009 The Go Authors
-License: GPL-3+ with paslang Runtime Library exception and BSD-3-clause
+ 2018-2025 The simdjson authors
+License: GPL-3+ and BSD-3-clause and Expat
 
-Files: src/lib/paspdf.paslang
-Comment: the PDF bidirectional class ranges are derived from Unicode 18.0.0.
+Files: src/lib/paspdf.paslang src/lib/pascodec.paslang
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
  1991-2026 Unicode, Inc.
-License: GPL-3+ with paslang Runtime Library exception and Unicode-3.0
+License: GPL-3+ and Unicode-3.0
 
-Files: docs/*
+Files: src/lib/paspdfenc.paslang src/lib/paspdfafm.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2002-2019 Adobe
+License: GPL-3+ and BSD-3-clause
+Comment: See NOTICE for the provenance of the numeric metrics.
+
+Files: src/lib/pashtml.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ WHATWG (Apple, Google, Mozilla, Microsoft)
+License: GPL-3+ and BSD-3-clause
+
+Files: src/lib/pashttp2.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2015 IETF Trust and the persons identified as authors of the code
+License: GPL-3+ and BSD-3-clause
+
+Files: src/lib/pasmath.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2009, 2011 The Go Authors
+ 1993, 2004 Sun Microsystems, Inc.
+ 1984, 1987, 1989, 1992, 2000 Stephen L. Moshier
+License: GPL-3+ and BSD-3-clause and SunPro and Cephes
+
+Files: src/lib/sqlite.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2001-2026 Free Software Foundation, Inc.
+ 1993 Sun Microsystems, Inc.
+ 2023-2026 Alexei Sibidanov, Cyprien Peignier, Paul Zimmermann, Tom Hubrecht
+License: GPL-3+ and LGPL-2.1+ and SunPro and Expat
+Comment: SQLite is public domain. The math routines have separate notices.
+
+Files: docs/* doc/paslang.*
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 License: GFDL-NIV-1.3+
 
@@ -108,16 +155,25 @@ License: GPL-3+
  /usr/share/doc/paslang/COPYING (on Debian systems also in
  /usr/share/common-licenses/GPL-3).
 
-License: GPL-3+ with paslang Runtime Library exception
- The GNU General Public License, version 3 or later, as above, with
- the additional permissions of the paslang Runtime Library Exception,
- version 1.0, under section 7 of the GPL: a program compiled with
- paslang may be conveyed under terms of its author's choice. The
- complete text of the exception is in
- /usr/share/doc/paslang/COPYING.RUNTIME.
+License: BSD-2-clause
+ See /usr/share/doc/paslang/NOTICE for xxHash.
 
 License: BSD-3-clause
- The complete text of Go's license is in /usr/share/doc/paslang/LICENSE-GO.
+ See /usr/share/doc/paslang/LICENSE-GO and /usr/share/doc/paslang/NOTICE
+ for the individual notices and terms.
+
+License: Expat
+ See /usr/share/doc/paslang/NOTICE for simdjson and CORE-MATH.
+
+License: LGPL-2.1+
+ See /usr/share/doc/paslang/COPYING.LESSER for the GNU Lesser General
+ Public License version 2.1 and NOTICE for the affected functions.
+
+License: SunPro
+ See /usr/share/doc/paslang/NOTICE for the Sun Microsystems permission.
+
+License: Cephes
+ See /usr/share/doc/paslang/NOTICE for the Cephes terms.
 
 License: Unicode-3.0
  The complete Unicode license is in /usr/share/doc/paslang/LICENSE-UNICODE.
@@ -257,7 +313,8 @@ package() {
   cp -a '%(root)s/usr' "$pkgdir/"
   install -Dm644 -t "$pkgdir/usr/share/licenses/paslang" \\
     '%(root)s/usr/share/doc/paslang/COPYING.RUNTIME' '%(root)s/usr/share/doc/paslang/LICENSE-GO' \\
-    '%(root)s/usr/share/doc/paslang/LICENSE-UNICODE'
+    '%(root)s/usr/share/doc/paslang/LICENSE-UNICODE' \\
+    '%(root)s/usr/share/doc/paslang/COPYING.LESSER' '%(root)s/usr/share/doc/paslang/NOTICE'
 }
 """ % {"v": v, "summary": SUMMARY, "url": URL, "root": root,
        "license": " ".join("'%s'" % l for l in LICENSE)}

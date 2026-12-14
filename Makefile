@@ -1430,6 +1430,7 @@ check-sha-sdk: libs
 	grep -qw sha256rnds2 $$bin.kernel
 
 check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+	@python3 -I scripts/check_notices.py
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6819,6 +6820,7 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	done
 
 check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64
+	@python3 -I scripts/check_notices.py
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(A64DIR)" arm64 $(QEMU_A64)
 	@set -e; \
@@ -8463,8 +8465,11 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	@python3 -I scripts/check_environment_work.py --compiler $(OUTDIR)/paslangc --library $(A64DIR) --target arm64 --qemu $(QEMU_A64)
 	@python3 -I scripts/check_sdk_state.py verify --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
 
+NOTICES := AUTHORS COPYING COPYING.DOC COPYING.LESSER COPYING.RUNTIME LICENSE-GO LICENSE-UNICODE NOTICE
+
 install: all installdirs
 	$(NORMAL_INSTALL)
+	$(INSTALL_DATA) $(addprefix $(srcdir)/,$(NOTICES)) "$(DESTDIR)$(docdir)/"
 	$(INSTALL_PROGRAM) $(OUTDIR)/paslangc $(DESTDIR)$(bindir)/paslangc
 	$(INSTALL_PROGRAM) $(OUTDIR)/pasdbg $(DESTDIR)$(bindir)/pasdbg
 	if [ -x $(OUTDIR)/paslangc-arm64 ]; then \
@@ -8528,7 +8533,7 @@ install-strip:
 # bin (lib/paslang/aarch64 for the arm64 target). The amd64 archive also
 # carries the arm64 units, so its compiler can compile for arm64 with the
 # cross binutils. build/pkg/paslang-<version>-linux-<machine>.tar.gz.
-PKGDOCS := README.md AUTHORS COPYING COPYING.RUNTIME COPYING.DOC LICENSE-GO LICENSE-UNICODE docs/MANUAL.md docs/HELP.md docs/TYPES.md \
+PKGDOCS := README.md $(NOTICES) docs/MANUAL.md docs/HELP.md docs/TYPES.md \
 	docs/GC.md docs/QUAD.md docs/KERNELS.md docs/VISION.md docs/CONSTRAINTS.md docs/SQLITE_GUIDE.md
 package: all compilers $(OUTDIR)/pasdbg
 	@set -e; \
@@ -8591,11 +8596,13 @@ release-assets: distpkg
 	cd $(BUILDDIR)/pkg/release && sha256sum * > SHA256SUMS && cat SHA256SUMS
 
 uninstall:
+	for f in $(NOTICES); do rm -f "$(DESTDIR)$(docdir)/$$f"; done
+	@rmdir "$(DESTDIR)$(docdir)" 2>/dev/null || :
 	rm -f $(DESTDIR)$(bindir)/paslangc $(DESTDIR)$(bindir)/paslangc-arm64 $(DESTDIR)$(bindir)/pasdbg
 	rm -rf $(DESTDIR)$(libdir)/paslang
 
 installdirs:
-	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(libdir)/paslang
+	mkdir -p "$(DESTDIR)$(docdir)" $(DESTDIR)$(bindir) $(DESTDIR)$(libdir)/paslang
 	if [ -n '$(AMD64)' ]; then \
 	  mkdir -p $(DESTDIR)$(libdir)/paslang/$(LVL_X64); \
 	fi
@@ -8604,6 +8611,7 @@ installdirs:
 	fi
 
 installcheck:
+	@python3 -I scripts/check_notices.py --installed "$(DESTDIR)$(docdir)"
 	@set -e; \
 	if [ -n '$(AMD64)' ]; then \
 	  python3 -I scripts/check_environment_names.py --installed --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(DESTDIR)$(libdir)/paslang" --target amd64; \

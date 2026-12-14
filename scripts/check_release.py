@@ -105,6 +105,7 @@ for record in records:
     if len(manual) != 1 or digest(manual[0]) != digest(repo / 'docs/manual/index.html'):
         raise RuntimeError(f'package manual is not current: {name}')
     documentation = compiler.parents[1] / 'share/doc/paslang'
+    run(['python3', '-I', repo / 'scripts/check_notices.py', '--installed', documentation])
     for source in ('README.md', 'docs/MANUAL.md', 'docs/HELP.md', 'docs/TYPES.md',
                    'docs/GC.md', 'docs/QUAD.md', 'docs/KERNELS.md',
                    'docs/VISION.md', 'docs/CONSTRAINTS.md', 'docs/SQLITE_GUIDE.md'):

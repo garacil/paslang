@@ -6,7 +6,7 @@ font itself says: the 14 standard fonts with Adobe's widths and their own
 encodings, Symbol and ZapfDingbats with the built-in encodings of the AFM files
 (P495), TrueType font programs (P512) and CFF and Type 1 ones (P513). The files
 are built here byte by byte, but for two that other programs made
-(testdata/pdfreal/edge.pdf, testdata/pdffontreal/gs-reencoded.pdf); fixed seed, no clock.
+(testdata/pdfreal/chromium.pdf, testdata/pdffontreal/gs-reencoded.pdf); fixed seed, no clock.
 
     python3 scripts/gen_pdffont.py [--check | --verify]
 
@@ -677,15 +677,14 @@ for nm, data, want in damaged:
         c = b'BT /F 12 Tf 72 720 Td ' + hexstr([asc[ord('a')], asc[ord('b')]]) + b' Tj ET'
     case('ttf_bad_' + nm, 'text', cid_page(p, {'F': f}, c), txt(want), cmp=False)
 
-# 3.11 a real program: the Chrome sample of testdata/pdfreal with the names of its ToUnicode maps
+# 3.11 a real program: the Chromium sample of testdata/pdfreal with the names of its ToUnicode maps
 # changed to /Tounicode (the same length, so the table is still right): three CID TrueType
 # subsets that keep the font's cmap, and nothing else to say what the glyphs are
-rp = os.path.join(ROOT, 'testdata', 'pdfreal', 'edge.pdf')
-if os.path.exists(rp):
-    raw = open(rp, 'rb').read()
-    assert raw.count(b'/ToUnicode') == 3
-    want = open(os.path.join(ROOT, 'testdata', 'pdfreal', 'edge.txt'), 'rb').read()
-    case('real_edge_nomap', 'text', raw.replace(b'/ToUnicode', b'/Tounicode'), want, cmp=False)
+rp = os.path.join(ROOT, 'testdata', 'pdfreal', 'chromium.pdf')
+raw = open(rp, 'rb').read()
+assert raw.count(b'/ToUnicode') == 3
+want = open(os.path.join(ROOT, 'testdata', 'pdfreal', 'chromium.txt'), 'rb').read()
+case('real_chromium_nomap', 'text', raw.replace(b'/ToUnicode', b'/Tounicode'), want, cmp=False)
 
 
 

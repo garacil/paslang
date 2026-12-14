@@ -518,24 +518,26 @@ paslang is written by Germán Luis Aracil Boned (see [AUTHORS](AUTHORS)).
 
 ## License
 
-paslang is free software.
+paslang is free software. The table describes paslang's own material.
+See [NOTICE](NOTICE) for adapted code, data, fonts and other upstream
+inputs. Keep the notices in each file and the license texts that apply
+to the parts you distribute. The [PDF sample notes](testdata/pdfreal/README)
+explain how to reproduce the invoice with free fonts.
 
 | Part | License |
 |---|---|
 | The compiler (`src/compiler`, `cmd/paslangc`), `pasdbg`, the scripts, the tests and the examples | [GNU General Public License](COPYING), version 3 or any later version |
-| The runtime library: the units of `src/lib` and `src/rtl` and the runtime `paslangc` writes into every program | GPL version 3 or later with the [paslang Runtime Library Exception](COPYING.RUNTIME) |
+| Runtime library and emitted runtime | GPL version 3 or later. See the [paslang Runtime Library Exception](COPYING.RUNTIME) and the notices on the covered portions |
 | The manual and the documentation in `docs/` | [GNU Free Documentation License](COPYING.DOC), version 1.3 or any later version, with no Invariant Sections, no Front-Cover Texts and no Back-Cover Texts |
 
-The Runtime Library Exception lets a program compiled with paslang be
-distributed under whatever terms its author chooses, although the runtime
-and the units are linked into it; the runtime library itself stays under
-the GPL.
+For independent modules, the exception describes when you can distribute
+compiled programs under terms of your choice. Its scope depends on
+the file notices and the definition in section 0. Third-party terms
+continue to apply.
 
-The SHA-1, SHA-256, SHA-512 and CRC kernels of `src/lib/pashash.paslang`
-and the string kernels of `src/lib/passtr.paslang` follow the assembly
-of Go 1.23 for each machine, and the digits of a real in
-`src/rtl/sysutils.paslang` follow Go's `strconv` (its unrounded scaling
-and its table of powers of 10); Go's license, which covers those parts,
-is in [LICENSE-GO](LICENSE-GO).
+`make install` and the binary packages include AUTHORS, NOTICE,
+COPYING, COPYING.DOC, COPYING.RUNTIME, [COPYING.LESSER](COPYING.LESSER),
+[LICENSE-GO](LICENSE-GO) and [LICENSE-UNICODE](LICENSE-UNICODE) in
+`share/doc/paslang` under the installation prefix by default.
 
 Copyright (C) 2026 Germán Luis Aracil Boned.
