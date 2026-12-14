@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P432: the corpus testdata/httpmsg.txt that testdata/httpmsg.paslang reads.
 
 Each line is `ID KIND METHOD BASE64 VERDICT`: a message (KIND req, or resp

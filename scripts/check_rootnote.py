@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The collector waits for a place of its list of routines that was taken and is not yet written (P747).
 

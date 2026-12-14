@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """A development check of pasimap against a real server, with Python's imaplib
 as the second client: what testdata/imapsmoke-like runs of pasimap put in a
 mailbox is read back here, and what is put here is read by pasimap.

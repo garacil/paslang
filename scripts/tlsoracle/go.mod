@@ -1,2 +1,3 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 module tlsoracle
 go 1.24

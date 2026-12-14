@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_httpsystemd.py PROGRAM [LAUNCHER]: httpserver's ListenSystemd
 (P434). Sockets made as systemd makes them (sd_listen_fds(3)): a TCP one
 on 127.0.0.1 as descriptor 3 and a Unix one as 4, LISTEN_FDS=2 and

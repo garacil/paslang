@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdfform.txt: the PDF forms the paspdfform test fills, each
 with the operations to do to it, one line each:
 

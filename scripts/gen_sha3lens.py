@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/sha3lens.paslang and testdata/sha3lens.out (P550): SHA3-224, SHA3-256, SHA3-384 and
 SHA3-512 of data made from a seed (random bytes, all 255, all 0, a short period) for every length
 from 0 to 150 (which takes every padding case of the last block of each: rates of 144, 136, 104 and
@@ -12,6 +13,9 @@ files in testdata are not what this script writes
 import hashlib
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'sha3lens')
 CHECK = sys.argv[1:] == ['--check']
@@ -62,5 +66,5 @@ def expected():
     return ''.join(out)
 
 
-emit(OUT + '.paslang', PROGRAM)
+emit(OUT + '.paslang', PROGRAM + TEST_NOTICE)
 emit(OUT + '.out', expected())

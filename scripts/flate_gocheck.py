@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P449: pasflate's writer makes the bytes of Go's compress/flate.
 
     flate_gocheck.py FLATEC

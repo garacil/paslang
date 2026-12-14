@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 // The loop of carry.paslang.
 package main
 

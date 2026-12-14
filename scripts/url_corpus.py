@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P432: the corpus testdata/url.txt that testdata/url.paslang reads.
 
 Each line is `ID BASE64 VERDICT`: a string (- for the empty one) and what Go's

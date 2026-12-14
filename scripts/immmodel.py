@@ -25,6 +25,9 @@ UInt32 in a register and $FFFFEFFF, which no imm32 of andq reaches.
 
 Run: python3 scripts/immmodel.py  (writes the two files)."""
 import os
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 TYPES = [('Byte', 8, False), ('Word', 16, False), ('UInt32', 32, False),
          ('Int32', 32, True), ('Integer', 64, True)]
@@ -149,7 +152,7 @@ def main(tree):
                 out.append('%s %d cmp %s: %s' % (t, v, ks, bits))
             k0 = wrap(lit(CONSTS[t][0]), n, s)
             out.append('%s %d byref: %d' % (t, v, wrap(v ^ k0, n, s)))
-    open(os.path.join(tree, 'testdata/immwide.paslang'), 'w').write('\n'.join(src) + '\n')
+    open(os.path.join(tree, 'testdata/immwide.paslang'), 'w').write('\n'.join(src) + '\n' + TEST_NOTICE)
     open(os.path.join(tree, 'testdata/immwide.out'), 'w').write('\n'.join(out) + '\n')
     print('wrote testdata/immwide.paslang (%d lines) and .out (%d lines)' % (len(src), len(out)))
 

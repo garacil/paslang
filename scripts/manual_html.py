@@ -163,7 +163,7 @@ def link(url):
     for part, name, _ in PARTS:
         if url == name:
             return '#' + part
-    if url.startswith(('../README.md', '../examples/')):
+    if url.startswith(('../README.md', '../examples/')) or url in ('../COPYING.RUNTIME', '../NOTICE'):
         return 'https://github.com/garacil/paslang/blob/main/' + url[3:]
     return url
 
@@ -430,7 +430,7 @@ JS = r'''
 
 
 NOTICE_MARK = '\n---\n\nCopyright (C) '
-NOTICE = ('Copyright (C) 2026 Germán Luis Aracil Boned. Permission is granted to copy, '
+NOTICE = ('Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>. Permission is granted to copy, '
           'distribute and/or modify this document under the terms of the GNU Free '
           'Documentation License, Version 1.3 or any later version published by the Free '
           'Software Foundation; with no Invariant Sections, no Front-Cover Texts, and no '

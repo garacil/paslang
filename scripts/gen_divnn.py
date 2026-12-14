@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/divnn.paslang and testdata/divnn.out (P536): div and mod by a constant of
 a value the compiler can prove not negative (a masked word, a shifted word, a narrow
 unsigned variable, a counter, a remainder) across the edges of its range, and of values
@@ -11,6 +12,9 @@ testdata are not what this script writes
 """
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'divnn')
 CHECK = sys.argv[1:] == ['--check']
@@ -221,5 +225,5 @@ begin
 %send.
 ''' % ('\n'.join(funcs), ''.join(calls))
 
-emit(OUT + '.paslang', PROGRAM)
+emit(OUT + '.paslang', PROGRAM + TEST_NOTICE)
 emit(OUT + '.out', ''.join(exp))

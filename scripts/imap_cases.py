@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """testdata/imap.txt: the scenarios of the IMAP client test. A scenario is a
 script for a server (the greeting, then what it sends for each command the
 client completes, a "+" first for a literal that waits; an item that starts

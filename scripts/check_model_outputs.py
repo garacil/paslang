@@ -17,9 +17,13 @@ def main():
     repo = Path(__file__).resolve().parents[1]
     build = Path(sys.argv[1]).resolve()
     models = ('hashmodel.py', 'treemodel.py', 'rotmodel.py')
-    fixtures = ('hash1', 'tree2', 'rotwords', 'rotmem')
+    rotations = ('rotwords', 'rotmem')
+    fixtures = ('hash1', 'tree2', *rotations)
+    notice = Path('scripts/fixtures/test_notice.inc')
     inputs = [repo / 'scripts' / name for name in models]
     inputs += [repo / 'testdata' / (name + '.out') for name in fixtures]
+    inputs.append(repo / notice)
+    inputs += [repo / 'testdata' / (name + '.paslang') for name in rotations]
     frozen = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
 
     def compare(label, actual, expected):
@@ -28,7 +32,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='model-oracles-', dir=build) as tmp:
         work = Path(tmp)
-        (work / 'scripts').mkdir()
+        (work / notice).parent.mkdir(parents=True)
+        shutil.copyfile(repo / notice, work / notice)
         (work / 'testdata').mkdir()
         for name in models:
             copied = work / 'scripts' / name
@@ -40,9 +45,10 @@ def main():
             if name == 'rotmodel.py':
                 if result.stdout:
                     raise SystemExit(name + ': unexpected standard output')
-                for stem in ('rotwords', 'rotmem'):
-                    compare(stem, (work / 'testdata' / (stem + '.out')).read_bytes(),
-                            repo / 'testdata' / (stem + '.out'))
+                for stem in rotations:
+                    for suffix in ('.paslang', '.out'):
+                        path = Path('testdata') / (stem + suffix)
+                        compare(stem, (work / path).read_bytes(), repo / path)
             else:
                 stem = 'hash1' if name == 'hashmodel.py' else 'tree2'
                 compare(stem, result.stdout, repo / 'testdata' / (stem + '.out'))

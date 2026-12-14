@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_moveregs.py FILE.s [--arm]: testdata/moveregs' forms (P399).
 
 Move whose arguments call nothing pushes nothing: CopyOn, Swapped,

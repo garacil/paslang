@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Time a fresh process emitting the short help or a notice to a pipe. Durations are ns."""
 import argparse

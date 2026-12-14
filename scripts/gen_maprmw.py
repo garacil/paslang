@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """gen_maprmw.py: the expected output of testdata/maprmw.paslang, worked out statement by statement on
 Python dictionaries, not from running the program (P555).
 Usage: gen_maprmw.py > testdata/maprmw.out"""

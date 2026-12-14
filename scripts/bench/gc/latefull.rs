@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The twin of latefull.paslang (P767): a cache fills with 16 KiB entries

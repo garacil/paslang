@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P405: the tables of the unit sqlite's virtual machine, read from SQLite
 3.54.1's amalgamation in docs/ref/sqlite (the opcodes.h and opcodes.c
 that tool/mkopcodeh.tcl and tool/mkopcodec.tcl make from vdbe.c and

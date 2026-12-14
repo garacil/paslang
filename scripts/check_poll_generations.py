@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of paslang's tests.
-# Copyright (C) 2026 Germán Luis Aracil Boned.
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
 # GPL version 3 or later. See COPYING.
 
 """Close and reuse a descriptor at two explicit poller scheduling boundaries."""

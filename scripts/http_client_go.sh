@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # http_client_go.sh PROGRAM: the checks of testdata/httpcli against the
 # program's own server and against Go's net/http (scripts/http_gosrv.go),
 # which must print the same. PROGRAM is testdata/httpcli built; run from

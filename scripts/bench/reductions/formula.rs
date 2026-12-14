@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 fn prefix(n: i64) -> i64 {
     (if n & 1 == 0 { n } else { 1 }) ^ ((n >> 1) & 1)
 }

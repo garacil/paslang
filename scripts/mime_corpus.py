@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P433: the corpus testdata/mime.txt that testdata/mime.paslang reads.
 
 Each line is `ID KIND ARG... = VERDICT`: a case (KIND qpdec, qpenc, wdec,

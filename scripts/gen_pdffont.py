@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdffont.txt: the PDF files the paspdf font test reads, each
 with the text it must give. They are files whose fonts carry no map to text
 (no ToUnicode, no Encoding, no Widths) and the reader has to know what the

@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Compare anonymous resident memory at the same sparse-population cuts on GNU/Linux."""
 import itertools
 import json

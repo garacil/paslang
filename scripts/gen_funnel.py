@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/funnel.paslang and testdata/funnel.out (P509): FunnelLeft and
 FunnelRight of every width (Int64, Int32, UInt32, Int16, Word, Int8, Byte) with
 the operands in every form (locals, globals, array elements, expressions the
@@ -19,6 +20,9 @@ files in testdata are not what this script writes
 """
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'funnel')
 CHECK = sys.argv[1:] == ['--check']
@@ -300,5 +304,5 @@ end;
 
 
 prog, out = gen()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', out)

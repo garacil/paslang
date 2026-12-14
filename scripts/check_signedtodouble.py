@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check signed integer to Double instruction selection and rounding (P773)."""
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import re

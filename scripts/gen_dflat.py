@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/dflat.paslang and testdata/dflat.out (P540): functions of Doubles that call
 nothing and have no loop (the kind a frameless routine keeps in xmm8 to xmm15), random ones
 from a generator (30, each on 8 argument sets) and a few by hand (a local read before it is
@@ -16,6 +17,9 @@ import os
 import random
 import struct
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'dflat')
 CHECK = sys.argv[1:] == ['--check']
@@ -450,5 +454,5 @@ def build():
 
 
 prog, exp = build()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', exp)

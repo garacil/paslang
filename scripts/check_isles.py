@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_isles.py ISLES0.s ISLES0-ARM.s: testdata/isles built at -inline 0,
 where its calls stay calls, keeps a loop's variables in registers across
 the calls it makes (P384).

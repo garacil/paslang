@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check the first token of each invalid destination before code generation."""
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from pathlib import Path

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Every statement that writes a named variable tells the collector when the variable is in an old place (P764).
 

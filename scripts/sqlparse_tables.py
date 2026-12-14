@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P404: the tables of the unit sqlite's SQL parser, made from SQLite 3.54.1's
 own sources in docs/ref/sqlite (src/parse.y, tool/lemon.c, lempar.c,
 tool/mkkeywordhash.c, and the built-in function tables of func.c,

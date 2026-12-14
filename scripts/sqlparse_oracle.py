@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P404: the expected output of testdata/sqlparse from SQLite itself.
 
 SQLite 3.54.1's amalgamation (docs/ref/sqlite/amalg), built with

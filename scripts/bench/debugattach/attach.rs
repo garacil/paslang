@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Germán Luis Aracil Boned
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // A client for the fixed, single-continue session in compare.py.

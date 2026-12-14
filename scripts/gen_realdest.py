@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P541: the golden program testdata/realdest.paslang and its expected output.
 
 Random functions of Doubles (x, y, z, w locals, a, b, c parameters), each statement of one of the
@@ -18,6 +19,9 @@ import os
 import random
 import struct
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 CONSTS = ['0.0', '1.0', '2.0', '0.5', '0.1', '3.14159', '-1.5', '100.25', '1e-9', '1e10', '-7.0', '0.3333333333333333',
           '12345.678', '1e300', '-2.5e-5', '255.0', '0.001', '65536.0']
@@ -321,7 +325,7 @@ def build(seed, nfun, header):
             src.append('  P(F%d(%r, %r, %r));' % (i, a, b, c))
             exp.append(bits(run(funs, i, [a, b, c])))
     src.append('end.')
-    return '\n'.join(src) + '\n', '\n'.join(exp) + '\n'
+    return '\n'.join(src) + '\n' + TEST_NOTICE, '\n'.join(exp) + '\n'
 
 
 HEADER = ['{ P541: Doubles worked out in the register of the variable they are stored in. Made by',

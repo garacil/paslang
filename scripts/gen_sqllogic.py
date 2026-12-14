@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """gen_sqllogic.py SEED NQ OUT.test [nohash] | --check: a sqllogictest script of random schemas, data, statements and queries,
 the answers made by SQLite itself (Python's sqlite3 module, the system's libsqlite3), for scripts/sqllogic.paslang
 to check passqlite against. Everything comes from SEED: the same seed gives the same script.

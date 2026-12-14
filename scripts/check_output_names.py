@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check that each executable owns its assembly, object, script and link recipe."""
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from concurrent.futures import ThreadPoolExecutor

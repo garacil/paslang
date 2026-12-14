@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_regleaf.py FILE.s [--arm]: testdata/regleaf's forms (P397).
 
 A word field of an object a register holds is one load at an offset

@@ -1,3 +1,5 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
 { Test-only former variable-time Montgomery routine, used as a negative control. }
 procedure OrderMontMul(const C: TOrder; var Z: TNat; const A, B: TNat);
 var

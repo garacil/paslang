@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/carry.paslang and testdata/carry.out (P508): AddCarry and
 SubBorrow over four words (a 256-bit sum and difference) in every form the
 emitter works out in registers and the ones it leaves to the general path:

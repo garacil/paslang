@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P436: the workbooks pasxlsx saves, read by openpyxl and by LibreOffice.
 
     ./xlsx dump | xlsx_verify.py [--lo]

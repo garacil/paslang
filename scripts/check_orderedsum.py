@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check binary64 addition order, bounds, stack movement and loop code (P774)."""
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import os

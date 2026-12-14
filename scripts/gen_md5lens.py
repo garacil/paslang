@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/md5lens.paslang and testdata/md5lens.out (P547): the MD5 of data made from
 a seed (random bytes, all 255, all 0, a short period) for every length from 0 to 140, which
 takes every padding case of the last block (55, 56, 63, 64, 65, 119, 120, 127, 128, 129),
@@ -11,6 +12,9 @@ files in testdata are not what this script writes
 import hashlib
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'md5lens')
 CHECK = sys.argv[1:] == ['--check']
@@ -59,5 +63,5 @@ def expected():
     return ''.join(out)
 
 
-emit(OUT + '.paslang', PROGRAM)
+emit(OUT + '.paslang', PROGRAM + TEST_NOTICE)
 emit(OUT + '.out', expected())

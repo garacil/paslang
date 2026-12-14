@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P427: what pasflate's writer makes, read by zlib and gzip (the real
 ones), and its size against zlib's on the same data.
 

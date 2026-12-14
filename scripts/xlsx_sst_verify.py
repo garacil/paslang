@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P454: the workbooks pasxlsx saves with shared strings, read by openpyxl and by LibreOffice.
 
     ./xlsxsst dump | xlsx_sst_verify.py [--lo]

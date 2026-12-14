@@ -22,6 +22,9 @@ not by the compiler. Every word runs on twelve pairs of V256 (eight from
 xorshift64, four of edge bytes, the last two equal) and on their low
 V128 halves; a line per word is a hash of every result byte."""
 import sys, os
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 M64 = (1 << 64) - 1
 
@@ -298,7 +301,7 @@ begin
     head += ''.join("  cnt[%d] := %d;\n" % (i, c) for i, c in enumerate(COUNTS))
     head += ''.join("  sp[%d] := %d;\n" % (i, v) for i, v in enumerate(SPLATS))
     src = head + '\n'.join(prog) + '\nend.\n'
-    open(os.path.join(tree, 'testdata/vectors.paslang'), 'w').write(src)
+    open(os.path.join(tree, 'testdata/vectors.paslang'), 'w').write(src + TEST_NOTICE)
     open(os.path.join(tree, 'testdata/vectors.out'), 'w').write('\n'.join(out) + '\n')
 
 import struct, math
@@ -560,7 +563,7 @@ begin
                     v -= 1 << 64
                 head += "  (%s[%d] as array[0..3] of Integer)[%d] := %d;\n" % (nm, i, j, v)
     src = head + '\n'.join(prog) + '\nend.\n'
-    open(os.path.join(tree, 'testdata/vecmore.paslang'), 'w').write(src)
+    open(os.path.join(tree, 'testdata/vecmore.paslang'), 'w').write(src + TEST_NOTICE)
     open(os.path.join(tree, 'testdata/vecmore.out'), 'w').write('\n'.join(out) + '\n')
 
 def main3(tree):
@@ -922,7 +925,7 @@ end.
 """ % R
     names = ['Dot', 'Wide', 'FDot', 'CountBig', 'Declined', 'Nested', 'Deep', 'Global']
     lines = ['%s %d' % (n, v) for n, v in zip(names, out[:8])] + out[8:]
-    open(os.path.join(tree, 'testdata/vecpool.paslang'), 'w').write(prog)
+    open(os.path.join(tree, 'testdata/vecpool.paslang'), 'w').write(prog + TEST_NOTICE)
     open(os.path.join(tree, 'testdata/vecpool.out'), 'w').write('\n'.join(lines) + '\n')
 
 if __name__ == '__main__':

@@ -66,6 +66,13 @@ COPYRIGHT = """Format: https://www.debian.org/doc/packaging-manuals/copyright-fo
 Upstream-Name: paslang
 Upstream-Contact: Germán Luis Aracil Boned <garacilb@gmail.com>
 Source: %s
+Comment: For the author's portions of the marked src/lib units,
+ including pasinotify, and the runtime emitted by pasemit, see
+ COPYING.RUNTIME. The separate GPLv3 section 7 notice in
+ src/rtl/sysutils.paslang extends the same permission to SysUtils.
+ This includes compiled forms in combined Target Code. The compiler
+ and the library distributed separately remain under the GPL.
+ Third-party terms still apply. See /usr/share/doc/paslang/NOTICE.
 
 Files: *
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
@@ -74,18 +81,14 @@ License: GPL-3+
 Files: src/lib/* src/rtl/*
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 License: GPL-3+
-Comment: The additional permission in COPYING.RUNTIME applies only
- to the portions identified by its definition and the file notices.
- In pasemit this concerns the emitted runtime. See NOTICE for the
- upstream portions and their separate terms. The package installs
- these texts in /usr/share/doc/paslang.
+Comment: See the runtime notices in the header and the individual files.
 
 Files: src/compiler/pasemit.paslang src/lib/pasmap.paslang
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
  2012-2021 Yann Collet
 License: GPL-3+ and BSD-2-clause
-Comment: See NOTICE for xxHash and COPYING.RUNTIME for the additional
- permission on the emitted runtime.
+Comment: See NOTICE for xxHash. Only the runtime emitted by pasemit
+ is covered by the permission in COPYING.RUNTIME within that file.
 
 Files: src/lib/pashash.paslang src/lib/pasflate.paslang src/lib/pasnist.paslang
  src/lib/pased25519.paslang src/lib/pasfield25519.paslang src/lib/pasnum.paslang
@@ -93,6 +96,7 @@ Files: src/lib/pashash.paslang src/lib/pasflate.paslang src/lib/pasnist.paslang
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
  2009, 2016, 2017, 2019 The Go Authors
 License: GPL-3+ and BSD-3-clause
+Comment: The SysUtils notice is reproduced in NOTICE. Keep LICENSE-GO.
 
 Files: src/lib/passtr.paslang
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/mathgo.paslang and testdata/mathgo.out (P538): Sin, Cos, Exp, Ln and ArcTan
 of about 1500 arguments, each result as the 64 bits of its Double. The expected output is Go's
 math.Sin, math.Cos, math.Exp (exp.go, not the assembly of amd64), math.Log and math.Atan worked
@@ -16,6 +17,9 @@ import sys
 
 import math
 import struct
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 M64 = (1 << 64) - 1
 PI = math.pi
@@ -369,5 +373,5 @@ end.
 '''
 
 
-emit(OUT + '.paslang', PROGRAM % ''.join(calls))
+emit(OUT + '.paslang', PROGRAM % ''.join(calls) + TEST_NOTICE)
 emit(OUT + '.out', ''.join(exp_) + 'abxx\n')

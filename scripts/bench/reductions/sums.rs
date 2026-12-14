@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 fn main() {
     let mut seed = 116 + std::env::args().count() as i64;
     let mut data = [0i64; 2063];

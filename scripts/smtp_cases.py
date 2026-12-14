@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """testdata/smtp.txt: the scenarios of the SMTP client test. A scenario is a
 script for a server (the replies it gives in turn: the greeting first, then one
 for each line the client sends, or for each DATA block after a 354) and what

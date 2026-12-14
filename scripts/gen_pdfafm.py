@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes src/lib/paspdfafm.paslang: the widths of the 14 standard PDF fonts
 (Courier, Helvetica and Times in four styles each, Symbol, ZapfDingbats), for
 laying text out in a form field or on a page without the fonts being in the

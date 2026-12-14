@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of paslang.
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later; see COPYING. No warranty.
 """P726: the collector finds the span of a word, and sends a pointer into
 an old span away during a young collection, where it reads the word.

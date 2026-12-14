@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdfdup.txt: the PDF files the paspdf repeat test reads, each
 with the text it must give (P514). Text drawn twice a little apart fakes a
 bold face or gives a title a shadow; a reader that takes both copies reads

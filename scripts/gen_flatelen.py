@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/flatelen.paslang and testdata/flatelen.out (P530, P449): the
 Huffman codes the deflater builds (TFlateHuff, the code of Go's
 compress/flate) for 4000 tables of frequencies of every shape (a few
@@ -17,6 +18,9 @@ files in testdata are not what this script writes
 """
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'flatelen')
 CHECK = sys.argv[1:] == ['--check']
@@ -208,5 +212,5 @@ begin
 end.
 '''
 
-emit(OUT + '.paslang', PROGRAM)
+emit(OUT + '.paslang', PROGRAM + TEST_NOTICE)
 emit(OUT + '.out', expected())

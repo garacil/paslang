@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P427: the archives paszip writes, read by zipfile and by Go's archive/zip.
 
     ./zip dump | zip_verify.py

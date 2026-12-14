@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later; see COPYING. No warranty.
 """Hold the new OpenSSL peer before it opens its output (P684)."""
 from pathlib import Path

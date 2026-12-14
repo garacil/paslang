@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """The composer (TMailBuilder) checked by Python's email package.
 
   python3 -I scripts/mail_build_verify.py gen testdata/mailbuild.txt

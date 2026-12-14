@@ -74,7 +74,9 @@ try:
     match = re.fullmatch(rb'paslangc ([0-9]+\.[0-9]+\.[0-9]+)',version.splitlines()[0])
     assert match and ('target: linux/'+target).encode() in version.splitlines()
     assert any(line.startswith(b'processor: ') for line in version.splitlines())
-    assert 'Copyright (C) 2026 Germán Luis Aracil Boned'.encode() in version
+    author = (root/'AUTHORS').read_bytes().split(b'>', 1)[0] + b'>'
+    assert b'Copyright (C) 2026 ' + author in version.splitlines()
+    assert b'paslang Runtime Library Exception' in version and b'COPYING.RUNTIME and NOTICE' in version
     assert b'License GPLv3+' in version and b'NO WARRANTY' in version
     assert b'\x1b' not in version
     assert short_version[1] == match[1], 'default help and -v release differ'

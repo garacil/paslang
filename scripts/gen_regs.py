@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/regs.paslang and testdata/regs.out (P230): kernels of
 integer arithmetic alone with nine to thirteen variables alive in a loop (the
 locals of a routine, or the globals of the program as in scripts/bench/b10rot),
@@ -18,6 +19,9 @@ files in testdata are not what this script writes
 """
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'regs')
 CHECK = sys.argv[1:] == ['--check']
@@ -549,5 +553,5 @@ end;
 
 
 prog, out = main()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', out)

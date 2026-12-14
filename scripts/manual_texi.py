@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of paslang.
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later. See COPYING. No warranty.
 """Build the English Texinfo, GNU Info and plain text editions of MANUAL.md.
 
@@ -150,7 +150,7 @@ def write(root, filename):
     line('@titlepage')
     line("@title The paslang programmer's manual")
     line('@subtitle Native Pascal on GNU/Linux')
-    line('@author Germán Luis Aracil Boned')
+    line('@author Germán Luis Aracil Boned <garacilb@@gmail.com>')
     line('@page')
     line('@insertcopying')
     line('@end titlepage')

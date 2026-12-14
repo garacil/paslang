@@ -112,6 +112,28 @@ case in an enclosing scope. The warning gives both spellings and the
 local declaration's position. Warnings go to standard error and
 successful compilation exits 0.
 
+### Distributing a compiled program
+
+For example, a program that calls `SysUtils.IntToStr` can use the
+runtime without incorporating library source into its own modules.
+The [paslang Runtime Library Exception](../COPYING.RUNTIME) lets you
+distribute the combined target code under terms of your choice if
+the modules are independent and you comply with their licenses.
+Section 0 defines an independent module. Copying implementation code
+into a module can affect whether it qualifies.
+
+The file notices cover the marked units in `src/lib`, including
+`pasinotify`, and their compiled forms. The separate notice in
+`src/rtl/sysutils.paslang` extends the same permission to SysUtils and
+its compiled forms. Of `src/compiler/pasemit.paslang` only the runtime
+it emits is covered. The compiler, the library source and compiled
+units distributed on their own remain under the GPL.
+
+The permission covers the author's contributions. Check [NOTICE](../NOTICE)
+for separate third-party terms, including the math routines in `sqlite`.
+The default installation puts both notices in `share/doc/paslang`
+under the installation prefix.
+
 ## 2. Programs and units
 
 A program is `program Name;` then declarations, then `begin ... end.`.
@@ -16889,7 +16911,7 @@ them); those of `out` and `var` parameters are, since the caller sees them.
 
 ---
 
-Copyright (C) 2026 Germán Luis Aracil Boned.
+Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
 
 Permission is granted to copy, distribute and/or modify this document
 under the terms of the GNU Free Documentation License, Version 1.3 or

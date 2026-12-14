@@ -1430,7 +1430,7 @@ check-sha-sdk: libs
 	grep -qw sha256rnds2 $$bin.kernel
 
 check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
-	@python3 -I scripts/check_notices.py
+	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	for cpu in base native; do \
@@ -6820,7 +6820,7 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	done
 
 check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64
-	@python3 -I scripts/check_notices.py
+	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(A64DIR)" arm64 $(QEMU_A64)
 	@set -e; \
@@ -8611,7 +8611,10 @@ installdirs:
 	fi
 
 installcheck:
-	@python3 -I scripts/check_notices.py --installed "$(DESTDIR)$(docdir)"
+	@python3 -I scripts/check_notices.py --installed "$(DESTDIR)$(docdir)" \
+	  $(if $(AMD64),--library "$(DESTDIR)$(libdir)/paslang") \
+	  $(if $(ARM64),--library "$(DESTDIR)$(libdir)/paslang/aarch64") \
+	  --units $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	if [ -n '$(AMD64)' ]; then \
 	  python3 -I scripts/check_environment_names.py --installed --compiler "$(DESTDIR)$(bindir)/paslangc" --library "$(DESTDIR)$(libdir)/paslang" --target amd64; \

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of paslang's tests.
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later; see COPYING. No warranty.
 """UNRUN source proposal. Fresh private output only; never regenerate canonicals.
 Future development oracle: hashlib/HMAC, cryptography AES-ECB, zlib, struct.

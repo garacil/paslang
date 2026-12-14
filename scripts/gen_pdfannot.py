@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdfannot.txt: the PDF files the paspdf annotation test reads,
 each with the text it must give (P521). The text of a page is not all in its
 content stream: a form field (a widget) draws its value from its appearance

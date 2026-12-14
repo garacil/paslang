@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_incplace.py FILE.s [--arm]: testdata/incplace's forms (P402).
 
 Inc and Dec of a place no register holds, by a constant, a variable or

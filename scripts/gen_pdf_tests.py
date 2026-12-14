@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdftext.txt: the PDF files the paspdf test reads, each with
 the text it must give. The files are built here by hand, byte by byte, so
 every structure paspdf reads (cross-reference tables and streams, object

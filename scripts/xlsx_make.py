@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P436: the template workbooks of testdata/xlsx, made with zipfile alone.
 
     xlsx_make.py [FILE]       write testdata/xlsxtpl.txt: one line each,

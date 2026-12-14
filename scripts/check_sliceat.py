@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_sliceat.py FILE.s [--arm]: testdata/sliceat's forms (P398).
 
 An element of a slice an object's field holds, the object in a

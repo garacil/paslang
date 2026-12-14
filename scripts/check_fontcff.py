@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P513: checks pasfontcff, the reader of Compact Font Format files paspdf asks
 what a glyph is. Not part of make check (it wants the machine's fonts and
 docs/ref); run it after a change to src/lib/pasfontcff.paslang.

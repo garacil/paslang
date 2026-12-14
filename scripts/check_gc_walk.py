@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of paslang.
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later; see COPYING. No warranty.
 """P734: the collector's walk of a stack looks a return address up
 through the pairs of its worker, and asks ahead for the frames of a

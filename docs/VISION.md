@@ -284,7 +284,7 @@ call. The rules that follow from that (`docs/KERNELS.md`):
 
 ---
 
-Copyright (C) 2026 Germán Luis Aracil Boned.
+Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
 
 Permission is granted to copy, distribute and/or modify this document
 under the terms of the GNU Free Documentation License, Version 1.3 or

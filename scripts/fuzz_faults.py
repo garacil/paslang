@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """A differential fuzzer for the runtime's failures taken by handlers (P567): random routines and main blocks whose
 statements read and write arrays at indexes that may be out of range, divide by values that may be zero and read
 and write through pointers that may be nil or point nowhere and call through function variables that may be nil

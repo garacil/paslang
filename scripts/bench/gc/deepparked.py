@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Run comparison programs in turn and give the medians.
 
 usage: deepparked.py rounds name=binary ... -- arguments

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdfwork.txt: the PDF files the paspdf work-limit test reads,
 each with the text it must give under the limits it names (P520). A form that
 draws forms is a few bytes for many: ten forms that each draw ten, twelve deep,

@@ -29,6 +29,9 @@ Run: python3 scripts/rotmodel.py  (writes the four files)."""
 
 import os
 import struct
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 WORDS = ['RotateLeft', 'RotateRight',
          'RotateLeftToCarry', 'RotateRightToCarry', 'RotateLeftThroughCarry',
@@ -588,7 +591,7 @@ def main():
     w('end.')
     base = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata')
     with open(os.path.join(base, 'rotwords.paslang'), 'w') as f:
-        f.write('\n'.join(src) + '\n')
+        f.write('\n'.join(src) + '\n' + TEST_NOTICE)
     with open(os.path.join(base, 'rotwords.out'), 'w') as f:
         f.write('\n'.join(out) + '\n')
 
@@ -945,7 +948,7 @@ def main_mem():
     w('end.')
     base = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata')
     with open(os.path.join(base, 'rotmem.paslang'), 'w') as f:
-        f.write('\n'.join(src) + '\n')
+        f.write('\n'.join(src) + '\n' + TEST_NOTICE)
     with open(os.path.join(base, 'rotmem.out'), 'w') as f:
         f.write('\n'.join(out) + '\n')
 

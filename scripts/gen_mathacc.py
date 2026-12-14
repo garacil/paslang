@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P539: testdata/mathacc.paslang and its expected output.
 
 Tan, Sinh, Cosh, Tanh, ArcSinh, ArcCosh, ArcTanh, LnXP1 and Power (the core unit pasmath: Go's tan.go,
@@ -25,6 +26,9 @@ import random
 import struct
 import sys
 from decimal import Decimal, getcontext
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 getcontext().prec = 110
 rnd = random.Random(5390)
@@ -770,7 +774,7 @@ end;
 begin
 """ + '\n'.join(body) + '\nend.\n'
     out = ''.join('%s ok\n%s go ok\n' % (s[0].lower(), s[0].lower()) for s in SETS) + 'power ok\npower go ok\nspecial ok\n'
-    return prog, out
+    return prog + TEST_NOTICE, out
 
 
 def main():

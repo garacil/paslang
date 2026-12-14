@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check counted loops, global counters, index proofs and cooperative polls."""
 from pathlib import Path

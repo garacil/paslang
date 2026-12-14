@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes src/lib/pasfontnames.paslang: the glyph names that font files do not
 carry but point to by number (P512, P513): the 258 names of the standard
 Macintosh glyph ordering that a TrueType or OpenType `post` table of format 1

@@ -11,11 +11,16 @@ usage: check_tlsdoc.py MANUAL.md tlsdoc.paslang
 The fenced block of the manual that starts with `program tlsdoc;` (the
 name of the file given) must be the program make check compiles and runs
 against Go, word for word, so the example the manual shows is one that
-works.
+works. The source file also carries the test notice after the program.
 """
 
 import os
 import sys
+
+NOTICE = """
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+"""
 
 
 def main():
@@ -30,7 +35,9 @@ def main():
     start += 4
     end = man.find('\n```', start)
     block = man[start:end] + '\n'
-    if block != prog:
+    if not prog.endswith(NOTICE):
+        raise SystemExit(sys.argv[2] + ': missing or incorrect test notice')
+    if block != prog.removesuffix(NOTICE):
         raise SystemExit(sys.argv[1] + ': the example differs from ' + sys.argv[2])
     unit = {'tlsdoc': 'pastls', 'http2doc': 'pashttp2'}.get(name, name)
     print('check_tlsdoc: the manual\'s ' + unit + ' example is testdata/' + name)

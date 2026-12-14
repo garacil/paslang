@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of paslang.
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # paslang is free software under the GNU General Public License,
 # version 3 or (at your option) any later version; see the file COPYING.
 """The box of a routine takes its link and its parameters through the

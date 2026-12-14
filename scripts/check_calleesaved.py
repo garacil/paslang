@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """check_calleesaved.py FILE.s ...: every routine of the runtime keeps the
 registers a caller's region holds its variables in across a call (P384).
 

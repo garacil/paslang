@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """httpstop_check.py BINARY [RUNNER ...]: stops testdata/httpstop's server with SIGTERM as a service manager does,
 and looks at what is left of its sockets (P573).
 

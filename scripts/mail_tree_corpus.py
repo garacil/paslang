@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """testdata/mailtree.txt: messages and the tree Python's email package reads
 from each (policy.default), one per line: ID base64(message) = dump.
 

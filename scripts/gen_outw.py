@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/outw.paslang and testdata/outw.out (P535): writes to var and out
 parameters of every width and kind, with the value worked out in the pool (X := A * 3 + B),
 read back from the parameter itself (X := X + A), taken from a call, written twice in
@@ -11,6 +12,9 @@ testdata are not what this script writes
 """
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'outw')
 CHECK = sys.argv[1:] == ['--check']
@@ -292,5 +296,5 @@ for i in range(1, 5):
     exp.append('%d\n' % (i * 11 + 1))
     exp.append('%d\n' % (i * 2 + 1))
 prog.append('begin\n' + ''.join(call) + 'end.\n')
-emit(OUT + '.paslang', ''.join(prog))
+emit(OUT + '.paslang', ''.join(prog) + TEST_NOTICE)
 emit(OUT + '.out', ''.join(exp))

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/slots.paslang and testdata/slots.out (P510): routines of
 many integer locals whose lives do not meet (the compiler gives them one slot
 and so one register), beside the ones whose lives do meet and the ones that
@@ -14,6 +15,9 @@ files in testdata are not what this script writes
 """
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'slots')
 CHECK = sys.argv[1:] == ['--check']
@@ -421,5 +425,5 @@ end;
 
 
 prog, out, R = main()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', out)

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """gen_fma.py: testdata/fma.paslang (P425). Cases of A * B + C for Doubles and
 for Singles with the result rounded once: random operands of every exponent,
 products that cancel the addend, exact ties, subnormals, overflow and
@@ -12,6 +13,9 @@ import random
 import struct
 import sys
 from fractions import Fraction
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 rnd = random.Random(4250)
 
@@ -519,5 +523,5 @@ begin
   WriteLn('fma cases ', %d, ' doubles, ', %d, ' singles, ', 'wrong ', bad);
 end.
 """ % (dn, sn, dt, st, hn - 1, HX, hn - 1, HR, nn * 2 - 1, NX, nn - 1, NR, mn * 2 - 1, MX, mn - 1, MR, dn - 1, sn - 1, hn - 1, mn - 1, nn - 1, dn, sn)
-open(sys.argv[1] if len(sys.argv) > 1 else 'testdata/fmafused.paslang', 'w').write(prog)
+open(sys.argv[1] if len(sys.argv) > 1 else 'testdata/fmafused.paslang', 'w').write(prog + TEST_NOTICE)
 open((sys.argv[1] if len(sys.argv) > 1 else 'testdata/fmafused.paslang')[:-8] + '.out', 'w').write('fma cases %d doubles, %d singles, wrong 0\n' % (dn, sn))

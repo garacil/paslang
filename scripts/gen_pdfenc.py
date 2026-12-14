@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes src/lib/paspdfenc.paslang: the Latin-text encodings of a PDF simple
 font (ISO 32000-1, annex D.2: StandardEncoding, MacRomanEncoding,
 WinAnsiEncoding, PDFDocEncoding) as the Unicode scalar of each code, and the

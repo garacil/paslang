@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P427: the corpus testdata/zip.txt that testdata/zip.paslang reads.
 
 Each line is `ID VERDICT BASE64` (- for no bytes): VERDICT is `err` or `ok:COUNT:CRC`, where

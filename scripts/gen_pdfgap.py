@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdfgap.txt: the PDF files the paspdf word-gap test reads,
 each with the text it must give (P518). Where two strings of a line are apart
 the reader puts a space; the question is how far is apart. Measured on

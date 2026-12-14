@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P404: how testdata/sqlparse.sql was made, and its expected output.
 
 1. harvest: the SQL of SQLite's own tests (test/*.test of 3.54.1 in

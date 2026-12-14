@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 // The Go twin of testdata/narrowgo.paslang (P99): the same lines, where
 // the rules of the narrow integers are Go's.
 package main

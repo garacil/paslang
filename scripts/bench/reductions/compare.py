@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Measure integer reductions on GNU/Linux amd64. Keep the samples and executables."""
 import argparse

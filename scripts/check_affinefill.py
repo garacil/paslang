@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Germán Luis Aracil Boned
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check every filled word, guard and tail, plus grouped scalar code on both targets."""
 import os

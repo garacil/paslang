@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/civil.paslang and testdata/civil.out (P534): UnixToDate, UnixToYMD,
 DateStr, TimeStr, StampStr and the DateOf, TimeOf and StampOf of hand-made dates, over
 the edges of every kind of year (leap by 4, not by 100, leap by 400), the ends of the
@@ -13,6 +14,9 @@ testdata are not what this script writes
 import datetime
 import os
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'civil')
 CHECK = sys.argv[1:] == ['--check']
@@ -213,5 +217,5 @@ def build():
 
 check_oracle()
 prog, out = build()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', out)

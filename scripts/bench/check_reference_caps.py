@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 Germán Luis Aracil Boned.
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
 # GPL version 3 or later; see COPYING. No warranty.
 """Compiler-free reference identities, ISA and actual FMA selection controls."""
 import copy

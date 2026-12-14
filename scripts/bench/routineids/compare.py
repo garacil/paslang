@@ -1,5 +1,5 @@
 # This file is part of paslang's benchmarks.
-# Copyright (C) 2026 Germán Luis Aracil Boned <garacil@tucall.com>
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later. See COPYING.
 
 """Time the linked amd64 routine-ID reservation in a common counted loop."""

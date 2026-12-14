@@ -5,7 +5,7 @@
 //   for z in Europe_Madrid America_New_York Asia_Kolkata Australia_Sydney Pacific_Chatham; do
 //     TZ=$PWD/testdata/zoneinfo/$z go run scripts/zonego/zone1.go; done > testdata/zone1.out
 //
-// This file is part of paslang. Copyright (C) 2026 Germán Luis Aracil Boned
+// This file is part of paslang. Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 // <garacilb@gmail.com>. paslang is free software under the GNU General Public
 // License, version 3 or (at your option) any later version; see the file COPYING.
 

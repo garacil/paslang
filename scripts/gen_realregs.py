@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P486: testdata/realregs.paslang, made by this script (seed 4860).
 
 Functions of Double and Integer variables whose bodies are loops, ifs and
@@ -15,6 +16,9 @@ compiler before the change, so the two are shown equal.
 """
 import random
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 R = random.Random(4860)
 NV = ["a", "b", "c", "d"]
@@ -213,3 +217,4 @@ out.append("""      Mix(Shapes(args[ai], args[aj], i, 1.5));
   WriteLn('calls ', calls, ' hash ', h);
 end.""")
 sys.stdout.write("\n".join(out) + "\n")
+sys.stdout.write(TEST_NOTICE)

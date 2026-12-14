@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 // smtp_client_go.go: what Go's net/smtp does with the scenarios of
 // testdata/smtp.txt (scripts/smtp_cases.py writes it). Each scenario is a
 // script for a server (replies given in turn) and a mail to send; this prints,

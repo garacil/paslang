@@ -115,7 +115,7 @@ def rooted_variant(golden):
 
 
 HARNESS = r'''{ P589: public production parser/compiled-interface APIs only.
-  Copyright (C) 2026 Germán Luis Aracil Boned.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
   GPL version 3 or later; see COPYING. No warranty. }
 program callownerast;
 uses pasast, pasparse, pasiface, paslib;

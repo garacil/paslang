@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P427: the corpus testdata/flate.txt that testdata/flate.paslang reads.
 
 Each line is `KIND ID VERDICT BASE64STREAM` (- for no bytes): KIND raw, zlib or gzip, VERDICT

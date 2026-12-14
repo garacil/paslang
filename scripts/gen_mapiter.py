@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """gen_mapiter.py: the expected output of testdata/mapiter.paslang, worked out
 from the formulas of the keys and values, not from running the program (P257).
 Usage: gen_mapiter.py > testdata/mapiter.out"""

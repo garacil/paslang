@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/dloop.paslang and testdata/dloop.out (P531): small leaf routines whose
 Double variables a loop works on (Horner's rule with a product and a sum and with Fma,
 sums, Newton's square root, a halving while, the logistic map, a mix of integer and
@@ -16,6 +17,9 @@ import math
 import os
 import struct
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'dloop')
 CHECK = sys.argv[1:] == ['--check']
@@ -322,5 +326,5 @@ end;
 
 
 prog, out = main()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', out)

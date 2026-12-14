@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/pdfactual.txt: the PDF files the paspdf replacement-text test
 reads, each with the text it must give (P516). A marked-content sequence with
 the tag Span may carry an ActualText entry, "an exact replacement" for the

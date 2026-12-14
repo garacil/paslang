@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 fn fold(a: i64, b: i64, mut x: i64) -> i64 {
     for i in a..=b {
         x ^= i;

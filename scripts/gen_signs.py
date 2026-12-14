@@ -16,6 +16,9 @@ files in testdata are not what this script writes"""
 import os
 import struct
 import sys
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'signs')
 CHECK = sys.argv[1:] == ['--check']
@@ -260,5 +263,5 @@ def emit(path, text):
 
 
 prog, exp = build()
-emit(OUT + '.paslang', prog)
+emit(OUT + '.paslang', prog + TEST_NOTICE)
 emit(OUT + '.out', exp)

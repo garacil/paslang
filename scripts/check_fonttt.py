@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """P512: checks pasfonttt, the reader of TrueType and OpenType tables paspdf
 asks what a glyph is, on the fonts of this machine. Not part of make check
 (the fonts are the machine's); run it after a change to src/lib/pasfonttt.paslang.

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/ult.paslang and testdata/ult.out (P507): the order of
 unsigned words written with the sign flipped, (x xor Low(Int64)) < (y xor
 Low(Int64)), in every form the emitter turns into one compare and an

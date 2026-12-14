@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 """Writes testdata/crclens.paslang and testdata/crclens.out (P549): the CRC-32 and the CRC-32C of
 data made from a seed (random bytes, all 255, all 0, a short period), from the start value 0 and
 from 3735928559, for every length from 0 to 70 (every remainder of the eight-byte step and the
@@ -12,6 +13,9 @@ files in testdata are not what this script writes
 import os
 import sys
 import zlib
+from pathlib import Path
+
+TEST_NOTICE = '\n' + (Path(__file__).parent / 'fixtures/test_notice.inc').read_text(encoding='utf-8')
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'crclens')
 CHECK = sys.argv[1:] == ['--check']
@@ -77,5 +81,5 @@ def expected():
     return ''.join(out)
 
 
-emit(OUT + '.paslang', PROGRAM)
+emit(OUT + '.paslang', PROGRAM + TEST_NOTICE)
 emit(OUT + '.out', expected())
