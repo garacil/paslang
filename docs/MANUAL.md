@@ -60,6 +60,11 @@ and library units. On amd64, configure with `--enable-arm64` to build
 the arm64 units as well. Use `bin/paslangc` from the checkout if you
 skip installation.
 
+Use `./configure --version` to identify the sources before building.
+The last field on the first line is the release number. Compare it
+with the same field from `bin/paslangc --version` and
+`bin/pasdbg --version` to check the tools you built.
+
 For help, bug reports, patches and corrections to this manual, email
 `garacilb@gmail.com`. Include the relevant section or a small example,
 the output of `paslangc -v`, the target, the command, and the expected and
@@ -15983,12 +15988,34 @@ terminal.
 The listener and the local console run as background routines.
 The listener accepts one client at a time and answers a text
 protocol: one request a line, a reply of lines that ends in `ok` or
-`error: ...`. `pasdbg <socket>` is the console for it (`bin/pasdbg`,
-built from `cmd/pasdbg` by `make` and installed with the compiler); `pasdbg <socket> <request>` sends one request and prints
-the reply; and any program that opens the socket (an editor, a script,
-another paslang program) speaks the same lines. Without `-debug` a
-program carries none of it, and without the variable the hooks cost a
-call each and nothing listens.
+`error: ...`. An editor, a script or another paslang program can use
+the same protocol. Without `-debug` a program carries none of it.
+When debugging is compiled in but inactive, the hooks cost a call each
+and nothing listens.
+
+`pasdbg` is installed with the compiler. Run `pasdbg --help` (`-h`)
+for usage and the bug report address or `pasdbg --version` (`-v`)
+for the release and license. These options print to standard output
+and exit successfully without opening a socket. They ignore later words.
+
+Use `pasdbg [--] SOCKET [COMMAND [ARG ...]]` to connect. A socket is a
+path or an abstract name beginning with `@`, up to 107 bytes including
+the `@`. Put `--` before a name starting with a dash. With just the socket,
+`pasdbg` opens the interactive console. With a command, it joins the
+remaining words with spaces, sends one line and prints the greeting and
+reply. All words after the socket belong to the request, even `--help`.
+
+```sh
+pasdbg @prog routines
+pasdbg -- -private.sock vars g1 0
+pasdbg @prog run one two three --help
+```
+
+A missing or invalid socket name, an unknown option, an empty command
+or a line break in a request gives a diagnostic on standard error and
+exit status 2. A failed connection or incomplete single request gives
+status 1. A complete reply, including a debugger `error:` line, is
+protocol output on standard output. Check the last line for `ok`.
 
 | Request | Reply |
 |---|---|

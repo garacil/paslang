@@ -114,7 +114,9 @@ and column.
   terminal. The [attached console](docs/MANUAL.md#the-console) reports
   the end of the program even if it exits before acknowledging a
   `continue`, `step` or `next` command. The Unix socket protocol exposes
-  routines, frames, variables, breakpoints and stepping.
+  routines, frames, variables, breakpoints and stepping. Run
+  `pasdbg --help` for usage or `pasdbg --version` for the release and
+  license. Both work without a running program.
 
 `examples/` has HTTP, DNS, FTP, NTP, WebSocket, chat, terminal and proxy
 servers, each with a self-test of thousands of clients in one process.
@@ -330,6 +332,9 @@ make installcheck
 ```
 
 `make all` builds `bin/paslangc`, `bin/pasdbg` and the selected units.
+`./configure --version` identifies the source release before you build.
+The first line of `bin/paslangc --version` and `bin/pasdbg --version`
+ends with the same release number.
 After that build, `-o all` lets the install step reuse its outputs.
 The default prefix is `/usr/local`. Use `./configure --prefix=...`
 to choose another prefix. A prefix you can write to needs no `sudo`.

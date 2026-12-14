@@ -1388,8 +1388,20 @@ bench-rust-rounds:
 
 # The debugger's terminal (P118): pasdbg <socket> speaks to a program
 # compiled with -debug and run with PASLANG_DEBUG=<socket>.
-$(OUTDIR)/pasdbg: $(OUTDIR)/paslangc $(if $(AMD64),libs,libs-arm64) cmd/pasdbg/pasdbg.paslang
-	$(OUTDIR)/paslangc -cpu base -Fu $(if $(AMD64),$(BUILDDIR),$(A64DIR)) -o $(OUTDIR)/pasdbg cmd/pasdbg/pasdbg.paslang
+# Build pashelp and its compiler dependency in a private directory.
+# Only the version and license routines are linked into the client.
+$(BUILDDIR)/dbg-amd64/pasdbg: libs
+$(BUILDDIR)/dbg-arm64/pasdbg: libs-arm64
+$(BUILDDIR)/dbg-%/pasdbg: $(OUTDIR)/paslangc src/compiler/pasast.paslang src/compiler/pashelp.paslang cmd/pasdbg/pasdbg.paslang
+	@mkdir -p $(@D)
+	@set -e; \
+	for u in pasast pashelp; do \
+	  $(OUTDIR)/paslangc -target $* -cpu base -c -Fu $(@D) -Fu $(if $(filter arm64,$*),$(A64DIR),$(BUILDDIR)) -o $(@D)/$$u src/compiler/$$u.paslang; \
+	done
+	$(OUTDIR)/paslangc -target $* -cpu base -Fu $(@D) -Fu $(if $(filter arm64,$*),$(A64DIR),$(BUILDDIR)) -o $@ cmd/pasdbg/pasdbg.paslang
+
+$(OUTDIR)/pasdbg: $(BUILDDIR)/dbg-$(MACHINE)/pasdbg | $(OUTDIR)
+	cp $< $@
 
 # The four servers against their Go twins: scripts/bench/servers.py.
 # The pairs again in alternating rounds (scripts/bench/rounds.py), the
@@ -6234,6 +6246,7 @@ check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc
 	echo ok intel64; \
 	echo "==== compiler help ===="; \
 	python3 -I scripts/check_cli_help.py "$(OUTDIR)/paslangc" "$(BUILDDIR)"; \
+	python3 -I scripts/check_pasdbg_cli.py "$(OUTDIR)/paslangc" "$(OUTDIR)/pasdbg" "$(BUILDDIR)"; \
 	echo ok compiler-help; \
 	echo "==== stage ===="; \
 	: the installed paslangc builds the sources when it is BOOT_MIN or later, as for bin/paslangc, else the one in bin/ does; \
@@ -6819,9 +6832,9 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  echo "ok lowestbit $$profile"; \
 	done
 
-check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64
+check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
-	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
+	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(A64DIR)" arm64 $(QEMU_A64)
 	@set -e; \
 	for cpu in base max; do \
@@ -6853,6 +6866,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	@python3 -I scripts/check_helpdoc.py "$(OUTDIR)/paslangc-arm64" docs/MANUAL.md "$(QEMU_A64)" -cpu max
 	@set -e; \
 	python3 -I scripts/check_cli_help.py "$(OUTDIR)/paslangc-arm64" "$(BUILDDIR)" "$(QEMU_A64)"; \
+	python3 -I scripts/check_pasdbg_cli.py "$(OUTDIR)/paslangc-arm64" "$(BUILDDIR)/dbg-arm64/pasdbg" "$(BUILDDIR)" "$(QEMU_A64)"; \
 	python3 -I scripts/check_import_diagnostics.py "$(OUTDIR)/paslangc-arm64" "$(BUILDDIR)" "$(QEMU_A64)" --host-arm64; \
 	: flatec takes 70 s of qemu on a machine half loaded and 240 lets a loaded one finish it, P449; \
 	for t in $(GOLDEN_A64); do \
@@ -8463,7 +8477,7 @@ check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/
 	done; done; \
 	echo ok zippassword-arm
 	@python3 -I scripts/check_environment_work.py --compiler $(OUTDIR)/paslangc --library $(A64DIR) --target arm64 --qemu $(QEMU_A64)
-	@python3 -I scripts/check_sdk_state.py verify --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) -- $(CORE_UNITS) $(LIB_UNITS)
+	@python3 -I scripts/check_sdk_state.py verify --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
 
 NOTICES := AUTHORS COPYING COPYING.DOC COPYING.LESSER COPYING.RUNTIME LICENSE-GO LICENSE-UNICODE NOTICE
 
@@ -8535,7 +8549,7 @@ install-strip:
 # cross binutils. build/pkg/paslang-<version>-linux-<machine>.tar.gz.
 PKGDOCS := README.md $(NOTICES) docs/MANUAL.md docs/HELP.md docs/TYPES.md \
 	docs/GC.md docs/QUAD.md docs/KERNELS.md docs/VISION.md docs/CONSTRAINTS.md docs/SQLITE_GUIDE.md
-package: all compilers $(OUTDIR)/pasdbg
+package: all compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	@set -e; \
 	v=$$($(OUTDIR)/paslangc -v | grep -o 'paslangc  *[0-9][0-9.]*' | head -1 | awk '{print $$2}'); \
 	test -n "$$v"; \
@@ -8558,8 +8572,7 @@ package: all compilers $(OUTDIR)/pasdbg
 	    done; \
 	  else \
 	    cp $(OUTDIR)/paslangc-arm64 $$d/bin/paslangc; \
-	    $(OUTDIR)/paslangc -target arm64 -cpu base -Fu $(A64DIR) -o $$d/bin/pasdbg cmd/pasdbg/pasdbg.paslang; \
-	    rm -f $$d/bin/pasdbg.o $$d/bin/pasdbg.s $$d/bin/pasdbg.ld $$d/bin/pasdbg.link; \
+	    cp $(BUILDDIR)/dbg-arm64/pasdbg $$d/bin/; \
 	  fi; \
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); cp $(A64DIR)/$$b.pi $(A64DIR)/$$b.o $$d/lib/paslang/aarch64/; \

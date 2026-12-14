@@ -50,8 +50,11 @@ for target in ('amd64', 'arm64'):
     reference = work / f'baseline-{target}' / 'pasdbg'
     reference.parent.mkdir()
     core = repo / ('build/a64' if target == 'arm64' else 'build')
-    run([repo / 'bin/paslangc', '-target', target, '-cpu', 'base', '-Fu', core,
-         '-o', reference, 'cmd/pasdbg/pasdbg.paslang'], cwd=repo)
+    build = [repo / 'bin/paslangc', '-target', target, '-cpu', 'base',
+             '-Fu', reference.parent, '-Fu', core]
+    for unit in ('pasast', 'pashelp'):
+        run([*build, '-c', '-o', reference.parent / unit, f'src/compiler/{unit}.paslang'], cwd=repo)
+    run([*build, '-o', reference, 'cmd/pasdbg/pasdbg.paslang'], cwd=repo)
     debugger_hashes[target] = digest(reference)
 records = (assets / 'SHA256SUMS').read_text().splitlines()
 if len(records) != 10:
@@ -139,6 +142,8 @@ for target in ('amd64', 'arm64'):
     package = work / f'paslang-{version}-linux-{target}.tar.gz.extracted' / f'paslang-{version}-linux-{target}'
     launch = [qemu, '-cpu', 'max'] if target == 'arm64' else []
     compiler = package / 'bin/paslangc'
+    if run([*launch, package / 'bin/pasdbg', '--version']).splitlines()[0] != f'pasdbg (paslang) {version}'.encode():
+        raise RuntimeError('wrong packaged debugger version')
     if version.encode() not in run([*launch, compiler, '-v']):
         raise RuntimeError('wrong packaged compiler version')
     for name in fixtures:

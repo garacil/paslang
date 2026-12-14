@@ -31,11 +31,14 @@
   run [args], quit. }
 program pasdbg;
 
-uses pasnet, pasdebug;
+uses pasnet, pasdebug, pashelp;
+
+const
+  Usage = 'Usage: pasdbg [--] SOCKET [COMMAND [ARG ...]]';
 
 var
-  c: Integer;
-  buf, line, cmd: string;
+  c, first, i: Integer;
+  sock, buf, line, cmd: string;
 
 function Reply: Boolean;
 var
@@ -53,37 +56,88 @@ begin
   end;
 end;
 
+procedure Help;
 begin
-  if ParamCount < 1 then
+  WriteLn(Usage, #10,
+    'Connect to a paslang debugger at a Unix socket path or @name.'#10,
+    'Without COMMAND, start the interactive console. Otherwise send one'#10,
+    'request and print the reply.'#10#10,
+    '  -h, --help     display this help and exit'#10,
+    '  -v, --version  display version and license information and exit'#10,
+    '  --             end options before a socket name starting with -'#10#10,
+    'Example: pasdbg @prog routines'#10#10,
+    BugReport, #10,
+    'paslang home page: <https://github.com/garacil/paslang>'#10,
+    'General help using GNU software: <https://www.gnu.org/gethelp/>');
+end;
+
+procedure UsageError(const Reason: string);
+begin
+  WriteLn(ErrOutput, 'pasdbg: ', Reason, #10, Usage, #10,
+    'Try ''pasdbg --help'' for more information.');
+  Halt(2);
+end;
+
+begin
+  { Like flag.FlagSet.parseOne in Go, stop at -- or the first operand.
+    The rest of the line belongs to the debugger protocol. }
+  first := 1;
+  if ParamCount > 0 then
   begin
-    WriteLn('pasdbg <socket> [command]');
-    Halt(2);
+    sock := ParamStr(1);
+    if (sock = '--help') or (sock = '-h') then
+    begin
+      Help;
+      Exit;
+    end;
+    if (sock = '--version') or (sock = '-v') then
+    begin
+      WriteLn('pasdbg (paslang) ', PaslangVersion());
+      PrintLicense;
+      Exit;
+    end;
+    if sock = '--' then
+      first := 2
+    else if Copy(sock, 1, 1) = '-' then
+      UsageError('unknown option ' + sock);
   end;
-  if ParamCount = 1 then
+  if ParamCount < first then
+    UsageError('missing socket name');
+  sock := ParamStr(first);
+  if (sock = '') or (Length(sock) > MaxUnixPathBytes) then
+    UsageError('invalid socket name');
+  if ParamCount = first then
   begin
-    PasDebugConsole(ParamStr(1), False);
+    if not TryPasDebugConsole(sock, False) then
+      Halt(1);
     Exit;
   end;
-  c := UnixConnect(ParamStr(1));
+
+  cmd := ParamStr(first + 1);
+  if cmd = '' then
+    UsageError('empty command');
+  for i := first + 2 to ParamCount do
+    cmd := cmd + ' ' + ParamStr(i);
+  if (Pos(#10, cmd) <> 0) or (Pos(#13, cmd) <> 0) then
+    UsageError('a request must fit on one line');
+
+  c := UnixConnect(sock);
   if c < 0 then
   begin
-    WriteLn('pasdbg: cannot connect to ', ParamStr(1));
+    WriteLn(ErrOutput, 'pasdbg: cannot connect to ', sock);
     Halt(1);
   end;
   buf := '';
-  { the greeting }
-  TcpReadLine(c, buf, line);
-  WriteLn(line);
-  if ParamCount >= 2 then
+  if TcpReadLine(c, buf, line) then
   begin
-    cmd := ParamStr(2);
-    if ParamCount >= 3 then
-      cmd := cmd + ' ' + ParamStr(3);
-    if ParamCount >= 4 then
-      cmd := cmd + ' ' + ParamStr(4);
-    TcpWrite(c, cmd + #10);
-    Reply;
-    TcpClose(c);
-    Exit;
+    WriteLn(line);
+    if (TcpWrite(c, cmd + #10) = Length(cmd) + 1) and Reply then
+    begin
+      TcpClose(c);
+      Exit;
+    end;
   end;
+  TcpClose(c);
+  WriteLn(ErrOutput, 'pasdbg: incomplete exchange with ', sock);
+  Halt(1);
 end.
