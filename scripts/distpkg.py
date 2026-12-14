@@ -145,7 +145,7 @@ Copyright: 1985, 1986, 1988, 1990-2025 Free Software Foundation, Inc.
 License: GPL-3+
 Comment: The header grants additional permission for documents processed with TeX.
 
-Files: docs/* doc/paslang.*
+Files: docs/* doc/paslang.* po/README.md
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 License: GFDL-NIV-1.3+
 
@@ -288,6 +288,7 @@ cp -a %(root)s/usr %%{buildroot}/
 /usr/bin/pasdbg
 /usr/lib/paslang
 /usr/share/doc/paslang
+/usr/share/locale/*/LC_MESSAGES/paslang.mo
 /usr/share/paslang
 """ % {"v": v, "summary": SUMMARY, "url": URL, "author": AUTHOR, "suggests": suggests,
        "license": " AND ".join(LICENSE),

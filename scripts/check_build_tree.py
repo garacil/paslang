@@ -72,7 +72,7 @@ def check(work, target, qemu):
         if staged:
             dest = work / 'stage'
             flags += [f'DESTDIR={dest}', 'prefix=/opt/sdk', 'bindir=/opt/tools',
-                      'libdir=/opt/units', 'docdir=/opt/book']
+                      'libdir=/opt/units', 'docdir=/opt/book', 'localedir=/opt/translations']
             base = dest / 'opt'
             tools, units, book = base / 'tools', base / 'units/paslang', base / 'book'
         else:
@@ -85,7 +85,10 @@ def check(work, target, qemu):
             assert (tools / program).read_bytes() == (first / 'bin' / program).read_bytes()
         assert (book / 'NOTICE').read_bytes() == (SOURCE / 'NOTICE').read_bytes()
         profile = units / ('aarch64/v8.2+crypto' if target == 'arm64' else 'v3')
-        keep = {tools / 'other', units / 'other.pi', profile / 'other.o', book / 'other'}
+        locale = base / ('translations' if staged else 'share/locale')
+        domain = locale / 'es/LC_MESSAGES'
+        assert (domain / 'paslang.mo').read_bytes() == (first / 'build/locale/es/LC_MESSAGES/paslang.mo').read_bytes()
+        keep = {tools / 'other', units / 'other.pi', profile / 'other.o', book / 'other', domain / 'other.mo'}
         for path in keep:
             path.write_text('keep\n')
         run(first, 'make', 'uninstall', *flags)

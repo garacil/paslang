@@ -309,7 +309,8 @@ cd paslang-main
 ```
 
 paslang runs on GNU/Linux, kernel 6.13 or newer, on amd64 or arm64.
-Build with GNU Make and GNU binutils (`/usr/bin/as` and `/usr/bin/ld`).
+Build with GNU Make, GNU binutils (`/usr/bin/as` and `/usr/bin/ld`)
+and GNU gettext (`msgfmt` for the message catalogs, `msgcmp` for checks).
 `make` starts with a compatible paslangc in the configured `bindir` or
 `bin/`. The Makefile's `BOOT_MIN` currently requires 1.1.156 or later.
 On a fresh machine, Python 3 unpacks the assembly seed for that
@@ -331,7 +332,12 @@ sudo make -o all install
 make installcheck
 ```
 
-`make all` builds `bin/paslangc`, `bin/pasdbg` and the selected units.
+`make all` builds `bin/paslangc`, `bin/pasdbg`, the selected units and
+the message catalogs. Try `LC_ALL=es LANGUAGE=es paslangc -h` after
+installation, or `LC_ALL=C paslangc -h` for English. Both tools read
+GNU gettext catalogs directly. See the [translator guide](po/README.md)
+for locale selection, custom installations and `make check-po`.
+
 `./configure --version` identifies the source release before you build.
 The first line of `bin/paslangc --version` and `bin/pasdbg --version`
 ends with the same release number.

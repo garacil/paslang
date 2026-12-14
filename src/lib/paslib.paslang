@@ -28,6 +28,10 @@ interface
 var
   DieWhere: string;
 
+{ Singular messages of the paslang tools. The first call loads the
+  gettext catalogs for the process. A missing entry keeps the original. }
+function ToolText(const Id: string): string;
+function ToolFormat(const Id: string; const Args: array of string): string;
 procedure Die(const Msg: string);
 function ToLower(const S: string): string;
 function IntToStr(N: Int64): string;
@@ -83,7 +87,7 @@ uses
 procedure Die(const Msg: string);
 begin
   if DieWhere <> '' then
-    WriteLn(ErrOutput, 'paslangc: ', Msg, ' in ', DieWhere)
+    WriteLn(ErrOutput, 'paslangc: ', ToolFormat('%1 in %2', [Msg, DieWhere]))
   else
     WriteLn(ErrOutput, 'paslangc: ', Msg);
   Halt(1);
@@ -480,6 +484,277 @@ begin
   OsClose(fd);
   if not Result then
     Data := '';
+end;
+
+{ GNU gettext manual, "The Format of GNU MO Files". The tools use
+  singular UTF-8 messages. All offsets are zero based. Keep the two
+  sorted/parallel descriptor tables in the file, with no copy of the
+  strings during lookup. As in Go's encoding/binary, read unsigned words
+  in the file's byte order. A Pascal Integer holds the widened bounds. }
+const
+  MaxCatalog = 4194304;
+  MaxLanguages = 32;
+type
+  TToolCatalog = record
+    Data: string;
+    Count, Ids, Values: Integer;
+    Swap: Boolean;
+  end;
+
+var
+  MessageOnce: once;
+  Catalogs: array of TToolCatalog;
+
+function MoWord(P: Pointer; Swap: Boolean): Integer; inline;
+begin
+  { Validate the header and table bounds before passing an address.
+    Like Go encoding/binary and Rust from_le_bytes, use one word load
+    even when the descriptor is unaligned. }
+  if Swap then Result := LoadBE32(P)
+  else Result := LoadLE32(P);
+end;
+
+function MoValid(const S: string; out C: TToolCatalog): Boolean;
+var
+  magic, h, k, row, off, n, prev, size, common, total: Integer;
+begin
+  Result := False;
+  if (Length(S) < 28) or (Length(S) > MaxCatalog) then Exit;
+  magic := MoWord(@S[1], False);
+  C.Swap := magic = $DE120495;
+  if not C.Swap and (magic <> $950412DE) then Exit;
+  if MoWord(@S[5], C.Swap) <> 0 then Exit;
+  C.Count := MoWord(@S[9], C.Swap);
+  C.Ids := MoWord(@S[13], C.Swap);
+  C.Values := MoWord(@S[17], C.Swap);
+  h := MoWord(@S[21], C.Swap);
+  if (h > 0) and (MoWord(@S[25], C.Swap) + h*4 > Length(S)) then Exit;
+  if (C.Count = 0) or (C.Ids < 28) or (C.Values < 28) or
+     (C.Ids + C.Count*8 > Length(S)) or (C.Values + C.Count*8 > Length(S)) then Exit;
+  { Check every descriptor before publication, including those on paths
+    the first binary search will not visit. Bound work on repeated spans. }
+  total := 0;
+  prev := 0;
+  size := 0;
+  for k := 0 to C.Count*2 - 1 do
+  begin
+    if k < C.Count then row := C.Ids + k*8
+    else row := C.Values + (k-C.Count)*8;
+    n := MoWord(@S[row+1], C.Swap);
+    off := MoWord(@S[row+5], C.Swap);
+    total := total + n;
+    if (total > Length(S)*2) or (off + n >= Length(S)) or (S[off+n+1] <> #0) then Exit;
+    if n > 0 then
+    begin
+      if IndexByte(S[off+1], n, 0) >= 0 then Exit;
+      if PasUtf8Valid(@S[off+1], n, False) >= 0 then Exit;
+    end;
+    if k < C.Count then
+    begin
+      if k > 0 then
+      begin
+        common := size;
+        if n < common then common := n;
+        h := CompareByte(S[prev+1], S[off+1], common);
+        if (h > 0) or ((h = 0) and (size >= n)) then Exit;
+      end;
+      prev := off;
+      size := n;
+    end;
+  end;
+  C.Data := S;
+  Result := True;
+end;
+
+{ Go sort.Search's half-open interval. Compare in place, then copy only
+  the matching translation. Neither a hash table nor a host libc is needed. }
+function MoLookup(const C: TToolCatalog; const Id: string): string;
+var
+  lo, hi, mid, row, off, n, common, cmp: Integer;
+begin
+  Result := '';
+  lo := 0;
+  hi := C.Count;
+  while lo < hi do
+  begin
+    mid := (lo + hi) div 2;
+    row := C.Ids + mid*8;
+    n := MoWord(@C.Data[row+1], C.Swap);
+    off := MoWord(@C.Data[row+5], C.Swap);
+    common := Length(Id);
+    if n < common then common := n;
+    cmp := CompareByte(C.Data[off+1], Id[1], common);
+    if cmp = 0 then cmp := n - Length(Id);
+    if cmp = 0 then
+    begin
+      row := C.Values + mid*8;
+      n := MoWord(@C.Data[row+1], C.Swap);
+      off := MoWord(@C.Data[row+5], C.Swap);
+      Result := Copy(C.Data, off+1, n);
+      Exit;
+    end;
+    if cmp < 0 then lo := mid + 1 else hi := mid;
+  end;
+end;
+
+function PlainLocale(const Name: string): Boolean;
+begin
+  Result := (Name = '') or (Name = 'C') or (Name = 'POSIX') or
+    (Copy(Name, 1, 2) = 'C.') or (Copy(Name, 1, 6) = 'POSIX.');
+end;
+
+procedure LoadMessages;
+var
+  lang, prefs, dir, exe, name, modifier, base: string;
+  seen: array of string;
+  i, j, k, budget: Integer;
+
+  procedure TryLocale(const Locale: string);
+  var
+    t, fd, n: Integer;
+    path: PChar;
+    data: string;
+    catalog: TToolCatalog;
+  begin
+    if (budget <= 0) or (Locale = '') then Exit;
+    for t := 0 to High(seen) do
+      if seen[t] = Locale then Exit;
+    seen := Append(seen, Locale);
+    path := CString(JoinPath(dir, Locale + '/LC_MESSAGES/paslang.mo'));
+    fd := OsOpen(Int64(path), ORdonly or OCloexec or ONonblock, 0);
+    FreeMem(path);
+    if fd < 0 then Exit;
+    n := RoomHint(fd, -1);
+    if (n > 0) and (n <= MaxCatalog) and (n <= budget) then
+    begin
+      budget := budget - n;
+      if not ReadAll(fd, n, n+1, data) or (Length(data) <> n) then data := '';
+    end;
+    OsClose(fd);
+    if MoValid(data, catalog) then Catalogs := Append(Catalogs, catalog);
+  end;
+
+  { A locale is one directory component, never a path. Prefer the
+    dialect with its modifier, then the language with that modifier,
+    then repeat without it. GNU msgfmt produces UTF-8 for all of them. }
+  procedure TryName;
+  var
+    p: Integer;
+  begin
+    if (Length(name) > 80) or not (name[1] in ['a'..'z','A'..'Z']) then Exit;
+    for p := 2 to Length(name) do
+      if not (name[p] in ['a'..'z','A'..'Z','0'..'9','_','-','.','@']) then Exit;
+    modifier := '';
+    p := Pos('@', name);
+    if p > 0 then
+    begin
+      modifier := Copy(name, p, Length(name));
+      name := Copy(name, 1, p-1);
+    end;
+    p := Pos('.', name);
+    if p > 0 then name := Copy(name, 1, p-1);
+    p := Pos('_', name);
+    if p = 0 then p := Pos('-', name);
+    if p > 0 then base := Copy(name, 1, p-1) else base := name;
+    if modifier <> '' then
+    begin
+      TryLocale(name + modifier);
+      TryLocale(base + modifier);
+    end;
+    TryLocale(name);
+    TryLocale(base);
+  end;
+
+begin
+  lang := GetEnv('LC_ALL');
+  if lang = '' then lang := GetEnv('LC_MESSAGES');
+  if lang = '' then lang := GetEnv('LANG');
+  if PlainLocale(lang) then Exit;
+  prefs := GetEnv('LANGUAGE');
+  if prefs = '' then prefs := lang;
+  dir := GetEnv('PASLANG_LOCALEDIR');
+  if dir = '' then
+  begin
+    if not ReadLink('/proc/self/exe', exe) then Exit;
+    dir := JoinPath(DirName(DirName(exe)), 'share/locale');
+  end;
+  budget := 2*MaxCatalog;
+  i := 1;
+  for k := 1 to MaxLanguages do
+  begin
+    if i > Length(prefs) then Break;
+    j := i;
+    while (j <= Length(prefs)) and (prefs[j] <> ':') do Inc(j);
+    if j > i then
+    begin
+      name := Copy(prefs, i, j-i);
+      if PlainLocale(name) then Break;
+      TryName;
+    end;
+    i := j + 1;
+  end;
+end;
+
+{ Like Go's sync.Once, publish the immutable list only after the load
+  completes. Individual calls return owned strings, safe across routines.
+  The empty gettext id is the metadata header, never help or a diagnostic. }
+function LookupMessage(const Id: string): string;
+var
+  i: Integer;
+begin
+  Result := Id;
+  if Id = '' then Exit;
+  once MessageOnce do LoadMessages;
+  for i := 0 to High(Catalogs) do
+  begin
+    Result := MoLookup(Catalogs[i], Id);
+    if Result <> '' then Exit;
+  end;
+  Result := Id;
+end;
+
+function ToolText(const Id: string): string;
+begin
+  Result := LookupMessage(Id);
+end;
+
+{ Numbered arguments use the GNU msgfmt qt-format convention, %1 to
+  %9. Reject dropped, repeated or unknown slots. Never interpret data
+  from an argument as another substitution. }
+function ToolFormat(const Id: string; const Args: array of string): string;
+var
+  fmt: string;
+  i, j, k, start, used: Integer;
+begin
+  fmt := LookupMessage(Id);
+  for k := 1 to 2 do
+  begin
+    Result := '';
+    used := 0;
+    i := 1;
+    start := 1;
+    while i <= Length(fmt) do
+    begin
+      if (fmt[i] = '%') and (i < Length(fmt)) and (fmt[i+1] in ['0'..'9']) then
+      begin
+        j := Ord(fmt[i+1]) - Ord('1');
+        if (j < 0) or (j >= Length(Args)) or ((used and (1 shl j)) <> 0) or
+          ((i+2 <= Length(fmt)) and (fmt[i+2] in ['0'..'9'])) then Break;
+        used := used or (1 shl j);
+        Result := Result + Copy(fmt, start, i-start) + Args[j];
+        i := i + 2;
+        start := i;
+      end
+      else Inc(i);
+    end;
+    if (i > Length(fmt)) and (used = (1 shl Length(Args)) - 1) then
+    begin
+      Result := Result + Copy(fmt, start, Length(fmt)-start+1);
+      Exit;
+    end;
+    fmt := Id;
+  end;
+  Result := Id;
 end;
 
 function WriteFile(const Path, Data: string): Boolean;

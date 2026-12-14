@@ -17,7 +17,7 @@ repo = Path(__file__).absolute().parents[1]
 assets = repo / 'build/pkg/release'
 # A relocated compiler must resolve its own SDK, never the caller's build tree.
 base = {key: value for key, value in os.environ.items()
-        if not key.startswith('PASLANG_GC') and key != 'PASLANG_LIB'}
+        if not key.startswith('PASLANG_GC') and key not in ('PASLANG_LIB', 'PASLANG_LOCALEDIR', 'LANGUAGE')}
 stress = dict(base, PASLANG_GCVERIFY='1', PASLANG_GCSTRESS='1', PASLANG_GCPOISON='1')
 # The shared temporary directory cannot hold a fixed name for the last run,
 # as build/ does, so the extracted packages go away on exit, pass or fail.
@@ -104,6 +104,13 @@ for record in records:
         raise RuntimeError(f'wrong package architecture: {name}')
     if b'INTERP' in run(['readelf', '-l', compiler]):
         raise RuntimeError(f'compiler unexpectedly requires a dynamic loader: {name}')
+    domain = 'locale/es/LC_MESSAGES/paslang.mo'
+    if digest(compiler.parents[1] / 'share' / domain) != digest(repo / 'build' / domain):
+        raise RuntimeError(f'wrong Spanish catalog in {name}')
+    launch = [qemu, '-cpu', 'max'] if target == 'arm64' else []
+    for tool in (compiler, debugger):
+        if b'Uso:' not in run([*launch, tool, '-h'], env=dict(base, LC_ALL='es_ES.UTF-8')):
+            raise RuntimeError(f'missing relocated Spanish help from {tool.name} in {name}')
     manual = list(directory.rglob('manual/index.html'))
     if len(manual) != 1 or digest(manual[0]) != digest(repo / 'docs/manual/index.html'):
         raise RuntimeError(f'package manual is not current: {name}')

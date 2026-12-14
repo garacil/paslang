@@ -5,7 +5,7 @@
 # version 3 or (at your option) any later version; see the file COPYING.
 """Every error of the parser and the emitter goes through a routine that
 gives its place (P383): no routine of pasparse calls Die but Fail and
-Refuse, which add the token's place, and none of pasemit but Refuse,
+RefuseLocated, which receive or add a source position, and none of pasemit but Refuse,
 which adds the line being emitted.
 
 usage: check_dieplace.py src/compiler/pasparse.paslang src/compiler/pasemit.paslang
@@ -14,7 +14,7 @@ usage: check_dieplace.py src/compiler/pasparse.paslang src/compiler/pasemit.pasl
 import re
 import sys
 
-KEEP = {'pasparse': ('TParser.Fail', 'TParser.Refuse'), 'pasemit': ('TEmitter.Refuse',)}
+KEEP = {'pasparse': ('TParser.Fail', 'TParser.RefuseLocated'), 'pasemit': ('TEmitter.Refuse',)}
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
                 if cur not in keep:
                     raise SystemExit(f'{path}:{n}: {cur} calls Die, whose message may name no place: {l.strip()}')
                 total += 1
-    print(f'check_dieplace: the parser and the emitter refuse through Fail and Refuse alone ({total} calls of Die left in them)')
+    print(f'check_dieplace: the parser and the emitter route all errors through the location helpers ({total} calls of Die left in them)')
 
 
 if __name__ == '__main__':

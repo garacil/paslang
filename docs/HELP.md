@@ -12,8 +12,12 @@ paslangc --version
 
 With no arguments, `paslangc` prints its full release identifier and
 concise usage, then exits 0. The same summary is available with `-h`, `--help index` or `--help short`.
-The output is plain text with stable headings and no terminal-dependent
-framing or escape sequences. On an amd64 compiler it reads:
+The output is plain text without terminal-dependent framing or escape
+sequences. Use `LC_ALL=C` in scripts that rely on English headings.
+For Spanish help or diagnostics, use `LC_ALL=es LANGUAGE=es` before
+either `paslangc` or `pasdbg`. Topic names such as `flags` stay the same.
+See [Getting started](MANUAL.md#1-getting-started) for the search path.
+On an amd64 compiler the English summary reads as follows.
 
 ```text
 paslangc x.y.z - modern Pascal compiler

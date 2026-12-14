@@ -86,12 +86,15 @@ def local_options():
     assert report in run([configure, '--help']).splitlines()
 
 
-def exchange(name, args, requests, expected, *, end_options=False, reply=b'ok\n'):
+def exchange(name, args, requests, expected, *, end_options=False, reply=b'ok\n', spanish=False):
     with listener(name) as server:
         address = name or '@' + server.getsockname()[1:].decode()
         argv = [*client, *(['--'] if end_options else []), address, *args]
+        env = os.environ.copy()
+        if spanish:
+            env.update(LC_ALL='es_ES.UTF-8', LANGUAGE='es', PASLANG_LOCALEDIR=str(build / 'locale'))
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as proc:
+                              stderr=subprocess.PIPE, env=env) as proc:
             try:
                 if not args:
                     proc.stdin.write(b'q\n')
@@ -106,7 +109,10 @@ def exchange(name, args, requests, expected, *, end_options=False, reply=b'ok\n'
                     conn.shutdown(socket.SHUT_WR)
                     assert lines.read(1) == b'', argv
                 out, err = proc.communicate(timeout=10)
-                assert out == greeting + expected, (argv, out, err)
+                start = greeting
+                if spanish and not args:
+                    start = 'depurador de paslang. Escribe help para ver las órdenes\n'.encode()
+                assert out == start + expected, (argv, out, err)
                 if not reply:
                     assert proc.returncode == 1 and b'incomplete exchange' in err, (argv, err)
                 else:
@@ -125,6 +131,13 @@ with tempfile.TemporaryDirectory(prefix='pasdbg-cli-', dir=build) as work:
         exchange('peer', ['help'], [b'help'], b'', reply=b'')
         error = b'error: unknown request\n'
         exchange('peer', ['unknown'], [b'unknown'], error, reply=error)
+        # Raw wire data remain verbatim even if a line matches a gettext id.
+        exchange('peer', ['unknown'], [b'unknown'], error, reply=error, spanish=True)
+        exchange('peer', ['run', 'Keep%1'], [b'run Keep%1'], b'Usage:\nok\n',
+                 reply=b'Usage:\nok\n', spanish=True)
+        console_es = ('el programa está en ejecución. Usa break para fijar un punto de interrupción '
+                      'o stop para detener todas las rutinas\n(pasdbg) q\n').encode()
+        exchange('peer', [], [b'stopped', b'quit'], console_es, spanish=True)
         exchange('', ['run', 'one', 'two', '--help', '--version', '--'],
                  [b'run one two --help --version --'], b'ok\n')
         exchange('--help', ['--version'], [b'--version'], b'ok\n', end_options=True)

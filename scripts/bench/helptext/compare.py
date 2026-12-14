@@ -1,8 +1,9 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Time a fresh process emitting the short help or a notice to a pipe. Durations are ns."""
+"""Time a fresh process emitting help, a notice or a translated diagnostic to a pipe. Durations are ns."""
 import argparse
 import csv
+import gettext
 from itertools import permutations
 import os
 from pathlib import Path
@@ -18,14 +19,23 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--compiler", default="paslangc")
     source.add_argument("--notice", type=Path, help="emit this UTF-8 notice instead of the short help")
+    source.add_argument("--catalog", type=Path, help="directory with es/LC_MESSAGES/paslang.mo for the gettext benchmark")
     parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--rounds", type=int, default=300)
     args = parser.parse_args()
     if args.cpu not in os.sched_getaffinity(0) or args.rounds < 6 or args.rounds % 6:
         parser.error("select an available CPU and a positive multiple of six rounds")
     os.sched_setaffinity(0, {args.cpu})
-    env = dict(os.environ, GOMAXPROCS="1", PASLANG_MAXPROCS="1")
-    if args.notice is not None:
+    env = dict(os.environ, GOMAXPROCS="1", PASLANG_MAXPROCS="1", LC_ALL="C")
+    if args.catalog is not None:
+        env.update(LC_ALL="es", LANGUAGE="", PASLANG_LOCALEDIR=str(args.catalog.resolve()))
+        argument = b"cannot assign to a constant"
+        with (args.catalog / "es/LC_MESSAGES/paslang.mo").open("rb") as stream:
+            translated = gettext.GNUTranslations(stream).gettext(argument.decode())
+        if translated.encode() == argument:
+            parser.error("missing Spanish translation")
+        payload = translated.encode() + b"\n"
+    elif args.notice is not None:
         payload = args.notice.read_bytes()
         payload.decode("utf-8")
         if not payload or b"\0" in payload:
@@ -34,7 +44,9 @@ def main():
         payload = subprocess.check_output([args.compiler, "-h"], env=env)
         if b'Report bugs to:' not in payload or not payload.endswith(b'\n'):
             raise ValueError("use a compiler with the support address in its short help")
-    commands = {name: [args.directory.resolve() / name, payload]
+    if args.catalog is None:
+        argument = payload
+    commands = {name: [args.directory.resolve() / name, argument]
                 for name in ("pas", "go", "rust")}
     orders = list(permutations(commands))
     samples = []

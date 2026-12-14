@@ -55,8 +55,8 @@ make all
 sudo make -o all install    # optional, for the default prefix /usr/local
 ```
 
-The build produces `bin/paslangc`, `bin/pasdbg` and the host's core
-and library units. On amd64, configure with `--enable-arm64` to build
+The build uses GNU gettext `msgfmt` to compile the message catalogs.
+It produces `bin/paslangc`, `bin/pasdbg` and the host's core and library units. On amd64, configure with `--enable-arm64` to build
 the arm64 units as well. Use `bin/paslangc` from the checkout if you
 skip installation.
 
@@ -94,6 +94,22 @@ The staged tools are in `stage/usr/bin` and their units are in
 If you set `bindir` and `libdir` independently and move the units away
 from this layout, pass `-Fu` with the actual unit directory when compiling
 a client. For arm64 use its `aarch64` subdirectory.
+
+Both tools translate their help, warnings and errors. Try
+`LC_ALL=es LANGUAGE=es paslangc -h` after installation. Use `LC_ALL=C`
+for English output in scripts. The first nonempty value of `LC_ALL`,
+`LC_MESSAGES` and `LANG` selects the locale. An unset locale, C or POSIX
+keeps English, including C.UTF-8. Otherwise `LANGUAGE` can specify a
+colon-separated list of languages in order of preference. Missing
+translations fall back to English. Command names, identifiers, source
+positions, generated code and the debugger protocol stay unchanged.
+
+The tools look for `share/locale` under the prefix containing their
+`bin` directory. For a separate `--localedir`, set `PASLANG_LOCALEDIR`
+to that directory. To try the catalogs before installation, run
+`PASLANG_LOCALEDIR="$PWD/build/locale" LC_ALL=es LANGUAGE=es bin/pasdbg -h`
+from the build directory. The source tree includes a translator guide
+in `po/README.md`. Run `make check-po` to check the template and catalogs.
 
 Run `make uninstall` without overrides to remove the original installation.
 It leaves unrelated files in the SDK directory. Run `make distclean`

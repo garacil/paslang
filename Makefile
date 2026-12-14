@@ -30,6 +30,9 @@ datadir ?= $(datarootdir)
 docdir ?= $(datarootdir)/doc/paslang
 mandir ?= $(datarootdir)/man
 infodir ?= $(datarootdir)/info
+localedir ?= $(datarootdir)/locale
+MSGFMT ?= msgfmt
+MSGCMP ?= msgcmp
 srcdir ?= .
 INSTALL ?= install
 INSTALL_PROGRAM ?= $(INSTALL)
@@ -100,7 +103,7 @@ PASLANG_SRC := \
 
 .PHONY: package distpkg release-assets check-release bench-rust bench-rust-rounds bench-rounds all hello check check-arm64 check-sha-sdk check-gc-policy clean bootstrap-seed self self-arm64 stage compilers core core-arm64 libs libs-arm64 bench manual \
 	install install-strip uninstall installdirs installcheck \
-	mostlyclean distclean maintainer-clean info html pdf dvi check-manual
+	mostlyclean distclean maintainer-clean info html pdf dvi check-manual pot check-po
 
 SELF_UNITS := \
 	src/lib/paslinux.paslang \
@@ -1068,7 +1071,31 @@ LIB_UNITS := \
 	src/lib/httpserver.paslang \
 	src/lib/sqlite.paslang
 
-all: $(OUTDIR)/paslangc $(if $(AMD64),core libs) $(if $(ARM64),core-arm64 libs-arm64) $(OUTDIR)/pasdbg
+# GNU gettext catalogs are architecture independent. Separate builds
+# write their own template and catalogs, even with read-only sources.
+PODIR := $(srcdir)/po
+LINGUAS := $(basename $(notdir $(wildcard $(PODIR)/*.po)))
+MOFILES := $(foreach l,$(LINGUAS),$(BUILDDIR)/locale/$(l)/LC_MESSAGES/paslang.mo)
+POT := $(if $(filter .,$(srcdir)),po,$(BUILDDIR)/po)/paslang.pot
+
+all: $(OUTDIR)/paslangc $(if $(AMD64),core libs) $(if $(ARM64),core-arm64 libs-arm64) $(OUTDIR)/pasdbg $(MOFILES)
+
+pot:
+	mkdir -p $(dir $(POT))
+	python3 -IB scripts/messages.py $(POT)
+
+$(BUILDDIR)/locale/%/LC_MESSAGES/paslang.mo: $(PODIR)/%.po
+	mkdir -p $(@D)
+	$(MSGFMT) --check --statistics -o $@.tmp $<
+	mv $@.tmp $@
+
+check-po: $(MOFILES)
+	python3 -IB scripts/messages.py --check "$(PODIR)/paslang.pot"
+	$(MSGCMP) "$(PODIR)/es.po" "$(PODIR)/paslang.pot"
+	@set -e; for l in $(LINGUAS); do \
+	  test "$$l" = es || $(MSGCMP) --use-untranslated "$(PODIR)/$$l.po" "$(PODIR)/paslang.pot"; \
+	  $(MSGFMT) --check -o /dev/null "$(PODIR)/$$l.po"; \
+	done
 
 # Update the combined book and the three distributed editions together.
 # Separate builds synchronize a local copy of MANUAL.md.
@@ -1477,9 +1504,10 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
+	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
 	@python3 -IB scripts/check_build_tree.py amd64
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
@@ -6871,9 +6899,10 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  echo "ok lowestbit $$profile"; \
 	done
 
-check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
+check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR) $(QEMU_A64)
 	@python3 -IB scripts/check_build_tree.py arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
@@ -8533,8 +8562,11 @@ SDK_FU = -Fu "$(SDK_LIB)$(if $(AMD64),,/aarch64)"
 SDK_FU_ARM = -Fu "$(SDK_LIB)/aarch64"
 endif
 
-install: all installdirs
+install: all installdirs $(MOFILES)
 	$(NORMAL_INSTALL)
+	@set -e; for l in $(LINGUAS); do \
+	  $(INSTALL_DATA) "$(BUILDDIR)/locale/$$l/LC_MESSAGES/paslang.mo" "$(DESTDIR)$(localedir)/$$l/LC_MESSAGES/paslang.mo"; \
+	done
 	$(INSTALL_DATA) $(NOTICES) "$(DESTDIR)$(docdir)/"
 	$(INSTALL_PROGRAM) $(OUTDIR)/paslangc "$(DESTDIR)$(bindir)/paslangc"
 	$(INSTALL_PROGRAM) $(OUTDIR)/pasdbg "$(DESTDIR)$(bindir)/pasdbg"
@@ -8602,7 +8634,7 @@ install-strip:
 BOOKDIR = $(if $(filter $(BUILDDIR)/doc,$(TEXIDIR)),$(BUILDDIR)/docs,docs)
 PKGDOCS = README.md $(NOTICES) $(BOOKDIR)/MANUAL.md docs/HELP.md docs/TYPES.md \
 	docs/GC.md docs/QUAD.md docs/KERNELS.md docs/VISION.md docs/CONSTRAINTS.md docs/SQLITE_GUIDE.md
-package: all compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
+package: all $(MOFILES) compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	@set -e; \
 	v=$$($(OUTDIR)/paslangc -v | grep -o 'paslangc  *[0-9][0-9.]*' | head -1 | awk '{print $$2}'); \
 	test -n "$$v"; \
@@ -8630,6 +8662,10 @@ package: all compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); cp $(A64DIR)/$$b.pi $(A64DIR)/$$b.o $$d/lib/paslang/aarch64/; \
 	    cp '$(A64DIR)/$(LVL_A64)'/$$b.o "$$d/lib/paslang/aarch64/$(LVL_A64)/"; \
+	  done; \
+	  for l in $(LINGUAS); do \
+	    mkdir -p "$$d/share/locale/$$l/LC_MESSAGES"; \
+	    cp "$(BUILDDIR)/locale/$$l/LC_MESSAGES/paslang.mo" "$$d/share/locale/$$l/LC_MESSAGES/"; \
 	  done; \
 	  cp $(PKGDOCS) $$d/share/doc/paslang/; \
 	  cp $(addprefix $(TEXIDIR)/,paslang.texi paslang.info paslang.txt) "$(srcdir)/doc/texinfo.tex" scripts/manual_texi.py $$d/share/doc/paslang/; \
@@ -8667,6 +8703,10 @@ release-assets: distpkg
 SDK_UNITS := $(basename $(notdir $(CORE_UNITS) $(LIB_UNITS)))
 SDK_SHA_UNITS := $(basename $(notdir $(SHA_UNITS)))
 uninstall:
+	@set -e; for l in $(LINGUAS); do \
+	  d="$(DESTDIR)$(localedir)/$$l"; rm -f "$$d/LC_MESSAGES/paslang.mo"; \
+	  rmdir "$$d/LC_MESSAGES" "$$d" 2>/dev/null || :; \
+	done
 	for f in $(NOTICES); do rm -f "$(DESTDIR)$(docdir)/$$f"; done
 	@rmdir "$(DESTDIR)$(docdir)" 2>/dev/null || :
 	rm -f "$(DESTDIR)$(bindir)/paslangc" "$(DESTDIR)$(bindir)/pasdbg"
@@ -8684,6 +8724,7 @@ uninstall:
 	rmdir "$$d" 2>/dev/null || :
 
 installdirs:
+	@set -e; for l in $(LINGUAS); do mkdir -p "$(DESTDIR)$(localedir)/$$l/LC_MESSAGES"; done
 	mkdir -p "$(DESTDIR)$(docdir)" "$(DESTDIR)$(bindir)" "$(SDK_LIB)"
 	if [ -n '$(AMD64)' ]; then \
 	  mkdir -p "$(SDK_LIB)/$(LVL_X64)"; \
@@ -8693,6 +8734,10 @@ installdirs:
 	fi
 
 installcheck: | $(BUILDDIR)
+	@set -e; for tool in paslangc pasdbg; do \
+	  PASLANG_LOCALEDIR="$(DESTDIR)$(localedir)" LC_ALL=es_ES.UTF-8 "$(DESTDIR)$(bindir)/$$tool" -h > $(BUILDDIR)/$$tool-help.es; \
+	  grep -q '^Uso:' $(BUILDDIR)/$$tool-help.es; \
+	done
 	@python3 -I scripts/check_notices.py --installed "$(DESTDIR)$(docdir)" \
 	  $(if $(AMD64),--library "$(SDK_LIB)") \
 	  $(if $(ARM64),--library "$(SDK_LIB)/aarch64") \
