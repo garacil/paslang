@@ -34,6 +34,9 @@ srcdir ?= .
 INSTALL ?= install
 INSTALL_PROGRAM ?= $(INSTALL)
 INSTALL_DATA ?= $(INSTALL) -m 644
+MAKEINFO ?= makeinfo
+TEXI2DVI ?= texi2dvi
+TEXI2PDF ?= texi2pdf
 NORMAL_INSTALL = :
 PRE_INSTALL = :
 POST_INSTALL = :
@@ -97,7 +100,7 @@ PASLANG_SRC := \
 
 .PHONY: package distpkg release-assets check-release bench-rust bench-rust-rounds bench-rounds all hello check check-arm64 check-sha-sdk check-gc-policy clean bootstrap-seed self self-arm64 stage compilers core core-arm64 libs libs-arm64 bench manual \
 	install install-strip uninstall installdirs installcheck \
-	mostlyclean distclean maintainer-clean
+	mostlyclean distclean maintainer-clean info html pdf dvi check-manual
 
 SELF_UNITS := \
 	src/lib/paslinux.paslang \
@@ -1067,18 +1070,38 @@ LIB_UNITS := \
 
 all: $(OUTDIR)/paslangc $(if $(AMD64),core libs) $(if $(ARM64),core-arm64 libs-arm64) $(OUTDIR)/pasdbg
 
-# The book in one page, docs/manual/index.html, from the canonical
-# Markdown (MANUAL.md, SQLITE_GUIDE.md, TYPES.md, QUAD.md, GC.md, KERNELS.md, VISION.md).
+# Update the combined book and the three distributed editions together.
+# Separate builds synchronize a local copy of MANUAL.md.
 manual:
 ifeq ($(srcdir),.)
 	python3 -I scripts/check_helpdoc.py --sync .
 	python3 scripts/manual_html.py
+	MAKEINFO='$(MAKEINFO)' python3 -IB scripts/manual_texi.py
 else
 	mkdir -p $(BUILDDIR)/docs
 	$(INSTALL_DATA) docs/MANUAL.md $(BUILDDIR)/docs/
 	python3 -I scripts/check_helpdoc.py --sync $(BUILDDIR) .
 	python3 scripts/manual_html.py $(BUILDDIR)/docs
+	MAKEINFO='$(MAKEINFO)' python3 -IB scripts/manual_texi.py --manual $(BUILDDIR)/docs/MANUAL.md --output-dir $(BUILDDIR)/doc
 endif
+
+# Prefer the local edition after a separate build of the manual.
+TEXIDIR = $(if $(and $(filter-out .,$(srcdir)),$(wildcard $(BUILDDIR)/doc/paslang.texi)),$(BUILDDIR)/doc,$(srcdir)/doc)
+info html:
+	mkdir -p $(BUILDDIR)/doc
+	cd $(BUILDDIR)/doc && $(MAKEINFO) --no-split --$@ -o paslang.$@ "$(abspath $(TEXIDIR))/paslang.texi"
+
+# TeX writes intermediate files with fixed names. Keep the two jobs independent.
+pdf dvi:
+	mkdir -p $(BUILDDIR)/doc/$@
+	cp "$(TEXIDIR)/paslang.texi" "$(srcdir)/doc/texinfo.tex" $(BUILDDIR)/doc/$@/
+	cd $(BUILDDIR)/doc/$@ && $(if $(filter pdf,$@),$(TEXI2PDF),$(TEXI2DVI)) --batch --quiet paslang.texi
+	cp $(BUILDDIR)/doc/$@/paslang.$@ $(BUILDDIR)/doc/
+
+check-manual: info html pdf dvi
+	MAKEINFO='$(MAKEINFO)' python3 -IB scripts/manual_texi.py --check
+	cmp "$(srcdir)/doc/paslang.info" $(BUILDDIR)/doc/paslang.info
+	python3 -IB scripts/check_manual.py --formats $(BUILDDIR)/doc
 
 libs: $(OUTDIR)/paslangc core $(LIB_UNITS) | $(BUILDDIR)
 	@set -e; \
@@ -1455,6 +1478,8 @@ check-sha-sdk: libs
 	grep -qw sha256rnds2 $$bin.kernel
 
 check: $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+	@python3 -IB scripts/manual_texi.py --verify
+	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_build_tree.py amd64
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
@@ -6847,6 +6872,8 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	done
 
 check-arm64: $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
+	@python3 -IB scripts/manual_texi.py --verify
+	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_build_tree.py arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
@@ -8572,7 +8599,8 @@ install-strip:
 # bin (lib/paslang/aarch64 for the arm64 target). The amd64 archive also
 # carries the arm64 units, so its compiler can compile for arm64 with the
 # cross binutils. build/pkg/paslang-<version>-linux-<machine>.tar.gz.
-PKGDOCS := README.md $(NOTICES) docs/MANUAL.md docs/HELP.md docs/TYPES.md \
+BOOKDIR = $(if $(filter $(BUILDDIR)/doc,$(TEXIDIR)),$(BUILDDIR)/docs,docs)
+PKGDOCS = README.md $(NOTICES) $(BOOKDIR)/MANUAL.md docs/HELP.md docs/TYPES.md \
 	docs/GC.md docs/QUAD.md docs/KERNELS.md docs/VISION.md docs/CONSTRAINTS.md docs/SQLITE_GUIDE.md
 package: all compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	@set -e; \
@@ -8604,7 +8632,8 @@ package: all compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	    cp '$(A64DIR)/$(LVL_A64)'/$$b.o "$$d/lib/paslang/aarch64/$(LVL_A64)/"; \
 	  done; \
 	  cp $(PKGDOCS) $$d/share/doc/paslang/; \
-	  cp docs/manual/index.html $$d/share/doc/paslang/manual/; \
+	  cp $(addprefix $(TEXIDIR)/,paslang.texi paslang.info paslang.txt) "$(srcdir)/doc/texinfo.tex" scripts/manual_texi.py $$d/share/doc/paslang/; \
+	  cp $(BOOKDIR)/manual/index.html $$d/share/doc/paslang/manual/; \
 	  cp -rH --no-preserve=mode examples $$d/share/paslang/examples; \
 	  rm -rf $$d/share/paslang/examples/build; \
 	  tar -C $(BUILDDIR)/pkg --owner=0 --group=0 --numeric-owner -czf $$d.tar.gz $$n; \

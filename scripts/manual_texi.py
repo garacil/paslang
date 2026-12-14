@@ -4,12 +4,14 @@
 # GPL version 3 or later. See COPYING. No warranty.
 """Build the English Texinfo, GNU Info and plain text editions of MANUAL.md.
 
-Run with --check to regenerate in a temporary directory and compare the
-published files. Both modes use GNU makeinfo. No compiler is required.
+Use --check to regenerate with GNU makeinfo and compare the published files.
+Use --verify to check the source and published examples without makeinfo.
 """
 import argparse
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import textwrap
@@ -19,6 +21,24 @@ names = ['Installation', 'Programs and units', 'Types', 'Control flow', 'Routine
          'Maps', 'JSON', 'Synchronization', 'Strings and hashes', 'Real numbers',
          'Core library', 'Time and ordering', 'SysUtils', 'Runtime', 'Differences',
          'Reserved words', 'Commands']
+# Keep published targets stable. Use the heading for short, simple names.
+short_names = {
+    'The debugger inside the executable': 'Debugging',
+    'The console': 'Debugger console',
+    'Operators, bits and compound assignment': 'Operators',
+    'Carry, rotations and shifts': 'Rotations',
+    'Views: x as T': 'Views',
+    'Vectors: V128 and V256': 'Vectors',
+    "The machine's words": 'Machine words',
+    'TObject, the root of every class': 'TObject',
+    'Class methods, class references and class variables': 'Class methods',
+    'A timeout, and two arms ready at once': 'Channel timeouts',
+    'Trees: the ordered map and set': 'Trees',
+    'Records, classes and any value: JsonEncode': 'JsonEncode',
+    'Reading records, classes and any value: JsonDecode': 'JsonDecode',
+    'Waiting for network I/O': 'Network waits',
+    'Streams and HTTP/2': 'HTTP2 streams',
+}
 out = []
 
 
@@ -36,7 +56,7 @@ def inline(text):
         if code:
             return '@code{' + escape(code) + '}'
         if bold:
-            return '@strong{' + escape(bold.strip('`')) + '}'
+            return '@strong{' + inline(bold) + '}'
         if uri:
             label = escape(label.strip('`'))
             if uri.startswith('https://'):
@@ -53,7 +73,21 @@ def inline(text):
     pat = r'`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)]+)\)|§([0-9]+)|[@{}]'
     powers = str.maketrans('⁻²³⁴⁵⁶', '-23456')
     text = re.sub(r'[⁻²³⁴⁵⁶]+', lambda m: '^' + m[0].translate(powers), text)
-    return re.sub(pat, frag, text)
+    rendered = re.sub(pat, frag, text)
+    if '`' in rendered:
+        raise ValueError(f'unmatched code span in {text!r}')
+    return rendered
+
+
+def index_terms(field, cell, seen):
+    # Index the names in signatures, leaving argument lists out of the index.
+    if field not in ('API', 'Type', 'Word', 'Words', 'Unit', 'Routine', 'Option', 'Command'):
+        return
+    terms = re.findall(r'`(--?[\w-]+|[A-Za-z][\w.]*)(?=[( `])', cell)
+    for term in terms:
+        if term not in seen and term not in ('a', 'an', 'the', 'x', 'j', 'i'):
+            line('@findex ' + term)
+            seen.add(term)
 
 
 def table(group):
@@ -65,16 +99,16 @@ def table(group):
 
     head = split(group[0])
     if len(group) < 2 or not re.fullmatch(r'[-:| ]+', group[1]):
-        line('@smallexample')
-        for s in group:
-            line(escape(s))
-        line('@end smallexample')
-        return
+        raise ValueError(f'invalid Markdown table starting with {group[0]}')
+    seen = set()
     line('@table @asis')
     for s in group[2:]:
         data = split(s)
         if len(data) != len(head):
             raise ValueError(f'wrong column count in {s}')
+        index_terms(head[0], data[0], seen)
+        if head[:2] == ['Unit', 'Routine']:
+            index_terms(head[1], data[1], seen)
         line('@item ' + inline(head[0]) + ' -- ' + inline(data[0]))
         for field, value in zip(head[1:], data[1:]):
             line('@emph{' + inline(field) + '} -- ' + inline(value))
@@ -82,7 +116,29 @@ def table(group):
     line('@end table')
 
 
+def section_name(title):
+    return short_names.get(title, title)
+
+
+def menu(nodes):
+    if nodes:
+        line('@menu')
+        for node in nodes:
+            line('* ' + node + '::')
+        line('@end menu')
+
+
 def render(text):
+    # Markdown permits a soft line break inside code spans and emphasis.
+    # Join only prose. Preserve every line and space in fenced examples.
+    def prose(s):
+        nonlocal i
+        while i < len(lines) and lines[i] and not lines[i].startswith(('```', '|', '#', '- ')):
+            s += '\n' + lines[i]
+            i += 1
+        s = re.sub(r'`[^`]+`|\*\*[^*]+\*\*', lambda m: re.sub(r'\n *', ' ', m[0]), s)
+        return inline(s)
+
     lines = text.splitlines()
     pre = False
     i = 0
@@ -93,6 +149,9 @@ def render(text):
             line('@end smallexample' if pre else '@smallexample')
             pre = not pre
         elif pre:
+            # makeinfo discards ordinary trailing spaces. Quote them even
+            # in examples so the documented output can be used verbatim.
+            exact = escape(s.rstrip(' ')) + '@verb{| |}' * (len(s) - len(s.rstrip(' ')))
             if len(s) > 79:
                 # A line break in a printed listing is not source text.
                 line('@iftex')
@@ -101,10 +160,10 @@ def render(text):
                     line(escape(fragment))
                 line('@end iftex')
                 line('@ifnottex')
-                line(escape(s))
+                line(exact)
                 line('@end ifnottex')
             else:
-                line(escape(s))
+                line(exact)
         elif s.startswith('|') and s.endswith('|'):
             start = i - 1
             while i < len(lines) and lines[i].startswith('|') and lines[i].endswith('|'):
@@ -112,23 +171,29 @@ def render(text):
             table(lines[start:i])
         elif s.startswith('### '):
             title = s[4:].replace('`', '')
-            if title == 'The debugger inside the executable':
-                line('@node Debugging')
-                line('@section ' + escape(title))
-            else:
-                line('@subheading ' + escape(title))
-            line('@cindex ' + escape(title))
+            line('@node ' + section_name(title))
+            line('@section ' + escape(title))
+            line('@cindex ' + escape(title.replace(': ', ', ')))
         elif s.startswith('#### '):
             line('@subsubheading ' + inline(s[5:]))
+        elif s.startswith('- '):
+            line('@itemize @bullet')
+            while True:
+                line('@item')
+                line(prose(s[2:]))
+                if i == len(lines) or not lines[i].startswith('- '):
+                    break
+                s = lines[i]
+                i += 1
+            line('@end itemize')
         else:
-            line(inline(s))
+            line(prose(s) if s else '')
     if pre:
         raise ValueError("unclosed code block in the manual")
 
 
-def write(root, filename):
+def write(md, license_text, filename):
     out.clear()
-    md = (root / 'docs/MANUAL.md').read_text(encoding='utf-8')
     md, notice = md.rsplit('\n---\n', 1)
     pieces = re.split(r'^## (\d+)\. (.*)\n', md, flags=re.M)
     if len(pieces) != 1 + 3 * len(names):
@@ -140,6 +205,7 @@ def write(root, filename):
     line('@settitle The paslang programmer’s manual')
     line('@documentencoding UTF-8')
     line('@documentlanguage en')
+    line('@syncodeindex fn cp')
     line('@dircategory Software development')
     line('@direntry')
     line('* paslang: (paslang).           Native Pascal with lightweight routines and channels.')
@@ -158,34 +224,31 @@ def write(root, filename):
     line('@ifnottex')
     line('@node Top')
     line("@top The paslang programmer's manual")
-    render(pieces[0].split('Contents\n')[0].split('\n', 1)[1])
+    introduction = pieces[0].split('Contents\n')[0].split('\n', 1)[1]
+    render(introduction)
     line('@insertcopying')
     line('@end ifnottex')
-    line('@menu')
-    for node in names + ['GNU Free Documentation License', 'Index']:
-        line('* ' + node + '::')
-    line('@end menu')
+    menu(names + ['GNU Free Documentation License', 'Index'])
     for i, node in enumerate(names):
         num, title, body = pieces[1 + 3*i:4 + 3*i]
         if int(num) != i + 1:
             raise ValueError(f"unexpected chapter number {num} for {node}")
         line('@node ' + node)
         line('@chapter ' + escape(title))
-        line('@cindex ' + escape(title))
+        line('@cindex ' + escape(title.replace(': ', ', ')))
         if node == 'Installation':
             line('@iftex')
+            render(introduction)
             line('Long code lines wrap in this printed edition. The examples in the '
                  'source archive preserve the original line breaks.')
             line('@end iftex')
-        if node == 'Runtime':
-            line('@menu')
-            line('* Debugging::')
-            line('@end menu')
+        headings = re.findall(r'^### (.+)$', body, re.M)
+        menu([section_name(h.replace('`', '')) for h in headings])
         render(body)
     line('@node GNU Free Documentation License')
     line('@appendix GNU Free Documentation License')
     line('@smallexample')
-    line(escape((root / 'COPYING.DOC').read_text(encoding='utf-8').rstrip()))
+    line(escape(license_text.rstrip()))
     line('@end smallexample')
     line('@node Index')
     line('@unnumbered Subject index')
@@ -194,12 +257,15 @@ def write(root, filename):
     filename.write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
-def build(root, directory):
+def build(directory):
     texi = directory / 'paslang.texi'
-    write(root, texi)
+    makeinfo = shlex.split(os.environ.get('MAKEINFO', 'makeinfo'))
     for name, options in [('paslang.info', []), ('paslang.txt', ['--plaintext'])]:
-        subprocess.run(['makeinfo', '--no-split', *options, '-o', name, texi.name],
-                       cwd=directory, check=True)
+        result = subprocess.run([*makeinfo, '--no-split', *options, '-o', name, texi.name],
+                                cwd=directory, stderr=subprocess.PIPE)
+        if result.returncode or result.stderr:
+            raise SystemExit(f'{name}: makeinfo exited {result.returncode}\n'
+                             + result.stderr.decode(errors='replace'))
 
     # Keep one final newline in the text edition. Info uses byte offsets,
     # so its file must stay exactly as makeinfo wrote it.
@@ -207,39 +273,57 @@ def build(root, directory):
     text = plain.read_text(encoding='utf-8').rstrip('\n') + '\n'
     plain.write_text(text, encoding='utf-8')
 
+
+def verify(md, license_text, directory):
     # Check every fenced listing, including commands and expected output.
-    # makeinfo indents the nonempty lines in a small example by five spaces.
-    md = (root / 'docs/MANUAL.md').read_text(encoding='utf-8')
+    # makeinfo indents nonempty lines in a small example by five spaces.
     listings = re.findall(r'^```[^\n]*\n(.*?)^```$', md, re.M | re.S)
+    for name in ('paslang.info', 'paslang.txt'):
+        check_listings(directory / name, listings + [license_text.rstrip() + '\n'])
+    print(f'{len(names)} chapters and {len(listings)} listings checked in Info and text')
+
+
+def check_listings(path, listings):
+    text = path.read_text(encoding='utf-8')
     position = 0
     for number, block in enumerate(listings, 1):
-        lines = ['     ' + line.rstrip() if line.strip() else ''
-                 for line in block.rstrip().splitlines()]
+        lines = ['     ' + line if line else '' for line in block.splitlines()]
         expected = '\n'.join(lines) + '\n'
         start = text.find(expected, position)
         if start < 0:
-            raise ValueError(f'listing {number} differs from MANUAL.md')
+            raise ValueError(f'{path.name}: listing {number} or license differs from the original')
         position = start + len(expected)
-    print(f'{len(names)} chapters and {len(listings)} listings checked')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--check', action='store_true', help='fail if any edition is stale')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='regenerate and compare all editions')
+    mode.add_argument('--verify', action='store_true', help='check Texinfo and published listings')
+    here = Path(__file__).resolve().parent
+    # Binary archives put the script, Markdown, license and editions together.
+    packaged = (here / 'MANUAL.md').is_file()
+    root = here if packaged else here.parent
+    parser.add_argument('--manual', type=Path,
+                        default=(here if packaged else root / 'docs') / 'MANUAL.md')
+    parser.add_argument('--output-dir', type=Path, default=here if packaged else root / 'doc')
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
-    destination = root / 'doc'
-    scratch = root / 'build'
-    scratch.mkdir(exist_ok=True)
+    md = args.manual.read_text(encoding='utf-8')
+    license_text = (root / 'COPYING.DOC').read_text(encoding='utf-8')
+    destination = args.output_dir
+    compare = args.check or args.verify
+    scratch = Path('build') if compare else destination
+    scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='manual-', dir=scratch) as work:
         directory = Path(work)
-        build(root, directory)
-        if not args.check:
-            destination.mkdir(exist_ok=True)
-        for suffix in ('texi', 'info', 'txt'):
+        write(md, license_text, directory / 'paslang.texi')
+        if not args.verify:
+            build(directory)
+        verify(md, license_text, destination if args.verify else directory)
+        for suffix in (('texi',) if args.verify else ('texi', 'info', 'txt')):
             generated = directory / ('paslang.' + suffix)
             published = destination / generated.name
-            if args.check:
+            if compare:
                 if not published.is_file() or published.read_bytes() != generated.read_bytes():
                     raise SystemExit(f'{published.name} is missing or stale, regenerate with '
                                      'python3 scripts/manual_texi.py')

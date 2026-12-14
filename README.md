@@ -361,7 +361,7 @@ See [Getting started](docs/MANUAL.md#1-getting-started) for staging
 and directory overrides.
 
 For the full two-target checks on amd64, install the cross binutils,
-Python 3, `gdb`, `cc` and Go for the test helpers and oracles.
+Python 3, GNU Info (`info`), `gdb`, `cc` and Go for the test helpers and oracles.
 QEMU's build also uses `meson`, `ninja` and GLib development headers.
 `make check` fetches the pinned QEMU source archive, verifies its
 SHA-256 and applies the patches in `scripts/qemu/`. It uses `Xvfb`
@@ -507,9 +507,27 @@ to identify the build and `paslangc --help flags` to read its reference
 offline. The [online text manual](https://raw.githubusercontent.com/garacil/paslang/main/doc/paslang.txt)
 follows `main` and may describe features added after your release.
 
-To read the manual that came with a binary package, open `MANUAL.md`
-or `manual/index.html` under `/usr/share/doc/paslang/`. For a relocatable
-archive, look under `share/doc/paslang/` inside the unpacked directory.
+Open the manual in a source checkout with `info -f ./doc/paslang.info`.
+Press `m` to choose a chapter, `i` to look up an option or routine such
+as `-cpu` or `TcpListenAt`, and `q` to quit. You can jump to a topic
+directly.
+
+```sh
+info -f ./doc/paslang.info -n Installation
+info -f ./doc/paslang.info -n Types
+info -f ./doc/paslang.info -n Channels
+info -f ./doc/paslang.info -n Debugging
+```
+
+Binary packages built from these sources put `paslang.info`,
+`paslang.txt`, `MANUAL.md` and `manual/index.html` under
+`/usr/share/doc/paslang/`. Use `info -f /usr/share/doc/paslang/paslang.info`.
+For a relocatable archive, look under `share/doc/paslang/` inside
+the unpacked directory. The same directory contains the Texinfo source,
+the generator, `COPYING.DOC` and the TeX macros. From a writable directory
+you can run `python3 /usr/share/doc/paslang/manual_texi.py --output-dir book`
+to regenerate the three editions without changing installed files.
+
 If the manual and compiler disagree, [report the difference](#support-and-contributions)
 with the manual section, its source and the compiler version.
 
@@ -532,11 +550,30 @@ examples and benchmarks. The following files are in the source tree.
 | [docs/VISION.md](docs/VISION.md) | Pascal's essence on Go's engine |
 | [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) | What does not change |
 
-Edit `docs/MANUAL.md` and run `python3 scripts/manual_texi.py` to rebuild
-the Texinfo, Info and plain text editions. The generator checks the code
-listings and sample output against the Markdown. Run
-`python3 scripts/manual_texi.py --check` to compare all three editions
-byte for byte. The checked-in files were built with GNU Texinfo 7.3.
+### Rebuilding and checking the manual
+
+Edit [docs/MANUAL.md](docs/MANUAL.md) and run `make manual`. This
+synchronizes the compiler defaults, updates the combined HTML book in
+`docs/manual/` and rebuilds the Texinfo, Info and text files in `doc/`.
+An out-of-tree build puts its copies in `build/docs/` and `build/doc/`.
+The generator checks the listings and sample output in both terminal
+editions. It treats diagnostics from `makeinfo` as failures.
+
+Run `make info html pdf dvi` for individual editions of the programmer's
+manual in `build/doc/`. They use the same Texinfo source. The PDF and DVI
+targets require TeX, including `texi2pdf` and `texi2dvi`. They use the
+[GNU Texinfo macros](doc/texinfo.tex) distributed with the sources.
+Install the CM-Super outline fonts with their TeX font maps to preserve
+characters such as `ł` when copying text from the PDF.
+
+Run `make check-manual` to compare the published files byte for byte,
+open every node in GNU Info and check links, HTML tables, examples and
+the two print jobs. This also checks samples of PDF text using
+`pdftotext` from Poppler. To compare only the published editions, run
+`python3 scripts/manual_texi.py --check`. Use GNU Texinfo 7.3 for these
+byte comparisons. `make check` reads the shipped editions with GNU Info
+and runs the first program and the channel example on both targets.
+Building the compiler needs neither Texinfo nor TeX.
 
 ## Author
 

@@ -116,6 +116,11 @@ for record in records:
         if folder.is_dir() and not folder.stat().st_mode & 0o200:
             raise RuntimeError(f'cannot clean up packaged directory: {folder}')
     documentation = compiler.parents[1] / 'share/doc/paslang'
+    for source in ('doc/paslang.info', 'doc/paslang.texi', 'doc/paslang.txt',
+                   'doc/texinfo.tex', 'scripts/manual_texi.py'):
+        if digest(documentation / Path(source).name) != digest(Path(__file__).resolve().parents[1] / source):
+            raise RuntimeError(f'package manual or generation source differs: {name}/{source}')
+    run(['python3', '-IB', documentation / 'manual_texi.py', '--verify'])
     for source in ('README.md', 'docs/MANUAL.md', 'docs/HELP.md', 'docs/TYPES.md',
                    'docs/GC.md', 'docs/QUAD.md', 'docs/KERNELS.md',
                    'docs/VISION.md', 'docs/CONSTRAINTS.md', 'docs/SQLITE_GUIDE.md'):

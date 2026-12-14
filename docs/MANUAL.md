@@ -116,6 +116,12 @@ that builds it. Use `make SELF_CPU=base` in a clean build to make a
 compiler that runs on the architecture's baseline CPU. Release packages
 carry compilers built for `base`. See `-cpu` in §22.
 
+To read this manual offline in a source checkout, run
+`info -f ./doc/paslang.info`. Press `m` and enter a chapter name such
+as `Channels`. Press `u` to return to its parent, `i` to look up a
+subject such as `TcpListenAt`, or `q` to quit. To open the debugger
+reference directly, run `info -f ./doc/paslang.info -n Debugging`.
+
 The smallest program is a name, a body and one line of output
 (`examples/hello.paslang`):
 
@@ -615,7 +621,7 @@ The sizes are fixed and the same on both targets:
 | `Real`, `Double` | 8 | one IEEE binary64 |
 | `Single` | 4 | IEEE binary32, worked out in 32 bits; with a Double it widens, and a Double becomes a Single only through `Single(x)` |
 | `Quad` | 16 | IEEE binary128 in software, the same bits on both machines; everything widens to it, and it becomes a Double only through `Double(x)` (§15) |
-| `Currency` | 8 | signed integer ten-thousandths, −922337203685477.5808..922337203685477.5807; checked arithmetic and once-rounded decimal input; binary-float conversions are explicit (§18) |
+| `Currency` | 8 | signed integer ten-thousandths from −922337203685477.5808 to 922337203685477.5807; checked arithmetic and once-rounded decimal input; binary-float conversions are explicit (§18) |
 | `^T`, a class, a map, a chan | 8 | one machine word; `nil` is zero; two pointer types to one type are one type, whichever unit declares them, `PChar` too (1.1.34, P164) |
 | `array of T` | 24 | a slice: pointer, length, capacity |
 | `array[a..b] of T`, `array[I] of T` | (b-a+1) × SizeOf(T) | fixed, no header; the index a range or an ordinal type `I` (`Boolean`, `Char`, `Byte`, an enumeration, a subrange), and `array[1..3, 1..4] of T` is `array[1..3] of array[1..4] of T` |
@@ -8851,6 +8857,8 @@ A missing core unit stops the compile with a message that names it:
 core unit pasroutines (build/pasroutines.pi)` and `Write of a real or a
 width needs the core unit pasfmt`.
 
+### Sockets with pasnet
+
 `uses pasnet` gives sockets, in Pascal over `Syscall` and the epoll
 parking of the runtime:
 
@@ -8934,6 +8942,8 @@ stream socket as they serve TCP: `NetAccept`, `NetRead`, `NetWrite`,
 `termd -unix path` serves the terminal on a Unix socket, its client
 connecting with `termd -connect path`.
 
+### Service notifications
+
 **Telling systemd (1.2.370, P560).** `uses passystemd` is `sd_notify(3)`
 and `sd_watchdog_enabled(3)` over the datagram words above: a service
 of `Type=notify` says when it is ready, one with `WatchdogSec=` says
@@ -8975,7 +8985,9 @@ no `unset_environment`; file descriptors (`FDSTORE=1`) and
 abstract name and to a path it listens at, and `make check` runs it with
 chosen `NOTIFY_SOCKET`, `WATCHDOG_USEC` and `WATCHDOG_PID` on both machines.
 
-Eight servers show them, each with a `-selftest n` that runs `n`
+### Testing network servers
+
+The following eight servers each have a `-selftest n` that runs `n`
 client routines in the same process and checks every answer (`make
 check` runs them with 2000 on amd64 and 300 under qemu): `examples/httpd`
 (HTTP/1.1 with keep-alive, a routine per connection), `examples/dnsd`
@@ -9009,6 +9021,8 @@ give. The standard output and error are the exception, as `os.Stdout`
 and `os.Stderr` are in Go: `Write` and `WriteLn` to a pipe whose reader
 has gone end the program by `SIGPIPE` (141 in the shell), as `cat`
 ends, so `prog | head` stops `prog` (`testdata/brokenpipe`).
+
+### HTTP server example
 
 `examples/httpd.paslang`:
 
@@ -9322,6 +9336,8 @@ begin
 end.
 ```
 
+### DNS server example
+
 `examples/dnsd.paslang`:
 
 ```pascal
@@ -9510,6 +9526,8 @@ begin
   Serve(s);
 end.
 ```
+
+### Terminal server example
 
 `examples/termd.paslang`:
 
@@ -9877,6 +9895,8 @@ begin
   Listen(l);
 end.
 ```
+
+### FTP server example
 
 An FTP server, RFC 959, with its client in the same program: the
 control connection is a line protocol, and each listing or transfer
@@ -10705,6 +10725,8 @@ begin
 end.
 ```
 
+### NTP server example
+
 An NTP server, SNTP after RFC 4330 over UDP, with its client: a
 48-byte packet with timestamps as seconds since 1900 and a binary
 fraction of a second; the server gives back the client's transmit time
@@ -10961,6 +10983,8 @@ begin
   Serve(fd);
 end.
 ```
+
+### WebSocket server example
 
 A WebSocket server, RFC 6455: the HTTP handshake with the accept
 key from `Sha1` and a base64 written in the program, then frames read
@@ -11456,6 +11480,8 @@ begin
 end.
 ```
 
+### Chat server example
+
 A chat: rooms over a line protocol, a reader routine per client and
 a writer routine on a `select` of the client's channel and a stop
 channel, so the reader's end ends the writer without a sentinel line.
@@ -11885,6 +11911,8 @@ begin
 end.
 ```
 
+### TCP proxy example
+
 A reverse proxy at the level of TCP: every connection accepted is
 joined to a new connection to the backend, and two routines copy the
 bytes, one each way, until each side ends; a direction that ends
@@ -12161,6 +12189,8 @@ begin
 end.
 ```
 
+### Waiting for network I/O
+
 `pasnet` is written over the compiler's own network words, which every
 program has without `uses`:
 
@@ -12263,6 +12293,8 @@ park is the one woken: a descriptor read by several routines is given
 to them in turn, with a mutex, as Go's `internal/poll` does for its
 own.
 
+### Files and processes with paslib
+
 `uses paslib` gives files and processes: `ReadFile`, `WriteFile`,
 `FileExists`, `ListDir`, `GetEnv`, `Run(exe, args)`, `RunCapture`,
 `IntToStr`, `StrToInt64` and string helpers. `uses paslinux` gives the
@@ -12302,6 +12334,8 @@ reads the environment, `LookupEnv(name, out value)` too and says
 whether the name is set at all (`TZ=` is set and empty), `IntToStr`, `StrToInt64(s, out v)`,
 `IntToHex2(b)`, `ToLower`, `HasSuffix`, `ChangeExt`, `BaseName`,
 `DirName` and `JoinPath` shape strings and paths.
+
+### Signals and file notifications
 
 `uses passignal` gives signals as Go's `os/signal` does (1.1.256,
 P439). `SignalNotify(c, [SIGTERM, SIGINT])` makes those signals, sent to
@@ -12379,6 +12413,8 @@ pas Serve(listener);
 sig := Recv(stop);
 WriteLn('stopping on ', SignalName(sig));
 ```
+
+### Routing HTTP requests
 
 `uses httpserver` is an HTTP/1.1 server (1.1.257, P434), as Go's
 `net/http` serves: one routine per connection, parked while it waits
@@ -12618,6 +12654,8 @@ srv.ListenUnix('/run/app/app.sock', 432, 'www-data');
 srv.ServeUntilSignal;
 ```
 
+### Password hashing with Argon2
+
 `uses argon2` hashes passwords with Argon2 (RFC 9106; 1.1.258, P438), on
 BLAKE2b (RFC 7693), as Go's `golang.org/x/crypto/argon2` computes it.
 Each lane runs in its own routine for a slice. Every lane finishes
@@ -12656,6 +12694,8 @@ verified, and the refusals, on both machines.
 phc := Argon2idHash(password);                 { stored at sign-up }
 if Argon2idVerify(password, phc) then ...      { at login }
 ```
+
+### Ciphers and certificates
 
 `uses pascipher` has the ciphers TLS needs, in pure paslang (1.1.290,
 P428), following Go's `crypto/aes`, `crypto/cipher` and
@@ -12905,6 +12945,8 @@ made by `CreateCertificate`, Go's own tables, NIST's PKITS, the chains of
 two real servers at fixed times), `x509pem` on 522 PEM texts, and
 `x509conc` has eight routines share one pool.
 
+### TLS clients and servers
+
 `uses pastls` is a TLS client (1.1.294, P431), Go's `crypto/tls` routine
 by routine: TLS 1.3 (RFC 8446) with AES-128-GCM, AES-256-GCM and
 ChaCha20-Poly1305 over X25519, P-256 or P-384 (a HelloRetryRequest when
@@ -13059,6 +13101,8 @@ to other clients. Both come from a full handshake with the extended main
 secret. Abbreviated handshakes preserve the original cipher suite and
 expiry and derive fresh record keys from the new client and server randoms.
 [RFC 5077](https://www.rfc-editor.org/info/rfc5077), [RFC 7627](https://www.rfc-editor.org/info/rfc7627), [RFC 9325](https://www.rfc-editor.org/info/rfc9325)
+
+### Streams and HTTP/2
 
 `uses pasconn` gives TCP and Unix streams the same reads and writes used by
 the protocol clients. `ReadSome(MaxN, Deadline, out Data)` returns the
@@ -13237,6 +13281,8 @@ brings back a routine parked on it in `ReadSome` or `WriteAll`, as
 by one routine while others write: every record written, the alerts and
 key updates of the reading side among them, goes in turn.
 
+### Text codecs and time zones
+
 `uses pascodec` has the text codecs a service needs (1.1.260, P435), as
 Go's packages give them, checked against Go's own output
 (`testdata/codec`, with `scripts/codec_oracle.go`):
@@ -13300,6 +13346,8 @@ reading, one of the two when the clock skipped or showed it twice, as
 `time.Date` does; `z.Name` is the name it was loaded by. A service that
 cuts off at 13:00 in Madrid asks `LoadZone('Europe/Madrid')` once and
 needs no `TZ=Europe/Madrid` in its environment.
+
+### Reading and writing XML
 
 `uses pasxml` reads, edits and writes XML (1.1.263, P426): a reader that
 refuses what XML 1.0 (Fifth Edition) and Namespaces in XML 1.0 (Third
@@ -13458,6 +13506,8 @@ Out := d.Xml;                         { the document written; Text itself when n
   routines at once; an edit needs one routine that owns the tree, as a map
   written does. A reader belongs to the routine that uses it.
 
+### Compression and archives
+
 `uses pasflate` reads and writes DEFLATE (RFC 1951), zlib (RFC 1950) and
 gzip (RFC 1952) streams, and `uses paszip` ZIP archives (PKWARE's APPNOTE
 6.3.10), in paslang (1.1.264, P427). They are made for a workbook or a
@@ -13581,6 +13631,8 @@ Archive := w.Finish;
   any number of routines may each have one, and an archive's bytes may be
   read by any number of readers at once.
 
+### Spreadsheets
+
 `uses pasxlsx` fills XLSX workbooks (1.1.265, P436): a book is opened from
 its bytes, cells are read and written, and the book is saved with everything
 that was not written exactly as it was. It is made for a template that a
@@ -13682,6 +13734,8 @@ Out := b.Save;                           { the workbook as an archive }
   below it; a chart sheet is not a sheet to write to; adding a sheet is not
   done; a cell's rich text cannot be written (inline strings are plain).
 - **Routines.** A book belongs to the routine that edits it.
+
+### PDF documents and forms
 
 `uses paspdf` reads PDF files (1.2.313, P476): their objects, their pages and
 the text on them. It was asked for by the portal, to look into a customer's
@@ -13944,6 +13998,8 @@ Out := e.Save;                                 { EPdfFormError: refused, with th
   and state), Ghostscript's rendering and pdftotext check the files the test writes
   (`testdata/pdfform out DIR`); 3,000 fields are filled in 0.6 s.
 
+### HTTP clients
+
 `uses httpclient` is an HTTP/1.1 client, and `pasconn`, `pastextproto`, `pashttp`
 and `pasurl` are what it is made of (1.1.266, P432): `pasconn` is the connection as an object
 (`TNetStream`: `ReadSome` and `WriteAll` with a deadline, TCP or a Unix socket,
@@ -14071,6 +14127,8 @@ u: TUrl;  UrlParse('http://u:p@h:81/a%20b?q=1#f', u, err);  UrlString(u);  UrlRe
   guarded); a response, a reader and a `TUrlValues` belong to the routine
   that uses them.
 
+### Reading HTML
+
 `uses pashtml` reads HTML as the HTML Standard of the WHATWG tokenizes it
 (1.2.373, P565), for the mail that comes as HTML and the pages a program
 scrapes: no tree is built, a program reads the tokens itself.
@@ -14128,6 +14186,8 @@ scrapes: no tree is built, a program reads the tokens itself.
   a tag).
 - **Routines.** A tokenizer belongs to the routine that reads it; the
   functions keep no state.
+
+### Mail
 
 `uses pasmime`, `uses passmtp` and `uses pasimap` are mail (1.1.267, P433): `pasmime`
 reads and writes Internet messages as Go's `mime`, `mime/multipart`, `mime/quotedprintable`
@@ -14229,6 +14289,9 @@ c.UidStore('12', '+FLAGS', '(\Seen)');  c.UidMove('12', 'Archivo');  c.Logout;
   code, TRYCREATE and AUTHENTICATIONFAILED among them), `ImapBye`, `ImapIo` or `ImapProtocol` (the bytes were
   not IMAP). A literal is taken up to 1 GiB and a line up to 1 MiB. `Close`, `Select` and `Append` are words of
   the language, so the methods are `Disconnect`, `SelectMailbox` and `AppendMessage` (`CloseMailbox` is CLOSE).
+
+### SQLite
+
 `uses sqlite` gives SQLite 3.54.1 in paslang: the library itself, written
 from SQLite's own file format, documents and sources (P403 the file,
 P404 the SQL, 1.1.253 P405 the rest). It is a library unit, as `pasnet`
@@ -15291,7 +15354,9 @@ selected CPU builds on amd64 and arm64. Interfaces, defaults, helpers,
 negative compilation, debug values, side effects and concurrent GC stress
 have separate regression gates.
 
-**Dates and times.** A `TDateTime` is a `Double`, the days since
+### Dates and times
+
+A `TDateTime` is a `Double`, the days since
 1899-12-30 and the time the fraction of a day (`TDate` and `TTime` are
 the same type), as in Free Pascal: `EncodeDate`, `EncodeTime` and their
 `Try` forms, `DecodeDate`, `DecodeDateFully`, `DecodeTime`,
