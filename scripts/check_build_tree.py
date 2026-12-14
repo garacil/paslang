@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,13 +73,26 @@ def check(work, target, qemu):
         if staged:
             dest = work / 'stage'
             flags += [f'DESTDIR={dest}', 'prefix=/opt/sdk', 'bindir=/opt/tools',
-                      'libdir=/opt/units', 'docdir=/opt/book', 'localedir=/opt/translations']
+                      'libdir=/opt/units', 'docdir=/opt/book', 'localedir=/opt/translations',
+                      'infodir=/opt/info', 'INSTALL_INFO=missing-install-info-for-test']
             base = dest / 'opt'
             tools, units, book = base / 'tools', base / 'units/paslang', base / 'book'
         else:
             base = prefix
             tools, units, book = base / 'bin', base / 'lib/paslang', base / 'share/doc/paslang'
         run(first, 'make', '-o', 'all', 'install', *flags)
+        info = base / ('info' if staged else 'share/info')
+        manual = info / 'paslang.info'
+        assert manual.read_bytes() == (SOURCE / 'doc/paslang.info').read_bytes()
+        directory = info / 'dir'
+        registered = not staged and shutil.which('install-info')
+        if registered:
+            run(first, 'make', 'install-info', *flags)
+            assert directory.read_bytes().count(b'* paslang: (paslang).') == 1
+            with directory.open('ab') as stream:
+                stream.write(b'\nOther\n* other: (other). Local manual.\n')
+        else:
+            assert not directory.exists()
         log = run(first, 'make', 'installcheck', *flags)
         assert f'ok environment names {target}' in log
         for program in ('paslangc', 'pasdbg'):
@@ -92,9 +106,16 @@ def check(work, target, qemu):
         for path in keep:
             path.write_text('keep\n')
         run(first, 'make', 'uninstall', *flags)
+        if registered:
+            contents = directory.read_bytes()
+            assert b'* paslang:' not in contents and b'* other: (other).' in contents
+            directory.unlink()
         assert {p for p in base.rglob('*') if p.is_file()} == keep
         assert all(p.read_text() == 'keep\n' for p in keep)
 
+    # A missing optional helper is fine. A failed index update must surface.
+    run(second, 'make', 'install-info', f'DESTDIR={work}/failed',
+        'INSTALL_INFO=false', fail=True)
     keep = first / 'other'
     keep.write_text('keep\n')
     run(first, 'make', 'distclean')

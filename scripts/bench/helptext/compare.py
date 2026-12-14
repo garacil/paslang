@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Time a fresh process emitting help, a notice or a translated diagnostic to a pipe. Durations are ns."""
+"""Time a fresh process emitting help, a notice, an Info entry or a translated diagnostic to a pipe. Durations are ns."""
 import argparse
 import csv
 import gettext
@@ -19,6 +19,7 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--compiler", default="paslangc")
     source.add_argument("--notice", type=Path, help="emit this UTF-8 notice instead of the short help")
+    source.add_argument("--info", type=Path, help="extract the directory entry of this Info file")
     source.add_argument("--catalog", type=Path, help="directory with es/LC_MESSAGES/paslang.mo for the gettext benchmark")
     parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--rounds", type=int, default=300)
@@ -27,7 +28,13 @@ def main():
         parser.error("select an available CPU and a positive multiple of six rounds")
     os.sched_setaffinity(0, {args.cpu})
     env = dict(os.environ, GOMAXPROCS="1", PASLANG_MAXPROCS="1", LC_ALL="C")
-    if args.catalog is not None:
+    if args.info is not None:
+        argument = args.info.resolve()
+        _, _, tail = argument.read_bytes().partition(b"START-INFO-DIR-ENTRY\n")
+        payload, ending, _ = tail.partition(b"END-INFO-DIR-ENTRY\n")
+        if not ending or not payload.startswith(b"* paslang: (paslang).") or payload.count(b"\n") != 1:
+            parser.error("expected a single paslang directory entry")
+    elif args.catalog is not None:
         env.update(LC_ALL="es", LANGUAGE="", PASLANG_LOCALEDIR=str(args.catalog.resolve()))
         argument = b"cannot assign to a constant"
         with (args.catalog / "es/LC_MESSAGES/paslang.mo").open("rb") as stream:
@@ -44,7 +51,7 @@ def main():
         payload = subprocess.check_output([args.compiler, "-h"], env=env)
         if b'Report bugs to:' not in payload or not payload.endswith(b'\n'):
             raise ValueError("use a compiler with the support address in its short help")
-    if args.catalog is None:
+    if args.catalog is None and args.info is None:
         argument = payload
     commands = {name: [args.directory.resolve() / name, argument]
                 for name in ("pas", "go", "rust")}

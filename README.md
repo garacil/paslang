@@ -308,6 +308,13 @@ tar -xzf paslang-main.tar.gz
 cd paslang-main
 ```
 
+To create a versioned source archive, run `make dist` in the source
+or configured build directory. The archive unpacks into one directory,
+`paslang-<version>`. See [INSTALL](INSTALL) for the prerequisites,
+`make distcheck` and the procedure for updating the source manifest.
+The source archive builds without Git. The existing binary packaging
+targets have their own output directory under `build/pkg/`.
+
 paslang runs on GNU/Linux, kernel 6.13 or newer, on amd64 or arm64.
 Build with GNU Make, GNU binutils (`/usr/bin/as` and `/usr/bin/ld`)
 and GNU gettext (`msgfmt` for the message catalogs, `msgcmp` for checks).
@@ -565,7 +572,14 @@ An out-of-tree build puts its copies in `build/docs/` and `build/doc/`.
 The generator checks the listings and sample output in both terminal
 editions. It treats diagnostics from `makeinfo` as failures.
 
-Run `make info html pdf dvi` for individual editions of the programmer's
+The default installation copies the Info manual to `$(infodir)` and
+runs GNU `install-info` when available. Run `info paslang` to open it.
+Use `make install-info` to install just this edition. The four optional
+targets `install-html`, `install-pdf`, `install-dvi` and `install-ps` each
+build and install one file under `$(docdir)` by default. See [INSTALL](INSTALL)
+for overrides and staged removal.
+
+Run `make info html pdf dvi ps` for individual editions of the programmer's
 manual in `build/doc/`. They use the same Texinfo source. The PDF and DVI
 targets require TeX, including `texi2pdf` and `texi2dvi`. They use the
 [GNU Texinfo macros](doc/texinfo.tex) distributed with the sources.
@@ -574,7 +588,8 @@ characters such as `ł` when copying text from the PDF.
 
 Run `make check-manual` to compare the published files byte for byte,
 open every node in GNU Info and check links, HTML tables, examples and
-the two print jobs. This also checks samples of PDF text using
+the PDF, DVI and PostScript page counts. PostScript requires `dvips`.
+This also checks samples of PDF text using
 `pdftotext` from Poppler. To compare only the published editions, run
 `python3 scripts/manual_texi.py --check`. Use GNU Texinfo 7.3 for these
 byte comparisons. `make check` reads the shipped editions with GNU Info

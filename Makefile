@@ -28,6 +28,10 @@ includedir ?= $(prefix)/include
 datarootdir ?= $(prefix)/share
 datadir ?= $(datarootdir)
 docdir ?= $(datarootdir)/doc/paslang
+htmldir ?= $(docdir)
+dvidir ?= $(docdir)
+pdfdir ?= $(docdir)
+psdir ?= $(docdir)
 mandir ?= $(datarootdir)/man
 infodir ?= $(datarootdir)/info
 localedir ?= $(datarootdir)/locale
@@ -40,6 +44,9 @@ INSTALL_DATA ?= $(INSTALL) -m 644
 MAKEINFO ?= makeinfo
 TEXI2DVI ?= texi2dvi
 TEXI2PDF ?= texi2pdf
+DVIPS ?= dvips
+ETAGS ?= etags
+INSTALL_INFO ?= install-info
 NORMAL_INSTALL = :
 PRE_INSTALL = :
 POST_INSTALL = :
@@ -103,7 +110,8 @@ PASLANG_SRC := \
 
 .PHONY: package distpkg release-assets check-release bench-rust bench-rust-rounds bench-rounds all hello check check-arm64 check-sha-sdk check-gc-policy clean bootstrap-seed self self-arm64 stage compilers core core-arm64 libs libs-arm64 bench manual \
 	install install-strip uninstall installdirs installcheck \
-	mostlyclean distclean maintainer-clean info html pdf dvi check-manual pot check-po
+	mostlyclean distclean maintainer-clean info html pdf dvi ps check-manual pot check-po \
+	install-info install-html install-pdf install-dvi install-ps uninstall-manual dist distcheck
 
 SELF_UNITS := \
 	src/lib/paslinux.paslang \
@@ -1097,6 +1105,10 @@ check-po: $(MOFILES)
 	  $(MSGFMT) --check -o /dev/null "$(PODIR)/$$l.po"; \
 	done
 
+# GNU etags recognizes Pascal by its older file suffixes.
+TAGS: $(sort $(PASLANG_SRC) $(CORE_UNITS) $(LIB_UNITS) cmd/pasdbg/pasdbg.paslang)
+	$(ETAGS) --language=pascal -o $@ $^
+
 # Update the combined book and the three distributed editions together.
 # Separate builds synchronize a local copy of MANUAL.md.
 manual:
@@ -1125,7 +1137,10 @@ pdf dvi:
 	cd $(BUILDDIR)/doc/$@ && $(if $(filter pdf,$@),$(TEXI2PDF),$(TEXI2DVI)) --batch --quiet paslang.texi
 	cp $(BUILDDIR)/doc/$@/paslang.$@ $(BUILDDIR)/doc/
 
-check-manual: info html pdf dvi
+ps: dvi
+	$(DVIPS) -o $(BUILDDIR)/doc/paslang.ps $(BUILDDIR)/doc/paslang.dvi
+
+check-manual: info html pdf ps
 	MAKEINFO='$(MAKEINFO)' python3 -IB scripts/manual_texi.py --check
 	cmp "$(srcdir)/doc/paslang.info" $(BUILDDIR)/doc/paslang.info
 	python3 -IB scripts/check_manual.py --formats $(BUILDDIR)/doc
@@ -1509,6 +1524,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
 	@python3 -IB scripts/check_build_tree.py amd64
+	@python3 -IB scripts/check_dist.py --archive-only
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
@@ -8562,7 +8578,40 @@ SDK_FU = -Fu "$(SDK_LIB)$(if $(AMD64),,/aarch64)"
 SDK_FU_ARM = -Fu "$(SDK_LIB)/aarch64"
 endif
 
-install: all installdirs $(MOFILES)
+# The distributed Info file makes an ordinary install independent of TeX
+# and makeinfo. Prefer a local edition after make info or make manual.
+INFO_FILE = $(if $(wildcard $(BUILDDIR)/doc/paslang.info),$(BUILDDIR)/doc/paslang.info,$(srcdir)/doc/paslang.info)
+INFO_DEST = $(DESTDIR)$(infodir)
+install-info:
+	$(NORMAL_INSTALL)
+	mkdir -p "$(INFO_DEST)"
+	$(INSTALL_DATA) "$(INFO_FILE)" "$(INFO_DEST)/paslang.info"
+	$(POST_INSTALL)
+	@if command -v "$(INSTALL_INFO)" >/dev/null 2>&1; then \
+	  "$(INSTALL_INFO)" --dir-file="$(INFO_DEST)/dir" "$(INFO_DEST)/paslang.info"; \
+	fi
+
+install-html: html
+install-pdf: pdf
+install-dvi: dvi
+install-ps: ps
+install-html install-pdf install-dvi install-ps: format = $(patsubst install-%,%,$@)
+install-html install-pdf install-dvi install-ps:
+	$(NORMAL_INSTALL)
+	mkdir -p "$(DESTDIR)$($(format)dir)"
+	$(INSTALL_DATA) $(BUILDDIR)/doc/paslang.$(format) "$(DESTDIR)$($(format)dir)/paslang.$(format)"
+
+uninstall-manual:
+	$(PRE_INSTALL)
+	@if test -f "$(INFO_DEST)/paslang.info" && test -f "$(INFO_DEST)/dir" && \
+	    command -v "$(INSTALL_INFO)" >/dev/null 2>&1; then \
+	  "$(INSTALL_INFO)" --delete --dir-file="$(INFO_DEST)/dir" "$(INFO_DEST)/paslang.info"; \
+	fi
+	$(NORMAL_INSTALL)
+	rm -f "$(INFO_DEST)/paslang.info" "$(DESTDIR)$(htmldir)/paslang.html" \
+	  "$(DESTDIR)$(pdfdir)/paslang.pdf" "$(DESTDIR)$(dvidir)/paslang.dvi" "$(DESTDIR)$(psdir)/paslang.ps"
+
+install: all installdirs install-info $(MOFILES)
 	$(NORMAL_INSTALL)
 	@set -e; for l in $(LINGUAS); do \
 	  $(INSTALL_DATA) "$(BUILDDIR)/locale/$$l/LC_MESSAGES/paslang.mo" "$(DESTDIR)$(localedir)/$$l/LC_MESSAGES/paslang.mo"; \
@@ -8702,7 +8751,7 @@ release-assets: distpkg
 # profile in the SDK directory belongs to its owner.
 SDK_UNITS := $(basename $(notdir $(CORE_UNITS) $(LIB_UNITS)))
 SDK_SHA_UNITS := $(basename $(notdir $(SHA_UNITS)))
-uninstall:
+uninstall: uninstall-manual
 	@set -e; for l in $(LINGUAS); do \
 	  d="$(DESTDIR)$(localedir)/$$l"; rm -f "$$d/LC_MESSAGES/paslang.mo"; \
 	  rmdir "$$d/LC_MESSAGES" "$$d" 2>/dev/null || :; \
@@ -8725,7 +8774,7 @@ uninstall:
 
 installdirs:
 	@set -e; for l in $(LINGUAS); do mkdir -p "$(DESTDIR)$(localedir)/$$l/LC_MESSAGES"; done
-	mkdir -p "$(DESTDIR)$(docdir)" "$(DESTDIR)$(bindir)" "$(SDK_LIB)"
+	mkdir -p "$(INFO_DEST)" "$(DESTDIR)$(docdir)" "$(DESTDIR)$(bindir)" "$(SDK_LIB)"
 	if [ -n '$(AMD64)' ]; then \
 	  mkdir -p "$(SDK_LIB)/$(LVL_X64)"; \
 	fi
@@ -8734,6 +8783,7 @@ installdirs:
 	fi
 
 installcheck: | $(BUILDDIR)
+	cmp "$(INFO_FILE)" "$(INFO_DEST)/paslang.info"
 	@set -e; for tool in paslangc pasdbg; do \
 	  PASLANG_LOCALEDIR="$(DESTDIR)$(localedir)" LC_ALL=es_ES.UTF-8 "$(DESTDIR)$(bindir)/$$tool" -h > $(BUILDDIR)/$$tool-help.es; \
 	  grep -q '^Uso:' $(BUILDDIR)/$$tool-help.es; \
@@ -8762,7 +8812,15 @@ installcheck: | $(BUILDDIR)
 	$(BUILDDIR)/paslang-installcheck-who
 	rm -f $(BUILDDIR)/paslang-installcheck-who $(BUILDDIR)/paslang-installcheck-who.s $(BUILDDIR)/paslang-installcheck-who.o $(BUILDDIR)/paslang-installcheck-who.ld $(BUILDDIR)/paslang-installcheck-who.link
 
-mostlyclean:
+# Check distributed, machine-independent editions without rewriting sources.
+dist: check-po $(srcdir)/doc/paslang.texi $(srcdir)/doc/paslang.info $(srcdir)/doc/paslang.txt $(srcdir)/docs/manual/index.html
+	MAKEINFO='$(MAKEINFO)' python3 -IB scripts/manual_texi.py --check
+	python3 -IB scripts/source_dist.py
+
+distcheck: dist
+	python3 -IB scripts/check_dist.py
+
+mostlyclean: clean
 
 distclean: clean
 	@set -e; for f in $(source_links); do \
@@ -8773,6 +8831,7 @@ distclean: clean
 maintainer-clean:
 	@echo 'This command is intended for maintainers to use; it'
 	@echo 'deletes files that may need special tools to rebuild.'
+	rm -f TAGS
 	$(MAKE) distclean
 
 clean:

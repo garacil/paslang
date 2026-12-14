@@ -111,6 +111,18 @@ to that directory. To try the catalogs before installation, run
 from the build directory. The source tree includes a translator guide
 in `po/README.md`. Run `make check-po` to check the template and catalogs.
 
+The default installation includes the GNU Info manual. Run `info paslang`
+or `info -f /usr/local/share/info/paslang.info` with the default prefix.
+If `install-info` is available, installation also registers the manual in
+the Info directory. Use `make install-info` to register it later.
+The `install-html`, `install-pdf`, `install-dvi` and `install-ps` targets
+build and install individual editions. Pass `--infodir`, `--htmldir`,
+`--pdfdir`, `--dvidir` and `--psdir` to `configure` to choose their directories.
+Use the same `DESTDIR` when installing or removing staged manuals.
+
+Run `make dist` to create a versioned source archive. See `INSTALL` in
+its top directory for the build requirements and a reproducibility check.
+
 Run `make uninstall` without overrides to remove the original installation.
 It leaves unrelated files in the SDK directory. Run `make distclean`
 to remove `bin/`, `build/`, the configuration and the links created by

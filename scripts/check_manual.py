@@ -138,13 +138,16 @@ def formats(directory):
         assert count and (directory / ('paslang.' + fmt)).stat().st_size, fmt
         pages.append(int(count[1]))
     assert pages[0] == pages[1]
+    ps = (directory / 'paslang.ps').read_bytes()
+    assert ps.startswith(b'%!PS-Adobe-')
+    assert len(re.findall(rb'^%%Page: ', ps, re.M)) == pages[0]
     # The bitmap fallback can display the right glyph but copy it as 'a'.
     pdf = run('pdftotext', '-raw', directory / 'paslang.pdf', '-').decode()
     for sample in ('program hello;', 'program concurrent;', 'paslangc -debug',
                    'FUTURE REVISIONS OF THIS LICENSE', 'ł is l'):
         if sample not in ' '.join(pdf.split()):
             raise ValueError(f'PDF text missing {sample!r}. Check the CM-Super fonts and maps.')
-    print(f'ok Texinfo HTML with {rows} table rows, PDF and DVI with {pages[0]} pages each')
+    print(f'ok Texinfo HTML with {rows} table rows, PDF and DVI with {pages[0]} pages each, PostScript page count matches')
 
 
 if __name__ == '__main__':
