@@ -141,6 +141,24 @@ Words with no kernel yet (the Pascal body serves every processor):
 MD5 (no instruction exists), SHA-3 (arm64 FEAT_SHA3 could serve it),
 Adler-32, FNV-1a, MurmurHash3, SipHash, the B+ tree and the heap. `Pos` searches as Go's `strings.Index` does, `IndexByte` and `MemEq` above and Rabin-Karp when the first byte keeps matching in vain; Go's brute-force `IndexString` for needles under 64 bytes is not taken, the search stays linear without it.
 
+## Aligned 32-bit atomic operations
+
+`src/lib/passhm.paslang` implements `ShmFetchAdd32` and `ShmCas32`
+on naturally aligned addresses. Addition returns the old word. CAS
+checks the observed word against the expected value. amd64 uses
+`lock xaddl` and `lock cmpxchgl` at every CPU level. arm64 base
+uses an `ldaxr` and `stlxr` retry loop. The comparison path clears
+the reservation with `clrex`. With CPU_ATOMICS (for example
+`-cpu v8.2`), arm64 selects `ldaddal` and `casal` at compile time.
+The 64-bit wrappers reuse the runtime atomic primitives.
+
+`testdata/shmviews.paslang` checks the previous value, wraparound,
+success and failure of replacement, neighboring words, alignment and
+a single writer with four concurrent readers. The independent 64-bit
+counter must agree with the 32-bit total. The base path needs an
+atomic operation even on machines without LSE, since an ordinary
+Pascal read followed by a write can lose an update.
+
 ## Adding a kernel
 
 1. Read the instruction in the manual and Go's routine for that

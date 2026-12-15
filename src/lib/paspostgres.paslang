@@ -1,0 +1,608 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+
+  paslang is free software: you can redistribute it and/or modify it
+  under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  paslang is distributed in the hope that it will be useful, but
+  WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  General Public License for more details.
+
+  Under Section 7 of GPL version 3, you are granted additional
+  permissions described in the paslang Runtime Library Exception,
+  version 1.0, in the file COPYING.RUNTIME.
+
+  You should have received a copy of the GNU General Public License
+  along with paslang.  If not, see <https://www.gnu.org/licenses/>. }
+
+
+{ PostgreSQL protocol 3.0, one synchronous owner per connection.
+  PostgreSQL manual chapter 54, message flow and message formats.
+  Text only. Every extended exchange ends at Sync / ReadyForQuery. }
+unit paspostgres;
+
+interface
+
+uses sysutils, pasconn;
+
+type
+  EPgError = class(Exception)
+  public
+    SqlState: string;
+    Timeout: Boolean;
+    constructor CreatePg(const Code, Description: string; TimedOut: Boolean);
+  end;
+
+  TPgOptions = record
+    Host, UnixPath, UserName, Database, ApplicationName: string;
+    Port: Integer;
+    UseTls, AllowCleartext: Boolean;
+    ServerName, RootsPem: string;
+  end;
+
+  TPgValue = record
+    Text: string;
+    IsNull: Boolean;
+  end;
+  TPgRow = array of TPgValue;
+  TPgResult = record
+    Columns: array of string;
+    Rows: array of TPgRow;
+    RowCount: Integer;
+    CommandTag: string;
+  end;
+
+  TPgConnection = class
+  private
+    FOptions: TPgOptions;
+    FTransport: TNetStream;
+    FBuffer: TNetReadBuffer;
+    FKey, FRedact: string;
+    FStatus: Char;
+    function Dial(Deadline: Integer): TNetStream;
+    procedure WritePacket(const Packet: string; Deadline: Integer);
+    procedure ReadPacket(out Kind: Char; out Payload: string; Deadline: Integer);
+    function ServerError(const Payload: string): EPgError;
+    procedure Ready(const Payload: string);
+    procedure Login(const Password: string; Deadline: Integer);
+    procedure Cancel;
+  public
+    procedure Connect(const Options: TPgOptions; const Password: string; TimeoutMs: Integer);
+    procedure Disconnect;
+    function Connected: Boolean;
+    function TransactionStatus: Char;
+    function Query(const Sql: string; const Params: array of TPgValue;
+                   TimeoutMs: Integer): TPgResult;
+  end;
+
+function PgText(const S: string): TPgValue;
+function PgNull: TPgValue;
+
+implementation
+
+uses pasnet, pastls, pascodec, pascipher;
+
+const
+  MaxPacket = 16777216;
+  MaxResult = 67108864;
+  ScramName = 'SCRAM-SHA-256';
+
+constructor EPgError.CreatePg(const Code, Description: string; TimedOut: Boolean);
+begin
+  inherited Create(Description);
+  SqlState := Code;
+  Timeout := TimedOut;
+end;
+
+function PgText(const S: string): TPgValue;
+begin
+  Result.Text := S;
+  Result.IsNull := False;
+end;
+
+function PgNull: TPgValue;
+begin
+  Result.Text := '';
+  Result.IsNull := True;
+end;
+
+procedure Require(Valid: Boolean);
+begin
+  if not Valid then raise EPgError.CreatePg('08P01', 'invalid PostgreSQL message', False);
+end;
+
+procedure CheckText(const S: string);
+begin
+  if (Length(S) > MaxPacket) or (Pos(#0, S) <> 0) then
+    raise EPgError.CreatePg('22023', 'invalid PostgreSQL text argument', False);
+end;
+
+procedure IoFailure(Deadline: Integer);
+begin
+  if Nanotime >= Deadline then
+    raise EPgError.CreatePg('57014', 'PostgreSQL deadline expired', True);
+  raise EPgError.CreatePg('08006', 'PostgreSQL connection failed', False);
+end;
+
+procedure CheckTime(Deadline: Integer);
+begin
+  if Nanotime >= Deadline then IoFailure(Deadline);
+end;
+
+function Be16(N: Integer): string;
+begin
+  SetLength(Result, 2);
+  StoreBE16(@Result[1], Word(N));
+end;
+
+function Be32(N: Integer): string;
+begin
+  SetLength(Result, 4);
+  StoreBE32(@Result[1], UInt32(N));
+end;
+
+function Packet(const Kind, Payload: string): string;
+begin
+  Require(Length(Payload) <= MaxPacket);
+  Result := Kind + Be32(Length(Payload) + 4) + Payload;
+end;
+
+function CString(const S: string; var Cursor: Integer): string;
+var first: Integer;
+begin
+  first := Cursor;
+  while (Cursor <= Length(S)) and (S[Cursor] <> #0) do Inc(Cursor);
+  Require(Cursor <= Length(S));
+  Result := Copy(S, first, Cursor - first);
+  Inc(Cursor);
+end;
+
+function TPgConnection.Dial(Deadline: Integer): TNetStream;
+var
+  fd, ms: Integer;
+  cfg: TTlsConfig;
+  server, err: string;
+  reply: Byte;
+  raw: TNetStream;
+begin
+  CheckTime(Deadline);
+  ms := (Deadline - Nanotime) div 1000000 + 1;
+  if FOptions.UnixPath <> '' then fd := UnixConnectMs(FOptions.UnixPath, ms)
+  else fd := TcpConnectToMs(FOptions.Host, FOptions.Port, ms);
+  if fd < 0 then IoFailure(Deadline);
+  raw := TTcpStream.Create(fd);
+  if FOptions.UnixPath = '' then TcpKeepAlive(fd, True);
+  if not FOptions.UseTls then Exit(raw);
+  { Read precisely one byte. Do not feed pre-handshake data to TLS. }
+  if not raw.WriteAll(Be32(8) + Be32(80877103), Deadline) or
+     (raw.ReadInto(@reply, 1, Deadline) <> 1) or (reply <> Ord('S')) then
+  begin
+    raw.Dispose;
+    CheckTime(Deadline);
+    raise EPgError.CreatePg('08004', 'PostgreSQL TLS required', False);
+  end;
+  server := FOptions.ServerName;
+  if server = '' then server := FOptions.Host;
+  cfg := TTlsConfig.Create;
+  cfg.ServerName := server;
+  cfg.RootsPem := FOptions.RootsPem;
+  Result := TlsClient(raw, cfg, server, Deadline, err);
+  if Result = nil then IoFailure(Deadline);
+end;
+
+procedure TPgConnection.WritePacket(const Packet: string; Deadline: Integer);
+begin
+  CheckTime(Deadline);
+  if not FTransport.WriteAll(Packet, Deadline) then IoFailure(Deadline);
+end;
+
+procedure TPgConnection.ReadPacket(out Kind: Char; out Payload: string; Deadline: Integer);
+var head: string; n, err: Integer;
+begin
+  CheckTime(Deadline);
+  if not ReadExactFrom(FTransport, FBuffer, 5, head, Deadline, err) then IoFailure(Deadline);
+  Kind := head[1];
+  n := LoadBE32(@head[2]);
+  Require((n >= 4) and (n <= MaxPacket + 4));
+  if not ReadExactFrom(FTransport, FBuffer, n - 4, Payload, Deadline, err) then IoFailure(Deadline);
+  CheckTime(Deadline);
+end;
+
+function TPgConnection.ServerError(const Payload: string): EPgError;
+var i: Integer; key: Char; code, msg, value: string;
+begin
+  i := 1;
+  code := '';
+  msg := '';
+  while (i <= Length(Payload)) and (Payload[i] <> #0) do
+  begin
+    key := Payload[i];
+    Inc(i);
+    value := CString(Payload, i);
+    if key = 'C' then code := value;
+    if key = 'M' then msg := value;
+  end;
+  Require((i = Length(Payload)) and (Length(code) = 5));
+  if (FRedact <> '') and (Pos(FRedact, msg) <> 0) then msg := 'PostgreSQL error (redacted)';
+  if (FRedact <> '') and (Pos(FRedact, code) <> 0) then code := '';
+  Result := EPgError.CreatePg(code, msg, False);
+end;
+
+procedure TPgConnection.Ready(const Payload: string);
+begin
+  Require((Payload = 'I') or (Payload = 'T') or (Payload = 'E'));
+  FStatus := Payload[1];
+end;
+
+function NewNonce: string;
+var bytes: TBytes; raw: string;
+begin
+  bytes := RandomBytes(18);
+  Require(Length(bytes) = 18);
+  SetLength(raw, 18);
+  Move(bytes[0], raw[1], 18);
+  Result := Base64Encode(raw, False, True);
+end;
+
+function Attribute(const S: string; var Cursor: Integer; Key: Char): string;
+var first: Integer;
+begin
+  Require((Cursor+2 <= Length(S)) and (S[Cursor] = Key) and (S[Cursor+1] = '='));
+  Inc(Cursor, 2);
+  first := Cursor;
+  while (Cursor <= Length(S)) and (S[Cursor] <> ',') do
+  begin
+    Require((Ord(S[Cursor]) >= 33) and (Ord(S[Cursor]) <= 126));
+    Inc(Cursor);
+  end;
+  Require(Cursor > first);
+  Result := Copy(S, first, Cursor - first);
+  Inc(Cursor);
+end;
+
+{ RFC 5802 section 3, RFC 7677 and PostgreSQL SASL authentication.
+  Bind the response to the client nonce and verify the server proof
+  before accepting AuthenticationOk. Password bytes must be prepared
+  by the caller if Unicode SASLprep would change them. }
+function ScramProof(const Password, Nonce, Challenge: string; out Expected: string): string;
+var
+  i, rounds: Integer;
+  both, salt, count, finalText, transcript, salted, key, signature, proof: string;
+begin
+  Require(Length(Challenge) <= 8192);
+  i := 1;
+  both := Attribute(Challenge, i, 'r');
+  Require((Length(both) > Length(Nonce)) and (Copy(both, 1, Length(Nonce)) = Nonce));
+  Require(Base64Decode(Attribute(Challenge, i, 's'), False, True, salt));
+  count := Attribute(Challenge, i, 'i');
+  Require((i = Length(Challenge) + 2) and (Length(count) <= 7) and (count[1] <> '0'));
+  rounds := 0;
+  for i := 1 to Length(count) do
+  begin
+    Require((count[i] >= '0') and (count[i] <= '9'));
+    rounds := rounds * 10 + Ord(count[i]) - 48;
+  end;
+  Require((rounds >= 1) and (rounds <= 1000000) and (salt <> ''));
+  finalText := 'c=biws,r=' + both;
+  transcript := 'n=,r=' + Nonce + ',' + Challenge + ',' + finalText;
+  salted := Pbkdf2HmacSha256(Password, salt, rounds, 32);
+  key := HmacSha256(salted, 'Client Key');
+  signature := HmacSha256(Sha256(key), transcript);
+  SetLength(proof, 32);
+  for i := 1 to 32 do proof[i] := Chr(Ord(key[i]) xor Ord(signature[i]));
+  Expected := HmacSha256(HmacSha256(salted, 'Server Key'), transcript);
+  Result := finalText + ',p=' + Base64Encode(proof, False, True);
+end;
+
+procedure TPgConnection.Login(const Password: string; Deadline: Integer);
+var
+  stage, method, i: Integer;
+  kind: Char;
+  body, nonce, initial, proof, expected, actual, mechanism: string;
+  offered: Boolean;
+begin
+  body := Be32(196608) + 'user'#0 + FOptions.UserName + #0'database'#0 +
+    FOptions.Database + #0'application_name'#0 + FOptions.ApplicationName +
+    #0'client_encoding'#0'UTF8'#0#0;
+  WritePacket(Packet('', body), Deadline);
+  stage := 0;
+  repeat
+    ReadPacket(kind, body, Deadline);
+    case kind of
+      'E': raise ServerError(body);
+      'N', 'S': Continue;
+      'K': begin
+        Require((stage = 4) and (Length(body) = 8));
+        FKey := body;
+      end;
+      'Z': begin
+        Require(stage = 4);
+        Ready(body);
+        Exit;
+      end;
+      'R': begin
+        Require(Length(body) >= 4);
+        method := LoadBE32(@body[1]);
+        case method of
+          0: begin
+            Require(((stage = 0) or (stage = 3)) and (Length(body) = 4));
+            stage := 4;
+          end;
+          3: begin
+            Require((stage = 0) and (Length(body) = 4));
+            if not FOptions.AllowCleartext then
+              raise EPgError.CreatePg('28000', 'cleartext authentication disabled', False);
+            WritePacket(Packet('p', Password + #0), Deadline);
+            stage := 3;
+          end;
+          5: begin
+            Require((stage = 0) and (Length(body) = 8));
+            proof := Hex(Md5(Hex(Md5(Password + FOptions.UserName)) + Copy(body, 5, 4)));
+            WritePacket(Packet('p', 'md5' + proof + #0), Deadline);
+            stage := 3;
+          end;
+          10: begin
+            Require(stage = 0);
+            i := 5;
+            offered := False;
+            repeat
+              mechanism := CString(body, i);
+              if mechanism = ScramName then offered := True;
+            until mechanism = '';
+            Require(offered and (i = Length(body) + 1));
+            nonce := NewNonce;
+            initial := 'n,,n=,r=' + nonce;
+            WritePacket(Packet('p', ScramName + #0 + Be32(Length(initial)) + initial), Deadline);
+            stage := 1;
+          end;
+          11: begin
+            Require(stage = 1);
+            proof := ScramProof(Password, nonce, Copy(body, 5, Length(body)), expected);
+            WritePacket(Packet('p', proof), Deadline);
+            stage := 2;
+          end;
+          12: begin
+            Require((stage = 2) and (Copy(body, 5, 2) = 'v='));
+            Require(Base64Decode(Copy(body, 7, Length(body)), False, True, actual));
+            Require(CipherEqual(expected, actual));
+            stage := 3;
+          end;
+        else
+          raise EPgError.CreatePg('28000', 'unsupported PostgreSQL authentication', False);
+        end;
+      end;
+    else
+      Require(False);
+    end;
+  until False;
+end;
+
+procedure TPgConnection.Connect(const Options: TPgOptions; const Password: string; TimeoutMs: Integer);
+var deadline: Integer;
+begin
+  Disconnect;
+  deadline := PasIoDeadline(TimeoutMs);
+  CheckText(Options.Host);
+  CheckText(Options.ServerName);
+  CheckText(Options.UnixPath);
+  CheckText(Options.UserName);
+  CheckText(Options.Database);
+  CheckText(Options.ApplicationName);
+  CheckText(Password);
+  if (Options.UserName = '') or (Options.Database = '') or
+     ((Options.UnixPath = '') and ((Options.Host = '') or (Options.Port < 1) or (Options.Port > 65535))) or
+     (Options.UseTls and (Options.Host = '') and (Options.ServerName = '')) then
+    raise EPgError.CreatePg('22023', 'invalid PostgreSQL connection options', False);
+  FOptions := Options;
+  FRedact := Password;
+  try
+    FTransport := Dial(deadline);
+    Login(Password, deadline);
+  except
+    Disconnect;
+    raise;
+  end;
+end;
+
+procedure TPgConnection.Disconnect;
+var sent: Boolean;
+begin
+  if (FTransport <> nil) and (FStatus <> #0) then
+    sent := FTransport.WriteAll(Packet('X', ''), PasIoDeadline(100));
+  FKey := '';
+  FRedact := '';
+  FBuffer := Default(TNetReadBuffer);
+  FStatus := #0;
+  if FTransport <> nil then
+  begin
+    FTransport.Dispose;
+    FTransport := nil;
+  end;
+end;
+
+function TPgConnection.Connected: Boolean;
+begin
+  Result := FTransport <> nil;
+end;
+
+function TPgConnection.TransactionStatus: Char;
+begin
+  Result := FStatus;
+end;
+
+procedure TPgConnection.Cancel;
+var other: TNetStream; deadline, ignored: Integer; answer: Byte;
+begin
+  if FKey = '' then Exit;
+  { PostgreSQL never acknowledges a cancel. Never reuse this connection
+    after a timeout, even if cancellation could not be delivered. }
+  deadline := PasIoDeadline(250);
+  try
+    other := Dial(deadline);
+    try
+      { Wait for the server to close the cancellation channel. Closing
+        either socket sooner can cause a pooler to abandon forwarding. }
+      if other.WriteAll(Be32(16) + Be32(80877102) + FKey, deadline) then
+        ignored := other.ReadInto(@answer, 1, deadline);
+    finally
+      other.Dispose;
+    end;
+  except
+    on E: EPgError do Exit;
+  end;
+end;
+
+function Request(const Sql: string; const Params: array of TPgValue): string;
+var i: Integer; bind: TStringBuilder;
+begin
+  CheckText(Sql);
+  Require(Length(Params) <= 65535);
+  bind := TStringBuilder.Create(64);
+  bind.AddText(#0#0#0#0).AddText(Be16(Length(Params)));
+  for i := 0 to High(Params) do
+  begin
+    if Params[i].IsNull then bind.AddText(Be32(-1))
+    else
+    begin
+      CheckText(Params[i].Text);
+      bind.AddText(Be32(Length(Params[i].Text))).AddText(Params[i].Text);
+    end;
+    Require(bind.ByteLength <= MaxPacket - 2);
+  end;
+  bind.AddText(#0#0);
+  Result := Packet('P', #0 + Sql + #0#0#0) + Packet('B', bind.ToString) +
+            Packet('D', 'P'#0) + Packet('E', #0#0#0#0#0) + Packet('S', '');
+end;
+
+procedure Describe(const Data: string; var R: TPgResult);
+var i, n, cursor: Integer;
+begin
+  Require(Length(Data) >= 2);
+  n := LoadBE16(@Data[1]);
+  Require(n <= (Length(Data) - 2) div 19);
+  SetLength(R.Columns, n);
+  cursor := 3;
+  for i := 0 to n - 1 do
+  begin
+    R.Columns[i] := CString(Data, cursor);
+    Require(cursor + 17 <= Length(Data));
+    Require(LoadBE16(@Data[cursor+16]) = 0);
+    Inc(cursor, 18);
+  end;
+  Require(cursor = Length(Data) + 1);
+end;
+
+procedure AddRow(const Data: string; var R: TPgResult; var Remaining: Integer);
+var i, n, cursor, size: Integer; row: TPgRow;
+begin
+  Require(Length(Data) >= 2);
+  n := LoadBE16(@Data[1]);
+  Require(n = Length(R.Columns));
+  Dec(Remaining, Length(Data) + n * SizeOf(TPgValue) + SizeOf(TPgRow));
+  Require(Remaining >= 0);
+  SetLength(row, n);
+  cursor := 3;
+  for i := 0 to n - 1 do
+  begin
+    Require(cursor + 3 <= Length(Data));
+    size := Int32(LoadBE32(@Data[cursor]));
+    Inc(cursor, 4);
+    if size = -1 then row[i] := PgNull
+    else
+    begin
+      Require((size >= 0) and (size <= Length(Data) - cursor + 1));
+      row[i] := PgText(Copy(Data, cursor, size));
+      Inc(cursor, size);
+    end;
+  end;
+  Require(cursor = Length(Data) + 1);
+  if R.RowCount = Length(R.Rows) then SetLength(R.Rows, 2 * R.RowCount + 1);
+  R.Rows[R.RowCount] := row;
+  Inc(R.RowCount);
+end;
+
+function TPgConnection.Query(const Sql: string; const Params: array of TPgValue;
+                             TimeoutMs: Integer): TPgResult;
+var
+  deadline, stage, remaining, cursor: Integer;
+  failure: EPgError;
+  kind: Char;
+  body, command: string;
+begin
+  Result := Default(TPgResult);
+  if not Connected then raise EPgError.CreatePg('08003', 'PostgreSQL connection is closed', False);
+  deadline := PasIoDeadline(TimeoutMs);
+  command := Request(Sql, Params);
+  failure := nil;
+  stage := 0;
+  remaining := MaxResult;
+  try
+    FStatus := #0;
+    WritePacket(command, deadline);
+    repeat
+      ReadPacket(kind, body, deadline);
+      case kind of
+        'N', 'S', 'A': Continue;
+        '1': begin
+          Require((stage = 0) and (body = ''));
+          stage := 1;
+        end;
+        '2': begin
+          Require((stage = 1) and (body = ''));
+          stage := 2;
+        end;
+        'T', 'n': begin
+          Require(stage = 2);
+          if kind = 'T' then Describe(body, Result) else Require(body = '');
+          stage := 3;
+        end;
+        'D': begin
+          Require(stage = 3);
+          AddRow(body, Result, remaining);
+        end;
+        'C', 'I': begin
+          Require(stage = 3);
+          if kind = 'C' then
+          begin
+            cursor := 1;
+            Result.CommandTag := CString(body, cursor);
+            Require(cursor = Length(body) + 1);
+          end
+          else Require(body = '');
+          stage := 4;
+        end;
+        'E': begin
+          failure := ServerError(body);
+          stage := 5;
+        end;
+        'Z': begin
+          Require((stage = 4) or (stage = 5));
+          Ready(body);
+          Break;
+        end;
+      else
+        Require(False);
+      end;
+    until False;
+  except
+    on E: EPgError do
+    begin
+      if E.Timeout then Cancel;
+      Disconnect;
+      if (failure <> nil) and (E.SqlState = '08006') then raise failure;
+      raise;
+    end;
+    else
+    begin
+      Disconnect;
+      raise;
+    end;
+  end;
+  if failure <> nil then raise failure;
+  SetLength(Result.Rows, Result.RowCount);
+end;
+
+end.

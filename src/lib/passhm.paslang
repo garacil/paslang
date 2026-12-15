@@ -1,0 +1,292 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+
+  paslang is free software: you can redistribute it and/or modify it
+  under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  paslang is distributed in the hope that it will be useful, but
+  WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  General Public License for more details.
+
+  Under Section 7 of GPL version 3, you are granted additional
+  permissions described in the paslang Runtime Library Exception,
+  version 1.0, in the file COPYING.RUNTIME.
+
+  You should have received a copy of the GNU General Public License
+  along with paslang.  If not, see <https://www.gnu.org/licenses/>. }
+
+
+unit passhm;
+
+interface
+
+type
+  TShmView = record
+    Data: Pointer;
+    Size: Integer;
+  end;
+
+{ A name is a single component, optionally preceded by one slash.
+  Exclusive creation never resizes another process's mapped file. }
+function ShmCreate(const Name: string; Size, Mode: Integer; out Mapping: TShmView): Integer;
+function ShmOpen(const Name: string; Size: Integer; ReadOnly: Boolean; out Mapping: TShmView): Integer;
+function ShmClose(var Mapping: TShmView): Integer;
+function ShmUnlink(const Name: string): Integer;
+
+{ A length octet and Capacity bytes. Only access a complete field. }
+function ShmGetString(P: Pointer; Capacity: Integer; out Value: string): Boolean;
+function ShmPutString(P: Pointer; Capacity: Integer; const Value: string): Boolean;
+
+function ShmLoad32(P: Pointer): UInt32;
+procedure ShmStore32(P: Pointer; Value: UInt32);
+function ShmFetchAdd32(P: Pointer; Delta: Integer): UInt32;
+function ShmCas32(P: Pointer; Expected, Desired: UInt32): Boolean;
+function ShmLoad64(P: Pointer): Integer;
+procedure ShmStore64(P: Pointer; Value: Integer);
+function ShmFetchAdd64(P: Pointer; Delta: Integer): Integer;
+function ShmCas64(P: Pointer; Expected, Desired: Integer): Boolean;
+procedure ShmReadFence;
+
+implementation
+uses paslinux, sysutils;
+
+function PathOf(const Name: string): string;
+var first, i: Integer; leaf: string;
+begin
+  Result := '';
+  first := 1;
+  if (Length(Name) > 0) and (Name[1] = '/') then first := 2;
+  if (Length(Name) < first) or (Length(Name) - first >= 255) then Exit;
+  for i := first to Length(Name) do
+    if (Name[i] = '/') or (Name[i] = #0) then Exit;
+  leaf := Copy(Name, first, Length(Name));
+  if (leaf <> '.') and (leaf <> '..') then Result := '/dev/shm/' + leaf + #0;
+end;
+
+function ShmUnlink(const Name: string): Integer;
+var path: string; nr: Integer;
+begin
+  path := PathOf(Name);
+  Result := -22;
+  if path = '' then Exit;
+  if Amd64 = 1 then nr := 263 else nr := 35;
+  Result := Syscall(nr, -100, @path[1], 0);
+end;
+
+function MapFile(const Name: string; Size, Mode: Integer; Creating, ReadOnly: Boolean;
+                 out Mapping: TShmView): Integer;
+var
+  path: string;
+  flags, fd, prot, truncateNr, mapNr, kind, r, ignored: Integer;
+  st: array[0..143] of Byte;
+begin
+  Mapping := Default(TShmView);
+  Result := -22;
+  if (Size <= 0) or (Mode < 0) or (Mode > 511) then Exit;
+  path := PathOf(Name);
+  if path = '' then Exit;
+  flags := $80000 or $20000 or $800; { CLOEXEC, NOFOLLOW, NONBLOCK }
+  prot := 1;
+  if not ReadOnly then
+  begin
+    flags := flags or 2;
+    prot := 3;
+  end;
+  if Creating then flags := flags or $40 or $80;
+  if Amd64 = 1 then
+  begin
+    truncateNr := 77;
+    mapNr := 9;
+    kind := 24;
+  end
+  else
+  begin
+    truncateNr := 46;
+    mapNr := 222;
+    kind := 16;
+  end;
+  fd := OsOpen(Integer(@path[1]), flags, Mode);
+  if fd < 0 then
+  begin
+    Result := fd;
+    Exit;
+  end;
+  { MAP_SHARED keeps the object alive independently of the descriptor.
+    Like Go syscall/syscall_unix.go, always unmap the full original view. }
+  try
+    if Creating then
+      Result := Syscall(truncateNr, fd, Size)
+    else
+    begin
+      Result := OsFstat(fd, Integer(@st));
+      if Result = 0 then
+        if ((LoadLE32(@st[kind]) and $F000) <> $8000) or
+           (LoadLE64(@st[48]) <> Size) then Result := -22;
+    end;
+    if Result = 0 then
+    begin
+      r := Syscall(mapNr, 0, Size, prot, 1, fd, 0);
+      if r < 0 then Result := r
+      else
+      begin
+        Mapping.Data := Pointer(r);
+        Mapping.Size := Size;
+      end;
+    end;
+  finally
+    ignored := OsClose(fd);
+    if Creating and (Result <> 0) then ignored := ShmUnlink(Name);
+  end;
+end;
+
+function ShmCreate(const Name: string; Size, Mode: Integer; out Mapping: TShmView): Integer;
+begin
+  Result := MapFile(Name, Size, Mode, True, False, Mapping);
+end;
+
+function ShmOpen(const Name: string; Size: Integer; ReadOnly: Boolean; out Mapping: TShmView): Integer;
+begin
+  Result := MapFile(Name, Size, 0, False, ReadOnly, Mapping);
+end;
+
+function ShmClose(var Mapping: TShmView): Integer;
+var nr: Integer;
+begin
+  Result := -22;
+  if (Mapping.Data = nil) or (Mapping.Size <= 0) then Exit;
+  if Amd64 = 1 then nr := 11 else nr := 215;
+  Result := Syscall(nr, Mapping.Data, Mapping.Size);
+  if Result = 0 then Mapping := Default(TShmView);
+end;
+
+function ShmGetString(P: Pointer; Capacity: Integer; out Value: string): Boolean;
+var n: Integer;
+begin
+  Result := False;
+  Value := '';
+  if (P = nil) or (Capacity < 0) or (Capacity > 255) then Exit;
+  n := PByte(P)^;
+  if n > Capacity then Exit;
+  SetLength(Value, n);
+  if n > 0 then Move(PByte(P)[1], Value[1], n);
+  Result := True;
+end;
+
+function ShmPutString(P: Pointer; Capacity: Integer; const Value: string): Boolean;
+var n: Integer;
+begin
+  Result := False;
+  n := Length(Value);
+  if (P = nil) or (Capacity < n) or (Capacity > 255) then Exit;
+  if n > 0 then Move(Value[1], PByte(P)[1], n);
+  PByte(P)^ := Byte(n);
+  Result := True;
+end;
+
+procedure CheckWord(P: Pointer; Mask: Integer); inline;
+begin
+  if (P = nil) or ((Integer(P) and Mask) <> 0) then
+    raise EArgumentException.Create('atomic address must be non-nil and naturally aligned');
+end;
+
+function ShmLoad32(P: Pointer): UInt32;
+begin
+  CheckWord(P, 3);
+  Result := AtomicLoad(PUInt32(P)^);
+end;
+
+procedure ShmStore32(P: Pointer; Value: UInt32);
+begin
+  CheckWord(P, 3);
+  AtomicStore(PUInt32(P)^, Value);
+end;
+
+{ Go internal/runtime/atomic/atomic_amd64.s and atomic_arm64.s Xadd and Cas.
+  As with Rust fetch_add return the previous word, modulo 2^32.
+  Select LSE at compile time. Keep the 64-bit path on existing builtins. }
+function ShmFetchAdd32(P: Pointer; Delta: Integer): UInt32;
+begin
+  CheckWord(P, 3);
+{$ifdef CPU_ATOMICS}
+  {$noescape}  asm arm64 (P: in x0; Delta: in x1; Result: out x2)
+    ldaddal w1, w2, [x0]
+  end;
+{$else}
+  {$noescape} asm amd64 (P: in rdi; Delta: in rax; Result: out rax)
+    lock xaddl %eax, (%rdi)
+  end;
+  asm arm64 (P: in x0; Delta: in x1; Result: out x2)
+  .p2align 5
+  1:
+    ldaxr w2, [x0]
+    add w3, w2, w1
+    stlxr w4, w3, [x0]
+    cbnz w4, 1b
+  end;
+{$endif}
+end;
+
+function ShmCas32(P: Pointer; Expected, Desired: UInt32): Boolean;
+var seen: UInt32;
+begin
+  CheckWord(P, 3);
+{$ifdef CPU_ATOMICS}
+  {$noescape}  asm arm64 (P: in x0; Expected: in x1; Desired: in x2; seen: out x1)
+    casal w1, w2, [x0]
+  end;
+{$else}
+  {$noescape} asm amd64 (P: in rdi; Expected: in rax; Desired: in rcx; seen: out rax)
+    lock cmpxchgl %ecx, (%rdi)
+  end;
+  asm arm64 (P: in x0; Expected: in x1; Desired: in x2; seen: out x3)
+  .p2align 5
+  1:
+    ldaxr w3, [x0]
+    cmp w3, w1
+    b.ne 2f
+    stlxr w4, w2, [x0]
+    cbnz w4, 1b
+  2:
+    clrex
+  end;
+{$endif}
+  Result := seen = Expected;
+end;
+
+function ShmLoad64(P: Pointer): Integer;
+begin
+  CheckWord(P, 7);
+  Result := AtomicLoad(PInteger(P)^);
+end;
+
+procedure ShmStore64(P: Pointer; Value: Integer);
+begin
+  CheckWord(P, 7);
+  AtomicStore(PInteger(P)^, Value);
+end;
+
+function ShmFetchAdd64(P: Pointer; Delta: Integer): Integer;
+begin
+  CheckWord(P, 7);
+  Result := AtomicAdd(PInteger(P), Delta) - Delta;
+end;
+
+function ShmCas64(P: Pointer; Expected, Desired: Integer): Boolean;
+begin
+  CheckWord(P, 7);
+  Result := AtomicCas(PInteger(P), Expected, Desired);
+end;
+
+{ Order the snapshot loads before rechecking the sequence counter.
+  On x86 loads already observe load order. }
+procedure ShmReadFence;
+begin
+{$ifdef CPUAARCH64}
+  LoadFence;
+{$endif}
+end;
+
+end.

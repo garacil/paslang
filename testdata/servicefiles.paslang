@@ -1,0 +1,78 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program servicefiles;
+uses sysutils, paslib, passystemd, passignal;
+
+{ A small application-level reader. ASCII section and key names,
+  whole-line comments and literal values. The last matching key wins. }
+function IniValue(const Text, Section, Key, Fallback: string): string;
+var first, i, delim: Integer; line: string; selected: Boolean;
+begin
+  Result := Fallback;
+  selected := Section = '';
+  first := 1;
+  while first <= Length(Text) do
+  begin
+    i := first;
+    while (i <= Length(Text)) and (Text[i] <> #10) do Inc(i);
+    line := Trim(Copy(Text, first, i-first));
+    first := i+1;
+    if (line = '') or (line[1] = ';') or (line[1] = '#') then Continue;
+    if line[1] = '[' then
+    begin
+      selected := (line[Length(line)] = ']') and
+                  SameText(Trim(Copy(line, 2, Length(line)-2)), Section);
+      Continue;
+    end;
+    delim := Pos('=', line);
+    if selected and (delim > 1) and SameText(Trim(Copy(line, 1, delim-1)), Key) then
+      Result := Trim(Copy(line, delim+1, Length(line)));
+  end;
+end;
+
+{ Only the logging routine uses or replaces this descriptor. }
+function ReopenLog(const Path: string; var Fd: Integer): Boolean;
+var replacement: Integer;
+begin
+  replacement := paslib.FileAppend(Path);
+  Result := replacement >= 0;
+  if not Result then Exit;
+  if Fd >= 0 then paslib.FileClose(Fd);
+  Fd := replacement;
+end;
+
+const ini = '[alpha]'#13#10'key=old'#10'; comment'#10'Key= new=value '#10'[other]'#10'key=no';
+var fd: Integer; path, rotated, text: string;
+    updates: chan of string;
+procedure Notify;
+begin
+  Send(updates, JsonEncode(SignalName(SIGHUP)));
+end;
+begin
+  if IniValue(ini, 'alpha', 'key', '') <> 'new=value' then Halt(1);
+  if IniValue(ini, 'beta', 'key', 'default') <> 'default' then Halt(2);
+  if SdWatchdogOf('123', False, '', 100) <> 123 then Halt(3);
+  updates := MakeChan();
+  pas Notify;
+  select
+    Recv(updates, text): if text <> '"SIGHUP"' then Halt(14);
+  end;
+  path := ParamStr(1);
+  rotated := path + '.old';
+  fd := -1;
+  if not ReopenLog(path, fd) then Halt(4);
+  try
+    if paslib.FileWrite(fd, 'first') <> 5 then Halt(5);
+    if not RenameFile(path, rotated) then Halt(6);
+    if not paslib.WriteFile(path, 'new') then Halt(7);
+    if ReopenLog(path+'/bad', fd) then Halt(8);
+    if paslib.FileWrite(fd, ' old') <> 4 then Halt(9);
+    if not ReopenLog(path, fd) then Halt(10);
+    if paslib.FileWrite(fd, ' next') <> 5 then Halt(11);
+  finally
+    paslib.FileClose(fd);
+  end;
+  if not paslib.ReadFile(rotated, text) or (text <> 'first old') then Halt(12);
+  if not paslib.ReadFile(path, text) or (text <> 'new next') then Halt(13);
+  WriteLn('ok service configuration and log rotation');
+end.

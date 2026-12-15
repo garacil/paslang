@@ -11693,6 +11693,7 @@ prints
 @cindex The core library and pasnet
 @menu
 * Sockets with pasnet::
+* Shared memory with passhm::
 * Service notifications::
 * Testing network servers::
 * HTTP server example::
@@ -11719,6 +11720,7 @@ prints
 * HTTP clients::
 * Reading HTML::
 * Mail::
+* PostgreSQL with paspostgres::
 * SQLite::
 @end menu
 
@@ -12188,6 +12190,14 @@ read and write them.
 @item Word -- @code{TcpKeepAlive(fd, on)}
 @emph{What it does} -- the kernel's keep-alive probes
 
+@findex TcpTuneKeepAlive
+@item Word -- @code{TcpTuneKeepAlive(fd, idleSec, intervalSec, count)}
+@emph{What it does} -- set idle time and interval (1 to 32767 seconds each), probe count (1 to 127), then enable keepalive on this socket. Returns 0 or a negative errno. Earlier options can remain set on failure
+
+@findex TcpOutQueue
+@item Word -- @code{TcpOutQueue(fd)}
+@emph{What it does} -- Linux SIOCOUTQ on an established TCP socket, in bytes, or a negative errno
+
 @findex SockBuffers
 @item Word -- @code{SockBuffers(fd, recv, send)}
 @emph{What it does} -- the kernel's buffers of a socket, TCP or UDP, 0 leaves one alone; a datagram server under load wants megabytes
@@ -12207,6 +12217,18 @@ read and write them.
 @findex UdpSendTo
 @item Word -- @code{UdpSendTo(fd, host, port, data)}
 @emph{What it does} -- a datagram of up to 65507 bytes to a literal or a name
+
+@findex UdpDestination
+@item Word -- @code{UdpDestination(host, port, dest)}
+@emph{What it does} -- fill a @code{TUdpDestination} once for a fixed peer. Use it only on success. Resolve again to pick up address changes
+
+@findex UdpSendPacket
+@item Word -- @code{UdpSendPacket(fd, dest, data)}
+@emph{What it does} -- send to a prepared destination. Returns the byte count or a negative error. Rejects more than 65507 bytes with -90
+
+@findex UdpRecvInto
+@item Word -- @code{UdpRecvInto(fd, buf, capacity, ms)}
+@emph{What it does} -- receive into caller storage and return the original datagram length, even when it exceeds capacity. Poll once for @code{ms <= 0}. Returns -110 on timeout or another negative error on failure
 
 @findex UdpRecvFrom
 @item Word -- @code{UdpRecvFrom(fd, max, host, port)}
@@ -12248,6 +12270,10 @@ stream socket as they serve TCP: @code{NetAccept}, @code{NetRead}, @code{NetWrit
 @item Word -- @code{UnixConnect(path)}
 @emph{What it does} -- a connection to the socket at @code{path}; while the listener's backlog is full the routine parks a moment and tries again
 
+@findex UnixConnectMs
+@item Word -- @code{UnixConnectMs(path, ms)}
+@emph{What it does} -- attempt a connection and bound backlog retries in milliseconds. Returns a descriptor or -1
+
 @findex UnixBind
 @findex UnixSendTo
 @findex UnixRecvFrom
@@ -12282,9 +12308,98 @@ stream socket as they serve TCP: @code{NetAccept}, @code{NetRead}, @code{NetWrit
 @code{termd -unix path} serves the terminal on a Unix socket, its client
 connecting with @code{termd -connect path}.
 
+@strong{Datagram limits and slow subscribers.} Use a nonblocking socket from
+@code{UdpBindAt} and keep the writable buffer alive until the call returns.
+@code{UdpRecvInto} uses Linux MSG_TRUNC and allocates no string per packet.
+A zero result means an empty packet. If the result exceeds the capacity,
+the kernel has consumed the packet and may have copied a prefix. Discard
+that prefix before passing any data to the parser.
+
+@smallexample
+n := UdpRecvInto(fd, @@buf[0], SizeOf(buf), 5000);
+if n > SizeOf(buf) then Inc(oversize)
+else if n >= 0 then HandlePacket(@@buf[0], n)
+else if n <> -110 then HandleError(n);
+@end smallexample
+
+@code{TcpOutQueue} includes unsent data and bytes awaiting acknowledgement.
+An acknowledgement only tells you that the peer's TCP stack received
+the data. The remote application may still have the whole message in
+its receive buffer. Treat the result as a sample for backpressure.
+Check for a negative result before comparing it with a byte limit.
+See @uref{https://man7.org/linux/man-pages/man7/tcp.7.html, Linux tcp(7)}
+and @uref{https://man7.org/linux/man-pages/man2/recv.2.html, recv(2)}.
+
+@node Shared memory with passhm
+@section Shared memory with passhm
+@cindex Shared memory with passhm
+
+@code{uses passhm} maps a Linux file under @code{/dev/shm}. Supply a single name,
+optionally starting with one slash. The functions below return zero
+on success and a negative errno on failure.
+
+@table @asis
+@item Call -- @code{ShmCreate(name, size, mode, mapping)}
+@emph{Effect} -- exclusively create a new file, set its size and map it read/write. Use 384 for octal 0600. The process umask applies
+
+@item Call -- @code{ShmOpen(name, size, readOnly, mapping)}
+@emph{Effect} -- map an existing regular file of exactly this size. Pass True for an independent read-only reader
+
+@item Call -- @code{ShmClose(mapping)}
+@emph{Effect} -- unmap the full view and clear the record on success
+
+@item Call -- @code{ShmUnlink(name)}
+@emph{Effect} -- remove the name. Existing mappings remain valid
+
+@end table
+
+Pass an empty @code{TShmView} for the output. The descriptor closes after
+mapping. The view owns @code{Size} bytes at @code{Data} and uses MAP_SHARED. Give
+one routine responsibility for closing it. Never truncate a file under
+a live view. A @code{Pointer} into an external mapping survives stack growth
+and collection. The collector ignores addresses outside its heap and
+does not keep the mapping open. Stop all users, including routines
+that might resume after waiting, before unmapping. Keep managed values
+and process addresses out of the file.
+
+Use byte offsets for a packed format. Check that the entire field lies
+within the view before using a memory word. For a signed little-endian
+32-bit field at byte 18 of a 23-byte record, read
+@code{Int32(LoadLE32(PByte(p) + 18))}. The unaligned load is ordinary.
+For a length byte followed by @code{capacity} bytes, use
+@code{ShmGetString(p, capacity, value)} and @code{ShmPutString(p, capacity, value)}.
+Both require space for the whole field, including the length byte.
+They return False for a capacity outside 0 through 255 or a length
+larger than the capacity. The writer preserves unused trailing bytes.
+Initialize them explicitly when the format requires zero padding.
+
+For an aligned word at a raw address, @code{ShmLoad32} and @code{ShmStore32}
+use acquire and release ordering. @code{ShmFetchAdd32(p, delta)} returns
+the previous value and adds modulo 2 to the power 32.
+@code{ShmCas32(p, expected, desired)} returns True on replacement.
+The 32-bit words use @code{UInt32}. The same four operations ending in
+@code{64} use @code{Integer}. A nil or misaligned address raises
+@code{EArgumentException}. Align each word to its own width in bytes and
+keep the storage valid for the entire operation.
+
+A sequence counter can live in process memory alongside a mapping.
+One writer increments it before and after the update. A reader loads
+the counter, retries if odd, copies the fields, calls @code{ShmReadFence}
+and loads the counter again. Accept the copy only if both readings
+match and the counter cannot have wrapped during the copy. A reader
+in another process has no access to this private counter and may see
+an update in progress. See @code{testdata/shmviews.paslang}.
+
 @node Service notifications
 @section Service notifications
 @cindex Service notifications
+
+For an application with a small INI file, @code{testdata/servicefiles.paslang}
+shows section and key lookup with a fallback, whole-line comments and
+literal values. The last matching key wins. Its logging routine opens
+the replacement path with @code{paslib.FileAppend} (O_APPEND) after rotation.
+It closes the old descriptor only if opening the new one succeeded.
+Send the reload request to the routine that owns the descriptor.
 
 @strong{Telling systemd (1.2.370, P560).} @code{uses passystemd} is @code{sd_notify(3)}
 and @code{sd_watchdog_enabled(3)} over the datagram words above: a service
@@ -17001,6 +17116,33 @@ preference order and read @code{RequestedServerName} and @code{Protocol} from
 the resulting stream. The configuration serves one identity.
 TLS 1.3 rotates its traffic keys before reaching the record limit.
 
+To renew a certificate, load a fresh @code{TTlsServerConfig} and publish
+it under a lock only after @code{LoadKeyPair} succeeds. Take the same lock
+to copy the reference for each accepted connection. Release it before
+the handshake. Keep the old configuration alive and unchanged for
+handshakes and streams using it. One routine may read while another
+writes an established @code{TTlsStream}. Coordinate shutdown and wait for
+both routines to finish before @code{Dispose}. See @code{testdata/tlsrenew.paslang}.
+
+To measure the server on your machine, compile that example as
+@code{build/tlsrenew} and run the following from the source directory.
+
+@smallexample
+@iftex
+PASLANG_MAXPROCS=4 TLS_IDLE_COUNT=2048 python3 -IB scripts/check_tlsrenew.py
+  build/tlsrenew
+@end iftex
+@ifnottex
+PASLANG_MAXPROCS=4 TLS_IDLE_COUNT=2048 python3 -IB scripts/check_tlsrenew.py build/tlsrenew
+@end ifnottex
+@end smallexample
+
+The test holds three connections as a baseline and measures the
+additional live heap and resident bytes per TLS 1.3 connection, first
+idle and then after traffic. It uses separate clients, disables
+tickets and collects before sampling. RSS includes allocator and
+stack costs. Kernel socket buffers are outside these figures.
+
 Set @code{config.SessionTickets := True} to enable session resumption. The
 config holds up to 1024 resumable sessions, each valid for up to an hour.
 Both versions check the SNI and negotiated ALPN against the saved session. TLS 1.3
@@ -18612,6 +18754,86 @@ c.UidStore('12', '+FLAGS', '(\Seen)');  c.UidMove('12', 'Archivo');  c.Logout;
   not IMAP). A literal is taken up to 1 GiB and a line up to 1 MiB. @code{Close}, @code{Select} and @code{Append} are words of
   the language, so the methods are @code{Disconnect}, @code{SelectMailbox} and @code{AppendMessage} (@code{CloseMailbox} is CLOSE).
 @end itemize
+
+@node PostgreSQL with paspostgres
+@section PostgreSQL with paspostgres
+@cindex PostgreSQL with paspostgres
+
+@code{uses paspostgres} supplies a native PostgreSQL protocol 3.0 client.
+Use @strong{one routine per connection}. Keep the entire transaction on
+that connection and call @code{Disconnect} in a @code{finally} block.
+This example takes a prepared password and a trusted CA bundle from
+the caller. The two empty values in the first two columns are distinct.
+
+@smallexample
+var opt: TPgOptions; db: TPgConnection; rows: TPgResult; empty: TPgRow;
+begin
+  opt := Default(TPgOptions);
+  opt.Host := 'db.example.org';
+  opt.Port := 5432;
+  opt.UserName := 'reader';
+  opt.Database := 'catalog';
+  opt.ApplicationName := 'catalog-reader';
+  opt.UseTls := True;
+  opt.RootsPem := caPem;
+  db := TPgConnection.Create;
+  try
+    db.Connect(opt, password, 5000);
+    rows := db.Query('BEGIN READ ONLY', empty, 2000);
+    rows := db.Query('SELECT $1::text, $2::text, ($3::text[])[2]',
+                     [PgNull, PgText(''), PgText('@{a,b@}')], 2000);
+    if rows.RowCount = 1 then
+      WriteLn(rows.Rows[0][0].IsNull, ' ', rows.Rows[0][2].Text);
+    rows := db.Query('COMMIT', empty, 2000);
+  finally
+    db.Disconnect;
+  end;
+end;
+@end smallexample
+
+Set @code{UnixPath} to the complete Unix socket path to use it in place of
+TCP. TCP connections enable keepalive. @code{UseTls} requires SSLRequest
+to succeed and verifies the certificate for @code{ServerName} or, by
+default, @code{Host}. Specify the name explicitly for a Unix socket.
+A failed TLS negotiation closes the connection. For plaintext transport
+leave @code{UseTls} False only when the transport is trusted.
+
+The client supports trust, MD5, SCRAM-SHA-256 and, only when
+@code{AllowCleartext} is True, cleartext password authentication. Prefer
+verified TLS and SCRAM. Supply prepared password bytes when Unicode
+SASLprep changes them. SCRAM verifies the server signature, accepts
+up to one million iterations and does not implement channel binding.
+The client retains the password for redacting server diagnostics
+until disconnection. See @uref{https://www.postgresql.org/docs/18/sasl-authentication.html, PostgreSQL SASL authentication}.
+
+Each @code{Query} sends one SQL statement with positional text parameters
+and unnamed statement and portal names. Parse, Bind, Describe, Execute
+and Sync complete in one exchange, including under transaction pooling.
+@code{PgNull} represents SQL NULL. @code{PgText('')} represents a present empty
+string. Pass a PostgreSQL array literal as one parameter for a cast
+such as @code{$3::text[]}. Text arguments must be free of NUL bytes.
+@code{TPgResult.Columns} gives column names. @code{Rows} and its fields are
+indexed from zero. Check @code{IsNull} before using @code{Text}. @code{RowCount}
+counts returned rows. @code{CommandTag} contains the server's command
+completion text. The client buffers results with a 16 MiB limit per
+message payload and a 64 MiB row budget including field descriptors.
+It does not stream COPY data or pipeline queries.
+
+@code{EPgError} carries @code{SqlState}, @code{Message} and @code{Timeout}. Notices and
+parameter status messages are consumed. @code{TransactionStatus} follows
+ReadyForQuery and is I for idle, T in a transaction, E in a failed
+transaction and #0 when disconnected. Roll back a failed transaction
+before reusing the connection. @code{Connected} reports an open transport.
+The next operation detects a peer that has gone away.
+
+Pass a positive millisecond budget to @code{Connect} and each @code{Query}.
+They use a single deadline per exchange. On a query timeout the client
+attempts a separate CancelRequest when a backend key is available,
+allowing up to 250 ms more for that exchange. It discards the original
+connection even if cancellation fails. Reconnect explicitly after
+transport failure or timeout. A timeout does not establish whether
+a write committed. See @uref{https://www.postgresql.org/docs/18/protocol-flow.html, PostgreSQL message flow}
+and @code{testdata/pgclient.paslang}.
 
 @node SQLite
 @section SQLite

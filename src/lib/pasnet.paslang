@@ -81,13 +81,29 @@ function TcpPeer(Fd: Integer): string;
 function TcpLocal(Fd: Integer): string;
 procedure TcpShutdown(Fd, How: Integer);
 procedure TcpKeepAlive(Fd: Integer; On: Boolean);
+{ Seconds and probe count. Zero on success, otherwise a negative errno.
+  Earlier options may have taken effect if a subsequent option fails. }
+function TcpTuneKeepAlive(Fd, IdleSec, IntervalSec, Count: Integer): Integer;
+{ Linux SIOCOUTQ, bytes queued locally including unacknowledged bytes. }
+function TcpOutQueue(Fd: Integer): Integer;
 procedure SockBuffers(Fd, RecvBytes, SendBytes: Integer);
 function TcpReadLine(Fd: Integer; var Buf: string; out Line: string): Boolean;
 function TcpReadN(Fd, N: Integer; var Buf: string; out Data: string): Boolean;
 
 { UDP with the peer's address, either family, datagrams to 65507 bytes. }
 function UdpBindAt(const Host: string; Port: Integer): Integer;
+type
+  TUdpDestination = record
+  private
+    Address: array[0..27] of Byte;
+    Size: Integer;
+  end;
+function UdpDestination(const Host: string; Port: Integer; out Dest: TUdpDestination): Boolean;
+function UdpSendPacket(Fd: Integer; const Dest: TUdpDestination; const Data: string): Integer;
 function UdpSendTo(Fd: Integer; const Host: string; Port: Integer; const Data: string): Integer;
+{ The original datagram size, even if larger than Capacity. Discard the
+  buffer in that case. Zero is an empty datagram, -110 a timeout. }
+function UdpRecvInto(Fd: Integer; Buf: Pointer; Capacity, Ms: Integer): Integer;
 function UdpRecvFrom(Fd, MaxN: Integer; out Host: string; out Port: Integer): string;
 function UdpRecvFromMs(Fd, MaxN, Ms: Integer; out Host: string; out Port: Integer): string;
 
@@ -117,6 +133,7 @@ const
   MaxUnixPathBytes = 107;
 function UnixListen(const Path: string): Integer;
 function UnixConnect(const Path: string): Integer;
+function UnixConnectMs(const Path: string; Ms: Integer): Integer;
 function UnixAccept(Fd: Integer): Integer;
 function UnixBind(const Path: string): Integer;
 function UnixSendTo(Fd: Integer; const Path, Data: string): Integer;
@@ -843,11 +860,16 @@ begin
     Result := '';
 end;
 
+function TrySetOptInt(Fd, Level, Opt, V: Integer): Integer;
+begin
+  Result := Syscall(SnSetsockopt, Fd, Level, Opt, @V, 4);
+end;
+
 procedure SetOptInt(Fd, Level, Opt, V: Integer);
 var
   n: Integer;
 begin
-  n := Syscall(SnSetsockopt, Fd, Level, Opt, @V, 4);
+  n := TrySetOptInt(Fd, Level, Opt, V);
 end;
 
 { A listening socket at Host (any address when '' or 0.0.0.0 or ::),
@@ -969,6 +991,28 @@ begin
     SetOptInt(Fd, 1, 9, 0);
 end;
 
+{ Linux tcp(7), like Go net/tcpsockopt_unix.go. Check the full word
+  before passing its low four bytes to Linux. Enable after tuning. }
+function TcpTuneKeepAlive(Fd, IdleSec, IntervalSec, Count: Integer): Integer;
+begin
+  Result := -22;
+  if (IdleSec < 1) or (IdleSec > 32767) or (IntervalSec < 1) or
+     (IntervalSec > 32767) or (Count < 1) or (Count > 127) then Exit;
+  Result := TrySetOptInt(Fd, 6, 4, IdleSec);
+  if Result = 0 then Result := TrySetOptInt(Fd, 6, 5, IntervalSec);
+  if Result = 0 then Result := TrySetOptInt(Fd, 6, 6, Count);
+  if Result = 0 then Result := TrySetOptInt(Fd, 1, 9, 1);
+end;
+
+function TcpOutQueue(Fd: Integer): Integer;
+var nr, pending: Integer;
+begin
+  if Amd64 = 1 then nr := 16 else nr := 29;
+  pending := 0;
+  Result := Syscall(nr, Fd, $5411, @pending);
+  if Result = 0 then Result := pending;
+end;
+
 { The kernel's buffers of a socket, TCP or UDP: a datagram server
   under load wants a receive buffer of megabytes, or datagrams are
   dropped while its routine is busy. }
@@ -1072,31 +1116,37 @@ begin
   Result := fd;
 end;
 
-function UdpSendTo(Fd: Integer; const Host: string; Port: Integer; const Data: string): Integer;
-var
-  sa: array[0..27] of Byte;
-  size, n, ip4: Integer;
-  h: string;
+{ Resolve once for a fixed peer as in Go WriteToUDPAddrPort. }
+function UdpDestination(const Host: string; Port: Integer; out Dest: TUdpDestination): Boolean;
+var h: string;
 begin
-  Result := -1;
-  h := Host;
-  if (not HostToV4(h, ip4)) and (not IsV6Text(h)) then
-  begin
-    h := Resolve(h);
-    if h = '' then
-      Exit;
-  end;
-  if not FillSockaddr(h, Port, sa, size) then
-    Exit;
-  n := Length(Data);
-  if n > 65507 then
-    n := 65507;
-  { the socket's send buffer may be full while the routine is ahead of
-    the kernel (a server answering thousands at once): park until it
-    drains, as NetWrite does, instead of losing the datagram }
+  Dest.Size := 0;
+  if (Port < 0) or (Port > 65535) then Exit(False);
+  if (Host <> '') and FillSockaddr(Host, Port, Dest.Address, Dest.Size) then Exit(True);
+  if IsV6Text(Host) then Exit(False);
+  h := Resolve(Host);
+  Result := (h <> '') and FillSockaddr(h, Port, Dest.Address, Dest.Size);
+end;
+
+function UdpSendPacket(Fd: Integer; const Dest: TUdpDestination; const Data: string): Integer;
+begin
+  if (Dest.Size <> 16) and (Dest.Size <> 28) then Exit(-22);
+  if Length(Data) > 65507 then Exit(-90);
   repeat
-    Result := Syscall(SnSendto, Fd, Pointer(Data), n, 0, @sa, size);
+    Result := Syscall(SnSendto, Fd, Pointer(Data), Length(Data), 0, @Dest.Address, Dest.Size);
   until not PasIoRetry(Result, Fd, 4, 0);
+end;
+
+function UdpSendTo(Fd: Integer; const Host: string; Port: Integer; const Data: string): Integer;
+var dest: TUdpDestination;
+begin
+  if not UdpDestination(Host, Port and 65535, dest) then Exit(-1);
+  { Preserve the original UdpSendTo size limit. The prepared API
+    rejects an oversize datagram instead of sending a prefix. }
+  if Length(Data) > 65507 then
+    Result := UdpSendPacket(Fd, dest, Copy(Data, 1, 65507))
+  else
+    Result := UdpSendPacket(Fd, dest, Data);
 end;
 
 { A datagram and where it came from, parking until one comes or until
@@ -1143,6 +1193,26 @@ begin
       a6[i] := sa[8 + i];
     Host := V6ToStr(a6);
   end;
+end;
+
+{ recv(2) MSG_TRUNC returns the entire datagram length on Linux.
+  As in Go internal/poll/fd_unix.go, reuse the caller's slice and
+  retry a nonblocking receive through the poller. No address string. }
+function UdpRecvInto(Fd: Integer; Buf: Pointer; Capacity, Ms: Integer): Integer;
+var deadline: Integer;
+begin
+  Result := -22;
+  if (Capacity < 0) or ((Buf = nil) and (Capacity <> 0)) then Exit;
+  { Zero milliseconds means a poll. A ready datagram needs no clock
+    read and EAGAIN must not enter the scheduler in this case. }
+  deadline := 0;
+  if Ms > 0 then deadline := PasIoDeadline(Ms);
+  repeat
+    Result := Syscall(SnRecvfrom, Fd, Buf, Capacity, $20, 0, 0);
+    if Result >= 0 then Exit;
+    if (Result = -11) and (deadline = 0) then Exit(-110);
+  until not PasIoRetry(Result, Fd, 1, deadline);
+  if Result = -11 then Result := -110;
 end;
 
 { A datagram and where it came from; parks until one comes. }
@@ -1872,7 +1942,7 @@ end;
 { A connection to the socket at Path. A nonblocking connect to a Unix
   socket is made at once, or says EAGAIN while the listener's backlog
   is full: then the routine parks a moment and tries again. }
-function UnixConnect(const Path: string): Integer;
+function ConnectUnixWithin(const Path: string; Deadline: Integer): Integer;
 var
   sa: array[0..109] of Byte;
   fd, n, size, tries: Integer;
@@ -1889,7 +1959,8 @@ begin
     n := Syscall(SnConnect, fd, @sa, size);
     if n >= 0 then
       Break;
-    if (n <> -11) or (tries >= 100) then
+    if (n <> -11) or ((Deadline = 0) and (tries >= 100)) or
+       ((Deadline > 0) and (Nanotime >= Deadline)) then
     begin
       n := Syscall(SnClose, fd);
       Exit;
@@ -1898,6 +1969,16 @@ begin
     Sleep(1);
   end;
   Result := fd;
+end;
+
+function UnixConnect(const Path: string): Integer;
+begin
+  Result := ConnectUnixWithin(Path, 0);
+end;
+
+function UnixConnectMs(const Path: string; Ms: Integer): Integer;
+begin
+  Result := ConnectUnixWithin(Path, PasIoDeadline(Ms));
 end;
 
 { A datagram socket bound at Path ('' for one with no name, which can

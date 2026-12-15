@@ -161,10 +161,10 @@ def check_text(compiler, units, target, runner, work):
     for word in ('stopped at main', 'hello.paslang:', '(pasdbg) help', '(pasdbg) where',
                  'continue', 'hello world', 'the program ended'):
         assert word in console, (word, console)
-    # Repeat the manual's private pathname session. Keep the socket name
-    # short even when a separate build directory has a long absolute path.
+    # Both processes inherit this directory. TemporaryDirectory can
+    # return an absolute path too long for the Unix socket address.
     assert work.stat().st_mode & 0o077 == 0
-    sock = work / 'control'
+    sock = Path(os.path.relpath(work)) / 'control'
     with subprocess.Popen([*runner, demo, '--debug-listen', sock], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env=dict(os.environ, LC_ALL='C')) as server:
         try:

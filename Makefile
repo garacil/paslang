@@ -288,8 +288,8 @@ GOLDEN += strshrink
 GOLDEN_A64 += strshrink
 # P215: UdpRecvFrom and UdpRecvFromMs are one body: an IPv6 sender, an
 # IPv4 one and an empty datagram named alike by both, on both machines.
-GOLDEN += udpfrom
-GOLDEN_A64 += udpfrom
+GOLDEN += udpfrom socketbuffers shmviews
+GOLDEN_A64 += udpfrom socketbuffers shmviews
 # P216: connecting waits as Go's netFD.connect does: slow connects while
 # the listener's queue is full, closed ports, unreachable addresses and
 # a deadline that bounds a name's resolution (check_syscalls.py adds
@@ -1043,6 +1043,7 @@ LIB_UNITS := \
 	src/lib/pastime.paslang \
 	src/lib/pasx11.paslang \
 	src/rtl/sysutils.paslang \
+	src/lib/passhm.paslang \
 	src/lib/passystemd.paslang \
 	src/lib/pashtml.paslang \
 	src/lib/argon2.paslang \
@@ -1069,6 +1070,7 @@ LIB_UNITS := \
 	src/lib/pasurl.paslang \
 	src/lib/pasx509.paslang \
 	src/lib/pastls.paslang \
+	src/lib/paspostgres.paslang \
 	src/lib/pashttp2.paslang \
 	src/lib/pastextproto.paslang \
 	src/lib/pashttp.paslang \
@@ -1543,6 +1545,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
 	@python3 -IB scripts/check_build_tree.py amd64
+	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_dist.py --offline
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
@@ -6939,6 +6942,7 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR) $(QEMU_A64)
 	@python3 -IB scripts/check_build_tree.py arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(A64DIR)" arm64 $(QEMU_A64)

@@ -10227,6 +10227,7 @@ File: paslang.info,  Node: Core library,  Next: Time and ordering,  Prev: Real n
 * Menu:
 
 * Sockets with pasnet::
+* Shared memory with passhm::
 * Service notifications::
 * Testing network servers::
 * HTTP server example::
@@ -10253,6 +10254,7 @@ File: paslang.info,  Node: Core library,  Next: Time and ordering,  Prev: Real n
 * HTTP clients::
 * Reading HTML::
 * Mail::
+* PostgreSQL with paspostgres::
 * SQLite::
 
 Eleven units, the core, are compiled into ‘build/’ (and ‘build/a64/’ for
@@ -10602,7 +10604,7 @@ unit pasroutines (build/pasroutines.pi)’ and ‘Write of a real or a width
 needs the core unit pasfmt’.
 
 
-File: paslang.info,  Node: Sockets with pasnet,  Next: Service notifications,  Up: Core library
+File: paslang.info,  Node: Sockets with pasnet,  Next: Shared memory with passhm,  Up: Core library
 
 16.1 Sockets with pasnet
 ========================
@@ -10676,6 +10678,16 @@ Word - ‘TcpShutdown(fd, how)’
 Word - ‘TcpKeepAlive(fd, on)’
      _What it does_ - the kernel's keep-alive probes
 
+Word - ‘TcpTuneKeepAlive(fd, idleSec, intervalSec, count)’
+     _What it does_ - set idle time and interval (1 to 32767 seconds
+     each), probe count (1 to 127), then enable keepalive on this
+     socket.  Returns 0 or a negative errno.  Earlier options can remain
+     set on failure
+
+Word - ‘TcpOutQueue(fd)’
+     _What it does_ - Linux SIOCOUTQ on an established TCP socket, in
+     bytes, or a negative errno
+
 Word - ‘SockBuffers(fd, recv, send)’
      _What it does_ - the kernel's buffers of a socket, TCP or UDP, 0
      leaves one alone; a datagram server under load wants megabytes
@@ -10696,6 +10708,20 @@ Word - ‘UdpBindAt(host, port)’
 Word - ‘UdpSendTo(fd, host, port, data)’
      _What it does_ - a datagram of up to 65507 bytes to a literal or a
      name
+
+Word - ‘UdpDestination(host, port, dest)’
+     _What it does_ - fill a ‘TUdpDestination’ once for a fixed peer.
+     Use it only on success.  Resolve again to pick up address changes
+
+Word - ‘UdpSendPacket(fd, dest, data)’
+     _What it does_ - send to a prepared destination.  Returns the byte
+     count or a negative error.  Rejects more than 65507 bytes with -90
+
+Word - ‘UdpRecvInto(fd, buf, capacity, ms)’
+     _What it does_ - receive into caller storage and return the
+     original datagram length, even when it exceeds capacity.  Poll once
+     for ‘ms <= 0’.  Returns -110 on timeout or another negative error
+     on failure
 
 Word - ‘UdpRecvFrom(fd, max, host, port)’
      _What it does_ - a datagram and its sender, parking until one
@@ -10737,6 +10763,10 @@ Word - ‘UnixConnect(path)’
      listener's backlog is full the routine parks a moment and tries
      again
 
+Word - ‘UnixConnectMs(path, ms)’
+     _What it does_ - attempt a connection and bound backlog retries in
+     milliseconds.  Returns a descriptor or -1
+
 Word - ‘UnixBind(path)’, ‘UnixSendTo(fd, path, data)’, ‘UnixRecvFrom(fd, max, from)’
      _What it does_ - datagrams: a socket at ‘path’ (‘''’ for one
      without a name), a datagram to a path, a datagram with its sender's
@@ -10769,11 +10799,100 @@ Word - ‘WaitAny(fds, ev, ms)’
 -unix path’ serves the terminal on a Unix socket, its client connecting
 with ‘termd -connect path’.
 
-
-File: paslang.info,  Node: Service notifications,  Next: Testing network servers,  Prev: Sockets with pasnet,  Up: Core library
+*Datagram limits and slow subscribers.*  Use a nonblocking socket from
+‘UdpBindAt’ and keep the writable buffer alive until the call returns.
+‘UdpRecvInto’ uses Linux MSG_TRUNC and allocates no string per packet.
+A zero result means an empty packet.  If the result exceeds the
+capacity, the kernel has consumed the packet and may have copied a
+prefix.  Discard that prefix before passing any data to the parser.
 
-16.2 Service notifications
+     n := UdpRecvInto(fd, @buf[0], SizeOf(buf), 5000);
+     if n > SizeOf(buf) then Inc(oversize)
+     else if n >= 0 then HandlePacket(@buf[0], n)
+     else if n <> -110 then HandleError(n);
+
+‘TcpOutQueue’ includes unsent data and bytes awaiting acknowledgement.
+An acknowledgement only tells you that the peer's TCP stack received the
+data.  The remote application may still have the whole message in its
+receive buffer.  Treat the result as a sample for backpressure.  Check
+for a negative result before comparing it with a byte limit.  See Linux
+tcp(7) (https://man7.org/linux/man-pages/man7/tcp.7.html) and recv(2)
+(https://man7.org/linux/man-pages/man2/recv.2.html).
+
+
+File: paslang.info,  Node: Shared memory with passhm,  Next: Service notifications,  Prev: Sockets with pasnet,  Up: Core library
+
+16.2 Shared memory with passhm
+==============================
+
+‘uses passhm’ maps a Linux file under ‘/dev/shm’.  Supply a single name,
+optionally starting with one slash.  The functions below return zero on
+success and a negative errno on failure.
+
+Call - ‘ShmCreate(name, size, mode, mapping)’
+     _Effect_ - exclusively create a new file, set its size and map it
+     read/write.  Use 384 for octal 0600.  The process umask applies
+
+Call - ‘ShmOpen(name, size, readOnly, mapping)’
+     _Effect_ - map an existing regular file of exactly this size.  Pass
+     True for an independent read-only reader
+
+Call - ‘ShmClose(mapping)’
+     _Effect_ - unmap the full view and clear the record on success
+
+Call - ‘ShmUnlink(name)’
+     _Effect_ - remove the name.  Existing mappings remain valid
+
+Pass an empty ‘TShmView’ for the output.  The descriptor closes after
+mapping.  The view owns ‘Size’ bytes at ‘Data’ and uses MAP_SHARED. Give
+one routine responsibility for closing it.  Never truncate a file under
+a live view.  A ‘Pointer’ into an external mapping survives stack growth
+and collection.  The collector ignores addresses outside its heap and
+does not keep the mapping open.  Stop all users, including routines that
+might resume after waiting, before unmapping.  Keep managed values and
+process addresses out of the file.
+
+Use byte offsets for a packed format.  Check that the entire field lies
+within the view before using a memory word.  For a signed little-endian
+32-bit field at byte 18 of a 23-byte record, read
+‘Int32(LoadLE32(PByte(p) + 18))’.  The unaligned load is ordinary.  For
+a length byte followed by ‘capacity’ bytes, use ‘ShmGetString(p,
+capacity, value)’ and ‘ShmPutString(p, capacity, value)’.  Both require
+space for the whole field, including the length byte.  They return False
+for a capacity outside 0 through 255 or a length larger than the
+capacity.  The writer preserves unused trailing bytes.  Initialize them
+explicitly when the format requires zero padding.
+
+For an aligned word at a raw address, ‘ShmLoad32’ and ‘ShmStore32’ use
+acquire and release ordering.  ‘ShmFetchAdd32(p, delta)’ returns the
+previous value and adds modulo 2 to the power 32.  ‘ShmCas32(p,
+expected, desired)’ returns True on replacement.  The 32-bit words use
+‘UInt32’.  The same four operations ending in ‘64’ use ‘Integer’.  A nil
+or misaligned address raises ‘EArgumentException’.  Align each word to
+its own width in bytes and keep the storage valid for the entire
+operation.
+
+A sequence counter can live in process memory alongside a mapping.  One
+writer increments it before and after the update.  A reader loads the
+counter, retries if odd, copies the fields, calls ‘ShmReadFence’ and
+loads the counter again.  Accept the copy only if both readings match
+and the counter cannot have wrapped during the copy.  A reader in
+another process has no access to this private counter and may see an
+update in progress.  See ‘testdata/shmviews.paslang’.
+
+
+File: paslang.info,  Node: Service notifications,  Next: Testing network servers,  Prev: Shared memory with passhm,  Up: Core library
+
+16.3 Service notifications
 ==========================
+
+For an application with a small INI file,
+‘testdata/servicefiles.paslang’ shows section and key lookup with a
+fallback, whole-line comments and literal values.  The last matching key
+wins.  Its logging routine opens the replacement path with
+‘paslib.FileAppend’ (O_APPEND) after rotation.  It closes the old
+descriptor only if opening the new one succeeded.  Send the reload
+request to the routine that owns the descriptor.
 
 *Telling systemd (1.2.370, P560).*  ‘uses passystemd’ is ‘sd_notify(3)’
 and ‘sd_watchdog_enabled(3)’ over the datagram words above: a service of
@@ -10836,7 +10955,7 @@ machines.
 
 File: paslang.info,  Node: Testing network servers,  Next: HTTP server example,  Prev: Service notifications,  Up: Core library
 
-16.3 Testing network servers
+16.4 Testing network servers
 ============================
 
 The following eight servers each have a ‘-selftest n’ that runs ‘n’
@@ -10877,7 +10996,7 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
 
 File: paslang.info,  Node: HTTP server example,  Next: DNS server example,  Prev: Testing network servers,  Up: Core library
 
-16.4 HTTP server example
+16.5 HTTP server example
 ========================
 
 ‘examples/httpd.paslang’:
@@ -11193,7 +11312,7 @@ File: paslang.info,  Node: HTTP server example,  Next: DNS server example,  Prev
 
 File: paslang.info,  Node: DNS server example,  Next: Terminal server example,  Prev: HTTP server example,  Up: Core library
 
-16.5 DNS server example
+16.6 DNS server example
 =======================
 
 ‘examples/dnsd.paslang’:
@@ -11386,7 +11505,7 @@ File: paslang.info,  Node: DNS server example,  Next: Terminal server example,  
 
 File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  Prev: DNS server example,  Up: Core library
 
-16.6 Terminal server example
+16.7 Terminal server example
 ============================
 
 ‘examples/termd.paslang’:
@@ -11757,7 +11876,7 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
 
 File: paslang.info,  Node: FTP server example,  Next: NTP server example,  Prev: Terminal server example,  Up: Core library
 
-16.7 FTP server example
+16.8 FTP server example
 =======================
 
 An FTP server, RFC 959, with its client in the same program: the control
@@ -12588,7 +12707,7 @@ fetch it back and remove both.
 
 File: paslang.info,  Node: NTP server example,  Next: WebSocket server example,  Prev: FTP server example,  Up: Core library
 
-16.8 NTP server example
+16.9 NTP server example
 =======================
 
 An NTP server, SNTP after RFC 4330 over UDP, with its client: a 48-byte
@@ -12849,8 +12968,8 @@ the clock of this machine (port 123 needs root), and ‘ntpdate -q’ or
 
 File: paslang.info,  Node: WebSocket server example,  Next: Chat server example,  Prev: NTP server example,  Up: Core library
 
-16.9 WebSocket server example
-=============================
+16.10 WebSocket server example
+==============================
 
 A WebSocket server, RFC 6455: the HTTP handshake with the accept key
 from ‘Sha1’ and a base64 written in the program, then frames read by
@@ -13347,7 +13466,7 @@ port path text’ is a client for one frame.
 
 File: paslang.info,  Node: Chat server example,  Next: TCP proxy example,  Prev: WebSocket server example,  Up: Core library
 
-16.10 Chat server example
+16.11 Chat server example
 =========================
 
 A chat: rooms over a line protocol, a reader routine per client and a
@@ -13780,7 +13899,7 @@ a slow reader holds nobody up beyond the size of its channel.  ‘chat
 
 File: paslang.info,  Node: TCP proxy example,  Next: Network waits,  Prev: Chat server example,  Up: Core library
 
-16.11 TCP proxy example
+16.12 TCP proxy example
 =======================
 
 A reverse proxy at the level of TCP: every connection accepted is joined
@@ -14059,7 +14178,7 @@ through as it is.  The self-test puts a small HTTP backend behind it.
 
 File: paslang.info,  Node: Network waits,  Next: Files and processes with paslib,  Prev: TCP proxy example,  Up: Core library
 
-16.12 Waiting for network I/O
+16.13 Waiting for network I/O
 =============================
 
 ‘pasnet’ is written over the compiler's own network words, which every
@@ -14202,7 +14321,7 @@ its own.
 
 File: paslang.info,  Node: Files and processes with paslib,  Next: Signals and file notifications,  Prev: Network waits,  Up: Core library
 
-16.13 Files and processes with paslib
+16.14 Files and processes with paslib
 =====================================
 
 ‘uses paslib’ gives files and processes: ‘ReadFile’, ‘WriteFile’,
@@ -14247,7 +14366,7 @@ strings and paths.
 
 File: paslang.info,  Node: Signals and file notifications,  Next: Routing HTTP requests,  Prev: Files and processes with paslib,  Up: Core library
 
-16.14 Signals and file notifications
+16.15 Signals and file notifications
 ====================================
 
 ‘uses passignal’ gives signals as Go's ‘os/signal’ does (1.1.256, P439).
@@ -14329,7 +14448,7 @@ failures of the watcher's creation and the arithmetic of its deadline.
 
 File: paslang.info,  Node: Routing HTTP requests,  Next: Password hashing with Argon2,  Prev: Signals and file notifications,  Up: Core library
 
-16.15 Routing HTTP requests
+16.16 Routing HTTP requests
 ===========================
 
 ‘uses httpserver’ is an HTTP/1.1 server (1.1.257, P434), as Go's
@@ -14575,7 +14694,7 @@ twin (‘scripts/bench/servers/apisrv.go’).
 
 File: paslang.info,  Node: Password hashing with Argon2,  Next: Ciphers and certificates,  Prev: Routing HTTP requests,  Up: Core library
 
-16.16 Password hashing with Argon2
+16.17 Password hashing with Argon2
 ==================================
 
 ‘uses argon2’ hashes passwords with Argon2 (RFC 9106; 1.1.258, P438), on
@@ -14618,7 +14737,7 @@ and the refusals, on both machines.
 
 File: paslang.info,  Node: Ciphers and certificates,  Next: TLS clients and servers,  Prev: Password hashing with Argon2,  Up: Core library
 
-16.17 Ciphers and certificates
+16.18 Ciphers and certificates
 ==============================
 
 ‘uses pascipher’ has the ciphers TLS needs, in pure paslang (1.1.290,
@@ -14879,7 +14998,7 @@ PEM texts, and ‘x509conc’ has eight routines share one pool.
 
 File: paslang.info,  Node: TLS clients and servers,  Next: HTTP2 streams,  Prev: Ciphers and certificates,  Up: Core library
 
-16.18 TLS clients and servers
+16.19 TLS clients and servers
 =============================
 
 ‘uses pastls’ is a TLS client (1.1.294, P431), Go's ‘crypto/tls’ routine
@@ -15011,6 +15130,26 @@ preference order and read ‘RequestedServerName’ and ‘Protocol’ from the
 resulting stream.  The configuration serves one identity.  TLS 1.3
 rotates its traffic keys before reaching the record limit.
 
+To renew a certificate, load a fresh ‘TTlsServerConfig’ and publish it
+under a lock only after ‘LoadKeyPair’ succeeds.  Take the same lock to
+copy the reference for each accepted connection.  Release it before the
+handshake.  Keep the old configuration alive and unchanged for
+handshakes and streams using it.  One routine may read while another
+writes an established ‘TTlsStream’.  Coordinate shutdown and wait for
+both routines to finish before ‘Dispose’.  See
+‘testdata/tlsrenew.paslang’.
+
+To measure the server on your machine, compile that example as
+‘build/tlsrenew’ and run the following from the source directory.
+
+     PASLANG_MAXPROCS=4 TLS_IDLE_COUNT=2048 python3 -IB scripts/check_tlsrenew.py build/tlsrenew
+
+The test holds three connections as a baseline and measures the
+additional live heap and resident bytes per TLS 1.3 connection, first
+idle and then after traffic.  It uses separate clients, disables tickets
+and collects before sampling.  RSS includes allocator and stack costs.
+Kernel socket buffers are outside these figures.
+
 Set ‘config.SessionTickets := True’ to enable session resumption.  The
 config holds up to 1024 resumable sessions, each valid for up to an
 hour.  Both versions check the SNI and negotiated ALPN against the saved
@@ -15037,7 +15176,7 @@ RFC 7627 (https://www.rfc-editor.org/info/rfc7627), RFC 9325
 
 File: paslang.info,  Node: HTTP2 streams,  Next: Text codecs and time zones,  Prev: TLS clients and servers,  Up: Core library
 
-16.19 Streams and HTTP/2
+16.20 Streams and HTTP/2
 ========================
 
 ‘uses pasconn’ gives TCP and Unix streams the same reads and writes used
@@ -15224,7 +15363,7 @@ key updates of the reading side among them, goes in turn.
 
 File: paslang.info,  Node: Text codecs and time zones,  Next: Reading and writing XML,  Prev: HTTP2 streams,  Up: Core library
 
-16.20 Text codecs and time zones
+16.21 Text codecs and time zones
 ================================
 
 ‘uses pascodec’ has the text codecs a service needs (1.1.260, P435), as
@@ -15296,7 +15435,7 @@ and needs no ‘TZ=Europe/Madrid’ in its environment.
 
 File: paslang.info,  Node: Reading and writing XML,  Next: Compression and archives,  Prev: Text codecs and time zones,  Up: Core library
 
-16.21 Reading and writing XML
+16.22 Reading and writing XML
 =============================
 
 ‘uses pasxml’ reads, edits and writes XML (1.1.263, P426): a reader that
@@ -15471,7 +15610,7 @@ edit leaving every byte outside the edited element as it was.
 
 File: paslang.info,  Node: Compression and archives,  Next: Spreadsheets,  Prev: Reading and writing XML,  Up: Core library
 
-16.22 Compression and archives
+16.23 Compression and archives
 ==============================
 
 ‘uses pasflate’ reads and writes DEFLATE (RFC 1951), zlib (RFC 1950) and
@@ -15609,7 +15748,7 @@ Go's archive/zip (‘testdata/zip’).
 
 File: paslang.info,  Node: Spreadsheets,  Next: PDF documents and forms,  Prev: Compression and archives,  Up: Core library
 
-16.23 Spreadsheets
+16.24 Spreadsheets
 ==================
 
 ‘uses pasxlsx’ fills XLSX workbooks (1.1.265, P436): a book is opened
@@ -15726,7 +15865,7 @@ filled and read the same way.
 
 File: paslang.info,  Node: PDF documents and forms,  Next: HTTP clients,  Prev: Spreadsheets,  Up: Core library
 
-16.24 PDF documents and forms
+16.25 PDF documents and forms
 =============================
 
 ‘uses paspdf’ reads PDF files (1.2.313, P476): their objects, their
@@ -16037,7 +16176,7 @@ signature that covers it stays valid.
 
 File: paslang.info,  Node: HTTP clients,  Next: Reading HTML,  Prev: PDF documents and forms,  Up: Core library
 
-16.25 HTTP clients
+16.26 HTTP clients
 ==================
 
 ‘uses httpclient’ is an HTTP/1.1 client, and ‘pasconn’, ‘pastextproto’,
@@ -16180,7 +16319,7 @@ and diffs what is printed.
 
 File: paslang.info,  Node: Reading HTML,  Next: Mail,  Prev: HTTP clients,  Up: Core library
 
-16.26 Reading HTML
+16.27 Reading HTML
 ==================
 
 ‘uses pashtml’ reads HTML as the HTML Standard of the WHATWG tokenizes
@@ -16248,9 +16387,9 @@ program scrapes: no tree is built, a program reads the tokens itself.
      functions keep no state.
 
 
-File: paslang.info,  Node: Mail,  Next: SQLite,  Prev: Reading HTML,  Up: Core library
+File: paslang.info,  Node: Mail,  Next: PostgreSQL with paspostgres,  Prev: Reading HTML,  Up: Core library
 
-16.27 Mail
+16.28 Mail
 ==========
 
 ‘uses pasmime’, ‘uses passmtp’ and ‘uses pasimap’ are mail (1.1.267,
@@ -16408,9 +16547,91 @@ way.
      ‘SelectMailbox’ and ‘AppendMessage’ (‘CloseMailbox’ is CLOSE).
 
 
-File: paslang.info,  Node: SQLite,  Prev: Mail,  Up: Core library
+File: paslang.info,  Node: PostgreSQL with paspostgres,  Next: SQLite,  Prev: Mail,  Up: Core library
 
-16.28 SQLite
+16.29 PostgreSQL with paspostgres
+=================================
+
+‘uses paspostgres’ supplies a native PostgreSQL protocol 3.0 client.
+Use *one routine per connection*.  Keep the entire transaction on that
+connection and call ‘Disconnect’ in a ‘finally’ block.  This example
+takes a prepared password and a trusted CA bundle from the caller.  The
+two empty values in the first two columns are distinct.
+
+     var opt: TPgOptions; db: TPgConnection; rows: TPgResult; empty: TPgRow;
+     begin
+       opt := Default(TPgOptions);
+       opt.Host := 'db.example.org';
+       opt.Port := 5432;
+       opt.UserName := 'reader';
+       opt.Database := 'catalog';
+       opt.ApplicationName := 'catalog-reader';
+       opt.UseTls := True;
+       opt.RootsPem := caPem;
+       db := TPgConnection.Create;
+       try
+         db.Connect(opt, password, 5000);
+         rows := db.Query('BEGIN READ ONLY', empty, 2000);
+         rows := db.Query('SELECT $1::text, $2::text, ($3::text[])[2]',
+                          [PgNull, PgText(''), PgText('{a,b}')], 2000);
+         if rows.RowCount = 1 then
+           WriteLn(rows.Rows[0][0].IsNull, ' ', rows.Rows[0][2].Text);
+         rows := db.Query('COMMIT', empty, 2000);
+       finally
+         db.Disconnect;
+       end;
+     end;
+
+Set ‘UnixPath’ to the complete Unix socket path to use it in place of
+TCP.  TCP connections enable keepalive.  ‘UseTls’ requires SSLRequest to
+succeed and verifies the certificate for ‘ServerName’ or, by default,
+‘Host’.  Specify the name explicitly for a Unix socket.  A failed TLS
+negotiation closes the connection.  For plaintext transport leave
+‘UseTls’ False only when the transport is trusted.
+
+The client supports trust, MD5, SCRAM-SHA-256 and, only when
+‘AllowCleartext’ is True, cleartext password authentication.  Prefer
+verified TLS and SCRAM. Supply prepared password bytes when Unicode
+SASLprep changes them.  SCRAM verifies the server signature, accepts up
+to one million iterations and does not implement channel binding.  The
+client retains the password for redacting server diagnostics until
+disconnection.  See PostgreSQL SASL authentication
+(https://www.postgresql.org/docs/18/sasl-authentication.html).
+
+Each ‘Query’ sends one SQL statement with positional text parameters and
+unnamed statement and portal names.  Parse, Bind, Describe, Execute and
+Sync complete in one exchange, including under transaction pooling.
+‘PgNull’ represents SQL NULL. ‘PgText('')’ represents a present empty
+string.  Pass a PostgreSQL array literal as one parameter for a cast
+such as ‘$3::text[]’.  Text arguments must be free of NUL bytes.
+‘TPgResult.Columns’ gives column names.  ‘Rows’ and its fields are
+indexed from zero.  Check ‘IsNull’ before using ‘Text’.  ‘RowCount’
+counts returned rows.  ‘CommandTag’ contains the server's command
+completion text.  The client buffers results with a 16 MiB limit per
+message payload and a 64 MiB row budget including field descriptors.  It
+does not stream COPY data or pipeline queries.
+
+‘EPgError’ carries ‘SqlState’, ‘Message’ and ‘Timeout’.  Notices and
+parameter status messages are consumed.  ‘TransactionStatus’ follows
+ReadyForQuery and is I for idle, T in a transaction, E in a failed
+transaction and #0 when disconnected.  Roll back a failed transaction
+before reusing the connection.  ‘Connected’ reports an open transport.
+The next operation detects a peer that has gone away.
+
+Pass a positive millisecond budget to ‘Connect’ and each ‘Query’.  They
+use a single deadline per exchange.  On a query timeout the client
+attempts a separate CancelRequest when a backend key is available,
+allowing up to 250 ms more for that exchange.  It discards the original
+connection even if cancellation fails.  Reconnect explicitly after
+transport failure or timeout.  A timeout does not establish whether a
+write committed.  See PostgreSQL message flow
+(https://www.postgresql.org/docs/18/protocol-flow.html) and
+‘testdata/pgclient.paslang’.
+
+
+File: paslang.info,  Node: SQLite,  Prev: PostgreSQL with paspostgres,  Up: Core library
+
+16.30 SQLite
 ============
 
 ‘uses sqlite’ gives SQLite 3.54.1 in paslang: the library itself,
@@ -20427,11 +20648,11 @@ Subject index
                                                               (line   6)
 * DivMod128:                             Wide arithmetic.     (line  24)
 * DNS server example:                    DNS server example.  (line   6)
-* DnsAnswerA:                            Sockets with pasnet. (line 112)
-* DnsQueryA:                             Sockets with pasnet. (line 112)
-* DnsQuestionName:                       Sockets with pasnet. (line 116)
-* DnsReplyA:                             Sockets with pasnet. (line 116)
-* DnsReplyNx:                            Sockets with pasnet. (line 116)
+* DnsAnswerA:                            Sockets with pasnet. (line 136)
+* DnsQueryA:                             Sockets with pasnet. (line 136)
+* DnsQuestionName:                       Sockets with pasnet. (line 140)
+* DnsReplyA:                             Sockets with pasnet. (line 140)
+* DnsReplyNx:                            Sockets with pasnet. (line 140)
 * Double:                                Types.               (line 160)
 * Double <1>:                            JsonEncode.          (line  98)
 * Double <2>:                            JsonDecode.          (line  27)
@@ -20602,128 +20823,128 @@ Subject index
 * Packages:                              Packages.            (line   6)
 * ParkMarked:                            Runtime words.       (line  74)
 * ParkUnlock:                            Runtime words.       (line  34)
-* PasAdler32:                            Core library.        (line 313)
-* PasCompareByteBase:                    Core library.        (line 233)
-* PasCompareByteCpu:                     Core library.        (line 233)
-* PasCondBroadcast:                      Core library.        (line 120)
-* PasCondSignal:                         Core library.        (line 120)
-* PasCondWait:                           Core library.        (line 120)
-* PasCrc32Base:                          Core library.        (line 321)
-* PasCrc32cBase:                         Core library.        (line 321)
-* PasCrc32cCpu:                          Core library.        (line 321)
-* PasCrc32Cpu:                           Core library.        (line 321)
-* PasF32ToF64:                           Core library.        (line 179)
-* PasF64ToF32:                           Core library.        (line 179)
-* PasFindByteBase:                       Core library.        (line 233)
-* PasFindByteCpu:                        Core library.        (line 233)
-* pasfmt:                                Core library.        (line 156)
-* PasFmtInt:                             Core library.        (line 162)
-* PasFmtQuad:                            Core library.        (line 185)
-* PasFmtReal:                            Core library.        (line 156)
-* PasFmtStr:                             Core library.        (line 162)
-* PasFnv1a32:                            Core library.        (line 313)
-* PasFnv1a64:                            Core library.        (line 313)
-* pashash:                               Core library.        (line 313)
-* PasHeapEmpty:                          Core library.        (line 336)
-* PasHeapLow:                            Core library.        (line 336)
-* PasHeapNew:                            Core library.        (line 336)
-* PasHeapPop:                            Core library.        (line 336)
-* PasHeapPush:                           Core library.        (line 336)
-* PasHex:                                Core library.        (line 313)
-* PasHmacBase:                           Core library.        (line 321)
-* PasHmacCpu:                            Core library.        (line 321)
-* PasIoDeadline:                         Core library.        (line 141)
-* PasIoRead:                             Core library.        (line 141)
-* PasIoRetry:                            Core library.        (line 141)
-* PasIoWrite:                            Core library.        (line 141)
-* pasjson:                               Core library.        (line 274)
-* PasJsonEscIndex:                       Core library.        (line 303)
-* PasJsonEscIndexBase:                   Core library.        (line 303)
-* PasJsonEscIndexCpu:                    Core library.        (line 303)
-* PasJsonEscIndexPlain:                  Core library.        (line 303)
-* PasJsonIndex:                          Core library.        (line 274)
-* PasJsonIndexBase:                      Core library.        (line 291)
-* PasJsonIndexBlocks:                    Core library.        (line 291)
-* PasJsonIndexCpu:                       Core library.        (line 291)
-* PasJsonIndexPlain:                     Core library.        (line 291)
-* PasJsonScanStart:                      Core library.        (line 274)
-* PasMd5:                                Core library.        (line 313)
-* PasMerkleCheckBase:                    Core library.        (line 321)
-* PasMerkleCheckCpu:                     Core library.        (line 321)
-* PasMerkleProofBase:                    Core library.        (line 321)
-* PasMerkleProofCpu:                     Core library.        (line 321)
-* PasMerkleRootBase:                     Core library.        (line 321)
-* PasMerkleRootCpu:                      Core library.        (line 321)
-* PasMurmur3:                            Core library.        (line 313)
-* PasMutexLock:                          Core library.        (line 101)
-* PasMutexTryLock:                       Core library.        (line 101)
-* PasMutexUnlock:                        Core library.        (line 101)
-* PasNetRead:                            Core library.        (line 151)
-* PasNetWrite:                           Core library.        (line 151)
-* pasnum:                                Core library.        (line 192)
-* PasNumAppendF32:                       Core library.        (line 218)
-* PasNumAppendF64:                       Core library.        (line 218)
-* PasNumAppendInt:                       Core library.        (line 218)
-* PasNumAppendUint:                      Core library.        (line 218)
-* PasNumF32:                             Core library.        (line 204)
-* PasNumF64:                             Core library.        (line 204)
-* PasNumI64:                             Core library.        (line 211)
-* PasNumScan:                            Core library.        (line 192)
-* PasNumU64:                             Core library.        (line 211)
-* PasOnceBegin:                          Core library.        (line 126)
-* PasOnceDone:                           Core library.        (line 126)
-* PasOnceEnd:                            Core library.        (line 126)
-* PasParseQuad:                          Core library.        (line 185)
-* PasParseReal:                          Core library.        (line 167)
-* PasParseSingle:                        Core library.        (line 173)
-* PasReadLn:                             Core library.        (line 134)
-* PasReadLnFed:                          Core library.        (line 134)
-* pasroutines:                           Core library.        (line 101)
-* PasRWBeginRead:                        Core library.        (line 108)
-* PasRWEndRead:                          Core library.        (line 108)
-* PasRWLock:                             Core library.        (line 108)
-* PasRWUnlock:                           Core library.        (line 108)
-* PasSha1Base:                           Core library.        (line 321)
-* PasSha1Cpu:                            Core library.        (line 321)
-* PasSha3:                               Core library.        (line 313)
-* PasSipHash:                            Core library.        (line 313)
-* PasStoreAbandon:                       Core library.        (line 348)
-* PasStoreClose:                         Core library.        (line 348)
-* PasStoreDelete:                        Core library.        (line 348)
-* PasStoreGet:                           Core library.        (line 348)
-* PasStoreHas:                           Core library.        (line 348)
-* PasStoreOpen:                          Core library.        (line 348)
-* PasStorePut:                           Core library.        (line 348)
-* PasStoreSync:                          Core library.        (line 348)
-* passtr:                                Core library.        (line 227)
-* PasStrView:                            Core library.        (line 227)
+* PasAdler32:                            Core library.        (line 315)
+* PasCompareByteBase:                    Core library.        (line 235)
+* PasCompareByteCpu:                     Core library.        (line 235)
+* PasCondBroadcast:                      Core library.        (line 122)
+* PasCondSignal:                         Core library.        (line 122)
+* PasCondWait:                           Core library.        (line 122)
+* PasCrc32Base:                          Core library.        (line 323)
+* PasCrc32cBase:                         Core library.        (line 323)
+* PasCrc32cCpu:                          Core library.        (line 323)
+* PasCrc32Cpu:                           Core library.        (line 323)
+* PasF32ToF64:                           Core library.        (line 181)
+* PasF64ToF32:                           Core library.        (line 181)
+* PasFindByteBase:                       Core library.        (line 235)
+* PasFindByteCpu:                        Core library.        (line 235)
+* pasfmt:                                Core library.        (line 158)
+* PasFmtInt:                             Core library.        (line 164)
+* PasFmtQuad:                            Core library.        (line 187)
+* PasFmtReal:                            Core library.        (line 158)
+* PasFmtStr:                             Core library.        (line 164)
+* PasFnv1a32:                            Core library.        (line 315)
+* PasFnv1a64:                            Core library.        (line 315)
+* pashash:                               Core library.        (line 315)
+* PasHeapEmpty:                          Core library.        (line 338)
+* PasHeapLow:                            Core library.        (line 338)
+* PasHeapNew:                            Core library.        (line 338)
+* PasHeapPop:                            Core library.        (line 338)
+* PasHeapPush:                           Core library.        (line 338)
+* PasHex:                                Core library.        (line 315)
+* PasHmacBase:                           Core library.        (line 323)
+* PasHmacCpu:                            Core library.        (line 323)
+* PasIoDeadline:                         Core library.        (line 143)
+* PasIoRead:                             Core library.        (line 143)
+* PasIoRetry:                            Core library.        (line 143)
+* PasIoWrite:                            Core library.        (line 143)
+* pasjson:                               Core library.        (line 276)
+* PasJsonEscIndex:                       Core library.        (line 305)
+* PasJsonEscIndexBase:                   Core library.        (line 305)
+* PasJsonEscIndexCpu:                    Core library.        (line 305)
+* PasJsonEscIndexPlain:                  Core library.        (line 305)
+* PasJsonIndex:                          Core library.        (line 276)
+* PasJsonIndexBase:                      Core library.        (line 293)
+* PasJsonIndexBlocks:                    Core library.        (line 293)
+* PasJsonIndexCpu:                       Core library.        (line 293)
+* PasJsonIndexPlain:                     Core library.        (line 293)
+* PasJsonScanStart:                      Core library.        (line 276)
+* PasMd5:                                Core library.        (line 315)
+* PasMerkleCheckBase:                    Core library.        (line 323)
+* PasMerkleCheckCpu:                     Core library.        (line 323)
+* PasMerkleProofBase:                    Core library.        (line 323)
+* PasMerkleProofCpu:                     Core library.        (line 323)
+* PasMerkleRootBase:                     Core library.        (line 323)
+* PasMerkleRootCpu:                      Core library.        (line 323)
+* PasMurmur3:                            Core library.        (line 315)
+* PasMutexLock:                          Core library.        (line 103)
+* PasMutexTryLock:                       Core library.        (line 103)
+* PasMutexUnlock:                        Core library.        (line 103)
+* PasNetRead:                            Core library.        (line 153)
+* PasNetWrite:                           Core library.        (line 153)
+* pasnum:                                Core library.        (line 194)
+* PasNumAppendF32:                       Core library.        (line 220)
+* PasNumAppendF64:                       Core library.        (line 220)
+* PasNumAppendInt:                       Core library.        (line 220)
+* PasNumAppendUint:                      Core library.        (line 220)
+* PasNumF32:                             Core library.        (line 206)
+* PasNumF64:                             Core library.        (line 206)
+* PasNumI64:                             Core library.        (line 213)
+* PasNumScan:                            Core library.        (line 194)
+* PasNumU64:                             Core library.        (line 213)
+* PasOnceBegin:                          Core library.        (line 128)
+* PasOnceDone:                           Core library.        (line 128)
+* PasOnceEnd:                            Core library.        (line 128)
+* PasParseQuad:                          Core library.        (line 187)
+* PasParseReal:                          Core library.        (line 169)
+* PasParseSingle:                        Core library.        (line 175)
+* PasReadLn:                             Core library.        (line 136)
+* PasReadLnFed:                          Core library.        (line 136)
+* pasroutines:                           Core library.        (line 103)
+* PasRWBeginRead:                        Core library.        (line 110)
+* PasRWEndRead:                          Core library.        (line 110)
+* PasRWLock:                             Core library.        (line 110)
+* PasRWUnlock:                           Core library.        (line 110)
+* PasSha1Base:                           Core library.        (line 323)
+* PasSha1Cpu:                            Core library.        (line 323)
+* PasSha3:                               Core library.        (line 315)
+* PasSipHash:                            Core library.        (line 315)
+* PasStoreAbandon:                       Core library.        (line 350)
+* PasStoreClose:                         Core library.        (line 350)
+* PasStoreDelete:                        Core library.        (line 350)
+* PasStoreGet:                           Core library.        (line 350)
+* PasStoreHas:                           Core library.        (line 350)
+* PasStoreOpen:                          Core library.        (line 350)
+* PasStorePut:                           Core library.        (line 350)
+* PasStoreSync:                          Core library.        (line 350)
+* passtr:                                Core library.        (line 229)
+* PasStrView:                            Core library.        (line 229)
 * Password hashing with Argon2:          Password hashing with Argon2.
                                                               (line   6)
 * Password-based derived keys:           Password-based derived keys.
                                                               (line   6)
-* pastree:                               Core library.        (line 336)
-* PasTreeBound:                          Core library.        (line 336)
-* PasTreeClear:                          Core library.        (line 336)
-* PasTreeDelete:                         Core library.        (line 336)
-* PasTreeGet:                            Core library.        (line 336)
-* PasTreeJoin:                           Core library.        (line 336)
-* PasTreeKeyAt:                          Core library.        (line 336)
-* PasTreeNew:                            Core library.        (line 336)
-* PasTreePop:                            Core library.        (line 336)
-* PasTreePut:                            Core library.        (line 336)
-* PasTreeRank:                           Core library.        (line 336)
-* PasTreeSplit:                          Core library.        (line 336)
-* PasTreeStep:                           Core library.        (line 336)
-* PasUtf8BlocksBase:                     Core library.        (line 264)
-* PasUtf8BlocksCpu:                      Core library.        (line 264)
-* PasUtf8End:                            Core library.        (line 256)
-* PasUtf8Feed:                           Core library.        (line 256)
-* PasUtf8Plain:                          Core library.        (line 264)
-* PasUtf8Start:                          Core library.        (line 256)
-* PasUtf8Valid:                          Core library.        (line 243)
-* PasWaitGroupAdd:                       Core library.        (line 114)
-* PasWaitGroupDone:                      Core library.        (line 114)
-* PasWaitGroupWait:                      Core library.        (line 114)
+* pastree:                               Core library.        (line 338)
+* PasTreeBound:                          Core library.        (line 338)
+* PasTreeClear:                          Core library.        (line 338)
+* PasTreeDelete:                         Core library.        (line 338)
+* PasTreeGet:                            Core library.        (line 338)
+* PasTreeJoin:                           Core library.        (line 338)
+* PasTreeKeyAt:                          Core library.        (line 338)
+* PasTreeNew:                            Core library.        (line 338)
+* PasTreePop:                            Core library.        (line 338)
+* PasTreePut:                            Core library.        (line 338)
+* PasTreeRank:                           Core library.        (line 338)
+* PasTreeSplit:                          Core library.        (line 338)
+* PasTreeStep:                           Core library.        (line 338)
+* PasUtf8BlocksBase:                     Core library.        (line 266)
+* PasUtf8BlocksCpu:                      Core library.        (line 266)
+* PasUtf8End:                            Core library.        (line 258)
+* PasUtf8Feed:                           Core library.        (line 258)
+* PasUtf8Plain:                          Core library.        (line 266)
+* PasUtf8Start:                          Core library.        (line 258)
+* PasUtf8Valid:                          Core library.        (line 245)
+* PasWaitGroupAdd:                       Core library.        (line 116)
+* PasWaitGroupDone:                      Core library.        (line 116)
+* PasWaitGroupWait:                      Core library.        (line 116)
 * Pause:                                 Runtime words.       (line  21)
 * Pbkdf2HmacSha1:                        The algorithms.      (line  86)
 * Pbkdf2HmacSha256:                      The algorithms.      (line  86)
@@ -20733,6 +20954,8 @@ Subject index
 * Pointers and views:                    Pointers and views.  (line   6)
 * Poly:                                  Real numbers.        (line 203)
 * PopCount:                              Bit words.           (line  54)
+* PostgreSQL with paspostgres:           PostgreSQL with paspostgres.
+                                                              (line   6)
 * Power:                                 Real numbers.        (line 173)
 * Prefetch:                              Memory words.        (line  14)
 * PrefetchWrite:                         Memory words.        (line  14)
@@ -20774,7 +20997,7 @@ Subject index
 * r.Skip:                                Streams.             (line  55)
 * r.Token:                               Streams.             (line  51)
 * r.Value:                               Streams.             (line  55)
-* RaiseFdLimit:                          Sockets with pasnet. (line 107)
+* RaiseFdLimit:                          Sockets with pasnet. (line 131)
 * Reading:                               Reading.             (line   6)
 * Reading and writing XML:               Reading and writing XML.
                                                               (line   6)
@@ -20815,15 +21038,15 @@ Subject index
 * ScaledValue:                           Exact decimal Currency.
                                                               (line  69)
 * SdJournalStderr:                       Service notifications.
-                                                              (line  33)
+                                                              (line  41)
 * SdNotify:                              Service notifications.
-                                                              (line  11)
+                                                              (line  19)
 * SdNotifyTo:                            Service notifications.
-                                                              (line  20)
+                                                              (line  28)
 * SdWatchdogOf:                          Service notifications.
-                                                              (line  29)
+                                                              (line  37)
 * SdWatchdogUsec:                        Service notifications.
-                                                              (line  23)
+                                                              (line  31)
 * Sec:                                   Real numbers.        (line  98)
 * Security:                              Security.            (line   6)
 * Service notifications:                 Service notifications.
@@ -20839,15 +21062,17 @@ Subject index
                                                               (line  28)
 * Sha1:                                  The algorithms.      (line  25)
 * Sha224:                                The algorithms.      (line  38)
-* Sha224 <1>:                            Core library.        (line 321)
+* Sha224 <1>:                            Core library.        (line 323)
 * Sha256:                                The algorithms.      (line  38)
-* Sha256 <1>:                            Core library.        (line 321)
+* Sha256 <1>:                            Core library.        (line 323)
 * Sha3_224:                              The algorithms.      (line  63)
 * Sha3_512:                              The algorithms.      (line  63)
 * Sha384:                                The algorithms.      (line  50)
-* Sha384 <1>:                            Core library.        (line 321)
+* Sha384 <1>:                            Core library.        (line 323)
 * Sha512:                                The algorithms.      (line  50)
-* Sha512 <1>:                            Core library.        (line 321)
+* Sha512 <1>:                            Core library.        (line 323)
+* Shared memory with passhm:             Shared memory with passhm.
+                                                              (line   6)
 * Sharing:                               Sharing.             (line   6)
 * ShiftLeft:                             Rotations.           (line  53)
 * ShiftLeftToCarry:                      Rotations.           (line  67)
@@ -20866,7 +21091,7 @@ Subject index
 * SipHash:                               The algorithms.      (line 159)
 * SizeInt:                               Types.               (line 121)
 * SmallInt:                              Types.               (line 126)
-* SockBuffers:                           Sockets with pasnet. (line  75)
+* SockBuffers:                           Sockets with pasnet. (line  85)
 * Sockets with pasnet:                   Sockets with pasnet. (line   6)
 * Speed:                                 Speed.               (line   6)
 * SpinLock:                              Runtime words.       (line  24)
@@ -20908,10 +21133,12 @@ Subject index
 * TcpKeepAlive:                          Sockets with pasnet. (line  72)
 * TcpListenAt:                           Sockets with pasnet. (line  45)
 * TcpLocal:                              Sockets with pasnet. (line  64)
+* TcpOutQueue:                           Sockets with pasnet. (line  81)
 * TcpPeer:                               Sockets with pasnet. (line  64)
-* TcpReadLine:                           Sockets with pasnet. (line  79)
-* TcpReadN:                              Sockets with pasnet. (line  85)
+* TcpReadLine:                           Sockets with pasnet. (line  89)
+* TcpReadN:                              Sockets with pasnet. (line  95)
 * TcpShutdown:                           Sockets with pasnet. (line  68)
+* TcpTuneKeepAlive:                      Sockets with pasnet. (line  75)
 * TDateTime:                             JsonDecode.          (line  83)
 * Terminal server example:               Terminal server example.
                                                               (line   6)
@@ -20944,25 +21171,29 @@ Subject index
                                                               (line  69)
 * TryStrToCurr:                          Exact decimal Currency.
                                                               (line  39)
-* UdpBindAt:                             Sockets with pasnet. (line  89)
-* UdpRecvFrom:                           Sockets with pasnet. (line  96)
-* UdpRecvFromMs:                         Sockets with pasnet. (line 102)
-* UdpSendTo:                             Sockets with pasnet. (line  92)
+* UdpBindAt:                             Sockets with pasnet. (line  99)
+* UdpDestination:                        Sockets with pasnet. (line 106)
+* UdpRecvFrom:                           Sockets with pasnet. (line 120)
+* UdpRecvFromMs:                         Sockets with pasnet. (line 126)
+* UdpRecvInto:                           Sockets with pasnet. (line 114)
+* UdpSendPacket:                         Sockets with pasnet. (line 110)
+* UdpSendTo:                             Sockets with pasnet. (line 102)
 * UInt16:                                Types.               (line 126)
 * UInt32:                                Types.               (line 126)
 * UInt64:                                Types.               (line 121)
 * UInt8:                                 Types.               (line 126)
-* UnixBind:                              Sockets with pasnet. (line 136)
-* UnixClose:                             Sockets with pasnet. (line 153)
-* UnixConnect:                           Sockets with pasnet. (line 131)
-* UnixListen:                            Sockets with pasnet. (line 126)
-* UnixPair:                              Sockets with pasnet. (line 141)
-* UnixPeer:                              Sockets with pasnet. (line 145)
-* UnixRecvFd:                            Sockets with pasnet. (line 149)
-* UnixRecvFrom:                          Sockets with pasnet. (line 136)
-* UnixSendFd:                            Sockets with pasnet. (line 149)
-* UnixSendTo:                            Sockets with pasnet. (line 136)
-* UnixUnlink:                            Sockets with pasnet. (line 153)
+* UnixBind:                              Sockets with pasnet. (line 164)
+* UnixClose:                             Sockets with pasnet. (line 181)
+* UnixConnect:                           Sockets with pasnet. (line 155)
+* UnixConnectMs:                         Sockets with pasnet. (line 160)
+* UnixListen:                            Sockets with pasnet. (line 150)
+* UnixPair:                              Sockets with pasnet. (line 169)
+* UnixPeer:                              Sockets with pasnet. (line 173)
+* UnixRecvFd:                            Sockets with pasnet. (line 177)
+* UnixRecvFrom:                          Sockets with pasnet. (line 164)
+* UnixSendFd:                            Sockets with pasnet. (line 177)
+* UnixSendTo:                            Sockets with pasnet. (line 164)
+* UnixUnlink:                            Sockets with pasnet. (line 181)
 * unknown:                               JsonEncode.          (line  61)
 * VAdd16:                                Vectors.             (line  30)
 * VAdd32:                                Vectors.             (line  30)
@@ -21050,7 +21281,7 @@ Subject index
 * w.Options:                             Streams.             (line  88)
 * w.Token:                               Streams.             (line  75)
 * wait:                                  Debugger console.    (line  93)
-* WaitAny:                               Sockets with pasnet. (line 157)
+* WaitAny:                               Sockets with pasnet. (line 185)
 * WaitFd:                                Network waits.       (line  43)
 * WaitFront:                             Runtime words.       (line  65)
 * waitgroup:                             Synchronization.     (line 125)
@@ -21145,49 +21376,51 @@ Node: Hashing anything414760
 Node: How the words are made420705
 Node: Real numbers422040
 Node: Core library436405
-Node: Sockets with pasnet454231
-Node: Service notifications462437
-Node: Testing network servers465519
-Node: HTTP server example467947
-Node: DNS server example477743
-Node: Terminal server example483218
-Node: FTP server example493811
-Node: NTP server example519443
-Node: WebSocket server example527897
-Node: Chat server example543073
-Node: TCP proxy example555334
-Node: Network waits563390
-Node: Files and processes with paslib571284
-Node: Signals and file notifications574257
-Node: Routing HTTP requests579565
-Node: Password hashing with Argon2594699
-Node: Ciphers and certificates597297
-Node: TLS clients and servers614388
-Node: HTTP2 streams622089
-Node: Text codecs and time zones633116
-Node: Reading and writing XML638082
-Node: Compression and archives650376
-Node: Spreadsheets659774
-Node: PDF documents and forms667844
-Node: HTTP clients689344
-Node: Reading HTML699552
-Node: Mail704361
-Node: SQLite715517
-Node: Time and ordering723835
-Node: SysUtils735679
-Node: API design inventory735877
-Node: Exact decimal Currency784347
-Node: Dates and times789610
-Node: Runtime794807
-Node: Runtime words830419
-Node: Debugging834955
-Node: Debugger console845974
-Node: Differences851573
-Node: Reserved words873010
-Node: Commands884480
-Node: Reproducible builds895069
-Node: GNU Free Documentation License899375
-Node: Index924383
+Node: Sockets with pasnet454293
+Node: Shared memory with passhm464841
+Node: Service notifications468031
+Node: Testing network servers471552
+Node: HTTP server example473980
+Node: DNS server example483776
+Node: Terminal server example489251
+Node: FTP server example499844
+Node: NTP server example525476
+Node: WebSocket server example533930
+Node: Chat server example549108
+Node: TCP proxy example561369
+Node: Network waits569425
+Node: Files and processes with paslib577319
+Node: Signals and file notifications580292
+Node: Routing HTTP requests585600
+Node: Password hashing with Argon2600734
+Node: Ciphers and certificates603332
+Node: TLS clients and servers620423
+Node: HTTP2 streams629197
+Node: Text codecs and time zones640224
+Node: Reading and writing XML645190
+Node: Compression and archives657484
+Node: Spreadsheets666882
+Node: PDF documents and forms674952
+Node: HTTP clients696452
+Node: Reading HTML706660
+Node: Mail711469
+Node: PostgreSQL with paspostgres722646
+Node: SQLite726820
+Node: Time and ordering735161
+Node: SysUtils747005
+Node: API design inventory747203
+Node: Exact decimal Currency795673
+Node: Dates and times800936
+Node: Runtime806133
+Node: Runtime words841745
+Node: Debugging846281
+Node: Debugger console857300
+Node: Differences862899
+Node: Reserved words884336
+Node: Commands895806
+Node: Reproducible builds906395
+Node: GNU Free Documentation License910701
+Node: Index935709
 
 End Tag Table
 

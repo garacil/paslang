@@ -1,0 +1,128 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program shmviews;
+uses passhm, sysutils;
+var
+  seq: array[0..65536] of UInt32;
+  count, writer, readers, bad: Integer;
+  mapping, other: TShmView;
+  name, s: string;
+  workers: WaitGroup;
+
+procedure Reader;
+var first, last: UInt32; a, b: Integer;
+begin
+  AtomicAdd(@readers, 1);
+  repeat
+    first := ShmLoad32(@seq[65535]);
+    if (first and 1) = 0 then
+    begin
+      a := LoadLE32(PByte(other.Data) + 1);
+      b := LoadLE32(PByte(other.Data) + 5);
+      ShmReadFence;
+      last := ShmLoad32(@seq[65535]);
+      if (first = last) and (a <> b) then AtomicAdd(@bad, 1);
+    end;
+    ShmFetchAdd32(@seq[0], 1);
+    ShmFetchAdd64(@count, 1);
+    Yield;
+  until AtomicLoad(writer) <> 0;
+  workers.Done;
+end;
+
+procedure Grow(P: Pointer; Level: Integer);
+var bytes: array[0..1023] of Byte; collected: Integer;
+begin
+  bytes[Level] := Byte(Level);
+  if Level = 0 then collected := GcCollect
+  else Grow(P, Level-1);
+  if (bytes[Level] <> Level) or (PByte(P)^ <> 77) then Halt(20);
+end;
+
+procedure Exercise;
+var i: Integer; spare: TShmView; p: Pointer; failed: Boolean;
+begin
+  if ShmCreate(name, 4096, 384, spare) <> -17 then Halt(2);
+  if ShmOpen(name, 4097, True, spare) <> -22 then Halt(3);
+  if ShmOpen(name, 4096, True, other) <> 0 then Halt(4);
+  try
+    p := PByte(mapping.Data) + 11;
+    PByte(p)^ := 77;
+    Grow(PByte(other.Data) + 11, 64);
+    if not ShmPutString(p, 3, 'a'#0'b') then Halt(5);
+    if ShmPutString(p, 3, 'long') then Halt(6);
+    if not ShmGetString(p, 3, s) or (s <> 'a'#0'b') then Halt(7);
+    PByte(p)^ := 4;
+    if ShmGetString(p, 3, s) then Halt(8);
+    StoreLE32(PByte(mapping.Data)+18, $FFFFFFFF);
+    if Int32(LoadLE32(PByte(other.Data)+18)) <> -1 then Halt(9);
+    ShmStore32(@seq[65536], $ABCDEF01);
+    ShmStore32(@seq[65535], $FFFFFFFF);
+    if ShmFetchAdd32(@seq[65535], 1) <> $FFFFFFFF then Halt(10);
+    if not ShmCas32(@seq[65535], 0, 2) or ShmCas32(@seq[65535], 0, 1) then Halt(11);
+    ShmStore64(@count, -5);
+    if ShmFetchAdd64(@count, 7) <> -5 then Halt(12);
+    if not ShmCas64(@count, 2, 0) or ShmCas64(@count, 2, 1) then Halt(13);
+    failed := False;
+    try
+      ShmStore32(PByte(mapping.Data)+1, 0);
+    except
+      on E: EArgumentException do failed := True;
+    end;
+    if not failed then Halt(14);
+    workers.Add(4);
+    for i := 1 to 4 do pas Reader;
+    while AtomicLoad(readers) < 4 do Yield;
+    for i := 1 to 2048 do
+    begin
+      ShmFetchAdd32(@seq[65535], 1);
+      StoreLE32(PByte(mapping.Data)+1, i);
+      if (i and 31) = 0 then Yield;
+      StoreLE32(PByte(mapping.Data)+5, i);
+      ShmFetchAdd32(@seq[65535], 1);
+    end;
+    AtomicStore(writer, 1);
+    workers.Wait;
+    if (bad <> 0) or (count < 4) or (ShmLoad64(@count) <> ShmLoad32(@seq[0])) or
+       (seq[65536] <> $ABCDEF01) or (seq[65535] <> 4098) then Halt(15);
+  finally
+    if ShmClose(other) <> 0 then Halt(16);
+  end;
+end;
+
+{ A separate process owns the file and keeps its mapping throughout. }
+procedure External(const SharedName: string);
+var window: TShmView; i: Integer;
+begin
+  if Pos('paslang-', SharedName) <> 1 then Halt(28);
+  for i := 1 to 64 do
+  begin
+    if ShmOpen(SharedName, 4096, True, window) <> 0 then Halt(22);
+    if Int32(LoadLE32(PByte(window.Data)+18)) <> -2147483648 then Halt(23);
+    if ShmClose(window) <> 0 then Halt(24);
+  end;
+  if ShmOpen(SharedName, 4096, False, window) <> 0 then Halt(25);
+  StoreLE32(PByte(window.Data)+18, $7FFFFFFF);
+  if ShmClose(window) <> 0 then Halt(26);
+  if (window.Data <> nil) or (window.Size <> 0) or (ShmClose(window) <> -22) then Halt(27);
+  WriteLn('ok');
+end;
+
+begin
+  if ParamCount > 0 then
+  begin
+    External(ParamStr(1));
+    Exit;
+  end;
+  if ShmCreate('../bad', 1, 384, mapping) <> -22 then Halt(17);
+  name := 'paslang-test-' + IntToStr(Nanotime);
+  if ShmCreate(name, 4096, 384, mapping) <> 0 then Halt(1);
+  try
+    Exercise;
+  finally
+    if ShmUnlink(name) <> 0 then Halt(18);
+    if ShmClose(mapping) <> 0 then Halt(19);
+  end;
+  if ShmOpen(name, 4096, True, mapping) <> -2 then Halt(21);
+  WriteLn('ok');
+end.

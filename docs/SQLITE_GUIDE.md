@@ -798,6 +798,25 @@ program can use one file together. The usual care applies: not over a network
 file system, and the file with its `-journal` or `-wal` is the database, so copy or
 move them together.
 
+**Rollback journals and a slow device.** With
+`PRAGMA journal_mode=DELETE` and `PRAGMA locking_mode=EXCLUSIVE`,
+a connection can keep its locks between transactions. Expect a second
+process, including the SQLite shell, to report a busy database while
+that lock is held. Close the owner to release it. Keep a hot journal
+with its database for recovery. Use the backup interface on a live
+connection and check both the final step and finish result.
+`scripts/check_sqlrollback.py` exercises crash recovery, contention,
+release and restoration against C SQLite on local files.
+
+The Linux VFS uses `Syscall` for positional reads and writes. If a
+kernel read blocks a worker thread, the runtime can give its scheduler
+processor to another worker. A waiting routine can therefore time out
+even with one processor. Keep the connection and buffers with their
+original owner until the operation returns. A five-second caller
+deadline cannot interrupt a hard NFS read. Scheduler progress gives
+no assurance of remote cache consistency, locking or crash recovery.
+See [SQLite over a network](https://www.sqlite.org/useovernet.html).
+
 ## 5. Memory
 
 A connection holds a page cache, and the pages in it are paslang memory, the

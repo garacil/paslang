@@ -1,0 +1,101 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program socketbuffers;
+uses pasnet, pasheap;
+
+procedure Datagram(const Host: string);
+var
+  r, s, n, k: Integer;
+  buf: array[0..4097] of Byte;
+  data: string;
+  dest: TUdpDestination;
+  before, after: TGcStats;
+begin
+  r := UdpBindAt(Host, 0);
+  s := UdpBindAt(Host, 0);
+  if (r < 0) or (s < 0) then Halt(1);
+  if UdpRecvInto(r, @buf[1], 4096, 10) <> -110 then Halt(2);
+  if UdpRecvInto(r, nil, 1, 0) <> -22 then Halt(3);
+  if not UdpDestination(Host, UdpPort(r), dest) then Halt(19);
+  for k := 0 to 2 do
+  begin
+    n := k;
+    if k > 0 then n := 4095 + k;
+    SetLength(data, n);
+    if n > 0 then FillChar(data[1], n, 88);
+    FillChar(buf, SizeOf(buf), 91);
+    if UdpSendPacket(s, dest, data) <> n then Halt(4);
+    if UdpRecvInto(r, @buf[1], 4096, 1000) <> n then Halt(5);
+    if (buf[0] <> 91) or (buf[4097] <> 91) then Halt(6);
+    if (n = 0) and (buf[1] <> 91) then Halt(7);
+    if (n > 0) and ((buf[1] <> 88) or (buf[4096] <> 88)) then Halt(8);
+  end;
+  if UdpRecvInto(r, nil, 0, 0) <> -110 then Halt(20);
+  if UdpSendPacket(s, dest, 'x') <> 1 then Halt(21);
+  if UdpRecvInto(r, nil, 0, 0) <> 1 then Halt(22);
+  SetLength(data, 65508);
+  if UdpSendPacket(s, dest, data) <> -90 then Halt(23);
+  if UdpRecvInto(r, @buf[1], 4096, 0) <> -110 then Halt(24);
+  SetLength(data, 4096);
+  GcReadStats(before);
+  for k := 1 to 512 do
+  begin
+    if UdpSendPacket(s, dest, data) <> 4096 then Halt(25);
+    if UdpRecvInto(r, @buf[1], 4096, 0) <> 4096 then Halt(26);
+  end;
+  GcReadStats(after);
+  if (after.AllocatedBytes <> before.AllocatedBytes) or
+     (after.Cycles <> before.Cycles) then Halt(27);
+  UdpClose(s);
+  UdpClose(r);
+end;
+
+function Option(Fd, Level, Key: Integer): Integer;
+var size, nr: Integer;
+begin
+  size := 4;
+  Result := 0;
+  if Amd64 = 1 then nr := 55 else nr := 209;
+  if Syscall(nr, Fd, Level, Key, @Result, @size) <> 0 then Halt(9);
+end;
+
+var
+  listener, peer, fd, i, limit, queued, sent: Integer;
+  data: string;
+begin
+  Datagram('127.0.0.1');
+  Datagram('::1');
+  listener := TcpListenAt('127.0.0.1', 0, 4);
+  peer := TcpConnectToMs('127.0.0.1', TcpPort(listener), 1000);
+  if peer < 0 then Halt(10);
+  fd := TcpAccept(listener);
+  if TcpTuneKeepAlive(fd, 10, 2, 4) <> 0 then Halt(11);
+  if (Option(fd, 1, 9) <> 1) or (Option(fd, 6, 4) <> 10) or
+     (Option(fd, 6, 5) <> 2) or (Option(fd, 6, 6) <> 4) then Halt(12);
+  if (TcpTuneKeepAlive(fd, 0, 2, 4) <> -22) or
+     (TcpTuneKeepAlive(-1, 10, 2, 4) >= 0) or (TcpOutQueue(-1) >= 0) then Halt(13);
+  if TcpOutQueue(fd) <> 0 then Halt(14);
+  SockBuffers(peer, 4096, 0);
+  SockBuffers(fd, 0, 2097152);
+  SetLength(data, 65536);
+  FillChar(data[1], Length(data), 77);
+  { Linux clamps SO_SNDBUF to the host's maximum. Check both marks
+    when possible, and still check accounting on small CI machines. }
+  limit := Option(fd, 1, 7);
+  sent := 0;
+  queued := 0;
+  for i := 1 to 24 do
+  begin
+    if (i > 1) and (sent + 65536 > limit div 2) then Break;
+    if PasIoWrite(fd, @data[1], Length(data), PasIoDeadline(2000)) <> Length(data) then Halt(15);
+    Inc(sent, Length(data));
+    queued := TcpOutQueue(fd);
+    if (queued < 0) or (queued > sent) then Halt(16);
+    if (i = 8) and (queued <= 262144) then Halt(17);
+  end;
+  if (sent >= 1572864) and (queued <= 1048576) then Halt(18);
+  TcpClose(peer);
+  TcpClose(fd);
+  TcpClose(listener);
+  WriteLn('ok');
+end.

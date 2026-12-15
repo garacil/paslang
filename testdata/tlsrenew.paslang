@@ -1,0 +1,83 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program tlsrenew;
+uses sysutils, pasnet, pasconn, pastls, pasheap;
+var
+  listener, accepted, active, finished, limit: Integer;
+  config: TTlsServerConfig;
+  gate: mutex;
+  command: string;
+  stats: TGcStats;
+
+function Publish(const Cert, Key: string): Boolean;
+var cfg: TTlsServerConfig; err: string;
+begin
+  cfg := TTlsServerConfig.Create;
+  cfg.MinVersion := TlsVersion13;
+  cfg.SessionTickets := False;
+  Result := cfg.LoadKeyPair(GetFileAsString(Cert, 65536), GetFileAsString(Key, 65536), err);
+  if Result then
+    lock gate do config := cfg;
+end;
+
+procedure Session(Fd: Integer; Snapshot: TTlsServerConfig);
+var stream: TTlsStream; err, part: string; sending: WaitGroup;
+  procedure WriteSide;
+  var i: Integer;
+  begin
+    for i := 1 to 8 do
+      if not stream.WriteAll('reply', PasIoDeadline(10000)) then Halt(8);
+    sending.Done;
+  end;
+begin
+  stream := TlsServer(TTcpStream.Create(Fd), Snapshot, PasIoDeadline(30000), err);
+  if stream = nil then Halt(4);
+  if stream.Version <> TlsVersion13 then Halt(5);
+  AtomicAdd(@active, 1);
+  if stream.ReadSome(1, PasIoDeadline(300000), part) = 1 then
+  begin
+    if part <> 'a' then Halt(6);
+    sending.Add(1);
+    pas WriteSide;
+    if (stream.ReadSome(1, PasIoDeadline(30000), part) <> 1) or (part <> 'b') then Halt(7);
+    sending.Wait;
+    if stream.ReadSome(1, PasIoDeadline(300000), part) > 0 then Halt(9);
+  end;
+  stream.Dispose;
+  AtomicAdd(@active, -1);
+  AtomicAdd(@finished, 1);
+end;
+
+procedure AcceptAll;
+var fd: Integer; snapshot: TTlsServerConfig;
+begin
+  while True do
+  begin
+    fd := TcpAccept(listener);
+    if fd < 0 then Exit;
+    lock gate do snapshot := config;
+    AtomicAdd(@accepted, 1);
+    pas Session(fd, snapshot);
+  end;
+end;
+
+begin
+  limit := RaiseFdLimit;
+  if not Publish(ParamStr(1), ParamStr(2)) then Halt(1);
+  listener := TcpListenAt('127.0.0.1', 0, 256);
+  if listener < 0 then Halt(2);
+  pas AcceptAll;
+  WriteLn(TcpPort(listener));
+  repeat
+    ReadLn(command);
+    if command = 'bad' then WriteLn(Publish(ParamStr(3), ParamStr(2)))
+    else if command = 'rotate' then WriteLn(Publish(ParamStr(3), ParamStr(4)))
+    else if command = 'stats' then
+    begin
+      GcCollect;
+      GcReadStats(stats);
+      WriteLn(AtomicLoad(accepted), ' ', AtomicLoad(active), ' ', AtomicLoad(finished), ' ', stats.LiveBytes);
+    end;
+  until command = 'stop';
+  TcpClose(listener);
+end.

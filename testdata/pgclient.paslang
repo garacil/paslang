@@ -1,0 +1,113 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program pgclient;
+uses paspostgres, sysutils;
+var
+  db: TPgConnection;
+  opt: TPgOptions;
+  resultSet: TPgResult;
+  mode, secret: string;
+  failed: Boolean;
+  noParams: TPgRow;
+
+procedure Execute(const Sql, Tag: string; Status: Char);
+begin
+  resultSet := db.Query(Sql, noParams, 5000);
+  if (resultSet.CommandTag <> Tag) or (db.TransactionStatus <> Status) then Halt(10);
+end;
+
+begin
+  mode := ParamStr(1);
+  opt.Host := '127.0.0.1';
+  opt.Port := StrToInt(ParamStr(2));
+  opt.Database := 'postgres';
+  opt.UserName := ParamStr(3);
+  opt.ApplicationName := 'paslang-test';
+  opt.AllowCleartext := mode = 'password';
+  secret := 'synthetic-only';
+  if mode = 'unix' then opt.UnixPath := ParamStr(4);
+  if (mode = 'tls') or (mode = 'wrongname') then
+  begin
+    opt.UseTls := True;
+    opt.RootsPem := GetFileAsString(ParamStr(4), 65536);
+    opt.ServerName := 'localhost';
+    if mode = 'wrongname' then opt.ServerName := 'wrong.invalid';
+  end;
+  db := TPgConnection.Create;
+  try
+    try
+      if mode = 'late' then db.Connect(opt, secret, 200)
+      else db.Connect(opt, secret, 5000);
+    except
+      on E: EPgError do
+      begin
+        if (Pos(secret, E.Message) <> 0) or db.Connected then Halt(20);
+        if mode = 'late' then
+        begin
+          if not E.Timeout or (db.TransactionStatus <> #0) then Halt(24);
+          WriteLn('timeout');
+          Exit;
+        end;
+        if mode = 'denied' then
+        begin
+          if (E.SqlState <> '28000') or (E.Message = '') then Halt(25);
+          WriteLn('denied');
+          Exit;
+        end;
+        if (mode = 'wrongname') or (mode = 'refuse') or (mode = 'invalid') then
+        begin
+          WriteLn('refused');
+          Exit;
+        end;
+        WriteLn('connect error ', E.SqlState, ' ', E.Message);
+        Halt(21);
+      end;
+    end;
+    if (mode = 'wrongname') or (mode = 'refuse') or (mode = 'invalid') then Halt(22);
+    if (mode = 'dead') or (mode = 'malformed') then
+    begin
+      failed := False;
+      try
+        Execute('SELECT 1', 'SELECT 1', 'I');
+      except
+        on E: EPgError do failed := (E.SqlState = '08006') or (E.SqlState = '08P01');
+      end;
+      if not failed or db.Connected then Halt(23);
+      WriteLn('discarded');
+      Exit;
+    end;
+    Execute('BEGIN READ ONLY', 'BEGIN', 'T');
+    resultSet := db.Query('SELECT $1::text AS a, $2::text AS b, ($3::text[])[2] AS c',
+                          [PgNull, PgText(''), PgText('{a,b}')], 5000);
+    if (resultSet.RowCount <> 1) or (Length(resultSet.Rows) <> 1) or
+       (resultSet.Columns[2] <> 'c') or (resultSet.CommandTag <> 'SELECT 1') or
+       (not resultSet.Rows[0][0].IsNull) or resultSet.Rows[0][1].IsNull or
+       (resultSet.Rows[0][1].Text <> '') or (resultSet.Rows[0][2].Text <> 'b') then Halt(11);
+    resultSet := db.Query('SELECT $1::text, i FROM generate_series(1,3) AS i',
+                          [PgText('a''b')], 5000);
+    if (resultSet.RowCount <> 3) or (resultSet.Rows[2][1].Text <> '3') or
+       (resultSet.Rows[1][0].Text <> 'a''b') then Halt(12);
+    Execute('COMMIT', 'COMMIT', 'I');
+    Execute('BEGIN', 'BEGIN', 'T');
+    failed := False;
+    try
+      Execute('SELECT 1/0', '', 'I');
+    except
+      on E: EPgError do failed := (E.SqlState = '22012') and (E.Message <> '') and (Pos(secret, E.Message) = 0);
+    end;
+    if not failed or (db.TransactionStatus <> 'E') then Halt(13);
+    Execute('ROLLBACK', 'ROLLBACK', 'I');
+    failed := False;
+    try
+      resultSet := db.Query('SELECT pg_sleep(10)', noParams, 100);
+    except
+      on E: EPgError do failed := E.Timeout;
+    end;
+    if not failed or db.Connected then Halt(14);
+    db.Connect(opt, secret, 5000);
+    Execute('SELECT 1', 'SELECT 1', 'I');
+    WriteLn('ok');
+  finally
+    db.Disconnect;
+  end;
+end.

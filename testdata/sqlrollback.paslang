@@ -1,0 +1,78 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program sqlrollback;
+uses sqlite, sysutils;
+var db, dest: TSqlite3; backup: TSqlite3Backup;
+    rc, started, finished: Integer;
+    line, err: string;
+    done: WaitGroup;
+
+procedure Expect(const Sql, Value: string);
+var stmt: TSqlite3Stmt; actual: string;
+begin
+  if sqlite3_prepare_v2(db, Sql, stmt) <> SQLITE_OK then
+  begin
+    WriteLn('prepare ', sqlite3_errmsg(db));
+    Halt(2);
+  end;
+  if sqlite3_step(stmt) <> SQLITE_ROW then
+  begin
+    WriteLn('step ', sqlite3_errmsg(db));
+    Halt(3);
+  end;
+  actual := sqlite3_column_text(stmt, 0);
+  if actual <> Value then
+  begin
+    WriteLn('expected ', Value, ' got ', actual);
+    Halt(4);
+  end;
+  if sqlite3_finalize(stmt) <> SQLITE_OK then Halt(5);
+end;
+
+procedure SlowRead;
+begin
+  Expect('SELECT id FROM fixture ORDER BY id DESC LIMIT 1', '4096');
+  AtomicStore(finished, 1);
+  done.Done;
+end;
+
+begin
+  if sqlite3_open_v2(ParamStr(1), db, SQLITE_OPEN_READWRITE, '') <> SQLITE_OK then Halt(1);
+  if ParamStr(2) = 'slow' then
+  begin
+    if sqlite3_exec(db, 'BEGIN', nil, nil, err) <> SQLITE_OK then Halt(6);
+    Expect('SELECT id FROM fixture ORDER BY id LIMIT 1', '1');
+    WriteLn('ready');
+    ReadLn(line);
+    if line <> 'go' then Halt(7);
+    started := Nanotime;
+    done.Add(1);
+    pas SlowRead;
+    Sleep(5000);
+    if AtomicLoad(finished) <> 0 then Halt(8);
+    WriteLn('unavailable ', (Nanotime - started) div 1000000);
+    done.Wait;
+    WriteLn('completed ', (Nanotime - started) div 1000000);
+  end
+  else
+  begin
+    Expect('PRAGMA locking_mode=EXCLUSIVE', 'exclusive');
+    Expect('PRAGMA journal_mode=DELETE', 'delete');
+    Expect('SELECT sum(id) FROM fixture', '8390656');
+    Expect('PRAGMA integrity_check', 'ok');
+    if sqlite3_exec(db, 'UPDATE fixture SET marker=1 WHERE id=1', nil, nil, err) <> SQLITE_OK then Halt(9);
+    if sqlite3_open(ParamStr(2), dest) <> SQLITE_OK then Halt(10);
+    backup := sqlite3_backup_init(dest, 'main', db, 'main');
+    if backup = nil then Halt(11);
+    repeat
+      rc := sqlite3_backup_step(backup, 16);
+    until rc <> SQLITE_OK;
+    if (rc <> SQLITE_DONE) or (sqlite3_backup_finish(backup) <> SQLITE_OK) then Halt(12);
+    if sqlite3_close(dest) <> SQLITE_OK then Halt(13);
+    WriteLn('locked');
+    ReadLn(line);
+    if line <> 'release' then Halt(14);
+  end;
+  if sqlite3_close(db) <> SQLITE_OK then Halt(15);
+  WriteLn('ok');
+end.
