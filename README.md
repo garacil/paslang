@@ -117,6 +117,9 @@ and column.
   routines, frames, variables, breakpoints and stepping. Run
   `pasdbg --help` for usage or `pasdbg --version` for the release and
   license. Both work without a running program.
+  Keep debug builds out of production. The protocol has no login and
+  even the terminal console uses an abstract socket. On a shared host,
+  use a [private socket directory](docs/MANUAL.md#the-debugger-inside-the-executable).
 
 `examples/` has HTTP, DNS, FTP, NTP, WebSocket, chat, terminal and proxy
 servers, each with a self-test of thousands of clients in one process.
@@ -280,6 +283,11 @@ the sources and contribute by email without a GitHub account or JavaScript.
 - **Report a sensitive issue.** Contact the maintainer directly with a
   brief summary to arrange a private exchange. Leave credentials, personal
   data and confidential files out of the initial message and public reports.
+
+The [security guide](docs/MANUAL.md#security) covers installation
+permissions, TLS defaults, cryptographic units, temporary files and
+the lifetime of keys and diagnostics. Read it offline with
+`info paslang -n Security`.
 
 The maintainer reviews reports and patches, coordinates fixes with
 contributors and other projects, and maintains tests, manuals and releases.

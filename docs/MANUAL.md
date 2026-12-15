@@ -202,6 +202,134 @@ case in an enclosing scope. The warning gives both spellings and the
 local declaration's position. Warnings go to standard error and
 successful compilation exits 0.
 
+### Security
+
+To report a sensitive issue, email Germán Luis Aracil Boned at
+`garacilb@gmail.com` with the affected component and version. Ask how
+to exchange details privately. Keep personal data, credentials, source
+archives, logs and core dumps out of the first message and public
+reports. Ordinary email provides no guarantee of end-to-end encryption.
+
+#### Installation and access
+
+Build as an ordinary user in a directory you control. The compiler
+runs GNU `as` and `ld`. Treat source trees, build scripts, units, tools
+and the programs you run as trusted inputs. The build, installation
+under a writable prefix and `make installcheck` need no elevated rights.
+Installation copies files and can update the Info directory. It installs
+no privileged helper, set-user-ID program or system service. Use a
+writable `DESTDIR` to stage files destined for a protected prefix.
+Only the final copy into a protected location needs permission to write
+there.
+
+Programs run with the caller's permissions. Linux applies its usual
+checks to `Syscall`, files, child processes and sockets. A protected
+port or a change of socket group in `httpserver` may require additional
+rights. A service can use an inherited listener through `THttpServer.ListenSystemd`.
+In `pasnet`, `RaiseFdLimit` only tries to raise the soft descriptor
+limit to the current hard limit.
+
+Leave `-debug` off production builds. A connected debugger can read
+source and variables, stop routines and restart the program with new
+arguments. Use a socket in a private directory as shown in §22.
+The terminal mode also opens a socket.
+
+#### Network connections
+
+A TCP stream starts in clear text. Choose HTTPS or another protocol
+using TLS when sending credentials or private data. Linking `pastls`
+supplies the TLS dialer and upgrader for `pasconn`. The units below
+live in `src/lib` and use paslang code and Linux system calls. No
+external crypto library or C runtime is linked. Development tests can
+use Go and OpenSSL for comparison.
+
+- A `pastls` client offers TLS 1.3 and 1.2 by default. A server requires
+  TLS 1.3 unless its `MinVersion` explicitly allows 1.2. The client
+  checks the server chain, time and host using `pasx509`. Supply the
+  expected host when wrapping an existing stream. `ServerName` overrides
+  the host. Keep `InsecureSkipVerify` off. It bypasses trust and name
+  checks. Reserve it and synthetic `NowUnix` values for isolated tests.
+- The system root pool is loaded once per process on first use.
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` influence that load. Control the
+  environment and trust files. Nonempty `RootsPem` replaces the system
+  pool for that configuration. The client sends an empty certificate
+  when asked. Applications must handle client authentication separately.
+- `httpclient` encodes Basic credentials in Base64. Anyone who receives
+  the header can decode it. The optional `TCookieJar` keeps cookies in
+  memory across requests. Keep separate jars for separate identities
+  and reset or discard them when finished.
+- In `passmtp`, `SmtpAuto` can continue without TLS. In `pasimap`,
+  `ImapPlain` starts without TLS. For private mail, require STARTTLS or
+  use implicit TLS before authentication, including bearer tokens.
+  The guards on LOGIN and PLAIN allow local hosts. Do not rely on them
+  for other mechanisms. SMTP also supports legacy CRAM-MD5.
+
+#### Keys and algorithms
+
+- TLS uses ephemeral X25519 or NIST P-256 or P-384 key exchange.
+  `pasx25519` and `pased25519` use field arithmetic in `pasfield25519`.
+  `pasnist` implements ECDH and ECDSA. The signature units support
+  Ed25519, ECDSA and RSA (`pasrsa`) with PSS or PKCS #1 v1.5. TLS 1.3
+  uses PSS for RSA handshake signatures.
+- `pascipher` supplies AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305
+  for TLS records, HKDF and the TLS 1.2 pseudorandom function. The suites
+  use SHA-256 or SHA-384. The client offers AES-GCM first in builds with
+  AES instructions and ChaCha20 first otherwise. Low-level calls also
+  expose AES blocks (including AES-192), counter mode, ChaCha20 and
+  Poly1305. Use authenticated encryption and never repeat a nonce with
+  the same key.
+- `pashash` supplies SHA-2, SHA-3, HMAC, SHA-256 Merkle trees and
+  PBKDF2 with HMAC-SHA-1 or HMAC-SHA-256. Reserve MD5 and SHA-1 for
+  compatibility. SipHash is a keyed hash for short inputs. Checksums
+  and table hashes such as CRC, Adler, FNV, Murmur and xxHash cannot
+  authenticate a message.
+- For password storage, `argon2` provides Argon2id, Argon2i and Argon2d
+  with BLAKE2b. `Argon2idHash` uses 64 MiB, three passes, four lanes,
+  a fresh 16-byte salt and a 32-byte tag. Protect the returned verifier,
+  which includes the parameters and salt. The application decides where
+  to store it. Use `RandomBytes` in `src/rtl/sysutils.paslang` for
+  secret bytes. It calls Linux `getrandom`. Use `pasrand` for simulation.
+- For existing documents, `paspdf` and `paspdfcrypt` read standard PDF
+  encryption revisions 2 through 6 with an empty user password, including
+  RC4 and AES-CBC. `paszip` can extract traditional ZipCrypto entries
+  and WinZip AES (AE-1 and AE-2, PBKDF2-HMAC-SHA-1, AES in counter mode
+  and a truncated HMAC-SHA-1). ZipCrypto lacks authentication.
+
+#### Data lifetime
+
+Keep private key files readable only by the service account. Load the
+PEM chain and unencrypted signing key into a `TTlsServerConfig` before
+serving. Keep that configuration alive and unchanged while in use.
+`SessionTickets` is off by default. If enabled, the configuration can
+hold up to 1024 resumable sessions with secrets valid for up to one
+hour. Expiry prevents reuse but does not erase the slot immediately.
+
+`TTlsStream.Dispose` closes the transport and drops traffic keys,
+initialization vectors and pending record buffers. The stream can
+still reference peer certificates and plaintext. Release the stream
+and any caller-held copies. The server identity and ticket cache belong
+to the configuration. Credentials, headers, keys, decrypted data and
+error strings may survive in other buffers. Garbage collection gives
+no guarantee of immediate erasure. Test keys and certificates shipped
+with the sources are public fixtures. Never deploy them.
+
+Use a private working directory. Generated assembly, objects, unit
+interfaces, linker scripts, link arguments and executables can retain
+paths, names or literals after compilation. Compiler diagnostics and
+debugger transcripts may expose source locations and values. Protocol
+errors can include peer text. Limit access to terminal history, saved
+output, service logs and crash dumps for as long as they exist.
+Redact sensitive fields before sharing a reproducer.
+
+SysUtils uses `TMPDIR` or `/tmp` when the caller omits a temporary
+directory. Its temporary file and directory helpers request modes
+0600 and 0700 respectively, with fresh random names and exclusive
+creation. Close open handles and remove the entries when finished,
+including after errors. `GetTempFileName` closes the file it creates
+and leaves it on disk. Protect persistent application files too,
+including SQLite databases, journals, WAL files and backups.
+Removing a file gives no guarantee that its bytes were overwritten.
+
 ### Distributing a compiled program
 
 For example, a program that calls `SysUtils.IntToStr` can use the
@@ -16116,18 +16244,38 @@ and the frame, and writes tables of the routines, their variables (name,
 place, type) and the lines into the executable; a routine is never put
 in place and no variable is kept in a register under the flag, so every
 line is where it was written and every variable is in its slot. The
-program runs as it is until the environment names a socket:
+program runs normally until a debugging option or the environment
+variable `PASLANG_DEBUG` names a listener.
 
-```
-$ paslangc -debug -o prog prog.paslang
-$ PASLANG_DEBUG=/tmp/prog.sock ./prog args...      # a path
-$ PASLANG_DEBUG=@prog ./prog args...               # an abstract name
-$ pasdbg /tmp/prog.sock                             # the console
+**Restrict access before starting.** The protocol has no login or
+encryption. A client with access can inspect source and variables,
+control execution and restart the program. Prefer a pathname socket
+in a new directory owned by you with mode 0700. Use a fresh name
+because `UnixListen` removes an existing entry at that path before
+binding. Keep other processes running as your user trusted too.
+
+From a directory you control, try this with the hello program in §1.
+At the prompt type `where` and then `continue`. Wait for the process
+to finish before removing the socket and its directory.
+
+```sh
+paslangc -debug -o prog examples/hello.paslang
+d=$(mktemp -d ./pasdbg.XXXXXXXX) || exit 1
+./prog --debug-listen "$d/control" &
+pid=$!
+./prog --debug-attach "$d/control"
+wait "$pid"
+rm -f "$d/control"
+rmdir "$d"
 ```
 
-or the program's first argument asks for the console (below):
-`./prog --debug-mode args...` runs it with a console on its own
-terminal.
+`--debug-listen` waits at the first statement. To start running
+immediately while listening, set `PASLANG_DEBUG` to the socket path
+instead. Use `pasdbg "$d/control"` in place of the attach command
+for a separate console. Linux directory permissions do not apply to
+an abstract socket (`@name`). Even `./prog --debug-mode`, with its
+console on the same terminal, uses an abstract socket internally.
+Use these modes only in a trusted, isolated environment.
 
 The listener and the local console run as background routines.
 The listener accepts one client at a time and answers a text
@@ -16150,9 +16298,9 @@ remaining words with spaces, sends one line and prints the greeting and
 reply. All words after the socket belong to the request, even `--help`.
 
 ```sh
-pasdbg @prog routines
+pasdbg "$d/control" routines
 pasdbg -- -private.sock vars g1 0
-pasdbg @prog run one two three --help
+pasdbg "$d/control" run one two three --help
 ```
 
 A missing or invalid socket name, an unknown option, an empty command

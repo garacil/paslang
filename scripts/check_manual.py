@@ -58,7 +58,10 @@ def navigation():
         'Installation': ['./configure', 'make installcheck', 'make check-offline'],
         'Types': ['Type - ‘Integer’', '_Size_ - 8', 'PByte(@x)^', 'año nuevo'],
         'Channels': ['pas Producer(5)', 'Recv(c, x)'],
-        'Debugging': ['paslangc -debug', 'PASLANG_DEBUG'],
+        'Security': ['garacilb@gmail.com', 'InsecureSkipVerify', 'SessionTickets',
+                     'Argon2idHash', 'GetTempFileName', 'RaiseFdLimit'],
+        'Debugging': ['paslangc -debug', 'PASLANG_DEBUG', 'mktemp -d', '0700',
+                      '--debug-listen', 'abstract socket'],
         'Conditional compilation': ['{$TUNE name}'],
     }.items():
         for word in words:
@@ -158,7 +161,23 @@ def check_text(compiler, units, target, runner, work):
     for word in ('stopped at main', 'hello.paslang:', '(pasdbg) help', '(pasdbg) where',
                  'continue', 'hello world', 'the program ended'):
         assert word in console, (word, console)
-    print('ok plain help, located diagnostic and debugger console', target)
+    # Repeat the manual's private pathname session. Keep the socket name
+    # short even when a separate build directory has a long absolute path.
+    assert work.stat().st_mode & 0o077 == 0
+    sock = work / 'control'
+    with subprocess.Popen([*runner, demo, '--debug-listen', sock], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=dict(os.environ, LC_ALL='C')) as server:
+        try:
+            reply = plain([*runner, demo, '--debug-attach', sock], keys=b'where\ncontinue\n')
+            assert 'stopped at main' in reply and 'the program ended' in reply, reply
+            assert server.communicate(timeout=30) == (b'hello world\n', b'')
+            assert server.returncode == 0
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait()
+            sock.unlink(missing_ok=True)
+    print('ok plain help, located diagnostic and both debugger consoles', target)
 
 
 def examples(compiler, units, target, *runner):
