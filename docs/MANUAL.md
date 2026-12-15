@@ -45,6 +45,10 @@ and its units. [Latest release](https://github.com/garacil/paslang/releases/late
 To build from source, get the [development archive](https://codeload.github.com/garacil/paslang/tar.gz/refs/heads/main)
 or use the Git checkout below. Both work without a browser or account.
 See the [build requirements](../README.md#building) for the bootstrap and tools.
+With no compatible compiler installed, the build starts from the assembly
+in `bootstrap/`. Run `make check-seeds` to check the two archives and
+their link commands. The [bootstrap guide](../bootstrap/README.md)
+explains how to regenerate both from the original Pascal sources.
 Run the last three commands from the source directory if you unpacked the archive.
 
 ```sh

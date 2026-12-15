@@ -13,7 +13,7 @@ shift 2
 # Resolve the scripts link for inputs only. Both compiler stages and their
 # temporary files must stay in the directory from which make ran the check.
 srcdir=$(CDPATH= cd -P -- "$(dirname "$0")/.." && pwd -P)
-# the rest: the core units, in the Makefile's order (CORE_UNITS)
+# the rest: the core and compiler units in the Makefile's order
 # One directory, emptied on each run and removed when the check passes:
 # a failure stays for inspection, nothing accumulates in the build tree.
 work_dir=$build_dir/check-bootstrap
@@ -35,8 +35,9 @@ for f in src/lib/*.paslang src/compiler/*.paslang src/rtl/*.paslang cmd/paslangc
 done
 
 # amd64: the seed gives the boot compiler with as and ld alone.
-python3 scripts/bootstrap_seed.py build --seed "$srcdir/bootstrap/seed-amd64.tar.xz" --out "$work_dir/seed" \
+python3 scripts/bootstrap_seed.py build --shipped amd64 --seed "$srcdir/bootstrap/seed-amd64.tar.xz" --out "$work_dir/seed" \
     > "$work_dir/seed.log" 2>&1 || { cat "$work_dir/seed.log"; exit 1; }
+cat "$work_dir/seed.log"
 for stage in 1 2; do
     boot="$work_dir/seed/paslangc"
     if test "$stage" = 2; then boot="$work_dir/native-1"; fi
@@ -45,6 +46,7 @@ for stage in 1 2; do
         cat "$work_dir/stage-$stage.log"; exit 1;
     }
 done
+echo "ok amd64 native seed -> stage 1 -> stage 2"
 cc -std=c11 -O2 -Wall -Wextra -Werror -o "$work_dir/env-launcher" testdata/sysenvironment_launcher.c
 for source in bootstrapcore quadconst valround valunsigned; do
     timeout 30 "$work_dir/native-2" -cpu base -Fu "$work_dir/stage-2/core" \
@@ -58,18 +60,37 @@ for source in bootstrapcore quadconst valround valunsigned; do
     diff -u "testdata/$source.out" "$work_dir/$source.got"
 done
 
-# arm64: its seed with the arm64 as and ld; under qemu, the compiler it
-# gives compiles the core units and hello for arm64, and hello runs.
-python3 scripts/bootstrap_seed.py build --seed "$srcdir/bootstrap/seed-arm64.tar.xz" --out "$work_dir/seed-arm" \
+# Start from the arm64 seed itself. Both compiler passes run under
+# QEMU, even though the assembler and linker run on the amd64 host.
+python3 scripts/bootstrap_seed.py build --shipped arm64 --seed "$srcdir/bootstrap/seed-arm64.tar.xz" --out "$work_dir/seed-arm" \
     --as /usr/bin/aarch64-linux-gnu-as --ld /usr/bin/aarch64-linux-gnu-ld --run "$qemu" \
     > "$work_dir/seed-arm.log" 2>&1 || { cat "$work_dir/seed-arm.log"; exit 1; }
-mkdir -p "$work_dir/core-arm"
+cat "$work_dir/seed-arm.log"
+boot="$work_dir/seed-arm/paslangc"
+for stage in 1 2; do
+    units="$work_dir/arm-$stage"
+    log="$work_dir/arm-$stage.log"
+    # As on amd64, each new compiler must write its own core interfaces
+    # before building hello. The seed uses an older .pi format.
+    timeout 2400 make --no-print-directory stage HOST="$boot" STAGE="$units/paslangc" \
+        STAGE_RUN="$qemu" STAGECPU=base STAGE_DIR="$units" BUILDDIR="$work_dir/build" \
+        > "$log" 2>&1 || { cat "$log"; exit 1; }
+    grep -qx 'hello world' "$log" || { cat "$log"; exit 1; }
+    echo "ok arm64 under QEMU stage $stage compiled and ran hello"
+    boot="$units/paslangc"
+done
+
+# An independent current compiler must emit the same arm64 assembly.
+cross="$work_dir/cross"
+mkdir "$cross"
 for u in "$@"; do
     b=$(basename "$u" .paslang)
-    timeout 300 "$qemu" "$work_dir/seed-arm/paslangc" -cpu base -c -Fu "$work_dir/core-arm" \
-        -o "$work_dir/core-arm/$b" "$u"
+    timeout 180 "$work_dir/native-2" -target arm64 -cpu base -c -Fu "$cross" -o "$cross/$b" "$u"
+    cmp "$cross/$b.s" "$units/$b.s"
 done
-timeout 300 "$qemu" "$work_dir/seed-arm/paslangc" -Fu "$work_dir/core-arm" -o "$work_dir/hello-arm" testdata/hello.paslang
-test "$(timeout 30 "$qemu" "$work_dir/hello-arm")" = "hello world"
+timeout 180 "$work_dir/native-2" -target arm64 -cpu base -Fu "$cross" -o "$cross/paslangc" cmd/paslangc/paslangc.paslang
+cmp "$cross/paslangc.s" "$units/paslangc.s"
+cmp "$cross/paslangc.ld" "$units/paslangc.ld"
+echo "ok arm64 stage 2 and amd64 cross compiler agree on all assembly and linker script"
 rm -rf "$work_dir"
-echo 'ok bootstrap from the seed with as and ld (amd64 two stages, arm64 under qemu), no other compiler'
+echo 'ok bootstrap from the seed with as and ld (two stages each, amd64 native and arm64 under QEMU)'

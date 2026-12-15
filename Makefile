@@ -108,7 +108,7 @@ PASLANG_SRC := \
 	src/lib/paslinux.paslang \
 	cmd/paslangc/paslangc.paslang
 
-.PHONY: package distpkg release-assets check-release bench-rust bench-rust-rounds bench-rounds all hello check check-arm64 check-sha-sdk check-gc-policy clean bootstrap-seed self self-arm64 stage compilers core core-arm64 libs libs-arm64 bench manual \
+.PHONY: package distpkg release-assets check-release bench-rust bench-rust-rounds bench-rounds all hello check check-arm64 check-sha-sdk check-gc-policy clean bootstrap-seed check-seeds reproduce-seeds check-bootstrap self self-arm64 stage compilers core core-arm64 libs libs-arm64 bench manual \
 	install install-strip uninstall installdirs installcheck \
 	mostlyclean distclean maintainer-clean info html pdf dvi ps check-manual pot check-po \
 	install-info install-html install-pdf install-dvi install-ps uninstall-manual dist distcheck
@@ -1275,7 +1275,7 @@ $(OUTDIR)/paslangc: $(PASLANG_SRC) $(CORE_UNITS) | $(OUTDIR) $(BUILDDIR)
 	if [ -z "$$boot" ]; then \
 	  echo "paslangc from the seed $(srcdir)/bootstrap/seed-$(MACHINE).tar.xz with as and ld"; \
 	  rm -rf "$(BUILDDIR)/seed"; \
-	  python3 scripts/bootstrap_seed.py build --seed "$(srcdir)/bootstrap/seed-$(MACHINE).tar.xz" --out "$(BUILDDIR)/seed"; \
+	  python3 scripts/bootstrap_seed.py build --shipped "$(MACHINE)" --seed "$(srcdir)/bootstrap/seed-$(MACHINE).tar.xz" --out "$(BUILDDIR)/seed"; \
 	  boot="$(BUILDDIR)/seed/paslangc"; \
 	fi; \
 	echo "stage paslangc via $$boot"; \
@@ -1290,6 +1290,18 @@ $(OUTDIR)/paslangc: $(PASLANG_SRC) $(CORE_UNITS) | $(OUTDIR) $(BUILDDIR)
 	echo "paslangc by itself, for $(SELF_CPU)"; \
 	$(MAKE) stage HOST="$(OUTDIR)/paslangc" STAGE="$(BUILDDIR)/paslangc.self" STAGECPU="$(SELF_CPU)"; \
 	mv "$(BUILDDIR)/paslangc.self" "$(OUTDIR)/paslangc"
+
+# Checking the distributed pair works from a source tarball. Recreating
+# them also needs a local copy of the historical Git objects.
+check-seeds:
+	python3 -IB scripts/check_seeds.py
+
+SEED_REPOSITORY ?= $(srcdir)
+reproduce-seeds: check-seeds | $(BUILDDIR)
+	cd $(BUILDDIR) && python3 -IB "$(abspath $(srcdir))/scripts/reproduce_seeds.py" --repository "$(abspath $(SEED_REPOSITORY))"
+
+check-bootstrap: check-seeds $(BUILDDIR)/qemu-aarch64
+	@sh scripts/check_bootstrap.sh "$(BUILDDIR)" "$(QEMU_A64)" $(CORE_UNITS) $(SELF_UNITS)
 
 # The seeds of the bootstrap (P262): the assembly bin/paslangc writes for
 # itself, every unit and the program for -cpu base, for amd64 and for
@@ -1383,7 +1395,10 @@ STAGE ?= $(BUILDDIR)/paslangc-stage
 # host older than 1.0.144 does not know -cpu, so the flag is passed only
 # when its help names it.
 STAGECPU ?=
-HOSTCPU = $$(if $(HOST) --help flags 2>/dev/null | grep -q '^-cpu'; then echo -cpu base; fi)
+# check-bootstrap runs the host, the new compiler and hello under
+# the same emulator. Normal builds run all three directly.
+STAGE_RUN ?=
+HOSTCPU = $$(if $(STAGE_RUN) $(HOST) --help flags 2>/dev/null | grep -q '^-cpu'; then echo -cpu base; fi)
 STAGECPUFLAG = $(if $(STAGECPU),-cpu $(STAGECPU),$(HOSTCPU))
 STAGE_DIR := $(BUILDDIR)/stage
 
@@ -1397,7 +1412,7 @@ STAGE_DIR := $(BUILDDIR)/stage
 stage: $(PASLANG_SRC) $(CORE_UNITS) | $(BUILDDIR)
 	@test -n "$(HOST)"
 	@test -x "$(HOST)"
-	@v=$$("$(HOST)" -v 2>/dev/null | grep -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -1); \
+	@v=$$($(STAGE_RUN) "$(HOST)" -v 2>/dev/null | grep -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -1); \
 	if [ -z "$$v" ] || ! printf '%s\n%s\n' "$(BOOT_MIN)" "$$v" | sort -V -C; then \
 	  echo "stage: $(HOST) is $${v:-of no version}, older than BOOT_MIN $(BOOT_MIN): it cannot build these sources"; \
 	  exit 1; \
@@ -1409,17 +1424,17 @@ stage: $(PASLANG_SRC) $(CORE_UNITS) | $(BUILDDIR)
 	for u in $(CORE_UNITS) $(SELF_UNITS); do \
 	  b=$$(basename $$u .paslang); \
 	  echo "stage $$b"; \
-	  $(HOST) $(STAGECPUFLAG) -c -Fu $(STAGE_DIR) -o $(STAGE_DIR)/$$b $$u; \
+	  $(STAGE_RUN) $(HOST) $(STAGECPUFLAG) -c -Fu $(STAGE_DIR) -o $(STAGE_DIR)/$$b $$u; \
 	done; \
 	echo "stage paslangc"; \
-	$(HOST) $(STAGECPUFLAG) -Fu $(STAGE_DIR) -o $(STAGE) cmd/paslangc/paslangc.paslang; \
+	$(STAGE_RUN) $(HOST) $(STAGECPUFLAG) -Fu $(STAGE_DIR) -o $(STAGE) cmd/paslangc/paslangc.paslang; \
 	for u in $(CORE_UNITS); do \
 	  b=$$(basename $$u .paslang); \
 	  echo "stage core $$b"; \
-	  $(STAGE) -cpu base -c -Fu $(STAGE_DIR)/core -o $(STAGE_DIR)/core/$$b $$u; \
+	  $(STAGE_RUN) $(STAGE) -cpu base -c -Fu $(STAGE_DIR)/core -o $(STAGE_DIR)/core/$$b $$u; \
 	done; \
-	$(STAGE) -Fu $(STAGE_DIR)/core -o $(BUILDDIR)/stage-hello testdata/hello.paslang; \
-	$(BUILDDIR)/stage-hello; \
+	$(STAGE_RUN) $(STAGE) -Fu $(STAGE_DIR)/core -o $(BUILDDIR)/stage-hello testdata/hello.paslang; \
+	$(STAGE_RUN) $(BUILDDIR)/stage-hello; \
 	echo ok stage
 
 self-arm64: $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 | $(BUILDDIR)
@@ -1651,7 +1666,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	echo ok gdbstub-threads
 	@python3 scripts/check_debug_growth.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
 	@python3 -I scripts/check_inline_place.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
-	@sh scripts/check_bootstrap.sh "$(BUILDDIR)" $(QEMU_A64) $(CORE_UNITS)
+	@$(MAKE) check-bootstrap
 	@sh scripts/check_cpufeat.sh "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
 	@set -e; \
 	rm -f $(BUILDDIR)/fh.txt; \
@@ -8813,7 +8828,7 @@ installcheck: | $(BUILDDIR)
 	rm -f $(BUILDDIR)/paslang-installcheck-who $(BUILDDIR)/paslang-installcheck-who.s $(BUILDDIR)/paslang-installcheck-who.o $(BUILDDIR)/paslang-installcheck-who.ld $(BUILDDIR)/paslang-installcheck-who.link
 
 # Check distributed, machine-independent editions without rewriting sources.
-dist: check-po $(srcdir)/doc/paslang.texi $(srcdir)/doc/paslang.info $(srcdir)/doc/paslang.txt $(srcdir)/docs/manual/index.html
+dist: check-seeds check-po $(srcdir)/doc/paslang.texi $(srcdir)/doc/paslang.info $(srcdir)/doc/paslang.txt $(srcdir)/docs/manual/index.html
 	MAKEINFO='$(MAKEINFO)' python3 -IB scripts/manual_texi.py --check
 	python3 -IB scripts/source_dist.py
 

@@ -22,25 +22,28 @@ the tools paslang needs anyway. No other compiler is involved, as Go
 builds itself with an earlier Go (golang/src/cmd/dist/README).
 
     scripts/bootstrap_seed.py make --compiler bin/paslangc --arch amd64 \\
-        --out bootstrap/seed-amd64.tar.xz -- UNIT.paslang ... cmd/paslangc/paslangc.paslang
-    scripts/bootstrap_seed.py build --seed bootstrap/seed-amd64.tar.xz --out DIR \
-        [--as AS --ld LD --run WRAPPER]
+        --out build/new-seeds/seed-amd64.tar.xz -- UNIT.paslang ... cmd/paslangc/paslangc.paslang
+    scripts/bootstrap_seed.py build --shipped amd64 --seed bootstrap/seed-amd64.tar.xz \\
+        --out DIR [--as AS --ld LD --run WRAPPER]
 
 make compiles every unit given (the core units first, then the
 compiler's), for -cpu base, then the program, the last file, and packs
 each .s, the link script and the link line paslangc used (its .link
 file, one argument a line) with a manifest: the version, the machine,
 the files in order and the SHA-256 of each. build unpacks a seed into
-DIR, checks every SHA-256, assembles each .s as paslangc does (as --64
+DIR after checking every SHA-256, assembles each .s as paslangc does (as --64
 -g on amd64, as -g on arm64) and links them with that line, giving
 DIR/paslangc, and runs it with -v to show the version it is. --as and
 --ld name other tools (the arm64 seed on an amd64 machine takes
 aarch64-linux-gnu-as and -ld) and --run a wrapper to run the result
-with (qemu-aarch64).
+with (qemu-aarch64). --shipped also checks the compressed archive
+against the pin for ARCH before unpacking it. Omit only for a newly
+made local seed. See bootstrap/README.md for the historical recipe.
 """
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import subprocess
@@ -107,19 +110,55 @@ def make(compiler, arch, out, sources):
     print("bootstrap_seed: %s, %d units, %d bytes" % (out, len(objs), os.path.getsize(out)))
 
 
-def build(seed, out, as_bin="as", ld_bin="ld", wrapper=None):
+# As in Rust's src/bootstrap/bootstrap.py (verify) and src/stage0, keep
+# the digest of the *whole* input outside it. This covers the manifest too.
+SHIPPED = {
+    "amd64": "61d00078d6f66d262447ed24ea71be4282eb12235520d2b8f6ebcd03acdd724b",
+    "arm64": "c2d9da27afd231fa1afcad285512248588fd80448df9bdbb1ea128d214732f9d",
+}
+
+
+def read_seed(data, shipped=None):
+    if shipped is not None and SHIPPED.get(shipped) != sha(data):
+        raise ValueError(f"unexpected SHA-256 for the distributed {shipped} seed")
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as tar:
+        for member in tar:
+            name = member.name
+            if (not member.isreg() or name in files or member.mode != 0o644
+                    or member.uid or member.gid or member.mtime
+                    or not re.fullmatch(r"manifest\.json|link\.ld|[a-zA-Z0-9_]+\.s", name)):
+                raise ValueError(f"invalid or repeated seed member: {name!r}")
+            files[name] = tar.extractfile(member).read()
+    raw = files.pop("manifest.json", b"")
+    manifest = json.loads(raw)
+    if (not isinstance(manifest, dict)
+            or set(manifest) != {"version", "arch", "assemble", "link", "sha256"}
+            or raw != (json.dumps(manifest, indent=1) + "\n").encode()
+            or manifest["arch"] not in ("amd64", "arm64")
+            or (shipped is not None and manifest["arch"] != shipped)
+            or not re.fullmatch(r"\d+\.\d+\.\d+", str(manifest["version"]))):
+        raise ValueError("invalid seed manifest")
+    sources = manifest["assemble"]
+    if (not isinstance(sources, list) or not sources or sources[0] != "paslangc.s"
+            or any(not isinstance(s, str) or not s.endswith(".s") for s in sources)
+            or len(sources) != len(set(sources)) or set(files) != {*sources, "link.ld"}):
+        raise ValueError("seed members differ from assembly list and link.ld")
+    if manifest["sha256"] != {n: sha(d) for n, d in files.items()}:
+        raise ValueError("incomplete or incorrect seed SHA-256 table")
+    link = ["-o", "paslangc", "--gc-sections", "-T", "link.ld"]
+    if manifest["link"] != link + [s[:-2] + ".o" for s in sources]:
+        raise ValueError("link command differs from assembly order")
+    files["manifest.json"] = raw
+    return manifest, files
+
+
+def build(seed, out, as_bin="as", ld_bin="ld", wrapper=None, shipped=None):
+    manifest, files = read_seed(Path(seed).read_bytes(), shipped)
     dest = Path(out)
     dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(seed, "r:xz") as tar:
-        names = tar.getnames()
-        for n in names:
-            if "/" in n or n.startswith(".") or n == "":
-                sys.exit("bootstrap_seed: %s holds a path that is not a plain name: %r" % (seed, n))
-        tar.extractall(dest, filter="data")
-    manifest = json.loads((dest / "manifest.json").read_text())
-    for n, h in manifest["sha256"].items():
-        if sha((dest / n).read_bytes()) != h:
-            sys.exit("bootstrap_seed: %s does not match its SHA-256" % n)
+    for name, body in files.items():
+        (dest / name).write_bytes(body)
     arm = manifest["arch"] == "arm64"
     for s in manifest["assemble"]:
         o = s[:-2] + ".o"
@@ -153,8 +192,12 @@ def main(argv):
     if argv[0] == "make":
         make(opts["compiler"], opts.get("arch", "amd64"), opts["out"], rest)
     else:
-        build(opts["seed"], opts["out"], opts.get("as", "as"), opts.get("ld", "ld"), opts.get("run"))
+        build(opts["seed"], opts["out"], opts.get("as", "as"), opts.get("ld", "ld"), opts.get("run"),
+              opts.get("shipped"))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, tarfile.TarError, lzma.LZMAError, EOFError) as error:
+        sys.exit(f"bootstrap_seed: {error}")

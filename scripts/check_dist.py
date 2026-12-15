@@ -24,6 +24,8 @@ def digest(path):
 def verify(archive, work, prefix):
     files = dist.sources()
     required = {'bootstrap/seed-amd64.tar.xz', 'bootstrap/seed-arm64.tar.xz',
+                'bootstrap/README.md', 'scripts/bootstrap_seed.py', 'scripts/check_seeds.py',
+                'scripts/reproduce_seeds.py', 'scripts/check_bootstrap.sh',
                 'doc/paslang.info', 'doc/paslang.texi', 'doc/paslang.txt', 'doc/texinfo.tex',
                 'docs/MANUAL.md', 'docs/manual/index.html', 'po/es.po', 'po/paslang.pot',
                 'scripts/source_dist.py', 'scripts/check_dist.py', 'testdata/hello.paslang'}

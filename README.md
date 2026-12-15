@@ -325,6 +325,13 @@ architecture from `bootstrap/`. GNU `as` and `ld` turn it into a
 bootstrap compiler. That compiler builds the current sources, then the
 result rebuilds itself.
 
+Run `make check-seeds` to verify both archives, their manifests and
+link commands. With a full local Git history, `make reproduce-seeds`
+regenerates both archives twice without an installed compiler. On amd64
+`make check-bootstrap` also runs two compiler stages on amd64 and under
+arm64 emulation. See [Reproducing the first paslang compiler](bootstrap/README.md)
+for the source revisions, tool requirements and remaining trust assumptions.
+
 `./configure` selects the host's units. On amd64,
 `./configure --enable-arm64` adds the arm64 units for
 `paslangc -target arm64`. Cross-compilation needs
