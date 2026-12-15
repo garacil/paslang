@@ -99,6 +99,15 @@ def check(work, target, qemu):
             assert (tools / program).read_bytes() == (first / 'bin' / program).read_bytes()
         assert (book / 'NOTICE').read_bytes() == (SOURCE / 'NOTICE').read_bytes()
         profile = units / ('aarch64/v8.2+crypto' if target == 'arm64' else 'v3')
+        if not staged:
+            objects = [profile / 'pasroutines.o']
+            if target == 'amd64':
+                objects.append(units / 'v3+sha/pashash.o')
+            for obj in objects:
+                saved = obj.rename(obj.with_suffix('.saved'))
+                log = run(first, 'make', 'installcheck', *flags, fail=True)
+                assert f'missing or empty installed level object {obj}' in log
+                saved.rename(obj)
         locale = base / ('translations' if staged else 'share/locale')
         domain = locale / 'es/LC_MESSAGES'
         assert (domain / 'paslang.mo').read_bytes() == (first / 'build/locale/es/LC_MESSAGES/paslang.mo').read_bytes()

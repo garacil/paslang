@@ -325,6 +325,21 @@ architecture from `bootstrap/`. GNU `as` and `ld` turn it into a
 bootstrap compiler. That compiler builds the current sources, then the
 result rebuilds itself.
 
+### Offline installation test
+
+From a fresh extraction, run `make check-offline` as an ordinary user.
+To disconnect just this test on a host with unprivileged user namespaces,
+use `unshare -cn make check-offline`. See [INSTALL](INSTALL) for the
+tools and log instructions. The test builds the compiler from the host
+seed, then uses that compiler to rebuild itself. It installs into a
+temporary prefix, runs `make installcheck` and compares the installed
+files byte for byte. It compiles [two waiting routines](examples/pasroutines/cond.paslang)
+and [typed channels](testdata/chanany.paslang) with the installed compiler
+and verifies the output on one scheduler processor. The test needs no
+existing paslang, Git, Go, QEMU, TeX or network access.
+
+### Building and installing locally
+
 Run `make check-seeds` to verify both archives, their manifests and
 link commands. With a full local Git history, `make reproduce-seeds`
 regenerates both archives twice without an installed compiler. On amd64
@@ -380,12 +395,23 @@ configuration. Use `make uninstall` to remove the installed files and
 See [Getting started](docs/MANUAL.md#1-getting-started) for staging
 and directory overrides.
 
-For the full two-target checks on amd64, install the cross binutils,
-Python 3, GNU Info (`info`), `gdb`, `cc` and Go for the test helpers and oracles.
-QEMU's build also uses `meson`, `ninja` and GLib development headers.
-`make check` fetches the pinned QEMU source archive, verifies its
-SHA-256 and applies the patches in `scripts/qemu/`. It uses `Xvfb`
-for X11 tests when available.
+### Full two-target checks
+
+Run the full suite on amd64. It runs amd64 programs natively and arm64
+programs under QEMU user-mode emulation. Add the cross binutils above,
+Python 3.11 or later, Git, GNU Info (`info`), `gdb`, `cc` and Go for the
+test helpers and oracles. The suite uses `Xvfb` for X11 tests when available.
+QEMU's build also uses `tar`, `xz`, `patch`, `meson`, `ninja` and GLib
+development headers.
+
+The [QEMU build script](scripts/build_qemu.py) downloads the pinned
+source archive on first use. To supply it in advance, place
+[QEMU 11.1.1](https://download.qemu.org/qemu-11.1.1.tar.xz) at
+`docs/ref/qemu/qemu-11.1.1.tar.xz` in the source tree or
+`build/qemu-11.1.1.tar.xz` in the build tree. The script checks SHA-256
+`079ffbff8a7111bbc89022107cbabf3bbfd614d5fc9d7cc675991196aca12482`
+and applies the [project patches](scripts/qemu/) before building the runner.
+The full suite also uses local sockets and loopback networking.
 
 The power-of-ten oracle needs Go's source Git checkout at `golang/`.
 The hash-template check also reads three pinned Go ARM assembly sources.
@@ -428,7 +454,8 @@ server that should have removed it still fails the test.
 The [remembered-page test](testdata/gccardwork.paslang) checks that four
 workers can share the scan even when they take turns on one CPU.
 
-`make installcheck` also compiles a base-target client outside the source
+`make installcheck` checks for missing or empty optimized objects at
+every installed CPU level. It also compiles a base-target client outside the source
 tree and checks long environment-variable names through the installed SDK.
 It clears inherited `PASLANG_LIB` overrides and verifies the linked unit
 paths. Release checks apply the same test to every packaged SDK.

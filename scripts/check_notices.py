@@ -119,10 +119,15 @@ def main():
     parser.add_argument("--units", nargs="+", help="the core and library units from Make")
     parser.add_argument("--library", type=Path, action="append", default=[],
                         help="base SDK directory with compiled units")
+    parser.add_argument("--objects", type=Path, nargs="+", default=[],
+                        help="additional optimized objects in the installed SDK")
     args = parser.parse_args()
     if hashlib.sha256((ROOT / "COPYING.RUNTIME").read_bytes()).hexdigest() != EXCEPTION_SHA256:
         raise ValueError("original paslang Runtime Library Exception 1.0 changed")
     check_runtime(args.units, args.library)
+    for path in args.objects:
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"missing or empty installed level object {path}")
     for name in NOTICES:
         original = (ROOT / name).read_bytes()
         if not original or (args.installed and (args.installed / name).read_bytes() != original):

@@ -59,6 +59,13 @@ make all
 sudo make -o all install    # optional, for the default prefix /usr/local
 ```
 
+To try the tools without installing them permanently, run `make check-offline`
+as an ordinary user from a fresh source directory. The test builds from
+the shipped seed, installs under a temporary prefix and runs `make installcheck`.
+It compares the installed files and runs the condition variable and channel
+examples with one scheduler processor. See [INSTALL](../INSTALL) for the
+prerequisites and how to run with the network disconnected.
+
 The build uses GNU gettext `msgfmt` to compile the message catalogs.
 It produces `bin/paslangc`, `bin/pasdbg` and the host's core and library units. On amd64, configure with `--enable-arm64` to build
 the arm64 units as well. Use `bin/paslangc` from the checkout if you

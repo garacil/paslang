@@ -111,7 +111,7 @@ PASLANG_SRC := \
 .PHONY: package distpkg release-assets check-release bench-rust bench-rust-rounds bench-rounds all hello check check-arm64 check-sha-sdk check-gc-policy clean bootstrap-seed check-seeds reproduce-seeds check-bootstrap self self-arm64 stage compilers core core-arm64 libs libs-arm64 bench manual \
 	install install-strip uninstall installdirs installcheck \
 	mostlyclean distclean maintainer-clean info html pdf dvi ps check-manual pot check-po \
-	install-info install-html install-pdf install-dvi install-ps uninstall-manual dist distcheck
+	install-info install-html install-pdf install-dvi install-ps uninstall-manual dist distcheck check-offline
 
 SELF_UNITS := \
 	src/lib/paslinux.paslang \
@@ -1296,6 +1296,10 @@ $(OUTDIR)/paslangc: $(PASLANG_SRC) $(CORE_UNITS) | $(OUTDIR) $(BUILDDIR)
 check-seeds:
 	python3 -IB scripts/check_seeds.py
 
+# Build from the host seed in a fresh directory, even in a configured tree.
+check-offline: | $(BUILDDIR)
+	python3 -IB scripts/check_offline.py
+
 SEED_REPOSITORY ?= $(srcdir)
 reproduce-seeds: check-seeds | $(BUILDDIR)
 	cd $(BUILDDIR) && python3 -IB "$(abspath $(srcdir))/scripts/reproduce_seeds.py" --repository "$(abspath $(SEED_REPOSITORY))"
@@ -1539,7 +1543,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
 	@python3 -IB scripts/check_build_tree.py amd64
-	@python3 -IB scripts/check_dist.py --archive-only
+	@python3 -IB scripts/check_dist.py --offline
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check.json --profile amd64 $(BUILDDIR) $(LVL_X64) --profile arm64 $(A64DIR) $(LVL_A64) --debugger amd64 $(OUTDIR)/pasdbg $(SHA_SDK_ARGS) -- $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
@@ -8797,6 +8801,9 @@ installdirs:
 	  mkdir -p "$(SDK_LIB)/aarch64" "$(SDK_LIB)/aarch64/$(LVL_A64)"; \
 	fi
 
+# The normal installation test can run after removal of the build products.
+# Check every installed level even on hosts that cannot execute it.
+level_objects = $(foreach u,$(2),"$(SDK_LIB)/$(1)/$(notdir $(basename $(u))).o")
 installcheck: | $(BUILDDIR)
 	cmp "$(INFO_FILE)" "$(INFO_DEST)/paslang.info"
 	@set -e; for tool in paslangc pasdbg; do \
@@ -8806,6 +8813,9 @@ installcheck: | $(BUILDDIR)
 	@python3 -I scripts/check_notices.py --installed "$(DESTDIR)$(docdir)" \
 	  $(if $(AMD64),--library "$(SDK_LIB)") \
 	  $(if $(ARM64),--library "$(SDK_LIB)/aarch64") \
+	  --objects $(if $(AMD64),$(call level_objects,$(LVL_X64),$(CORE_UNITS) $(LIB_UNITS)) \
+	    $(call level_objects,$(LVL_X64_SHA),$(SHA_UNITS))) \
+	  $(if $(ARM64),$(call level_objects,aarch64/$(LVL_A64),$(CORE_UNITS) $(LIB_UNITS))) \
 	  --units $(CORE_UNITS) $(LIB_UNITS)
 	@set -e; \
 	if [ -n '$(AMD64)' ]; then \

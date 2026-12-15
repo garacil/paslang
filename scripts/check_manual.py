@@ -53,7 +53,7 @@ def navigation():
         assert entry in entries, entry
     for name, words in {
         'Top': ['GNU Free Documentation License', 'garacilb@gmail.com', 'no Invariant Sections'],
-        'Installation': ['./configure', 'make installcheck'],
+        'Installation': ['./configure', 'make installcheck', 'make check-offline'],
         'Types': ['Type - ‘Integer’', '_Size_ - 8', 'PByte(@x)^', 'año nuevo'],
         'Channels': ['pas Producer(5)', 'Recv(c, x)'],
         'Debugging': ['paslangc -debug', 'PASLANG_DEBUG'],

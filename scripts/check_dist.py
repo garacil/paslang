@@ -28,7 +28,8 @@ def verify(archive, work, prefix):
                 'scripts/reproduce_seeds.py', 'scripts/check_bootstrap.sh',
                 'doc/paslang.info', 'doc/paslang.texi', 'doc/paslang.txt', 'doc/texinfo.tex',
                 'docs/MANUAL.md', 'docs/manual/index.html', 'po/es.po', 'po/paslang.pot',
-                'scripts/source_dist.py', 'scripts/check_dist.py', 'testdata/hello.paslang'}
+                'scripts/source_dist.py', 'scripts/check_dist.py', 'scripts/check_offline.py',
+                'testdata/hello.paslang'}
     assert required <= files.keys()
     directories = {p for name in files for p in (Path(prefix) / name).parents if p != Path('.')}
     expected = {Path(prefix) / name: mode for name, mode in files.items()}
@@ -50,14 +51,20 @@ def verify(archive, work, prefix):
     return tree
 
 
-def check(work, archive_only):
+def check(work, archive_only, offline):
     prefix = dist.release()
     filename = prefix + '.tar.gz'
-    if archive_only:
+    if archive_only or offline:
         run(work, sys.executable, '-IB', dist.ROOT / 'scripts/source_dist.py')
-    archive = (work if archive_only else Path.cwd()) / filename
+    archive = (work if archive_only or offline else Path.cwd()) / filename
     tree = verify(archive, work, prefix)
     if archive_only:
+        return
+    if offline:
+        log = run(tree, 'make', 'check-offline')
+        assert 'ok offline installation' in log
+        assert not list((tree / 'build').iterdir())
+        print(log, end='')
         return
 
     def snapshot():
@@ -117,8 +124,10 @@ def check(work, archive_only):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--archive-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--archive-only', action='store_true')
+    mode.add_argument('--offline', action='store_true', help='also test the extracted native SDK')
     args = parser.parse_args()
     Path('build').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='distcheck-', dir='build') as name:
-        check(Path(name).resolve(), args.archive_only)
+        check(Path(name).resolve(), args.archive_only, args.offline)
