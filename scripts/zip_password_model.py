@@ -2,11 +2,12 @@
 # This file is part of paslang's tests.
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # GPL version 3 or later; see COPYING. No warranty.
-"""UNRUN source proposal. Fresh private output only; never regenerate canonicals.
-Future development oracle: hashlib/HMAC, cryptography AES-ECB, zlib, struct.
+"""Generate the synthetic ZIP test corpus in a new directory.
+Only the ZIP files and cases.tsv belong in testdata/zip-password.
+MODEL.json describes the local toolchain for the maintainer.
 Fixed synthetic salts/header bytes are test inputs, never an encryption API.
 """
-import argparse, binascii, hashlib, hmac, io, json, shutil, struct, sys, zlib, zipfile
+import argparse, binascii, hashlib, hmac, io, json, struct, sys, zlib, zipfile
 from pathlib import Path
 import cryptography
 from cryptography.hazmat.backends import default_backend
@@ -145,8 +146,6 @@ def crc_signature_payload():
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--out', required=True, type=Path)
-    ap.add_argument('--canonicals', required=True, type=Path)
-    ap.add_argument('--fixture-pins', required=True, type=Path)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     rows, evidence = [], []
@@ -162,16 +161,19 @@ def main():
                              password_hex=password.hex(), have_password=have,
                              plaintext_sha256=hashlib.sha256(plain).hexdigest(), limit=limit))
 
-    # Copy exact historic originals. They have already been independently decoded.
-    pins = json.loads(args.fixture_pins.read_text())
-    for rec in pins['historical_expected_outputs']:
-        file = args.canonicals / rec['archive']
-        assert hashlib.sha256(file.read_bytes()).hexdigest() == rec['archive_sha256']
-        filename = 'canonical-' + rec['archive']
-        shutil.copyfile(file, args.out / filename)
-        password = b'Ab.9' if rec.get('zipcrypto') else b'123'
-        rows.append('\t'.join([filename[:-4], filename, password.hex(), '1', '-1',
-                               rec['plaintext_sha256'], '0', rec['archive_sha256']]))
+    # Exercise deflated entries larger than 4 KiB without external documents.
+    # Both AES variants encode the same bytes. Include a repeated suffix
+    # so each stream has both literals and long matches.
+    block = hashlib.shake_256(b'paslang ZIP fixture').digest(4608)
+    for label, kind, size, version, strength in (
+            ('block-aes256', 'aes', 5406, 1, 3),
+            ('block-aes128', 'aes', 5406, 2, 1),
+            ('block-legacy', 'legacy', 5308, 1, 3),
+            ('block-plain', 'plain', 4873, 1, 3)):
+        plain = block + block[:size - len(block)]
+        blob, meta = make(kind=kind, method=8, plain=plain, version=version, strength=strength)
+        add(label, blob, plain=plain)
+
     for version in (1, 2):
         for strength in (1, 2, 3):
             for method in (0, 8):
@@ -308,8 +310,7 @@ def main():
         zlib_runtime=zlib.ZLIB_RUNTIME_VERSION, cryptography_version=cryptography.__version__,
         aes_openssl_runtime=default_backend().openssl_version_text(),
         aes_binding=dict(path=crypto_binding.__file__, sha256=hashlib.sha256(Path(crypto_binding.__file__).read_bytes()).hexdigest()),
-        provider_isa_reviewed=False, new_cases=evidence,
-        canonical_source_revision='f791e69', canonical_reused_without_decoding=True), indent=2) + '\n')
+        provider_isa_reviewed=False, new_cases=evidence), indent=2) + '\n')
     print('prepared', len(rows), 'ZIP password contracts')
 
 

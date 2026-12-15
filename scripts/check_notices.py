@@ -89,6 +89,25 @@ def check_runtime(units, libraries):
     print(f"ok runtime notices for {len(paths)} units and emitted runtime")
 
 
+def check_zip_fixtures():
+    # Keep the distribution reproducible from the synthetic cases alone.
+    # An unindexed workbook would otherwise travel without being tested.
+    directory = ROOT / "testdata/zip-password"
+    remaining = set(directory.glob("*.zip"))
+    rows = (directory / "cases.tsv").read_text(encoding="ascii").splitlines()
+    for row in rows:
+        label, name, _, _, _, _, _, expected = row.split("\t")
+        path = directory / name
+        if label.startswith("canonical-") or name != label + ".zip" or path not in remaining:
+            raise ValueError(f"unexpected ZIP fixture: {name}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"wrong ZIP fixture digest: {name}")
+        remaining.remove(path)
+    if remaining:
+        raise ValueError(f"unindexed ZIP fixture: {min(remaining)}")
+    print(f"ok {len(rows)} synthetic ZIP fixtures")
+
+
 def check_invoice():
     # The font corpus is distributed even on hosts without the reference manuals
     # needed to regenerate it. Check both embedded copies without external tools.
@@ -135,6 +154,7 @@ def main():
     if not args.installed:
         check_authorship()
         check_invoice()
+        check_zip_fixtures()
         notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
         for attribution in ("The Go Authors", "Unicode, Inc.", "Copyright 2002-2019 Adobe",
                             "WHATWG", "IETF Trust", "Yann Collet", "The simdjson authors",
