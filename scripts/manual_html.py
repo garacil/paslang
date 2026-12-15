@@ -248,7 +248,7 @@ def render(md, part, used, toc):
                 head, body = None, cells
             out.append('<div class="tbl"><table>')
             if head:
-                out.append('<thead><tr>%s</tr></thead>' % ''.join('<th>%s</th>' % inline(c) for c in head))
+                out.append('<thead><tr>%s</tr></thead>' % ''.join('<th scope="col">%s</th>' % inline(c) for c in head))
             out.append('<tbody>')
             for r in body:
                 out.append('<tr>%s</tr>' % ''.join('<td>%s</td>' % inline(c) for c in r))
@@ -317,7 +317,12 @@ CSS = r'''
   --out: #1d2320; --acc: #e39a6b; --link: #7fb3ea; --kw: #d99ad0; --str: #8fd3a8; --cmt: #a19d95;
   --num: #e39a6b; --typ: #8ec2f2; --dir: #a19d95; --hit: #5a4d10; }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.skip { position: absolute; top: -10em; left: 8px; z-index: 1;
+  background: var(--bg); padding: 8px 12px; }
+.skip:focus { top: 8px; }
+main a { text-decoration: underline; }
 body { margin: 0; background: var(--bg); color: var(--fg);
   font: 16px/1.6 -apple-system, "Segoe UI", Roboto, "Noto Sans", Ubuntu, sans-serif; }
 a { color: var(--link); text-decoration: none; } a:hover { text-decoration: underline; }
@@ -325,7 +330,8 @@ a { color: var(--link); text-decoration: none; } a:hover { text-decoration: unde
 nav.side { width: 300px; flex: none; position: sticky; top: 0; height: 100vh; overflow-y: auto;
   background: var(--side); border-right: 1px solid var(--line); padding: 16px 12px 40px; }
 nav.side h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); margin: 18px 6px 6px; }
-nav.side .part { font-weight: 600; margin: 10px 6px 4px; font-size: 15px; }
+nav.side .part a { font-weight: 600; margin-top: 10px; font-size: 15px; }
+nav.side label { display: block; font-size: 14px; margin-bottom: 4px; }
 nav.side ul { list-style: none; margin: 0; padding: 0; }
 nav.side li a { display: block; padding: 3px 8px; border-radius: 6px; font-size: 14px; color: var(--fg); }
 nav.side li.l3 a { padding-left: 22px; font-size: 13px; color: var(--mute); }
@@ -366,7 +372,7 @@ strong { font-weight: 650; } em { font-style: italic; }
 @media (max-width: 900px) {
   .wrap { display: block; }
   nav.side { position: relative; height: auto; width: auto; border-right: 0; border-bottom: 1px solid var(--line); }
-  nav.side ul.toc { display: none; } nav.side.open ul.toc { display: block; }
+  nav.side.enhanced:not(.open) ul.toc { display: none; }
   .menu { display: inline-block; }
   main { padding: 20px 16px 60px; }
   h1 { font-size: 28px; } h2 { font-size: 22px; }
@@ -388,8 +394,9 @@ JS = r'''
     root.setAttribute('data-theme', next);
     try { localStorage.setItem('paslang-theme', next); } catch (e) {}
   });
-  document.getElementById('menu').addEventListener('click', function () {
-    document.querySelector('nav.side').classList.toggle('open');
+  var nav = document.querySelector('nav.side'), menu = document.getElementById('menu');
+  menu.addEventListener('click', function () {
+    menu.setAttribute('aria-expanded', String(nav.classList.toggle('open')));
   });
   var links = Array.prototype.slice.call(document.querySelectorAll('nav.side ul.toc a'));
   var heads = links.map(function (a) { return document.getElementById(a.getAttribute('href').slice(1)); });
@@ -400,6 +407,7 @@ JS = r'''
   }
   window.addEventListener('scroll', mark); mark();
   var box = document.getElementById('q'), res = document.getElementById('results');
+  var status = document.getElementById('status');
   var secs = Array.prototype.slice.call(document.querySelectorAll('main h2, main h3'));
   function textOf(h) {
     var t = '', e = h.nextElementSibling;
@@ -409,13 +417,15 @@ JS = r'''
   var index = secs.map(function (h) { return { h: h, title: h.textContent, text: (h.textContent + textOf(h)).toLowerCase() }; });
   box.addEventListener('input', function () {
     var q = box.value.trim().toLowerCase();
-    res.innerHTML = '';
+    res.textContent = '';
+    status.textContent = '';
     if (q.length < 2) return;
     var n = 0;
     index.forEach(function (it) {
       var k = it.text.indexOf(q);
-      if (k < 0 || n >= 40) return;
+      if (k < 0) return;
       n++;
+      if (n > 40) return;
       var a = document.createElement('a');
       a.href = '#' + it.h.id;
       a.textContent = it.title;
@@ -425,8 +435,12 @@ JS = r'''
       a.appendChild(s);
       res.appendChild(a);
     });
-    if (!n) res.textContent = 'nothing matches';
+    status.textContent = n > 40 ? 'Showing the first 40 of ' + n + ' matches' :
+      n === 1 ? '1 match' : n + ' matches';
   });
+  // Leave the contents visible and the inactive controls hidden without JavaScript.
+  nav.classList.add('enhanced');
+  nav.querySelector('[hidden]').hidden = false;
 })();
 '''
 
@@ -441,7 +455,10 @@ LICENSE_CSS = '.license{margin-top:3em;padding-top:1em;border-top:1px solid curr
 
 
 def main():
-    used = set()
+    # Reserve the guide names before slugging headings such as "SQLite".
+    used = {'main', 'toc', 'theme', 'menu', 'q', 'status', 'results'}
+    for part, _, _ in PARTS:
+        used.update((part, 's-' + part))
     sections = []
     nav = []
     for part, name, label in PARTS:
@@ -453,7 +470,7 @@ def main():
         body = render(md, part, used, toc)
         sections.append('<section id="s-%s"><div class="partbanner">%s</div>%s</section>' % (part, esc(label), body))
         items = ['<li class="l%d"><a href="#%s">%s</a></li>' % (lvl, hid, inline(title)) for lvl, hid, title in toc]
-        nav.append('<div class="part"><a href="#%s">%s</a></div>%s' % (part, esc(label), ''.join(items)))
+        nav.append('<li class="part"><a href="#%s">%s</a></li>%s' % (part, esc(label), ''.join(items)))
     page = '''<!doctype html>
 <html lang="en">
 <head>
@@ -463,18 +480,22 @@ def main():
 <style>%s</style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to the book</a>
 <div class="wrap">
-<nav class="side">
-  <div class="topbar">
-    <button id="menu" class="menu" type="button">Contents</button>
-    <button id="theme" type="button">Light / dark</button>
+<nav class="side" aria-label="Book contents">
+  <div hidden>
+    <div class="topbar">
+      <button id="menu" class="menu" type="button" aria-controls="toc" aria-expanded="false">Contents</button>
+      <button id="theme" type="button">Light / dark</button>
+    </div>
+    <label for="q">Search the book</label>
+    <input id="q" type="search" placeholder="At least two characters" autocomplete="off">
+    <div id="status" role="status" aria-atomic="true"></div>
+    <div id="results" class="search-results"></div>
   </div>
-  <input id="q" type="search" placeholder="Search the book" autocomplete="off">
-  <div id="results" class="search-results"></div>
-  <h2>Contents</h2>
-  <ul class="toc">%s</ul>
+  <ul class="toc" id="toc">%s</ul>
 </nav>
-<main>
+<main id="main" tabindex="-1">
 %s
 <footer class="license"><p>%s</p></footer>
 </main>

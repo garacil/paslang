@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read the distributed manual with GNU Info and run two of its examples."""
+"""Check book navigation, GNU Info examples and plain terminal output."""
 import html
+from html.parser import HTMLParser
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -65,6 +67,100 @@ def navigation():
     return nodes
 
 
+class Book(HTMLParser):
+    """Check the combined book as a reader follows its contents and tables."""
+
+    def __init__(self):
+        super().__init__()
+        self.ids = {}
+        self.links = set()
+        self.headings = []
+        self.contents = []
+        self.in_nav = False
+        self.labels = set()
+        self.tables = 0
+        self.columns = self.cells = 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        ident = a.get('id')
+        if ident:
+            assert ident not in self.ids, f'duplicate book destination {ident}'
+            self.ids[ident] = tag, a
+        if tag == 'nav':
+            self.in_nav = True
+        if tag == 'a' and a['href'].startswith('#'):
+            target = a['href'][1:]
+            self.links.add(target)
+            if self.in_nav:
+                self.contents.append(target)
+        if tag in ('h1', 'h2', 'h3') and not self.in_nav:
+            self.headings.append(a['id'])
+        if tag == 'label':
+            self.labels.add(a['for'])
+        if tag == 'table':
+            self.tables += 1
+            self.columns = 0
+        if tag == 'tr':
+            self.cells = 0
+        if tag == 'th':
+            assert a.get('scope') == 'col', self.tables
+            self.columns += 1
+        if tag == 'td':
+            self.cells += 1
+
+    def handle_endtag(self, tag):
+        if tag == 'nav':
+            self.in_nav = False
+        if tag == 'tr':
+            assert self.columns and self.cells in (0, self.columns), self.tables
+
+
+def check_book():
+    page = (root / 'docs/manual/index.html').read_text(encoding='utf-8')
+    book = Book()
+    book.feed(page)
+    book.close()
+    assert book.links <= book.ids.keys(), book.links - book.ids.keys()
+    assert book.contents and book.contents == book.headings
+    assert book.ids['sqlite'][0] == 'h1'
+    assert book.tables and book.ids['main'][0] == 'main'
+    assert book.ids['main'][1]['tabindex'] == '-1'
+    assert re.search(r'<body>\s*<a [^>]*href="#main"', page)
+    assert 'q' in book.labels and book.ids['status'][1]['role'] == 'status'
+    assert book.ids['menu'][1]['aria-controls'] == 'toc'
+    assert book.ids['menu'][1]['aria-expanded'] == 'false'
+    assert 'hidden' not in book.ids['toc'][1] and book.ids['toc'][0] == 'ul'
+    print(f'ok HTML book with {len(book.headings)} destinations and {book.tables} tables')
+
+
+def check_text(compiler, units, target, runner, work):
+    def plain(command, status=0, keys=b''):
+        result = subprocess.run(command, input=keys, capture_output=True, timeout=30,
+                                env=dict(os.environ, LC_ALL='C', TERM='dumb', NO_COLOR='1'))
+        out, err = result.stdout, result.stderr
+        assert result.returncode == status and not (out if status else err), result
+        text = (err if status else out).decode('utf-8')
+        assert text.endswith('\n') and all(c in '\t\n' or ord(c) >= 32 and
+                                          not 127 <= ord(c) <= 159 for c in text), text
+        return text
+
+    assert '--help' in plain([compiler, '--help'])
+    source = work / 'invalid.paslang'
+    source.write_text('program invalid;\nfunction F: Integer;\nbegin\n  Result := 1;\n'
+                      'end;\nbegin\n  F() := 2;\nend.\n', encoding='utf-8')
+    args = [compiler, '-Fu', units, '-target', target, '-cpu', 'base']
+    error = plain([*args, '-o', work / 'invalid', source], 1)
+    assert 'cannot assign to the result of a call' in error and '7:3' in error and source.name in error, error
+    demo = work / 'demo'
+    run(*args, '-debug', '-o', demo, work / 'hello.paslang')
+    console = plain([*runner, demo, '--debug-mode'], keys=b'help\nwhere\ncontinue\nquit\n')
+    for word in ('stopped at main', 'hello.paslang:', '(pasdbg) help', '(pasdbg) where',
+                 'continue', 'hello world', 'the program ended'):
+        assert word in console, (word, console)
+    print('ok plain help, located diagnostic and debugger console', target)
+
+
 def examples(compiler, units, target, *runner):
     nodes = navigation()
     with tempfile.TemporaryDirectory(dir='build', prefix='manual-test-') as tmp:
@@ -82,6 +178,7 @@ def examples(compiler, units, target, *runner):
             expected = (root / 'examples' / (name + '.out')).read_bytes()
             assert run(*runner, exe) == expected, name
             print('ok GNU Info example', name, target)
+        check_text(compiler, units, target, runner, Path(tmp))
 
 
 def normal(text):
@@ -151,6 +248,7 @@ def formats(directory):
 
 
 if __name__ == '__main__':
+    check_book()
     if sys.argv[1] == '--formats':
         navigation()
         formats(Path(sys.argv[2]))

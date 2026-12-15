@@ -58,6 +58,7 @@ def local_options():
         with listener(flag) as server:
             if flag in ('--help', '-h'):
                 text = run([*client, flag])
+                assert all(c in '\n\t' or c.isprintable() for c in text.decode('utf-8'))
                 assert text.startswith(usage + b'\n') and report in text.splitlines()
                 assert all(word in text for word in (b'--help', b'--version', b'@name', b'interactive'))
                 assert run([*client, flag, '--version', 'ignored']) == text

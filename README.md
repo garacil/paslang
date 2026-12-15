@@ -597,6 +597,31 @@ examples and benchmarks. The following files are in the source tree.
 | [docs/VISION.md](docs/VISION.md) | Pascal's essence on Go's engine |
 | [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) | What does not change |
 
+### Reading by keyboard or with speech
+
+In the [HTML book](docs/manual/index.html), press Tab and Enter on
+**Skip to the book** to bypass the contents. On a narrow screen, use
+**Contents** to open or close the list with Enter or Space. Type two or
+more characters in **Search the book**. The result count appears before
+the links. Tab to a result and press Enter. Without JavaScript the
+contents stay open and the browser's Find command works throughout the
+book. The [text edition](doc/paslang.txt) repeats column labels in each
+table row.
+
+For a short transcript, redirect the two help screens with
+`paslangc -h > compiler.txt` and `pasdbg -h > debugger.txt`. Compiler
+errors go to standard error. Use `paslangc example.paslang 2> errors.txt`
+to save them. In a source location such as `7:3`, the line comes first,
+then the column. With `./prog --debug-mode`, type `help`, `where` or
+`continue` at the `(pasdbg)` prompt and press Enter after each command.
+Use `quit` to leave a stopped session.
+
+The automated checks cover plain output, source locations, the debug
+console and manual navigation. Speech synthesis and automated checks
+cannot tell us how a particular screen reader voices punctuation or
+handles long listings. Please [report barriers](#support-and-contributions)
+with the edition, assistive software, language and keys used.
+
 ### Rebuilding and checking the manual
 
 Edit [docs/MANUAL.md](docs/MANUAL.md) and run `make manual`. This
