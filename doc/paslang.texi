@@ -766,6 +766,7 @@ directive writes it without braces (@code{$CPU}).
 * Logic on whole blocks::
 * Wide arithmetic::
 * Memory words::
+* Streaming copies and vector stores::
 * Vectors::
 * Machine words::
 * Inline assembly::
@@ -2845,6 +2846,30 @@ bits, 44.
 
 @emph{arm64} -- @code{prfm pldl1keep}, @code{pstl1keep}
 
+@findex PrefetchNTA
+@item Word -- @code{PrefetchNTA(p)}
+@emph{What it does} -- hint that the next read has little reuse
+
+@emph{amd64} -- @code{prefetchnta}
+
+@emph{arm64} -- @code{prfm pldl1strm}
+
+@findex VStoreNT
+@item Word -- @code{VStoreNT(p, v)}
+@emph{What it does} -- write 16 or 32 bytes from a vector
+
+@emph{amd64} -- @code{movntdq} or @code{vmovntdq} when aligned
+
+@emph{arm64} -- @code{stnp}
+
+@findex MoveNT
+@item Word -- @code{MoveNT(a, b, n)}
+@emph{What it does} -- copy a byte range to a cold destination
+
+@emph{amd64} -- SSE2 or AVX streaming stores
+
+@emph{arm64} -- @code{stnp}
+
 @findex CacheLine
 @item Word -- @code{CacheLine}
 @emph{What it does} -- the cache line of both machines, 64 bytes, a constant
@@ -3016,6 +3041,55 @@ while AtomicExchange(lock, 1) <> 0 do   @{ a spin lock @}
 Inc(total);
 AtomicStore(lock, 0);
 @end smallexample
+
+@node Streaming copies and vector stores
+@section Streaming copies and vector stores
+@cindex Streaming copies and vector stores
+
+Use @code{MoveNT(src, dst, n)} for a large block that the program will
+write once and leave alone for a while. For example, copy an input
+buffer into a much larger table with @code{MoveNT(input[0], table[i], n)}.
+Keep using @code{Move} for small buffers or data you read again immediately.
+Streaming stores can avoid fetching the old contents of a cold cache
+line. They can also evict data you wanted to keep.
+
+The first two arguments name variables, as in @code{Move}. For two
+@code{PByte} values use @code{MoveNT(p^, q^, n)}. The count is in bytes.
+A nonpositive count copies nothing. Arguments are still evaluated.
+For a positive count keep the full source readable and the destination
+writable, with exclusive access to the destination until completion.
+Overlapping ranges behave as if copied through a temporary buffer.
+No alignment is required. The compiler retains the ordinary collector
+barrier for a destination that can contain managed references.
+
+The streaming path handles disjoint ranges of at least 512 bytes.
+It first reaches a 64-byte destination boundary with ordinary stores.
+It streams complete 128-byte groups on amd64 and 64-byte groups on
+arm64. The remaining bytes use the ordinary copy. Each streaming
+piece ends with a store fence before the routine can yield or return.
+Long copies let the scheduler run other routines at least as often
+as @code{Move}, with at most 256 KiB between checks.
+
+@code{VStoreNT(p, v)} writes the bytes of a @code{V128} or @code{V256} value to
+a pointer to 16 or 32 writable bytes of ordinary, pointer-free memory.
+Use @code{StoreFence} after a batch, before reading those bytes, publishing
+them or yielding. For example, write two @code{V256} values with
+@code{VStoreNT(p, a)}, @code{VStoreNT(p + 32, b)} and @code{StoreFence} for a
+@code{PByte} pointing to 64 bytes. A copy or vector store is not atomic.
+Use a channel, lock or release/acquire protocol to hand off the data.
+A store fence alone does not coordinate two routines.
+
+On amd64, align the destination to the vector width for streaming.
+An unaligned vector uses ordinary stores. The base processor uses
+SSE2, splitting a 32-byte value in two. With @code{-cpu avx} or @code{v3}
+it uses one 256-bit AVX store. Arm64 uses a pair of 64-bit or
+128-bit registers. The compiler selects instructions at compile time.
+
+@code{PrefetchNTA(p)} asks the processor to fetch the line at @code{p} for
+a single use. It has no ordering effect. Keep the pointer within the
+buffer. Processors may ignore cache hints, and no hint guarantees a
+particular cache state. Like other raw memory operations, the two
+pointer words are unavailable in @code{safe} code.
 
 @node Vectors
 @section Vectors: V128 and V256
@@ -20307,7 +20381,7 @@ a large value is taken off between two: the scans of JSON and UTF-8
 (@code{PasJsonIndex}, @code{PasUtf8Valid}, @code{PasUtf8Feed}; 1.1.119, P269), the
 searches, comparisons and case maps of strings, the hashes and CRCs,
 JSON's escape finder and the rotation of a whole value (1.1.120, P270).
-The runtime's own long work goes 256 KiB a piece too: copies (@code{Move},
+The runtime's own long work goes 256 KiB a piece too: copies (@code{Move}, @code{MoveNT},
 the growth of a string or an array, @code{Copy}, concatenation), clears
 (@code{FillChar}, a zero value or a frame of more than 256 KiB, a large block
 whose pages held something before), the comparisons of strings (@code{=},

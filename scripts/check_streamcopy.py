@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check the streaming words, their CPU selection and the managed fallback."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    cc, units, target = sys.argv[1:]
+    arm = target == 'arm64'
+    with tempfile.TemporaryDirectory(dir=units) as tmp:
+        source = Path(tmp) / 'probe.paslang'
+        exe = Path(tmp) / 'probe'
+
+        def compile_case(code, cpu='base', safe=False, error=None):
+            prefix = 'safe ' if safe else ''
+            source.write_text(f'{prefix}program probe; var p: Pointer; n: Integer; '
+                              'a, b: V256; v: V128; s, t: string; '
+                              f'begin {code}; end.\n')
+            result = subprocess.run(
+                [cc, '-target', target, '-cpu', cpu, '-Fu', units, '-o', exe, source],
+                text=True, capture_output=True, timeout=30,
+                env=dict(os.environ, LC_ALL='C', LANGUAGE='C'))
+            if result.returncode != int(bool(error)) or (error and error not in result.stderr):
+                raise SystemExit(f'{source.read_text()}{result}')
+
+        def check_link(needed):
+            symbols = subprocess.check_output(['nm', '--defined-only', exe], text=True)
+            linked = any(line.endswith(' rt_movent') for line in symbols.splitlines())
+            if needed != linked:
+                raise SystemExit(f'{target} linked rt_movent={linked}, expected {needed}')
+
+        compile_case('Move(a,b,n)')
+        check_link(False)
+        for code, error in [
+            ('MoveNT(a,b,0.5)', 'integer byte count'),
+            ('MoveNT(a,b,33)', 'pointer outside its object'),
+            ('MoveNT(a,v,17)', 'pointer outside its object'),
+            ('VStoreNT(p)', 'takes 2 arguments'),
+            ('VStoreNT(@n,a)', 'pointer outside its object'),
+            ('VStoreNT(@v,a)', 'pointer outside its object'),
+            ('VStoreNT(p,7)', 'takes a V128 or a V256'),
+            ('VStoreNT(1,b)', 'takes a pointer'),
+            ('PrefetchNTA(1)', 'takes a pointer'),
+            ('PrefetchNTA(p,p)', 'takes 1 argument'),
+        ]:
+            compile_case(code, error=error)
+        for code in ('PrefetchNTA(p)', 'VStoreNT(p,v)'):
+            compile_case(code, safe=True, error='safe code does not see memory')
+
+        for cpu in ('base', 'max' if arm else 'v3'):
+            compile_case('PrefetchNTA(p); VStoreNT(p,v); VStoreNT(p,b); StoreFence; '
+                         'MoveNT(a,b,n); MoveNT(s,t,SizeOf(s))', cpu)
+            check_link(True)
+            asm = exe.with_suffix('.s').read_text()
+            user = asm.split('pas_main:', 1)[1].split('rt_morestack:', 1)[0]
+            call = 'bl ' if arm else 'call '
+            required = [call + 'rt_movent', call + 'p_f.7_pasheap11_gcprobemove']
+            if arm:
+                required += ['prfm pldl1strm', 'stnp d16, d17', 'stnp q16, q17']
+                bulk, fence = 'stnp q30, q31', 'dmb ishst'
+            else:
+                required += ['prefetchnta', 'movntdq %xmm0']
+                required += ['movntdq %xmm1' if cpu == 'base' else 'vmovntdq %ymm0']
+                bulk = 'movntdq %xmm14' if cpu == 'base' else 'vmovntdq %ymm14'
+                fence = 'sfence'
+                if cpu == 'base' and 'vmovntdq' in asm:
+                    raise SystemExit('AVX in the base program')
+            for instruction in required:
+                if instruction not in user:
+                    raise SystemExit(f'{target} {cpu} lacks {instruction}')
+            kernel = asm.split('\nrt_movent:\n', 1)[1].split('\n.globl rt_', 1)[0]
+            if not (0 <= kernel.find(bulk) < kernel.find(fence) < kernel.find(call + 'rt_yieldpoint')):
+                raise SystemExit(f'{target} {cpu} needs a fenced, preemptible copy')
+    print('ok streaming words', target)
+
+
+if __name__ == '__main__':
+    main()

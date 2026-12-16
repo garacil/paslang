@@ -2082,6 +2082,9 @@ bits, 44.
 |---|---|---|---|
 | `LoadFence`, `StoreFence`, `FullFence` | order the loads, the stores, or both, before against after | `lfence`, `sfence`, `mfence` | `dmb ishld`, `ishst`, `ish` |
 | `Prefetch(p)`, `PrefetchWrite(p)` | ask for the cache line at `p` early, to read or to write | `prefetcht0`, `prefetchw` | `prfm pldl1keep`, `pstl1keep` |
+| `PrefetchNTA(p)` | hint that the next read has little reuse | `prefetchnta` | `prfm pldl1strm` |
+| `VStoreNT(p, v)` | write 16 or 32 bytes from a vector | `movntdq` or `vmovntdq` when aligned | `stnp` |
+| `MoveNT(a, b, n)` | copy a byte range to a cold destination | SSE2 or AVX streaming stores | `stnp` |
 | `CacheLine` | the cache line of both machines, 64 bytes, a constant | | |
 | `StoreNT(x, v)` | a store past the cache | `movnti` | `str` (it has no single one) |
 | `AtomicLoad(x)`, `AtomicStore(x, v)` | a load that acquires, a store that releases | `mov` (x86 orders them) | `ldar`, `stlr` |
@@ -2186,6 +2189,53 @@ while AtomicExchange(lock, 1) <> 0 do   { a spin lock }
 Inc(total);
 AtomicStore(lock, 0);
 ```
+
+### Streaming copies and vector stores
+
+Use `MoveNT(src, dst, n)` for a large block that the program will
+write once and leave alone for a while. For example, copy an input
+buffer into a much larger table with `MoveNT(input[0], table[i], n)`.
+Keep using `Move` for small buffers or data you read again immediately.
+Streaming stores can avoid fetching the old contents of a cold cache
+line. They can also evict data you wanted to keep.
+
+The first two arguments name variables, as in `Move`. For two
+`PByte` values use `MoveNT(p^, q^, n)`. The count is in bytes.
+A nonpositive count copies nothing. Arguments are still evaluated.
+For a positive count keep the full source readable and the destination
+writable, with exclusive access to the destination until completion.
+Overlapping ranges behave as if copied through a temporary buffer.
+No alignment is required. The compiler retains the ordinary collector
+barrier for a destination that can contain managed references.
+
+The streaming path handles disjoint ranges of at least 512 bytes.
+It first reaches a 64-byte destination boundary with ordinary stores.
+It streams complete 128-byte groups on amd64 and 64-byte groups on
+arm64. The remaining bytes use the ordinary copy. Each streaming
+piece ends with a store fence before the routine can yield or return.
+Long copies let the scheduler run other routines at least as often
+as `Move`, with at most 256 KiB between checks.
+
+`VStoreNT(p, v)` writes the bytes of a `V128` or `V256` value to
+a pointer to 16 or 32 writable bytes of ordinary, pointer-free memory.
+Use `StoreFence` after a batch, before reading those bytes, publishing
+them or yielding. For example, write two `V256` values with
+`VStoreNT(p, a)`, `VStoreNT(p + 32, b)` and `StoreFence` for a
+`PByte` pointing to 64 bytes. A copy or vector store is not atomic.
+Use a channel, lock or release/acquire protocol to hand off the data.
+A store fence alone does not coordinate two routines.
+
+On amd64, align the destination to the vector width for streaming.
+An unaligned vector uses ordinary stores. The base processor uses
+SSE2, splitting a 32-byte value in two. With `-cpu avx` or `v3`
+it uses one 256-bit AVX store. Arm64 uses a pair of 64-bit or
+128-bit registers. The compiler selects instructions at compile time.
+
+`PrefetchNTA(p)` asks the processor to fetch the line at `p` for
+a single use. It has no ordering effect. Keep the pointer within the
+buffer. Processors may ignore cache hints, and no hint guarantees a
+particular cache state. Like other raw memory operations, the two
+pointer words are unavailable in `safe` code.
 
 ### Vectors: V128 and V256
 
@@ -15886,7 +15936,7 @@ a large value is taken off between two: the scans of JSON and UTF-8
 (`PasJsonIndex`, `PasUtf8Valid`, `PasUtf8Feed`; 1.1.119, P269), the
 searches, comparisons and case maps of strings, the hashes and CRCs,
 JSON's escape finder and the rotation of a whole value (1.1.120, P270).
-The runtime's own long work goes 256 KiB a piece too: copies (`Move`,
+The runtime's own long work goes 256 KiB a piece too: copies (`Move`, `MoveNT`,
 the growth of a string or an array, `Copy`, concatenation), clears
 (`FillChar`, a zero value or a frame of more than 256 KiB, a large block
 whose pages held something before), the comparisons of strings (`=`,

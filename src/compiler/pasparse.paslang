@@ -7862,7 +7862,7 @@ begin
   AddReserved('storent atomicload atomicstore atomicexchange atomicand atomicor');
   AddReserved('atomicxor atomicadd atomiccas loadbe16 loadbe32 loadbe64 loadle16');
   AddReserved('loadle32 loadle64 storebe16 storebe32 storebe64 storele16 storele32');
-  AddReserved('storele64');
+  AddReserved('storele64 movent vstorent prefetchnta');
   { the processor's (P106) }
   AddReserved('cyclecount cyclefreq cpuhas cpufeatures amd64');
   { the ordinal, size, string, slice, map and memory words }
@@ -17992,7 +17992,8 @@ end;
 function TParser.IsMemStmt(const K: string): Boolean;
 begin
   Result := SameId(K, 'LoadFence') or SameId(K, 'StoreFence') or SameId(K, 'FullFence') or
-    SameId(K, 'Prefetch') or SameId(K, 'PrefetchWrite') or SameId(K, 'StoreNT') or
+    SameId(K, 'Prefetch') or SameId(K, 'PrefetchWrite') or SameId(K, 'PrefetchNTA') or
+    SameId(K, 'StoreNT') or SameId(K, 'VStoreNT') or
     SameId(K, 'AtomicStore') or SameId(K, 'StoreBE16') or SameId(K, 'StoreBE32') or
     SameId(K, 'StoreBE64') or SameId(K, 'StoreLE16') or SameId(K, 'StoreLE32') or
     SameId(K, 'StoreLE64');
@@ -18026,7 +18027,7 @@ begin
       Result^.Name := 'rt_mfence';
     Exit;
   end;
-  if SameId(K, 'Prefetch') or SameId(K, 'PrefetchWrite') then
+  if SameId(K, 'Prefetch') or SameId(K, 'PrefetchWrite') or SameId(K, 'PrefetchNTA') then
   begin
     if Length(args) <> 1 then
       Refuse(ToolFormat('%1 takes 1 argument', [K]), BuiltinAt);
@@ -18034,6 +18035,8 @@ begin
     ua[0] := MemPtr(K, args[0], TyByte);
     if SameId(K, 'Prefetch') then
       Result^.Name := 'rt_prefetch'
+    else if SameId(K, 'PrefetchNTA') then
+      Result^.Name := 'rt_prefetchnta'
     else
       Result^.Name := 'rt_prefetchw';
     Result^.Args := ua;
@@ -18041,6 +18044,19 @@ begin
   end;
   if Length(args) <> 2 then
     Refuse(ToolFormat('%1 takes 2 arguments', [K]), BuiltinAt);
+  if SameId(K, 'VStoreNT') then
+  begin
+    CheckTyped(args[1]);
+    t := args[1]^.Typ;
+    if not IsVecTyp(t) then
+      Refuse(ToolFormat('%1 takes a V128 or a V256, not %2', [K, TypName(t)]), PosOf(args[1]));
+    v := MemPtr(K, args[0], t);
+    CheckReach(args[0], 0, ValSize(t));
+    args[0] := v;
+    Result^.Name := 'rt_streamstore';
+    Result^.Args := args;
+    Exit;
+  end;
   if SameId(K, 'StoreNT') or SameId(K, 'AtomicStore') then
   begin
     SetLength(ua, 3);
@@ -20087,27 +20103,33 @@ begin
           NoReal(st^.Args[1], 'Integer');
           Eat(tkRParen);
         end
-        else if SameId(FTok.Lexeme, 'Move') then
+        else if SameId(FTok.Lexeme, 'Move') or SameId(FTok.Lexeme, 'MoveNT') then
         begin
+          word0 := FTok.Lexeme;
           FTok := FLex.Next;
           Eat(tkLParen);
           st := NewStmt(skCall);
-          st^.Name := 'rt_move';
+          if SameId(word0, 'MoveNT') then st^.Name := 'rt_movent'
+          else st^.Name := 'rt_move';
           SetLength(st^.Args, 3);
           e := ParseExpr;
-          CheckAddress(e, 'Move');
+          CheckAddress(e, word0);
           st^.Args[0] := NewAddr(e);
           { The source is only read: its characters need not become its
             own (Num 1, 1.0.82). }
           st^.Args[0]^.Num := 1;
           Eat(tkComma);
-          st^.Args[1] := NewAddr(MapPutPlace(WriteArg('Move')));
+          st^.Args[1] := NewAddr(MapPutPlace(WriteArg(word0)));
           Eat(tkComma);
           st^.Args[2] := ParseExpr;
-          { tracked when the destination can hold a managed pointer
-            (PlaceTracked), and always in the runtime's containers; the
-            statement stays rt_move for every reader of the tree and
-            the emitter writes the tracked call (Track) }
+          if st^.Name = 'rt_movent' then
+          begin
+            if not IntOperand(st^.Args[2]) then
+              Refuse(ToolFormat('%1 takes an integer byte count', [word0]), PosOf(st^.Args[2]));
+            st^.Args[2] := ValArg(TyInteger, st^.Args[2]);
+          end;
+          { Both copies use the same barrier when the destination can
+            hold a managed pointer. Tracking takes priority over hints. }
           if FProbeStores and (FRawWords or PlaceTracked(st^.Args[1]^.L, 0)) then
             st^.Track := 'p_f.7_pasheap11_gcprobemove';
           { A constant count past a variable the code names (P104). }
@@ -24321,7 +24343,8 @@ begin
     value := S^.E;
     if dest = nil then name := S^.Name;
   end
-  else if (S^.Kind = skCall) and (S^.Name = 'rt_move') and (Length(S^.Args) = 3) and
+  else if (S^.Kind = skCall) and ((S^.Name = 'rt_move') or (S^.Name = 'rt_movent')) and
+    (Length(S^.Args) = 3) and
     (S^.Args[0]^.Kind = ekAddr) and (S^.Args[1]^.Kind = ekAddr) and
     ReferenceValue(S^.Args[0]^.L, Flow) then
   begin

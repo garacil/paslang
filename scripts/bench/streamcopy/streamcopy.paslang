@@ -1,0 +1,68 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program streambench;
+
+{ An aligned, whole-block control for the reported AVX loop. Only run
+  this mode on amd64 with AVX. Its contract is narrower than MoveNT. }
+procedure Hand(S, D: PByte; N: Integer);
+begin
+  asm amd64 (S: in rsi; D: in rdi; N: in rcx)
+  1:
+    vmovdqu (%rsi), %ymm0
+    vmovntdq %ymm0, (%rdi)
+    addq $32, %rsi
+    addq $32, %rdi
+    subq $32, %rcx
+    jnz 1b
+    sfence
+    vzeroupper
+  end;
+end;
+
+function Buffer(N: Integer): PByte;
+var p: PByte;
+begin
+  p := PByte(GetMem(N + 4095, 0));
+  Result := p + ((-Integer(p)) and 4095);
+end;
+
+var
+  src, dst: PByte;
+  span, chunk, passes, k, off, mode, start, elapsed, total: Integer;
+begin
+  if ParamStr(1) = 'hot' then
+  begin
+    span := 65536;
+    chunk := span;
+  end
+  else
+  begin
+    span := 128 shl 20;
+    chunk := 2 shl 20;
+  end;
+  passes := (1 shl 30) div chunk;
+  mode := 0;
+  if ParamStr(2) = 'move' then mode := 1;
+  if ParamStr(2) = 'hand' then mode := 2;
+  src := Buffer(span);
+  dst := Buffer(span);
+  for k := 0 to span - 1 do src[k] := Byte(k * 31 + (k shr 12));
+  FillChar(dst^, span, 165);
+  Move(src^, dst^, chunk);
+  total := 0;
+  start := Nanotime;
+  for k := 0 to passes - 1 do
+  begin
+    off := (k * chunk) and (span - 1);
+    src[off] := Byte(k);
+    case mode of
+      0: MoveNT(src[off], dst[off], chunk);
+      1: Move(src[off], dst[off], chunk);
+      2: Hand(src + off, dst + off, chunk);
+    end;
+    Inc(total, dst[off]);
+  end;
+  elapsed := Nanotime - start;
+  for k := 0 to span - 1 do if dst[k] <> src[k] then Halt(1);
+  WriteLn(elapsed, ' ', total);
+end.

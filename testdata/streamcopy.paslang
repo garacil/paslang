@@ -1,0 +1,165 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program streamcopy;
+
+const
+  Guard = 65536;
+  Bytes = 9 * Guard;
+  Edges: array[0..17] of Integer = (0, 1, 127, 128, 129, 511, 512, 513,
+    4095, 4096, 4097, 262143, 262144, 262145, 524287, 524288, 524289, Bytes);
+var
+  MapNr, Protect, Unmap, I, J, N, Calls: Integer;
+  Src, Dst, Ref: PByte;
+  Ready, Ack: chan of Integer;
+
+function Guarded: PByte;
+var base: Integer;
+begin
+  base := Syscall(MapNr, 0, Bytes + 2 * Guard, 0, 34, -1, 0);
+  if base < 0 then Halt(1);
+  Result := PByte(Pointer(base + Guard));
+  if Syscall(Protect, Integer(Result), Bytes, 3) <> 0 then Halt(2);
+end;
+
+procedure Release(P: PByte);
+begin
+  if Syscall(Unmap, Integer(P) - Guard, Bytes + 2 * Guard) <> 0 then Halt(3);
+end;
+
+procedure Check(A, B, Count: Integer);
+var k: Integer;
+begin
+  if B > 0 then Dst[B - 1] := 109;
+  if B + Count < Bytes then Dst[B + Count] := 110;
+  FillChar(Dst[B], Count, 204);
+  Move(Src[A], Ref[B], Count);
+  MoveNT(Src[A], Dst[B], Count);
+  if (B > 0) and (Dst[B - 1] <> 109) then Halt(4);
+  if (B + Count < Bytes) and (Dst[B + Count] <> 110) then Halt(5);
+  for k := B to B + Count - 1 do
+    if Dst[k] <> Ref[k] then Halt(6);
+end;
+
+procedure Overlap(A, B, Count: Integer);
+var k: Integer;
+begin
+  Move(Src^, Dst^, Count + 80);
+  Move(Src^, Ref^, Count + 80);
+  Move(Ref[A], Ref[B], Count);
+  MoveNT(Dst[A], Dst[B], Count);
+  for k := 0 to Count + 79 do
+    if Dst[k] <> Ref[k] then Halt(7);
+end;
+
+function EvalOnce(P: PByte): PByte;
+begin
+  Inc(Calls);
+  Result := P;
+end;
+
+procedure Vectors;
+var
+  a: V128;
+  b: V256;
+  k, off: Integer;
+begin
+  Move(Src[1], a, 16);
+  Move(Src[17], b, 32);
+  for off := 0 to 63 do
+  begin
+    FillChar(Dst^, 128, 204);
+    VStoreNT(EvalOnce(Dst + off), a);
+    VStoreNT(EvalOnce(Dst + off + 16), b);
+    StoreFence;
+    for k := 0 to 47 do
+      if Dst[off + k] <> Src[k + 1] then Halt(8);
+    if (off > 0) and (Dst[off - 1] <> 204) then Halt(9);
+    if Dst[off + 48] <> 204 then Halt(10);
+  end;
+  if Calls <> 128 then Halt(11);
+  VStoreNT(Dst + Bytes - 32, VAdd8(b, VSplat8(1)));
+  StoreFence;
+  for k := 0 to 31 do
+    if Dst[Bytes - 32 + k] <> Byte(Src[17 + k] + 1) then Halt(12);
+  VStoreNT(Dst + Bytes - 16, VNot(a));
+  StoreFence;
+  for k := 0 to 15 do
+    if Dst[Bytes - 16 + k] <> Byte(Src[1 + k] xor 255) then Halt(13);
+end;
+
+{ A live upper half must survive the AVX copy and its scheduler polls. }
+procedure Live(Count: Integer);
+var v: V256; k: Integer;
+begin
+  v := VSplat8(7);
+  for k := 1 to 5 do
+  begin
+    v := VAdd8(v, VSplat8(1));
+    MoveNT(Src^, Dst^, Count);
+    v := VAdd8(v, VSplat8(2));
+  end;
+  if VSumU8(v) <> 704 then Halt(14);
+end;
+
+procedure Producer;
+var k: Integer; v: V256;
+begin
+  for k := 1 to 32 do
+  begin
+    PrefetchNTA(Src + k);
+    MoveNT(Src[k], Dst^, 8192);
+    v := VSplat8(k);
+    VStoreNT(Dst + 8192, v);
+    StoreFence;
+    Send(Ready, k);
+    if Recv(Ack) <> k then Halt(15);
+  end;
+end;
+
+begin
+  if Amd64 = 1 then
+  begin
+    MapNr := 9; Protect := 10; Unmap := 11;
+  end
+  else
+  begin
+    MapNr := 222; Protect := 226; Unmap := 215;
+  end;
+  Src := Guarded;
+  Dst := Guarded;
+  Ref := Guarded;
+  for I := 0 to Bytes - 1 do Src[I] := Byte(I * 73 + (I shr 7));
+  if Syscall(Protect, Integer(Src), Bytes, 1) <> 0 then Halt(16);
+  for I := 0 to High(Edges) do
+  begin
+    N := Edges[I];
+    Check(0, 0, N);
+    Check(Bytes - N, 0, N);
+    Check(0, Bytes - N, N);
+    Check(Bytes - N, Bytes - N, N);
+    if (N >= 511) and (N < Bytes) then
+    begin
+      Overlap(0, 17, N);
+      Overlap(17, 0, N);
+      Overlap(0, 0, N);
+    end;
+  end;
+  for I := 0 to 255 do Check((I * 7) and 63, I and 63, 512 + I);
+  MoveNT(Src^, Dst^, -1);
+  Vectors;
+  Live(524289);
+  Ready := MakeChan();
+  Ack := MakeChan();
+  pas Producer;
+  for I := 1 to 32 do
+  begin
+    if Recv(Ready) <> I then Halt(17);
+    for J := 0 to 8191 do if Dst[J] <> Src[I + J] then Halt(18);
+    for J := 8192 to 8223 do if Dst[J] <> I then Halt(19);
+    Send(Ack, I);
+  end;
+  Release(Ref);
+  Release(Dst);
+  Release(Src);
+  WriteLn('stream copy ok');
+end.

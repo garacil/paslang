@@ -740,6 +740,7 @@ File: paslang.info,  Node: Types,  Next: Control flow,  Prev: Programs and units
 * Logic on whole blocks::
 * Wide arithmetic::
 * Memory words::
+* Streaming copies and vector stores::
 * Vectors::
 * Machine words::
 * Inline assembly::
@@ -2367,7 +2368,7 @@ at 255, where ‘Byte(px + 100)’ is the same sum done in ‘Integer’ and cut
 to eight bits, 44.
 
 
-File: paslang.info,  Node: Memory words,  Next: Vectors,  Prev: Wide arithmetic,  Up: Types
+File: paslang.info,  Node: Memory words,  Next: Streaming copies and vector stores,  Prev: Wide arithmetic,  Up: Types
 
 3.7 Memory words
 ================
@@ -2387,6 +2388,27 @@ Word - ‘Prefetch(p)’, ‘PrefetchWrite(p)’
      _amd64_ - ‘prefetcht0’, ‘prefetchw’
 
      _arm64_ - ‘prfm pldl1keep’, ‘pstl1keep’
+
+Word - ‘PrefetchNTA(p)’
+     _What it does_ - hint that the next read has little reuse
+
+     _amd64_ - ‘prefetchnta’
+
+     _arm64_ - ‘prfm pldl1strm’
+
+Word - ‘VStoreNT(p, v)’
+     _What it does_ - write 16 or 32 bytes from a vector
+
+     _amd64_ - ‘movntdq’ or ‘vmovntdq’ when aligned
+
+     _arm64_ - ‘stnp’
+
+Word - ‘MoveNT(a, b, n)’
+     _What it does_ - copy a byte range to a cold destination
+
+     _amd64_ - SSE2 or AVX streaming stores
+
+     _arm64_ - ‘stnp’
 
 Word - ‘CacheLine’
      _What it does_ - the cache line of both machines, 64 bytes, a
@@ -2531,9 +2553,60 @@ is the same words in a loop:
      AtomicStore(lock, 0);
 
 
-File: paslang.info,  Node: Vectors,  Next: Machine words,  Prev: Memory words,  Up: Types
+File: paslang.info,  Node: Streaming copies and vector stores,  Next: Vectors,  Prev: Memory words,  Up: Types
 
-3.8 Vectors: V128 and V256
+3.8 Streaming copies and vector stores
+======================================
+
+Use ‘MoveNT(src, dst, n)’ for a large block that the program will write
+once and leave alone for a while.  For example, copy an input buffer
+into a much larger table with ‘MoveNT(input[0], table[i], n)’.  Keep
+using ‘Move’ for small buffers or data you read again immediately.
+Streaming stores can avoid fetching the old contents of a cold cache
+line.  They can also evict data you wanted to keep.
+
+The first two arguments name variables, as in ‘Move’.  For two ‘PByte’
+values use ‘MoveNT(p^, q^, n)’.  The count is in bytes.  A nonpositive
+count copies nothing.  Arguments are still evaluated.  For a positive
+count keep the full source readable and the destination writable, with
+exclusive access to the destination until completion.  Overlapping
+ranges behave as if copied through a temporary buffer.  No alignment is
+required.  The compiler retains the ordinary collector barrier for a
+destination that can contain managed references.
+
+The streaming path handles disjoint ranges of at least 512 bytes.  It
+first reaches a 64-byte destination boundary with ordinary stores.  It
+streams complete 128-byte groups on amd64 and 64-byte groups on arm64.
+The remaining bytes use the ordinary copy.  Each streaming piece ends
+with a store fence before the routine can yield or return.  Long copies
+let the scheduler run other routines at least as often as ‘Move’, with
+at most 256 KiB between checks.
+
+‘VStoreNT(p, v)’ writes the bytes of a ‘V128’ or ‘V256’ value to a
+pointer to 16 or 32 writable bytes of ordinary, pointer-free memory.
+Use ‘StoreFence’ after a batch, before reading those bytes, publishing
+them or yielding.  For example, write two ‘V256’ values with
+‘VStoreNT(p, a)’, ‘VStoreNT(p + 32, b)’ and ‘StoreFence’ for a ‘PByte’
+pointing to 64 bytes.  A copy or vector store is not atomic.  Use a
+channel, lock or release/acquire protocol to hand off the data.  A store
+fence alone does not coordinate two routines.
+
+On amd64, align the destination to the vector width for streaming.  An
+unaligned vector uses ordinary stores.  The base processor uses SSE2,
+splitting a 32-byte value in two.  With ‘-cpu avx’ or ‘v3’ it uses one
+256-bit AVX store.  Arm64 uses a pair of 64-bit or 128-bit registers.
+The compiler selects instructions at compile time.
+
+‘PrefetchNTA(p)’ asks the processor to fetch the line at ‘p’ for a
+single use.  It has no ordering effect.  Keep the pointer within the
+buffer.  Processors may ignore cache hints, and no hint guarantees a
+particular cache state.  Like other raw memory operations, the two
+pointer words are unavailable in ‘safe’ code.
+
+
+File: paslang.info,  Node: Vectors,  Next: Machine words,  Prev: Streaming copies and vector stores,  Up: Types
+
+3.9 Vectors: V128 and V256
 ==========================
 
 Ordinary ‘for’ loops that combine integers from an array with ‘+’,
@@ -2847,8 +2920,8 @@ is (‘Byte(...)’).
 
 File: paslang.info,  Node: Machine words,  Next: Inline assembly,  Prev: Vectors,  Up: Types
 
-3.9 The machine's words
-=======================
+3.10 The machine's words
+========================
 
 Word - ‘CycleCount’
      _What it gives_ - the time-stamp counter, an ‘Integer’ that only
@@ -3016,7 +3089,7 @@ of ‘CycleCount’ in a row go forward, and their difference divided by
 
 File: paslang.info,  Node: Inline assembly,  Prev: Machine words,  Up: Types
 
-3.10 Inline assembly
+3.11 Inline assembly
 ====================
 
 A routine can say what the machine does in its own instructions, one
@@ -18126,14 +18199,14 @@ the scans of JSON and UTF-8 (‘PasJsonIndex’, ‘PasUtf8Valid’,
 ‘PasUtf8Feed’; 1.1.119, P269), the searches, comparisons and case maps
 of strings, the hashes and CRCs, JSON's escape finder and the rotation
 of a whole value (1.1.120, P270).  The runtime's own long work goes 256
-KiB a piece too: copies (‘Move’, the growth of a string or an array,
-‘Copy’, concatenation), clears (‘FillChar’, a zero value or a frame of
-more than 256 KiB, a large block whose pages held something before), the
-comparisons of strings (‘=’, ‘<’ and the others) and the hashes
-‘XxHash3’, ‘XxHash64’ and ‘XxHash32’.  Between two pieces the routine
-stops when it has been asked to, keeping every register on its stack as
-Go's asynchronous preemption does; a large block is invisible to the
-collector until it is clear (1.1.121, P271).
+KiB a piece too: copies (‘Move’, ‘MoveNT’, the growth of a string or an
+array, ‘Copy’, concatenation), clears (‘FillChar’, a zero value or a
+frame of more than 256 KiB, a large block whose pages held something
+before), the comparisons of strings (‘=’, ‘<’ and the others) and the
+hashes ‘XxHash3’, ‘XxHash64’ and ‘XxHash32’.  Between two pieces the
+routine stops when it has been asked to, keeping every register on its
+stack as Go's asynchronous preemption does; a large block is invisible
+to the collector until it is clear (1.1.121, P271).
 
 Every compiled call has a stack-map descriptor for its return address:
 the pointer words, pushed values and temporary storage the collector
@@ -20589,7 +20662,7 @@ Subject index
 * AddOverflow:                           Wide arithmetic.     (line  45)
 * AddSat:                                Wide arithmetic.     (line  53)
 * Adler32:                               The algorithms.      (line 125)
-* AnsiChar:                              Types.               (line 149)
+* AnsiChar:                              Types.               (line 150)
 * API design inventory:                  API design inventory.
                                                               (line   6)
 * ArcCos:                                Real numbers.        (line 104)
@@ -20602,20 +20675,20 @@ Subject index
 * ArcTan:                                Real numbers.        (line 110)
 * ArcTan2:                               Real numbers.        (line 115)
 * ArcTanh:                               Real numbers.        (line 147)
-* array:                                 Types.               (line 193)
+* array:                                 Types.               (line 194)
 * array <1>:                             JsonEncode.          (line 117)
 * array <2>:                             JsonDecode.          (line  64)
 * array of const:                        array of const.      (line   6)
 * AtomicAdd:                             Runtime words.       (line  13)
-* AtomicAnd:                             Memory words.        (line  51)
+* AtomicAnd:                             Memory words.        (line  72)
 * AtomicCas:                             Runtime words.       (line  17)
-* AtomicExchange:                        Memory words.        (line  44)
-* AtomicLoad:                            Memory words.        (line  37)
-* AtomicOr:                              Memory words.        (line  51)
-* AtomicStore:                           Memory words.        (line  37)
-* AtomicXor:                             Memory words.        (line  51)
+* AtomicExchange:                        Memory words.        (line  65)
+* AtomicLoad:                            Memory words.        (line  58)
+* AtomicOr:                              Memory words.        (line  72)
+* AtomicStore:                           Memory words.        (line  58)
+* AtomicXor:                             Memory words.        (line  72)
 * Bit words:                             Bit words.           (line   6)
-* Boolean:                               Types.               (line 136)
+* Boolean:                               Types.               (line 137)
 * Boolean <1>:                           JsonEncode.          (line  87)
 * Boolean <2>:                           JsonDecode.          (line  39)
 * break:                                 Debugger console.    (line  55)
@@ -20625,22 +20698,22 @@ Subject index
 * breaks:                                Debugger console.    (line  60)
 * Building and transforming:             Building and transforming.
                                                               (line   6)
-* Byte:                                  Types.               (line 126)
+* Byte:                                  Types.               (line 127)
 * ByteSwap:                              Bit words.           (line  61)
 * c.ToString:                            Exact decimal Currency.
                                                               (line  69)
-* CacheLine:                             Memory words.        (line  22)
+* CacheLine:                             Memory words.        (line  43)
 * CallProp:                              Published properties.
                                                               (line  34)
 * CanSpin:                               Runtime words.       (line  82)
-* Cardinal:                              Types.               (line 121)
+* Cardinal:                              Types.               (line 122)
 * Carry:                                 Rotations.           (line  11)
 * Carry, rotations and shifts:           Rotations.           (line   6)
 * CarryFlip:                             Rotations.           (line  15)
 * CarryOff:                              Rotations.           (line  15)
 * CarryOn:                               Rotations.           (line  15)
 * Ceil:                                  Real numbers.        (line 215)
-* Char:                                  Types.               (line 149)
+* Char:                                  Types.               (line 150)
 * Char <1>:                              JsonEncode.          (line  90)
 * Char <2>:                              JsonDecode.          (line  42)
 * Chat server example:                   Chat server example. (line   6)
@@ -20671,7 +20744,7 @@ Subject index
 * Crc32:                                 The algorithms.      (line  98)
 * Crc32c:                                The algorithms.      (line 111)
 * Csc:                                   Real numbers.        (line  98)
-* Currency:                              Types.               (line 178)
+* Currency:                              Types.               (line 179)
 * Currency <1>:                          JsonEncode.          (line 102)
 * Currency <2>:                          JsonDecode.          (line  35)
 * Currency.Parse:                        Exact decimal Currency.
@@ -20693,11 +20766,11 @@ Subject index
 * DnsQuestionName:                       Sockets with pasnet. (line 140)
 * DnsReplyA:                             Sockets with pasnet. (line 140)
 * DnsReplyNx:                            Sockets with pasnet. (line 140)
-* Double:                                Types.               (line 160)
+* Double:                                Types.               (line 161)
 * Double <1>:                            JsonEncode.          (line  98)
 * Double <2>:                            JsonDecode.          (line  27)
 * DumpLocals:                            Runtime.             (line 338)
-* DWord:                                 Types.               (line 126)
+* DWord:                                 Types.               (line 127)
 * embed:                                 JsonEncode.          (line  55)
 * Errors:                                Errors.              (line   6)
 * Errors, raise, try, finally:           Exceptions.          (line   6)
@@ -20735,7 +20808,7 @@ Subject index
                                                               (line  69)
 * FTP server example:                    FTP server example.  (line   6)
 * FullFence:                             Memory words.        (line   6)
-* function:                              Types.               (line 210)
+* function:                              Types.               (line 211)
 * functions:                             Debugger console.    (line 139)
 * FunnelLeft:                            Rotations.           (line  81)
 * FunnelRight:                           Rotations.           (line  88)
@@ -20774,11 +20847,11 @@ Subject index
 * info:                                  Debugger console.    (line  60)
 * Inline assembly:                       Inline assembly.     (line   6)
 * Int:                                   Real numbers.        (line 209)
-* Int16:                                 Types.               (line 126)
-* Int32:                                 Types.               (line 126)
-* Int64:                                 Types.               (line 121)
-* Int8:                                  Types.               (line 126)
-* Integer:                               Types.               (line 121)
+* Int16:                                 Types.               (line 127)
+* Int32:                                 Types.               (line 127)
+* Int64:                                 Types.               (line 122)
+* Int8:                                  Types.               (line 127)
+* Integer:                               Types.               (line 122)
 * IsBitSet:                              Bit words.           (line  35)
 * IsInfinite:                            Real numbers.        (line 234)
 * IsNan:                                 Real numbers.        (line 234)
@@ -20818,19 +20891,19 @@ Subject index
 * list:                                  Debugger console.    (line 123)
 * Ln:                                    Real numbers.        (line 152)
 * LnXP1:                                 Real numbers.        (line 163)
-* LoadBE16:                              Memory words.        (line  59)
-* LoadBE32:                              Memory words.        (line  59)
-* LoadBE64:                              Memory words.        (line  59)
+* LoadBE16:                              Memory words.        (line  80)
+* LoadBE32:                              Memory words.        (line  80)
+* LoadBE64:                              Memory words.        (line  80)
 * LoadFence:                             Memory words.        (line   6)
-* LoadLE16:                              Memory words.        (line  59)
+* LoadLE16:                              Memory words.        (line  80)
 * locals:                                Debugger console.    (line 108)
 * Log10:                                 Real numbers.        (line 152)
 * Log2:                                  Real numbers.        (line 152)
 * Logic on whole blocks:                 Logic on whole blocks.
                                                               (line   6)
 * LogN:                                  Real numbers.        (line 157)
-* LongInt:                               Types.               (line 121)
-* LongWord:                              Types.               (line 126)
+* LongInt:                               Types.               (line 122)
+* LongWord:                              Types.               (line 127)
 * Mail:                                  Mail.                (line   6)
 * Maps:                                  Maps.                (line   6)
 * Max:                                   Real numbers.        (line 222)
@@ -20840,6 +20913,7 @@ Subject index
 * MerkleProof:                           The algorithms.      (line 182)
 * MerkleRoot:                            The algorithms.      (line 182)
 * Min:                                   Real numbers.        (line 222)
+* MoveNT:                                Memory words.        (line  36)
 * Mul128:                                Wide arithmetic.     (line  17)
 * MulHi:                                 Wide arithmetic.     (line   9)
 * MulHiS:                                Wide arithmetic.     (line   9)
@@ -20847,7 +20921,7 @@ Subject index
 * Murmur3:                               The algorithms.      (line 148)
 * mutex:                                 Synchronization.     (line 111)
 * Nanotime:                              Runtime words.       (line  87)
-* NativeInt:                             Types.               (line 121)
+* NativeInt:                             Types.               (line 122)
 * NetAccept:                             Network waits.       (line  17)
 * NetClose:                              Network waits.       (line  39)
 * NetConnect:                            Network waits.       (line  24)
@@ -21000,17 +21074,18 @@ Subject index
                                                               (line   6)
 * Power:                                 Real numbers.        (line 173)
 * Prefetch:                              Memory words.        (line  14)
+* PrefetchNTA:                           Memory words.        (line  22)
 * PrefetchWrite:                         Memory words.        (line  14)
 * print:                                 Debugger console.    (line 118)
-* procedure:                             Types.               (line 210)
+* procedure:                             Types.               (line 211)
 * Programs and units:                    Programs and units.  (line   6)
 * PropKind:                              Published properties.
                                                               (line  11)
-* PtrInt:                                Types.               (line 121)
+* PtrInt:                                Types.               (line 122)
 * Published properties:                  Published properties.
                                                               (line   6)
 * QSplice:                               Runtime words.       (line  55)
-* Quad:                                  Types.               (line 171)
+* Quad:                                  Types.               (line 172)
 * Quad <1>:                              JsonEncode.          (line  98)
 * Quad <2>:                              JsonDecode.          (line  32)
 * quit:                                  Debugger console.    (line 150)
@@ -21021,7 +21096,7 @@ Subject index
 * QWaitFront:                            Runtime words.       (line  47)
 * QWake1:                                Runtime words.       (line  39)
 * QWakeFirst:                            Runtime words.       (line  51)
-* QWord:                                 Types.               (line 121)
+* QWord:                                 Types.               (line 122)
 * r.AsNumber:                            Streams.             (line  51)
 * r.AsString:                            Streams.             (line  51)
 * r.Column:                              Streams.             (line  58)
@@ -21047,7 +21122,7 @@ Subject index
 * Reading records, classes and any value, JsonDecode: JsonDecode.
                                                               (line   6)
 * ReadyG:                                Runtime words.       (line  43)
-* Real:                                  Types.               (line 160)
+* Real:                                  Types.               (line 161)
 * Reals and the calculation set:         Real numbers.        (line   6)
 * Records, classes and any value, JsonEncode: JsonEncode.     (line   6)
 * Records, pointers, arrays and slices:  Records and slices.  (line   6)
@@ -21074,7 +21149,7 @@ Subject index
 * Routing HTTP requests:                 Routing HTTP requests.
                                                               (line   6)
 * run:                                   Debugger console.    (line 144)
-* Rune:                                  Types.               (line 121)
+* Rune:                                  Types.               (line 122)
 * Runtime words:                         Runtime words.       (line   6)
 * rwmutex:                               Synchronization.     (line 118)
 * ScaledValue:                           Exact decimal Currency.
@@ -21093,7 +21168,7 @@ Subject index
 * Security:                              Security.            (line   6)
 * Service notifications:                 Service notifications.
                                                               (line   6)
-* set:                                   Types.               (line 205)
+* set:                                   Types.               (line 206)
 * SetBit:                                Bit words.           (line  39)
 * SetBits:                               Bit words.           (line  50)
 * SetPropInt:                            Published properties.
@@ -21122,17 +21197,17 @@ Subject index
 * ShiftRightSigned:                      Rotations.           (line  60)
 * ShiftRightSignedToCarry:               Rotations.           (line  74)
 * ShiftRightToCarry:                     Rotations.           (line  67)
-* ShortInt:                              Types.               (line 126)
+* ShortInt:                              Types.               (line 127)
 * Signals and file notifications:        Signals and file notifications.
                                                               (line   6)
 * Sin:                                   Real numbers.        (line  92)
-* Single:                                Types.               (line 165)
+* Single:                                Types.               (line 166)
 * Single <1>:                            JsonEncode.          (line  98)
 * Single <2>:                            JsonDecode.          (line  27)
 * Sinh:                                  Real numbers.        (line 132)
 * SipHash:                               The algorithms.      (line 159)
-* SizeInt:                               Types.               (line 121)
-* SmallInt:                              Types.               (line 126)
+* SizeInt:                               Types.               (line 122)
+* SmallInt:                              Types.               (line 127)
 * SockBuffers:                           Sockets with pasnet. (line  85)
 * Sockets with pasnet:                   Sockets with pasnet. (line   6)
 * Speed:                                 Speed.               (line   6)
@@ -21145,15 +21220,17 @@ Subject index
 * SrcLine:                               Runtime.             (line 342)
 * step:                                  Debugger console.    (line  76)
 * stop:                                  Debugger console.    (line  87)
-* StoreBE16:                             Memory words.        (line  67)
+* StoreBE16:                             Memory words.        (line  88)
 * StoreFence:                            Memory words.        (line   6)
-* StoreLE64:                             Memory words.        (line  67)
-* StoreNT:                               Memory words.        (line  30)
+* StoreLE64:                             Memory words.        (line  88)
+* StoreNT:                               Memory words.        (line  51)
 * Str:                                   Exact decimal Currency.
                                                               (line  65)
+* Streaming copies and vector stores:    Streaming copies and vector stores.
+                                                              (line   6)
 * Streams:                               Streams.             (line   6)
 * Streams and HTTP/2:                    HTTP2 streams.       (line   6)
-* string:                                Types.               (line 154)
+* string:                                Types.               (line 155)
 * string <1>:                            JsonEncode.          (line  94)
 * string <2>:                            JsonDecode.          (line  45)
 * Strings and hashing:                   Strings and hashes.  (line   6)
@@ -21220,10 +21297,10 @@ Subject index
 * UdpRecvInto:                           Sockets with pasnet. (line 114)
 * UdpSendPacket:                         Sockets with pasnet. (line 110)
 * UdpSendTo:                             Sockets with pasnet. (line 102)
-* UInt16:                                Types.               (line 126)
-* UInt32:                                Types.               (line 126)
-* UInt64:                                Types.               (line 121)
-* UInt8:                                 Types.               (line 126)
+* UInt16:                                Types.               (line 127)
+* UInt32:                                Types.               (line 127)
+* UInt64:                                Types.               (line 122)
+* UInt8:                                 Types.               (line 127)
 * UnixBind:                              Sockets with pasnet. (line 164)
 * UnixClose:                             Sockets with pasnet. (line 181)
 * UnixConnect:                           Sockets with pasnet. (line 155)
@@ -21298,6 +21375,7 @@ Subject index
 * VSplatF64:                             Vectors.             (line 130)
 * VSqrtF32:                              Vectors.             (line 125)
 * VSqrtF64:                              Vectors.             (line 125)
+* VStoreNT:                              Memory words.        (line  29)
 * VSub64:                                Vectors.             (line  30)
 * VSub8:                                 Vectors.             (line  30)
 * VSubF32:                               Vectors.             (line 109)
@@ -21339,7 +21417,7 @@ Subject index
 * Wide arithmetic:                       Wide arithmetic.     (line   6)
 * With the rest of the language:         With the rest of the language.
                                                               (line   6)
-* Word:                                  Types.               (line 126)
+* Word:                                  Types.               (line 127)
 * Write:                                 Reading.             (line 142)
 * Write <1>:                             Exact decimal Currency.
                                                               (line  65)
@@ -21361,109 +21439,110 @@ Node: Import migration and call ownership25906
 Node: Packages29757
 Node: Conditional compilation30776
 Node: Types35089
-Node: Operators55036
-Node: Bit words71318
-Node: Rotations79995
-Node: Views94555
-Node: Logic on whole blocks97057
-Node: Wide arithmetic102582
-Node: Memory words108565
-Node: Vectors114152
-Node: Machine words126483
-Node: Inline assembly133683
-Node: Control flow141188
-Node: Routines157755
-Node: array of const174363
-Node: Closures178425
-Node: Records and slices184869
-Node: Pointers and views205131
-Node: Checking pointers211580
-Node: Classes213658
-Node: TObject224696
-Node: Class methods227536
-Node: Helpers232899
-Node: Published properties238978
-Node: Generics244487
-Node: Exceptions246277
-Node: Exception objects254446
-Node: Classes and exceptions together259239
-Node: Channels267376
-Node: Fan-in with select277506
-Node: Channel timeouts283398
-Node: A worker pool287009
-Node: Maps290542
-Node: Trees297160
-Node: Heaps302537
-Node: The store304117
-Node: JSON311522
-Node: Reading312301
-Node: What a parse takes318489
-Node: Errors320243
-Node: Writing321844
-Node: Sharing324819
-Node: With the rest of the language325465
-Node: JsonEncode329206
-Node: JsonDecode336846
-Node: Building and transforming345331
-Node: Streams349052
-Node: A JSON-RPC service358570
-Node: Constants372595
-Node: Speed374392
-Node: Synchronization377578
-Node: A map and routines together384228
-Node: Strings and hashes390705
-Node: Hashing a byte range406368
-Node: The algorithms408136
-Node: Password-based derived keys414774
-Node: Hashing anything416613
-Node: How the words are made422558
-Node: Real numbers423893
-Node: Core library438258
-Node: Sockets with pasnet456146
-Node: Shared memory with passhm466694
-Node: Service notifications469884
-Node: Testing network servers473405
-Node: HTTP server example475833
-Node: DNS server example485629
-Node: Terminal server example491104
-Node: FTP server example501697
-Node: NTP server example527329
-Node: WebSocket server example535783
-Node: Chat server example550961
-Node: TCP proxy example563222
-Node: Network waits571278
-Node: Files and processes with paslib579172
-Node: Signals and file notifications582145
-Node: Routing HTTP requests587453
-Node: Password hashing with Argon2602587
-Node: Ciphers and certificates605185
-Node: TLS clients and servers622276
-Node: HTTP2 streams631050
-Node: Text codecs and time zones642077
-Node: Reading and writing XML647043
-Node: Compression and archives659337
-Node: Spreadsheets668735
-Node: PDF documents and forms676805
-Node: HTTP clients698305
-Node: Reading HTML708513
-Node: Mail713322
-Node: PostgreSQL with paspostgres724499
-Node: SQLite728673
-Node: Time and ordering737014
-Node: SysUtils748858
-Node: API design inventory749056
-Node: Exact decimal Currency797526
-Node: Dates and times802789
-Node: Runtime807986
-Node: Runtime words843598
-Node: Debugging848134
-Node: Debugger console859153
-Node: Differences864752
-Node: Reserved words886189
-Node: Commands897659
-Node: Reproducible builds908248
-Node: GNU Free Documentation License912554
-Node: Index937562
+Node: Operators55075
+Node: Bit words71357
+Node: Rotations80034
+Node: Views94594
+Node: Logic on whole blocks97096
+Node: Wide arithmetic102621
+Node: Memory words108604
+Node: Streaming copies and vector stores114719
+Node: Vectors117574
+Node: Machine words129927
+Node: Inline assembly137129
+Node: Control flow144634
+Node: Routines161201
+Node: array of const177809
+Node: Closures181871
+Node: Records and slices188315
+Node: Pointers and views208577
+Node: Checking pointers215026
+Node: Classes217104
+Node: TObject228142
+Node: Class methods230982
+Node: Helpers236345
+Node: Published properties242424
+Node: Generics247933
+Node: Exceptions249723
+Node: Exception objects257892
+Node: Classes and exceptions together262685
+Node: Channels270822
+Node: Fan-in with select280952
+Node: Channel timeouts286844
+Node: A worker pool290455
+Node: Maps293988
+Node: Trees300606
+Node: Heaps305983
+Node: The store307563
+Node: JSON314968
+Node: Reading315747
+Node: What a parse takes321935
+Node: Errors323689
+Node: Writing325290
+Node: Sharing328265
+Node: With the rest of the language328911
+Node: JsonEncode332652
+Node: JsonDecode340292
+Node: Building and transforming348777
+Node: Streams352498
+Node: A JSON-RPC service362016
+Node: Constants376041
+Node: Speed377838
+Node: Synchronization381024
+Node: A map and routines together387674
+Node: Strings and hashes394151
+Node: Hashing a byte range409814
+Node: The algorithms411582
+Node: Password-based derived keys418220
+Node: Hashing anything420059
+Node: How the words are made426004
+Node: Real numbers427339
+Node: Core library441704
+Node: Sockets with pasnet459592
+Node: Shared memory with passhm470140
+Node: Service notifications473330
+Node: Testing network servers476851
+Node: HTTP server example479279
+Node: DNS server example489075
+Node: Terminal server example494550
+Node: FTP server example505143
+Node: NTP server example530775
+Node: WebSocket server example539229
+Node: Chat server example554407
+Node: TCP proxy example566668
+Node: Network waits574724
+Node: Files and processes with paslib582618
+Node: Signals and file notifications585591
+Node: Routing HTTP requests590899
+Node: Password hashing with Argon2606033
+Node: Ciphers and certificates608631
+Node: TLS clients and servers625722
+Node: HTTP2 streams634496
+Node: Text codecs and time zones645523
+Node: Reading and writing XML650489
+Node: Compression and archives662783
+Node: Spreadsheets672181
+Node: PDF documents and forms680251
+Node: HTTP clients701751
+Node: Reading HTML711959
+Node: Mail716768
+Node: PostgreSQL with paspostgres727945
+Node: SQLite732119
+Node: Time and ordering740460
+Node: SysUtils752304
+Node: API design inventory752502
+Node: Exact decimal Currency800972
+Node: Dates and times806235
+Node: Runtime811432
+Node: Runtime words847058
+Node: Debugging851594
+Node: Debugger console862613
+Node: Differences868212
+Node: Reserved words889649
+Node: Commands901119
+Node: Reproducible builds911708
+Node: GNU Free Documentation License916014
+Node: Index941022
 
 End Tag Table
 

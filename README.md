@@ -45,6 +45,10 @@ and column.
   own instructions where it has them. [Hash a byte range](docs/MANUAL.md#hashing-a-byte-range)
   with `Crc32c(p, n)`, `XxHash3(p, n)` or `XxHash64(p, n)` directly in
   a read-only mapping or an I/O buffer.
+- **[Streaming copies](docs/MANUAL.md#streaming-copies-and-vector-stores).**
+  Use `MoveNT` for large, cold destinations and `Move` for buffers you
+  reuse immediately. `VStoreNT` writes a 128-bit or 256-bit vector.
+  `PrefetchNTA` hints that a read will have little reuse.
 - **JSON.** `json` is a type of the language: a value inside a
   document that never changes, read strict as Go's `encoding/json/v2`
   by scans on the processor's vectors; records, classes and any value
@@ -147,6 +151,8 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 33,554,432 integer-to-Double conversions and additions (P777) | **24.628** | 26.301 | 25.101 |
 | 250,000 selected integers written into record fields (P759) | **8.456** | 22.922 | 11.440 |
 | 128,000 socket echoes, 4 processors (P777) | **278.924** | 320.792 | 376.623 |
+| 1 GiB through two 128 MiB buffers, 2 MiB blocks, streaming (P806) | 172.525 | 176.629 | **170.849** |
+| 1 GiB between reused 64 KiB buffers, ordinary copies (P806) | 16.071 | 16.609 | **15.888** |
 | 8,192 UDP datagrams of 4,096 bytes and an atomic count, 1 CPU (P830) | 34.507 | 42.424 | **33.278** |
 | About 400,000 requests to 16 parked handlers, 4 processors (P765) | **330.6** | 729.7 | 5,565.3 |
 | Four page readers, 1 CPU, limit 4 (P787) | **109.780** | 126.782 | 117.126 |
@@ -185,6 +191,8 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 100,000 array sums, 205,551,227 integers (P757) | **8.239** | 101.340 | 10.225 |
 
 These December 7–16, 2026 measurements used GNU/Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+
+In the [buffer copy test](scripts/bench/streamcopy/README.md), `MoveNT` copied 1 GiB through two 128 MiB buffers in 172.525 ms, down from 271.091 ms with `Move`. Rust used explicit AVX streaming stores and Go used `copy`. When each buffer held just 64 KiB and the program reused it immediately, ordinary `Move` took 16.071 ms against 87.950 ms for `MoveNT`. The two rows show the appropriate copy for each access pattern.
 
 In the [UDP loopback test](scripts/bench/udpqueue/README.md), the scheduler now waits for a second observation of the same system call before asking the sole active routine to wake the monitor on return. The median fell from 41.352 to 34.507 ms (16.6%). Paslang took 18.7% less time than Go and 3.7% more than Rust. The 30 runs per language include process startup, socket setup and exit. They exclude parsing and encryption.
 

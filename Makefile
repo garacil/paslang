@@ -331,6 +331,9 @@ GOLDEN += longslice
 GOLDEN_A64 += longslice
 GOLDEN += rtlong
 GOLDEN_A64 += rtlong
+# P806. Streaming stores, overlap, guarded boundaries and publication.
+GOLDEN += streamcopy
+GOLDEN_A64 += streamcopy
 GOLDEN += fillkern
 GOLDEN_A64 += fillkern
 # JSON's scans, one kernel per machine (P202)
@@ -1549,6 +1552,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
 	@python3 -IB scripts/check_build_tree.py amd64
 	@python3 -IB scripts/check_hashrange.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
+	@python3 -IB scripts/check_streamcopy.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_dist.py --offline
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
@@ -1857,7 +1861,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	diff -u testdata/stackmap.out $(BUILDDIR)/stackmap.vgot; \
 	echo ok stackmaps; \
 	echo "==== the base processor (-cpu base) ===="; \
-	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hashrange vectors vecmore vecpool bitwords xxh3 inlineasm hash1 tree1 store1 mapsplit set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche fmafused; do \
+	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hashrange streamcopy vectors vecmore vecpool bitwords xxh3 inlineasm hash1 tree1 store1 mapsplit set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche fmafused; do \
 	  $(OUTDIR)/paslangc -cpu base -o $(BUILDDIR)/$$t-base testdata/$$t.paslang; \
 	  $(BUILDDIR)/$$t-base > $(BUILDDIR)/$$t.bgot; \
 	  diff -u testdata/$$t.out $(BUILDDIR)/$$t.bgot; \
@@ -1955,7 +1959,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	grep -qw 'ptest' $(BUILDDIR)/set256-v2.s; \
 	if grep -qw 'vptest' $(BUILDDIR)/set256-v2.s; then echo "set256-v2.s carries AVX2"; exit 1; fi; \
 	: a program for the base processor links no instruction past it, P268: inlineasm writes AVX2 itself and strkern calls the AVX2 kernels to test them; \
-	for t in vectors vecmore vecpool bitwords xxh3 hash1 tree1 store1 mapsplit set256 strwords strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche fmafused; do \
+	for t in streamcopy vectors vecmore vecpool bitwords xxh3 hash1 tree1 store1 mapsplit set256 strwords strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche fmafused; do \
 	  python3 -I scripts/check_cpubin.py base $(BUILDDIR)/$$t-base > /dev/null || { python3 -I scripts/check_cpubin.py base $(BUILDDIR)/$$t-base; exit 1; }; \
 	done; \
 	: the UTF-8 kernels against the strict decoder of Python, P201: the expected output is the model output; \
@@ -6947,6 +6951,7 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR) $(QEMU_A64)
 	@python3 -IB scripts/check_build_tree.py arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_hashrange.py $(OUTDIR)/paslangc $(A64DIR) arm64
+	@python3 -IB scripts/check_streamcopy.py $(OUTDIR)/paslangc $(A64DIR) arm64
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
@@ -7705,7 +7710,7 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	diff -u testdata/cputuse.out $(BUILDDIR)/cputuse-arm.got
 	@set -e; \
 	echo "==== the base processor arm64 ===="; \
-	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hashrange hash1 tree1 store1 vectors bitwords set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche; do \
+	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hashrange streamcopy hash1 tree1 store1 vectors bitwords set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche; do \
 	  $(OUTDIR)/paslangc -target arm64 -cpu base -o $(BUILDDIR)/$$t-arm-base testdata/$$t.paslang; \
 	  timeout 120 $(QEMU_A64) $(BUILDDIR)/$$t-arm-base > $(BUILDDIR)/$$t-arm.bgot; \
 	  diff -u testdata/$$t.out $(BUILDDIR)/$$t-arm.bgot; \

@@ -1349,7 +1349,9 @@ type
     procedure WideChunks(N: Int64; var Off, Sz: TInt64Arr);
     function EmitSmallMove(S: PStmt): Boolean;
     function EmitSmallFill(S: PStmt): Boolean;
+    procedure EmitMoveCall(S: PStmt);
     procedure EmitMoveStmt(S: PStmt);
+    procedure EmitStreamStore(S: PStmt);
     procedure EmitFillStmt(S: PStmt);
     function BlockPlace(E: PExpr): Boolean;
     function StorePlaceReg(const S: string): string;
@@ -1446,7 +1448,9 @@ type
     procedure LoadGlobals(const Prog: TProgram);
     procedure EmitJournalRuntime;
     procedure EmitCopyForwardX86(const Op, LoopLabel: string);
+    procedure EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string);
     procedure EmitMemcpyX86;
+    procedure EmitStreamArm;
     procedure EmitRuntime;
     procedure EmitRuntimeArm;
     procedure EmitXxh3X86;
@@ -6208,7 +6212,7 @@ var
 begin
   Result := False;
   if FFlatCheck or (S = nil) or (S^.Kind <> skCall) or (S^.E <> nil) or
-    (S^.Name <> 'rt_move') or (Length(S^.Args) <> 3) then
+    ((S^.Name <> 'rt_move') and (S^.Name <> 'rt_movent')) or (Length(S^.Args) <> 3) then
     Exit;
   for i := 0 to 2 do
     if EHasCall(S^.Args[i]) or not PromoExprOK(S^.Args[i]) then
@@ -9550,6 +9554,17 @@ begin
   end;
 end;
 
+{ Both entries keep the same registers. Short constant moves are already
+  complete in line, and a tracked store has gone to pasheap before here. }
+procedure TEmitter.EmitMoveCall(S: PStmt);
+var target: string;
+begin
+  if S^.Name = 'rt_movent' then target := 'rt_movent'
+  else target := 'rt_memcpy';
+  if FArm then Line('  bl ' + target)
+  else Line('  call ' + target);
+end;
+
 { Move(a, b, n): a constant count up to 128 in line, fixed places with no
   push (P304), else rt_memcpy. }
 procedure TEmitter.EmitMoveStmt(S: PStmt);
@@ -9566,7 +9581,6 @@ begin
     Line('  mov x2, x0');
     Ppop('x0');
     Ppop('x1');
-    Line('  bl rt_memcpy');
   end
   else
   begin
@@ -9578,8 +9592,8 @@ begin
     Line('  movq %rax, %rcx');
     Line('  popq %rdi');
     Line('  popq %rsi');
-    Line('  call rt_memcpy');
   end;
+  EmitMoveCall(S);
 end;
 
 { FillChar(x, n, v): a constant count up to 128 in line (P304), else 32
@@ -10478,10 +10492,7 @@ begin
   for i := 0 to 2 do
     if lf[i] then
       MoveLeaf(S^.Args[i], tg[i], True, r);
-  if FArm then
-    Line('  bl rt_memcpy')
-  else
-    Line('  call rt_memcpy');
+  EmitMoveCall(S);
   Result := True;
 end;
 
@@ -10505,15 +10516,14 @@ begin
     Line('  mov x2, x0');
     FixedTo(ssy, sk, 'x1');
     FixedTo(dsy, dk, 'x0');
-    Line('  bl rt_memcpy');
   end
   else
   begin
     Line('  movq %rax, %rcx');
     FixedTo(ssy, sk, 'rsi');
     FixedTo(dsy, dk, 'rdi');
-    Line('  call rt_memcpy');
   end;
+  EmitMoveCall(S);
 end;
 
 { FillChar(x, n, v) of any count with x a fixed variable, n without a
@@ -24704,6 +24714,70 @@ begin
     Line('  movq %' + R + ', (%' + Addr + ')');
 end;
 
+{ P806. Keep the destination as a pointer across evaluation of the
+  vector. Load the whole value before writing either half, even when p
+  points into it. Intel SDM MOVNTDQ requires natural alignment. Arm ARM
+  C7.2.229 and C7.2.385 permit a pair of D or Q registers in normal RAM.
+  As with StoreNT the caller issues one StoreFence per batch. }
+procedure TEmitter.EmitStreamStore(S: PStmt);
+var
+  sz: LongInt;
+  plain, done: string;
+  wide: Boolean;
+begin
+  sz := TSize(S^.Args[1]^.Typ);
+  EmitExpr(S^.Args[0]);
+  PtrCheck(sz);
+  if FArm then PshK('x0', 1) else PushK('rax', 1);
+  EmitExpr(S^.Args[1]);
+  if FArm then
+  begin
+    Ppop('x1');
+    if sz = 32 then
+    begin
+      Line('  ldp q16, q17, [x0]');
+      Line('  stnp q16, q17, [x1]');
+    end
+    else
+    begin
+      Line('  ldp d16, d17, [x0]');
+      Line('  stnp d16, d17, [x1]');
+    end;
+    Exit;
+  end;
+  Line('  popq %rcx');
+  plain := Lab;
+  done := Lab;
+  wide := (sz = 32) and HasFeat(CpuFeatBit('avx', False));
+  if wide then
+    Line('  vmovdqu (%rax), %ymm0')
+  else
+  begin
+    Line('  movdqu (%rax), %xmm0');
+    if sz = 32 then Line('  movdqu 16(%rax), %xmm1');
+  end;
+  Line('  testb $' + IntToStr(sz - 1) + ', %cl');
+  Line('  jnz ' + plain);
+  if wide then
+    Line('  vmovntdq %ymm0, (%rcx)')
+  else
+  begin
+    Line('  movntdq %xmm0, (%rcx)');
+    if sz = 32 then Line('  movntdq %xmm1, 16(%rcx)');
+  end;
+  Line('  jmp ' + done);
+  Line(plain + ':');
+  if wide then
+    Line('  vmovdqu %ymm0, (%rcx)')
+  else
+  begin
+    Line('  movdqu %xmm0, (%rcx)');
+    if sz = 32 then Line('  movdqu %xmm1, 16(%rcx)');
+  end;
+  Line(done + ':');
+  if wide then Line('  vzeroupper');
+end;
+
 { The statements of P106 put in line (1.0.123): the fences (lfence,
   sfence, mfence; dmb ishld, ishst, ish), prefetches (prefetcht0,
   prefetchw; prfm pldl1keep, pstl1keep), a non-temporal store (movnti;
@@ -24734,18 +24808,27 @@ begin
       Line('  mfence');
     Exit;
   end;
-  if (S^.Name = 'rt_prefetch') or (S^.Name = 'rt_prefetchw') then
+  if S^.Name = 'rt_streamstore' then
+  begin
+    EmitStreamStore(S);
+    Exit;
+  end;
+  if (S^.Name = 'rt_prefetch') or (S^.Name = 'rt_prefetchw') or (S^.Name = 'rt_prefetchnta') then
   begin
     EmitExpr(S^.Args[0]);
     if FArm then
     begin
       if S^.Name = 'rt_prefetch' then
         Line('  prfm pldl1keep, [x0]')
+      else if S^.Name = 'rt_prefetchnta' then
+        Line('  prfm pldl1strm, [x0]')
       else
         Line('  prfm pstl1keep, [x0]');
     end
     else if S^.Name = 'rt_prefetch' then
       Line('  prefetcht0 (%rax)')
+    else if S^.Name = 'rt_prefetchnta' then
+      Line('  prefetchnta (%rax)')
     else
       Line('  prefetchw (%rax)');
     Exit;
@@ -33879,7 +33962,7 @@ begin
           end;
           Line('  bl rt_setlength');
         end
-        else if S^.Name = 'rt_move' then
+        else if (S^.Name = 'rt_move') or (S^.Name = 'rt_movent') then
           EmitMoveStmt(S)
         else if S^.Name = 'rt_fillchar' then
           EmitFillStmt(S)
@@ -34676,7 +34759,7 @@ begin
         end;
         Line('  call rt_setlength');
       end
-      else if S^.Name = 'rt_move' then
+      else if (S^.Name = 'rt_move') or (S^.Name = 'rt_movent') then
         EmitMoveStmt(S)
       else if S^.Name = 'rt_fillchar' then
         EmitFillStmt(S)
@@ -35504,7 +35587,7 @@ begin
     { SetLength, Move and FillChar use the address and keep none: the
       variable's address is taken, not kept (P100). }
     if (S^.Kind = skCall) and ((S^.Name = 'rt_setlength') or
-      (S^.Name = 'rt_move') or (S^.Name = 'rt_fillchar')) and (a <> nil) and
+      (S^.Name = 'rt_move') or (S^.Name = 'rt_movent') or (S^.Name = 'rt_fillchar')) and (a <> nil) and
       (a^.Kind = ekAddr) and (a^.L <> nil) and (a^.L^.Kind = ekVar) then
     begin
       NoteAddress(a^.L^.Name);
@@ -52838,10 +52921,28 @@ begin
   Line('  ' + Op + ' %xmm15, (%rax)');
 end;
 
+procedure TEmitter.EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string);
+var
+  pair: LongInt;
+  first, second: string;
+begin
+  for pair := 0 to (128 div (2 * Width)) - 1 do
+  begin
+    first := IntToStr(pair * 2 * Width);
+    second := IntToStr((pair * 2 + 1) * Width);
+    Line('  ' + LoadOp + ' ' + first + '(%rsi), ' + lo);
+    Line('  ' + LoadOp + ' ' + second + '(%rsi), ' + hi);
+    Line('  ' + StoreOp + ' ' + lo + ', ' + first + '(%rdi)');
+    Line('  ' + StoreOp + ' ' + hi + ', ' + second + '(%rdi)');
+  end;
+  Line('  addq $128, %rsi');
+  Line('  addq $128, %rdi');
+end;
+
 procedure TEmitter.EmitMemcpyX86;
 var
   wordBytes, pair, limit: LongInt;
-  wordMove, alignedMove, lo, hi, first, second: string;
+  wordMove, alignedMove, streamMove, lo, hi, first, second: string;
 begin
   { rdi destination, rsi source, rcx count; clobbers only these and rax.
     Up to 16 bytes both ends are read before either store. Larger
@@ -52854,6 +52955,7 @@ begin
     wordBytes := 32;
     wordMove := 'vmovdqu';
     alignedMove := 'vmovdqa';
+    streamMove := 'vmovntdq';
     lo := '%ymm14';
     hi := '%ymm15';
   end
@@ -52862,6 +52964,7 @@ begin
     wordBytes := 16;
     wordMove := 'movdqu';
     alignedMove := 'movdqa';
+    streamMove := 'movntdq';
     lo := '%xmm14';
     hi := '%xmm15';
   end;
@@ -52967,17 +53070,7 @@ begin
   Line('  addq %rax, %rdi');
   Line('  subq %rax, %rcx');
   Line('.mcp_bulk:');
-  for pair := 0 to (128 div (2 * wordBytes)) - 1 do
-  begin
-    first := IntToStr(pair * 2 * wordBytes);
-    second := IntToStr((pair * 2 + 1) * wordBytes);
-    Line('  ' + wordMove + ' ' + first + '(%rsi), ' + lo);
-    Line('  ' + wordMove + ' ' + second + '(%rsi), ' + hi);
-    Line('  ' + alignedMove + ' ' + lo + ', ' + first + '(%rdi)');
-    Line('  ' + alignedMove + ' ' + hi + ', ' + second + '(%rdi)');
-  end;
-  Line('  addq $128, %rsi');
-  Line('  addq $128, %rdi');
+  EmitCopyStepX86(wordBytes, wordMove, alignedMove, lo, hi);
   Line('  subq $128, %rcx');
   Line('  cmpq $128, %rcx');
   Line('  jae .mcp_bulk');
@@ -53068,7 +53161,119 @@ begin
   Line('  popq %r8');
   Line('  popq %rdx');
   Line('  ret');
+  { Go runtime/memmove_amd64.s gobble_mem_fwd_loop and Rust stdarch
+    _mm256_stream_si256. Only disjoint full cache lines stream. Fence
+    before a possible change of worker and before the ordinary tail.
+    Keep the scratch registers at full width, including any live upper
+    halves of the caller's promoted vectors (no vzeroupper here). }
+  { A separate input section lets ld --gc-sections drop this kernel
+    even when another unit mentions it only in discarded code. }
+  Line('.pushsection .text.rt_movent,"ax",@progbits');
+  Line('rt_movent:');
+  Line('  testq %rcx, %rcx');
+  Line('  jle .mc_done');
+  Line('  cmpq $512, %rcx');
+  Line('  jb rt_memcpy');
+  Line('  movq %rdi, %rax');
+  Line('  subq %rsi, %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb rt_memcpy');
+  Line('  negq %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb rt_memcpy');
+  Line('  testb $63, %dil');
+  Line('  jz .mnt_ready');
+  Line('.mnt_head:');
+  Line('  movsb');
+  Line('  subq $1, %rcx');
+  Line('  testb $63, %dil');
+  Line('  jnz .mnt_head');
+  Line('.mnt_ready:');
+  Line('  subq $' + IntToStr(2 * wordBytes) + ', %rsp');
+  Line('  ' + wordMove + ' ' + lo + ', (%rsp)');
+  Line('  ' + wordMove + ' ' + hi + ', ' + IntToStr(wordBytes) + '(%rsp)');
+  { Reserve 256 bytes of the 256 KiB poll budget for the unaligned
+    head and the ordinary tail, also on arm64. }
+  Line('.mnt_piece:');
+  Line('  movq %rcx, %rax');
+  Line('  andq $-128, %rax');
+  Line('  cmpq $261888, %rax');
+  Line('  jbe .mnt_count');
+  Line('  movl $261888, %eax');
+  Line('.mnt_count:');
+  Line('  subq %rax, %rcx');
+  Line('.mnt_copy:');
+  EmitCopyStepX86(wordBytes, wordMove, streamMove, lo, hi);
+  Line('  subq $128, %rax');
+  Line('  jnz .mnt_copy');
+  Line('  sfence');
+  Line('  cmpq $128, %rcx');
+  Line('  jb .mnt_tail');
+  YieldCheckX86('.mnt');
+  Line('  jmp .mnt_piece');
+  Line('.mnt_tail:');
+  Line('  ' + wordMove + ' (%rsp), ' + lo);
+  Line('  ' + wordMove + ' ' + IntToStr(wordBytes) + '(%rsp), ' + hi);
+  Line('  addq $' + IntToStr(2 * wordBytes) + ', %rsp');
+  Line('  testq %rcx, %rcx');
+  Line('  jnz rt_memcpy');
+  Line('  ret');
+  Line('.popsection');
   Line('');
+end;
+
+{ P806. The forward pair loop of Go runtime/memmove_arm64.s with
+  STNP (Arm ARM C7.2.385) on disjoint lines in normal memory. Like
+  rt_memcpy, only x0..x3 and v30..v31 are scratch. }
+procedure TEmitter.EmitStreamArm;
+begin
+  { Keep conditional branches local to this optional section. }
+  Line('.pushsection .text.rt_movent,"ax",%progbits');
+  Line('rt_movent:');
+  Line('  cmp x2, #0');
+  Line('  b.le .amnt_done');
+  Line('  cmp x2, #512');
+  Line('  b.lo .amnt_plain');
+  Line('  sub x3, x0, x1');
+  Line('  cmp x3, x2');
+  Line('  b.lo .amnt_plain');
+  Line('  neg x3, x3');
+  Line('  cmp x3, x2');
+  Line('  b.lo .amnt_plain');
+  Line('  tst x0, #63');
+  Line('  b.eq .amnt_piece');
+  Line('.amnt_head:');
+  Line('  ldrb w3, [x1], #1');
+  Line('  strb w3, [x0], #1');
+  Line('  sub x2, x2, #1');
+  Line('  tst x0, #63');
+  Line('  b.ne .amnt_head');
+  Line('.amnt_piece:');
+  Line('  mov x3, #261888');
+  Line('  cmp x2, x3');
+  Line('  csel x3, x2, x3, lo');
+  Line('  and x3, x3, #-64');
+  Line('  sub x2, x2, x3');
+  Line('.amnt_copy:');
+  Line('  ldp q30, q31, [x1], #32');
+  Line('  stnp q30, q31, [x0]');
+  Line('  ldp q30, q31, [x1], #32');
+  Line('  stnp q30, q31, [x0, #32]');
+  Line('  add x0, x0, #64');
+  Line('  subs x3, x3, #64');
+  Line('  b.ne .amnt_copy');
+  Line('  dmb ishst');
+  Line('  cmp x2, #64');
+  Line('  b.lo .amnt_plain');
+  Line('  stp x30, xzr, [sp, #-16]!');
+  YieldCheckArm('.amnt', 'x3');
+  Line('  ldp x30, xzr, [sp], #16');
+  Line('  b .amnt_piece');
+  Line('.amnt_plain:');
+  Line('  b rt_memcpy');
+  Line('.amnt_done:');
+  Line('  ret');
+  Line('.popsection');
 end;
 
 procedure TEmitter.EmitRuntime;
@@ -71039,6 +71244,7 @@ begin
   Line('  ldp x6, x7, [sp, #16]');
   Line('  ldp x4, x5, [sp], #48');
   Line('  ret');
+  EmitStreamArm;
   { rt_fill (P272): FillChar and a zero value, x0 the bytes, x1 how many
     (above 0), w2 the byte; x0, x1, x3 and v31 used up, every other
     register kept. DUP puts the byte in every lane of v31 (Arm ARM
