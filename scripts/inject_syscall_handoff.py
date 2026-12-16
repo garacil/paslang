@@ -114,6 +114,62 @@ def monitor_delays():
 
 monitor_delays()
 
+
+# P830. A short sequence of calls on the only foreground routine must
+# leave the monitor on its normal tick. Stop before either actual sleep.
+# The same call seen twice should arm the note. A later syscall entering
+# while the note is being published must make the recheck disarm it.
+def monitor_syscalls():
+    inferior = gdb.selected_inferior()
+    top = (registers[sp] - 16) & ~15
+    m = value("(unsigned long)&rt_allm")
+    note = value("(unsigned long)&rt_sysmonnote")
+    saved = [(a, inferior.read_memory(a, n).tobytes()) for a, n in
+             ((top - 64, 64), (m + 88, 8), (m + 120, 8), (note, 4))]
+    stops = [gdb.Breakpoint(f"*'.sm_{s}'", internal=True)
+             for s in ("tick", "wait", "disarm")]
+
+    def expect(destination):
+        gdb.execute("continue", to_string=True)
+        if value("$" + pc) != value(f"(unsigned long)&'.sm_{destination}'"):
+            raise gdb.GdbError(f"unexpected sole-routine sleep decision, expected {destination}")
+
+    setword("rt_msleep", 0)
+    setword("rt_nlive", 1)
+    inferior.write_memory(m + 120, (2).to_bytes(8, "little"))
+    setregister(sp, top)
+    setregister(pc, value("(unsigned long)&rt_sysmon"))
+    sleep = value("(unsigned long)&'.sm_sleep'")
+    for generation in (31, 32):
+        inferior.write_memory(m + 88, generation.to_bytes(8, "little"))
+        expect("tick")
+        setregister(pc, sleep)
+    expect("wait")
+    if int.from_bytes(inferior.read_memory(note, 4), "little") != 2:
+        raise gdb.GdbError("blocked sole routine did not arm its syscall note")
+    inferior.write_memory(note, bytes(4))
+    setregister(pc, sleep)
+    check = gdb.Breakpoint("*'.sm_syscall'", internal=True)
+    expect("syscall")
+    check.delete()
+    inferior.write_memory(m + 88, (33).to_bytes(8, "little"))
+    expect("disarm")
+    expect("tick")
+    if int.from_bytes(inferior.read_memory(note, 4), "little"):
+        raise gdb.GdbError("syscall note still armed after generation change")
+    for point in stops:
+        point.delete()
+    for address, data in saved:
+        inferior.write_memory(address, data)
+    for name in ("rt_msleep", "rt_nlive"):
+        setword(name, snapshot[name])
+    for name, number in registers.items():
+        setregister(name, number)
+    gdb.write("sole routine syscall probes and generation recheck passed\n")
+
+
+monitor_syscalls()
+
 for spinning, wake in ((1, 0), (0, 1), (0, 0)):
     setword("rt_msleep", 0)
     setword("rt_nlive", 2)

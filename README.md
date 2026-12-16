@@ -145,7 +145,7 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | 33,554,432 integer-to-Double conversions and additions (P777) | **24.628** | 26.301 | 25.101 |
 | 250,000 selected integers written into record fields (P759) | **8.456** | 22.922 | 11.440 |
 | 128,000 socket echoes, 4 processors (P777) | **278.924** | 320.792 | 376.623 |
-| 8,192 UDP datagrams of 4,096 bytes and an atomic count, 1 CPU (P804) | 41.352 | 42.754 | **33.286** |
+| 8,192 UDP datagrams of 4,096 bytes and an atomic count, 1 CPU (P830) | 34.507 | 42.424 | **33.278** |
 | About 400,000 requests to 16 parked handlers, 4 processors (P765) | **330.6** | 729.7 | 5,565.3 |
 | Four page readers, 1 CPU, limit 4 (P787) | **109.780** | 126.782 | 117.126 |
 | Four page readers, 1 CPU, limit 1 (P787) | **85.321** | 95.017 | 114.085 |
@@ -182,9 +182,9 @@ Paslang recorded the lowest median for ready channel receives, sustained socket 
 | XOR over 20,000 varying intervals (P757) | **0.079584** | 237.731 | 38.101 |
 | 100,000 array sums, 205,551,227 integers (P757) | **8.239** | 101.340 | 10.225 |
 
-These December 7–15, 2026 measurements used GNU/Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
+These December 7–16, 2026 measurements used GNU/Linux amd64 on a Ryzen 7 4800H, Go 1.27.4 and Rust 1.100.1. Each row names the paslang milestone measured. Bold marks the lowest median for the stated workload. The socket and handler tests use pasroutines in paslang, goroutines in Go and native threads in the Rust examples. [Full performance grid, sources and reproduction instructions](https://github.com/garacil/paslang/wiki/Performance-grid)
 
-In the [UDP loopback test](scripts/bench/udpqueue/README.md), preparing the destination once and skipping a clock read on immediate polls reduced paslang's median from 50.498 to 41.352 ms (18.1%). Rust was fastest. The 30 runs per language include process startup, socket setup and exit. They exclude parsing and encryption.
+In the [UDP loopback test](scripts/bench/udpqueue/README.md), the scheduler now waits for a second observation of the same system call before asking the sole active routine to wake the monitor on return. The median fell from 41.352 to 34.507 ms (16.6%). Paslang took 18.7% less time than Go and 3.7% more than Rust. The 30 runs per language include process startup, socket setup and exit. They exclude parsing and encryption.
 
 With four readers sharing one CPU and a scheduler limit of four, paslang cut the median time from 167.308 to 109.780 ms. A limit of one was faster still at 85.321 ms. The limit applies to paslang and Go. Rust used four native threads throughout. This test times an application queue with a barrier in each round. [Page queue benchmark and samples](scripts/bench/gc/README.md#four-readers-on-one-cpu-p787)
 

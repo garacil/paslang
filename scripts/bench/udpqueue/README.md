@@ -26,9 +26,30 @@ for Go and paslang. It checks every result and measures elapsed time
 including startup, socket setup and exit. It makes six warmups followed
 by 30 timed runs per language.
 
-On 15 December 2026 on an AMD Ryzen 7 4800H, CPU 10, the medians were
-41.35 ms for paslang, 42.75 ms for Go and 33.29 ms for Rust. Preparing
-the address once and avoiding a clock read for immediate polling reduced
-the paslang median from 50.50 ms. This comparison covers loopback and
-the atomic count. An application that parses packets, queues messages
-or encrypts replies incurs additional costs.
+## Results on AMD Ryzen 7 4800H
+
+On 16 December 2026, logical CPU 10, GNU/Linux amd64, the median and
+middle half of 30 runs were as follows. The driver includes startup,
+socket setup, the packet loop and exit. It excludes parsing and TLS.
+
+| Program | Median ms | 25th–75th percentile ms |
+| --- | ---: | ---: |
+| paslang (P830) | 34.507 | 34.412–34.754 |
+| Go 1.27.4 | 42.424 | 41.901–42.885 |
+| Rust 1.100.1 | 33.278 | 33.119–33.483 |
+
+On 15 December, preparing the destination once and avoiding a clock
+read on immediate polls reduced the paslang median from 50.498 to
+41.352 ms (P804). The remaining cost included repeatedly waking the
+scheduler monitor as the only foreground routine returned from short
+system calls. The monitor now samples the same call twice before
+arming that wakeup. A blocked call can still put the monitor to sleep.
+
+A separate comparison alternated both paslang builds with controls
+that kept a second routine parked on a channel. With one runnable
+routine and no parked routine, voluntary context switches fell from
+771 to 14 per process at the median on CPU 10. With the extra parked
+routine, both builds recorded 62. These counts come from wait4.
+Separate system call traces verified 8,192 sends and 8,192 receives
+per program. Tracing affects scheduling, so the timings above use
+untraced runs.
