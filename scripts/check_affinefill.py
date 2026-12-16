@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check every filled word, guard and tail, plus grouped scalar code on both targets."""
+"""Check every filled word, guard and tail, plus grouped code on both targets."""
 import os
 import re
 import subprocess
@@ -18,6 +18,15 @@ def expected():
             seed = (seed * 33 + i + 17) & mask
             yield seed
 
+    yield -87
+    seed = -(1 << 63)
+    for i in range(-3, 64):
+        seed = (seed * 65539 + i + 257) & 0x1ffff
+        yield seed
+    yield -87
+    yield seed
+
+    yield from words(7, range(4), MASK)
     idx = range(17)
     ordinary = list(words(12, idx, MASK))
     aliased = ordinary.copy()
@@ -70,6 +79,19 @@ def main():
     want = [str(x) for x in expected()]
     store_line = SOURCE.read_text().splitlines().index('    data[i] := seed;') + 1
     env = dict(os.environ, PASLANG_MAXPROCS='1')
+    # Check AVX2 selection even when the host only executes the base ISA.
+    v3 = build / 'amd64-v3'
+    subprocess.run([compiler, '-target', 'amd64', '-cpu', 'v3', '-inline', '0',
+                    '-Fu', native_units, '-o', v3, SOURCE], check=True)
+    asm = v3.with_suffix('.s').read_text()
+    for name in ('fill', 'other', 'asyncfill', 'cooperative', 'aliased', 'holes',
+                 'shortfill', 'narrow', 'unsignedfill', 'beforeupdate', 'checked'):
+        code = re.search(rf'^p_f\.0_\d+_{name}:\n(.*?)^\s*\.cfi_endproc', asm, re.M | re.S)[1]
+        grouped = name in ('fill', 'other', 'asyncfill', 'cooperative')
+        if ('vpmulld' in code) != grouped:
+            raise ValueError(f'{name}: wrong AVX2 affine fill selection')
+        if grouped and len(re.findall(r'vmovdqu %ymm\d+,', code)) < 4:
+            raise ValueError(f'{name}: missing full group of vector stores')
     for target, cpu in [('amd64', 'base'), ('amd64', 'native'), ('arm64', 'base'), ('arm64', 'max')]:
         arm = target == 'arm64'
         runner = [qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
@@ -80,6 +102,8 @@ def main():
             if mode != 'ordinary':
                 command.append('-' + mode)
             subprocess.run([*command, '-o', binary, SOURCE], check=True)
+            if cpu == 'base' and 'vpmulld' in binary.with_suffix('.s').read_text():
+                raise ValueError(f'{binary}: unexpected packed multiply on base')
             run = [*runner, binary]
             output = subprocess.check_output(run, text=True, timeout=60, env=env).splitlines()
             if output != want:

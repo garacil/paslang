@@ -301,6 +301,11 @@ type
     Ptr, Acc: TSym;
   end;
 
+  TAffineTable = record
+    Multiplier, Mask: Int64;
+    Factor, Offset: array[0..15] of Int64;
+  end;
+
   TAffineFill = record
     Elem: PExpr;
     Seed: TSym;
@@ -462,6 +467,7 @@ type
     FVecCLane: array of LongInt;  { the vector constants of VSplat on amd64: 32 bytes each (1.0.128) }
     FVecCVal: array of Int64;
     FShiftXorCounts: array[1..4] of Boolean;
+    FAffineTables: array of TAffineTable;
     FScratchMax: LongInt;   { the high-water mark of the scratch area of this routine }
     FFrameSym: string;      { the .set symbol that carries the frame size, defined after the body }
     FFrameMarked: Boolean;  { arm64: the prologue wrote the mark SetFrame fills (P308) }
@@ -1035,6 +1041,7 @@ type
     procedure EmitByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string);
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
     function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
+    procedure AffineVectors(const F: TAffineFill; const T: TAffineTable; StepPower: Int64; const Cursor, Scalar, Finish: string);
     procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
     function ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Shift: LongInt): Boolean;
     procedure EmitShiftXor(Elem: PExpr; const Acc, Ctr: TSym; K: LongInt; const Body, Test: string);
@@ -14683,6 +14690,64 @@ begin
   Result := True;
 end;
 
+{ Compute two groups of eight 32-bit residues in parallel. As with
+  MULLconst in Go's ssa/_gen/AMD64.rules, reducing the coefficients
+  first preserves the low bits. Intel SDM VPMULLD and VPADDD discard
+  the high bits independently in each lane. Widen only after the mask.
+  Keep the next seed and difference in scalar registers so short tails
+  use the same path, with no lane extraction on the dependency chain. }
+procedure TEmitter.AffineVectors(const F: TAffineFill; const T: TAffineTable; StepPower: Int64; const Cursor, Scalar, Finish: string);
+var
+  n, j: SizeInt;
+  top, tab, seed: string;
+begin
+  n := 0;
+  while (n < Length(FAffineTables)) and
+    ((FAffineTables[n].Multiplier <> T.Multiplier) or (FAffineTables[n].Mask <> T.Mask)) do
+    n := n + 1;
+  if n = Length(FAffineTables) then
+  begin
+    SetLength(FAffineTables, n + 1);
+    FAffineTables[n] := T;
+  end;
+  tab := '.Laffine' + IntToStr(n) + '+';
+  seed := UInt32Reg(F.Seed.Reg);
+  top := Lab;
+  Line('  cmpq $4, %rcx');
+  JumpCC('lo', Scalar);
+  Line('  vmovdqu ' + VecConst(32, F.Mask) + '(%rip), %ymm4');
+  AlignLoop;
+  Line(top + ':');
+  Line('  vmovd %edx, %xmm0');
+  Line('  vpbroadcastd %xmm0, %ymm0');
+  Line('  vmovd ' + seed + ', %xmm1');
+  Line('  vpbroadcastd %xmm1, %ymm1');
+  for j := 0 to 1 do
+  begin
+    Line('  vpmulld ' + tab + IntToStr(32 * j) + '(%rip), %ymm0, %ymm2');
+    Line('  vpaddd ' + tab + IntToStr(64 + 32 * j) + '(%rip), %ymm2, %ymm2');
+    Line('  vpaddd %ymm1, %ymm2, %ymm2');
+    Line('  vpand %ymm4, %ymm2, %ymm2');
+    Line('  vextracti128 $1, %ymm2, %xmm3');
+    Line('  vpmovzxdq %xmm2, %ymm2');
+    Line('  vpmovzxdq %xmm3, %ymm3');
+    Line('  vmovdqu %ymm2, ' + IntToStr(64 * j) + '(%' + Cursor + ')');
+    Line('  vmovdqu %ymm3, ' + IntToStr(64 * j + 32) + '(%' + Cursor + ')');
+  end;
+  Line('  imull $' + IntToStr(T.Factor[15]) + ', %edx, %eax');
+  Line('  leal ' + IntToStr(T.Offset[15]) + '(%' + F.Seed.Reg + ',%rax), ' + seed);
+  Line('  imull $' + IntToStr(StepPower) + ', %edx');
+  Line('  addl $' + IntToStr(T.Factor[15]) + ', %edx');
+  Line('  addq $128, %' + Cursor);
+  Line('  subq $4, %rcx');
+  Line('  cmpq $4, %rcx');
+  JumpCC('hs', top);
+  Line('  vzeroupper');
+  Line('  andl $' + IntToStr(F.Mask) + ', ' + seed);
+  Line('  testq %rcx, %rcx');
+  JumpCC('eq', Finish);
+end;
+
 { For s' = a*s + i + b, its difference d = s' - s obeys d' = a*d + 1.
   Each of the next four words is s + factor*d + offset. They share the
   same two inputs, and the next group's difference is a^4*d + factor[3].
@@ -14692,21 +14757,29 @@ end;
   loop handles tails and the first failing index in source order. }
 procedure TEmitter.EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
 var
-  factor, offset: array[0..3] of Int64;
+  t: TAffineTable;
+  wide: Boolean;
+  stepPower: Int64;
   a, c, fourth: Int64;
-  j: LongInt;
-  top, cursor, seed, counter, outReg, coeff: string;
+  j, last: LongInt;
+  top, cursor, seed, counter, outReg, coeff, finish: string;
 begin
   a := 0;
   c := 0;
-  fourth := 1;
-  for j := 0 to 3 do
+  wide := (not FArm) and (Length(FVPromo) = 0) and HasFeat(CpuFeatBit('avx2', False)) and
+    (FTypes[F.Elem^.L^.Typ].Hi - FTypes[F.Elem^.L^.Typ].Lo >= 15);
+  if wide then last := 15 else last := 3;
+  t.Multiplier := F.Multiplier;
+  t.Mask := F.Mask;
+  stepPower := 1;
+  for j := 0 to last do
   begin
     a := (a * F.Multiplier + 1) and F.Mask;
     c := (c * F.Multiplier + j) and F.Mask;
-    factor[j] := a;
-    offset[j] := c;
-    fourth := (fourth * F.Multiplier) and F.Mask;
+    t.Factor[j] := a;
+    t.Offset[j] := c;
+    stepPower := (stepPower * F.Multiplier) and F.Mask;
+    if j = 3 then fourth := stepPower;
   end;
   top := Lab;
   EmitLoc(F.Elem^.PosLine);
@@ -14725,7 +14798,7 @@ begin
     AddImmArm('x2', 'x2', F.Bias);
     Line('  and ' + Ctr.Reg + ', x1, #3');
     Line('  lsr x1, x1, #2');
-    for j := 1 to 3 do UInt32Imm('x' + IntToStr(j + 2), factor[j]);
+    for j := 1 to 3 do UInt32Imm('x' + IntToStr(j + 2), t.Factor[j]);
     UInt32Imm('x6', fourth);
   end
   else
@@ -14740,6 +14813,11 @@ begin
     Line('  movl %ecx, ' + counter);
     Line('  andl $3, ' + counter);
     Line('  shrq $2, %rcx');
+    if wide then
+    begin
+      finish := Lab;
+      AffineVectors(F, t, stepPower, cursor, top, finish);
+    end;
   end;
   AlignLoop;
   Line(top + ':');
@@ -14754,7 +14832,7 @@ begin
       begin
         coeff := 'w' + IntToStr(j + 2);
         Line('  madd w0, w2, ' + coeff + ', ' + seed);
-        AddImmArm('x0', 'x0', offset[j]);
+        AddImmArm('x0', 'x0', t.Offset[j]);
       end;
       Line('  and ' + UInt32Reg(outReg) + ', w0, #' + IntToStr(F.Mask));
       Line('  str ' + outReg + ', [' + cursor + ', #' + IntToStr(8 * j) + ']');
@@ -14764,8 +14842,8 @@ begin
       if j = 0 then Line('  leal (%' + F.Seed.Reg + ',%rdx), %eax')
       else
       begin
-        Line('  imull $' + IntToStr(factor[j]) + ', %edx, %eax');
-        Line('  leal ' + IntToStr(offset[j]) + '(%' + F.Seed.Reg + ',%rax), ' + UInt32Reg(outReg));
+        Line('  imull $' + IntToStr(t.Factor[j]) + ', %edx, %eax');
+        Line('  leal ' + IntToStr(t.Offset[j]) + '(%' + F.Seed.Reg + ',%rax), ' + UInt32Reg(outReg));
       end;
       Line('  andl $' + IntToStr(F.Mask) + ', ' + UInt32Reg(outReg));
       Line('  movq %' + outReg + ', ' + IntToStr(j * 8) + '(%' + cursor + ')');
@@ -14782,10 +14860,11 @@ begin
   else
   begin
     Line('  imull $' + IntToStr(fourth) + ', %edx');
-    Line('  addl $' + IntToStr(factor[3]) + ', %edx');
+    Line('  addl $' + IntToStr(t.Factor[3]) + ', %edx');
     Line('  addq $32, %' + cursor);
     Line('  decq %rcx');
     JumpCC('ne', top);
+    if wide then Line(finish + ':');
     Line('  negq %' + Ctr.Reg);
     Line('  addq %' + FChunkReg + ', %' + Ctr.Reg);
   end;
@@ -60852,6 +60931,14 @@ begin
       Line('.Lshiftxor' + IntToStr(i) + ':');
       for j := 0 to 15 do Line('  .quad ' + IntToStr((15 - j) * i));
     end;
+  for i := 0 to High(FAffineTables) do
+  begin
+    RoSec('affine' + IntToStr(i));
+    Line('.balign 32');
+    Line('.Laffine' + IntToStr(i) + ':');
+    for j := 0 to 15 do Line('  .long ' + IntToStr(FAffineTables[i].Factor[j]));
+    for j := 0 to 15 do Line('  .long ' + IntToStr(FAffineTables[i].Offset[j]));
+  end;
   { the vector constants (1.0.128): each lane's low bits, 32 bytes }
   for i := 0 to High(FVecCLane) do
   begin

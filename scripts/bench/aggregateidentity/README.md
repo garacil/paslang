@@ -128,3 +128,31 @@ shifts each by its distance from the end, and folds the seed into the
 next group. Both sessions produced `65536 837777878`. The local and
 global programs both produced `65536 490000440`. Their whole-process
 times still include the dependent fills and pointer handling.
+
+## Packed integer fill
+
+The fill recurrence also describes its own successive differences.
+With seed `s`, multiplier `a`, index `i` and bias `b`, the first
+difference is `d = (a - 1)*s + i + b`. Each subsequent difference
+is `a*d + 1`. All arithmetic here is modulo the power of two selected
+by the low-bit mask. This gives each output the form `s + f*d + c`,
+where `f` and `c` depend only on the lane, multiplier and mask.
+
+With AVX2, paslang computes sixteen consecutive residues using two
+packed multiplies, masks them and widens them to 64 bits before storing.
+The four-word scalar loop handles remaining groups on both targets.
+The original body handles the final one to three words. The benchmark
+still reads every generated word outside the fill and score intervals.
+
+For the width controls, change only `Width`, `width` or `WIDTH` in the
+corresponding program. The expected results below come from a separate
+scalar recurrence. Run the same programs with `-cpu base` and `-cpu v3`
+to compare the four-word and packed loops on AVX2 hardware. The
+`-checkptr` control also disables grouping and retains checked accesses.
+
+| Width | Arguments | First output line |
+| ---: | --- | --- |
+| 4 | `phases 65536` | `65536 410648583` |
+| 64 | `phases 65536` | `65536 837777878` |
+| 67 | `phases 65536` | `65536 1175150038` |
+| 1,027 | `phases 4096` | `4096 1962651248` |
