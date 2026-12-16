@@ -1824,6 +1824,14 @@ begin
   Result := True;
 end;
 
+{ For large packed copies, at most eight full refills cover a chunk.
+  Limit shared first touch to chunks no larger than half a map step.
+  Keep the single-cache policy for smaller classes and larger PMDs. }
+function SharedPackedChunk(Chunk, SpanPages: Integer): Boolean; inline;
+begin
+  Result := (Chunk <= MapStep div 2) and (SpanPages >= Chunk shr (PageShift + 3));
+end;
+
 { NPages fresh pages from the cursor, or 0. }
 function AllocPages(H0, NPages: Integer; PackedCopy: Boolean): Integer;
 var
@@ -1855,7 +1863,7 @@ begin
   else if PackedCopy then
   begin
     Inc(MPackedBytes, first + chunk - oldEnd);
-    if (MPackedBytes >= chunk div 2) and (last = first + chunk) and
+    if (MPackedBytes >= chunk shr 1) and (last = first + chunk) and
        (last + chunk <= RdW(H0 + HMapEnd)) then
       eligibleEnd := last + chunk;
     MPackedBytes := newEnd - last;
@@ -1864,7 +1872,15 @@ begin
     MPackedBytes := 0;
   if eligibleEnd > MNextHuge then
   begin
-    SysMadvise(MNextHuge, eligibleEnd - MNextHuge, AdviseHugePage);
+    { Go runtime/mem_linux.go also advises complete aligned chunks.
+      Several Ps can otherwise race to fault the same new huge page.
+      Only for early advice, establish it before publishing the fresh
+      pages. The boundary byte is in [oldEnd,newEnd), in this span.
+      The worker copies its own data after releasing the heap lock. }
+    if SysMadvise(MNextHuge, eligibleEnd - MNextHuge, AdviseHugePage) = 0 then
+      if (eligibleEnd > newEnd) and (RdW(H0 + HNProc) > 1) and
+         SharedPackedChunk(chunk, NPages) then
+        PByte(last)^ := 0;
     MNextHuge := eligibleEnd;
   end;
   WrW(H0 + HCursor, newEnd);
@@ -2182,7 +2198,7 @@ begin
     if slots < 8 then
     begin
       if slots = 0 then slots := 1;
-      NPages := (slots * ElemSize + PageSize - 1) div PageSize;
+      NPages := (slots * ElemSize + PageSize - 1) shr PageShift;
     end;
   end;
   dirty := 0;
@@ -2208,21 +2224,21 @@ begin
   else
     WrW(sp + SState, StSmall);
   WrW(sp + SNeedZero, dirty);
+  bm := 0;
   if ((SC and 1) = 0) and (ElemSize <= MaxHeapBits) then
   begin
     { One bit per word of the span, at its end. }
-    bm := bytes div 64;
+    bm := bytes shr 6;
     WrW(sp + SHeapBits, base + bytes - bm);
-    WrW(sp + SNElems, (bytes - bm) div ElemSize);
-  end
-  else
-    WrW(sp + SNElems, bytes div ElemSize);
-  WrW(sp + SLimit, base + RdW(sp + SNElems) * ElemSize);
+  end;
+  slots := (bytes - bm) div ElemSize;
+  WrW(sp + SNElems, slots);
+  WrW(sp + SLimit, base + slots * ElemSize);
   { Go's divMagic: the slot of an offset is (off * DivMul) shr 32. }
   WrW(sp + SDivMul, 4294967295 div ElemSize + 1);
   if gc <> 0 then
   begin
-    nw := (RdW(sp + SNElems) + 63) shr 6;
+    nw := (slots + 63) shr 6;
     WrW(sp + SNWords, nw);
     WrW(sp + SAllocBits, NewBits(H0, nw));
     WrW(sp + SMarkBits, NewBits(H0, nw));
@@ -2237,7 +2253,7 @@ begin
   WrW(sp + SAll, RdW(H0 + HSpans));
   WrW(H0 + HSpans, sp);
   WrW(H0 + HNSpans, RdW(H0 + HNSpans) + 1);
-  if SC >= PackedEntryStart then Inc(PackedSlots[bin], RdW(sp + SNElems));
+  if SC >= PackedEntryStart then Inc(PackedSlots[bin], slots);
   Result := sp;
 end;
 
@@ -2581,53 +2597,49 @@ begin
     { The cursor is a whole number of slots from the base: the index by
       the span's multiplier, as MarkPtr finds one, not by a division. }
     PInt(sp + SFreeIndex)^ := ((PInt(e)^ - PInt(sp + SBase)^) * PInt(sp + SDivMul)^) shr 32;
-    if NextRun(sp, e, bits) then
+  end;
+  if (sp = 0) or not NextRun(sp, e, bits) then
+  begin
+    if sp <> 0 then WrW(e + 16, 0);
+    if gc and ((SC and 256) = 0) then
+      if GcDue(h0) then
+      begin
+        Result := 2;
+        Exit;
+      end;
+    cls := k shr 1;
+    size := RdW(RdW(h0 + HClass2Size) + cls * 8);
+    npages := RdW(RdW(h0 + HClass2Pages) + cls * 8);
+    ProbeAllocLock(h0);
+    { Each P refills its own cache, as in Go runtime/mcache.go. Count
+      dense growth across Ps only for classes whose full refills can
+      share the initial fault in AllocPages. }
+    if (k >= PackedEntryStart) and (MPackedCache <> Integer(MC)) then
     begin
-      if HandOut(h0, sp, e) then
-        Result := 3
-      else
-        Result := 1;
-      Exit;
+      MPackedCache := Integer(MC);
+      if not SharedPackedChunk(-MHugePageMask, npages) then
+        MPackedBytes := 0;
     end;
-    WrW(e + 16, 0);
-  end;
-  if gc and ((SC and 256) = 0) then
-    if GcDue(h0) then
+    sp := 0;
+    if gc then
     begin
-      Result := 2;
-      Exit;
+      if SweepPending <> 0 then SweepMore(h0, 4);
+      sp := TakeSmallSpan(h0, k);
     end;
-  cls := k shr 1;
-  size := RdW(RdW(h0 + HClass2Size) + cls * 8);
-  npages := RdW(RdW(h0 + HClass2Pages) + cls * 8);
-  ProbeAllocLock(h0);
-  { As in Go runtime/mcache.go, each P refills its own cache.
-    Concurrent writers can fault the same huge page. Count only
-    consecutive packed refills from one P towards early advice. }
-  if (k >= PackedEntryStart) and (MPackedCache <> Integer(MC)) then
-  begin
-    MPackedCache := Integer(MC);
-    MPackedBytes := 0;
+    if sp = 0 then
+      sp := NewSpan(h0, npages, size, k);
+    if (sp = 0) and (SweepPending <> 0) then
+    begin
+      SweepMore(h0, High(Integer));
+      sp := TakeSmallSpan(h0, k);
+      if sp = 0 then sp := NewSpan(h0, npages, size, k);
+    end;
+    SpinUnlock(PInt(h0 + HLock));
+    if sp = 0 then
+      Exit;
+    if not NextRun(sp, e, bits) then
+      Exit;
   end;
-  sp := 0;
-  if gc then
-  begin
-    if SweepPending <> 0 then SweepMore(h0, 4);
-    sp := TakeSmallSpan(h0, k);
-  end;
-  if sp = 0 then
-    sp := NewSpan(h0, npages, size, k);
-  if (sp = 0) and (SweepPending <> 0) then
-  begin
-    SweepMore(h0, High(Integer));
-    sp := TakeSmallSpan(h0, k);
-    if sp = 0 then sp := NewSpan(h0, npages, size, k);
-  end;
-  SpinUnlock(PInt(h0 + HLock));
-  if sp = 0 then
-    Exit;
-  if not NextRun(sp, e, bits) then
-    Exit;
   if HandOut(h0, sp, e) then
     Result := 3
   else

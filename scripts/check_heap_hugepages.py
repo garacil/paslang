@@ -302,6 +302,37 @@ def check_growth(argv, pmd, workers):
                 p.communicate(timeout=5)
 
 
+def check_parallel(argv, pmd):
+    env = dict(os.environ, PASLANG_MAXPROCS='4')
+    with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as p:
+        try:
+            if not select.select([p.stdout], [], [], 45)[0]:
+                raise RuntimeError(f'{argv}: concurrent copies timed out')
+            line = p.stdout.readline()
+            if not line:
+                raise RuntimeError(f'{argv}: exit {p.wait(timeout=5)}: {p.stderr.read()!r}')
+            highest, used = map(int, line.split())
+            if pmd == 2097152:
+                # The heap starts on a PMD boundary. The last occupied
+                # span can have unused slots after its last live copy.
+                # With no free runs the cursor is exactly "used" bytes
+                # from the base. Check the advice, not the kernel's
+                # choice to back it with a huge page.
+                base = (highest - used + pmd - 1) // pmd * pmd
+                last = base + used - 1
+                flags, _ = vm_pages(p.pid, [last])[0]
+                if 'hg' not in flags:
+                    raise RuntimeError(f'{argv}: packed workers reached {last:#x} with {flags}')
+            out, err = p.communicate(b'\n', timeout=45)
+            if p.returncode or out or err:
+                raise RuntimeError(f'{argv}: exit={p.returncode}, output={out!r}, error={err!r}')
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=5)
+
+
 def check(compiler, sdk, work, qemu, pmd):
     source = work / 'heapusage.paslang'
     source.write_text(PROGRAM.replace('PMD_BYTES', str(pmd)))
@@ -310,6 +341,26 @@ def check(compiler, sdk, work, qemu, pmd):
     timer_source = work / 'timerusage.paslang'
     timer_source.write_text(TIMER_PROGRAM)
     for target, units, launch in (('amd64', sdk, []), ('arm64', sdk / 'a64', [str(qemu)])):
+        for cpu in ('base', 'native' if target == 'amd64' else 'max'):
+            parallel = work / f'{target}-parallel-{cpu}'
+            subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
+                            '-o', parallel, 'testdata/parallelpages.paslang'], check=True, timeout=90)
+            check_parallel(launch + [str(parallel)], pmd)
+            pages = work / f'{target}-copies-{cpu}'
+            subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
+                            '-o', pages, 'scripts/bench/readplace/lifetime/pages/pages.paslang'],
+                           check=True, timeout=90)
+            for size, workers, score in ((65539, 4, 33658112), (65539, 1, 33655808),
+                                         (65535, 4, 33656064), (65535, 1, 33653760),
+                                         (0, 4, None), (65539, 3, None)):
+                env = dict(os.environ, PASLANG_MAXPROCS=str(workers))
+                cmd = launch + [str(pages), str(size), str(workers)]
+                run = subprocess.run(cmd, env=env, capture_output=True, timeout=45)
+                expected = (2, b'') if score is None else (0, f'{score}\n'.encode())
+                if (run.returncode, run.stdout) != expected or run.stderr:
+                    raise RuntimeError(f'{cmd} expected {expected}, got {run}')
+        if not pmd:
+            continue
         image = work / target
         subprocess.run([compiler, '-target', target, '-cpu', 'base', '-Fu', units,
                         '-o', image, source], check=True, timeout=90)
@@ -334,13 +385,14 @@ def main():
         raise SystemExit('usage: check_heap_hugepages.py compiler builddir qemu')
     compiler, sdk, qemu = (Path(arg).resolve() for arg in sys.argv[1:])
     pmd_file = Path('/sys/kernel/mm/transparent_hugepage/hpage_pmd_size')
-    if not pmd_file.exists():
-        print('heap huge-page policy: skipped, Linux THP unavailable')
-        return
-    pmd = int(pmd_file.read_text())
+    pmd = int(pmd_file.read_text()) if pmd_file.exists() else 0
     with TemporaryDirectory(prefix='heap-hugepages-', dir=sdk) as folder:
         check(compiler, sdk, Path(folder), qemu, pmd)
-    print('THP policy of heap chunks, timer and static runtime storage checked on amd64 and arm64')
+    print('parallel string copies and release checked on amd64 and arm64')
+    if pmd:
+        print('THP policy of heap chunks, timer and static runtime storage checked on amd64 and arm64')
+    else:
+        print('heap huge-page policy: skipped, Linux THP unavailable')
 
 
 if __name__ == '__main__':

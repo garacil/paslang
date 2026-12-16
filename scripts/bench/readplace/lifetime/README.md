@@ -177,3 +177,51 @@ kept its 3,504 KiB peak. Switching processors resets the density
 count. In the four-worker test, applying early advice across caches
 took 27.292 ms in a separate trial. With the reset, the middle half
 was 13.621–14.686 ms, overlapping the previous 13.606–14.798 ms.
+
+## P841 concurrent packed copies on Linux
+
+On December 16, 2026 the unchanged programs ran on Linux 7.3.7,
+Ryzen 9 5950X, x86-64-v3, with Go 1.27.5 and Rust 1.100.1. The table
+gives whole-process medians in milliseconds for two independent runs.
+Each used two warm-ups and 24 measured rounds per input and policy.
+The six possible language orders occurred four times each. One worker
+used CPU 10. Four used CPUs 8, 10, 12 and 14 with four runtime processors.
+Background browser work stayed on CPU 4 on the other CCD. Both the
+unmodified and updated binaries used the host's 2 MiB transparent huge
+pages (THP) policy and the same per-child disable control as P784.
+
+| Bytes | Workers | THP | Previous paslang | Updated paslang | Rust | Go |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 65,539 | 4 | Host | 9.411 / 9.680 | 5.301 / 5.230 | 6.349 / 6.144 | 9.381 / 9.210 |
+| 65,539 | 4 | Off | 9.599 / 9.332 | 9.737 / 9.356 | 6.430 / 6.212 | 10.726 / 10.826 |
+| 65,539 | 1 | Host | 6.702 / 6.619 | 6.605 / 6.619 | 19.671 / 19.518 | 6.212 / 6.221 |
+| 65,539 | 1 | Off | 19.691 / 19.668 | 19.642 / 19.674 | 18.674 / 18.641 | 21.017 / 20.697 |
+| 65,535 | 4 | Host | 9.468 / 9.450 | 9.529 / 9.537 | 6.363 / 6.144 | 8.806 / 8.690 |
+| 65,535 | 4 | Off | 9.746 / 9.546 | 9.493 / 9.540 | 6.264 / 6.187 | 10.254 / 10.068 |
+| 65,535 | 1 | Host | 19.701 / 19.663 | 19.821 / 19.547 | 18.667 / 18.765 | 6.010 / 5.991 |
+| 65,535 | 1 | Off | 19.403 / 19.369 | 19.439 / 19.361 | 18.678 / 18.636 | 19.764 / 19.702 |
+
+For the first row the middle halves were 5.230–5.517 and 5.149–5.298 ms
+for paslang, 6.190–6.729 and 6.098–6.298 for Rust. On a busier host,
+with the other CCD in use, the paslang medians of 6.137 and 6.183 ms
+also beat Rust's 6.812 and 6.819, with a small quartile overlap in
+each run. Rust still led with THP disabled and on the four-worker
+65,535-byte control. Go led the single-worker host controls.
+
+A full packed span large enough to cover at least an eighth of a
+chunk can now count towards density across processor changes on PMDs
+up to 2 MiB. When early advice succeeds, the allocating processor
+touches the first byte of the new chunk under the heap lock before
+another processor can race to fault it. That byte belongs to the new
+span. Copies proceed concurrently with the same barrier, sizes and
+independent buffers. Ordinary allocations, reused runs and sparse
+chunks retain their existing policy.
+
+Median minor faults fell from about 9,016 to 1,190. Separate live
+samples showed 30–32 MiB in huge pages instead of zero. The trade-off
+was a rise in peak RSS from 35,096 to 36,932–36,946 KiB and longer
+refill waits. In the instrumented four-worker control the sum of wait
+times across workers rose from 0.26 to 3.85 ms while elapsed time
+between first and last copy fell from 6.81 to 4.82 ms. The two
+architectures also ran the copy, independence, pointer, collection
+and release checks. ARM64 under emulation contributed no timings.
