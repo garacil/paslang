@@ -108,3 +108,23 @@ The width controls use the same source with only the array width changed. Their 
 | 4,096 × 1,027 | 6.711 | 2.784 | 7.091 | 2.586 |
 
 The scalar fallback handles any remaining elements. The original end-to-end programs perform the fill and the score in sequence. The batched phase timings use independent seeds and therefore cannot be added to reproduce the end-to-end times.
+
+## Shift and XOR on December 16, 2026
+
+On a Ryzen 9 5950X running GNU/Linux amd64, each session used CPU 10,
+one runtime processor and x86-64-v3. Each of the six possible orders ran
+four times after two warm-ups. The table shows median milliseconds for
+`phases 65536` in the score interval, with the first and third quartiles
+in parentheses. Go was 1.27.5 and rustc was 1.100.1 with LLVM 23.1.7.
+
+| Session | paslang before P838 | P838 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 2.213 (2.200–2.231) | 0.615 (0.612–0.622) | 2.413 (2.393–2.424) | 0.889 (0.886–0.896) |
+| 2 | 2.218 (2.200–2.227) | 0.623 (0.616–0.630) | 2.405 (2.388–2.421) | 0.893 (0.886–0.897) |
+
+Go and the earlier paslang loop shifted the running result for each word.
+Rust grouped four words. The new AVX2 loop reads all 16 words in a group,
+shifts each by its distance from the end, and folds the seed into the
+next group. Both sessions produced `65536 837777878`. The local and
+global programs both produced `65536 490000440`. Their whole-process
+times still include the dependent fills and pointer handling.

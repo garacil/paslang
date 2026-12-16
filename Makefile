@@ -1546,7 +1546,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-shiftxor $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
@@ -5197,7 +5197,10 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	echo ok line-tables; \
 	: a sleeping routine takes its record and first stack, P342; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/sleepers testdata/sleepers.paslang; \
-	python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers --limit=1440; \
+	: Exercise the host default and measure with the same worker count as arm64. VmHWM includes worker stacks; \
+	$(BUILDDIR)/sleepers 20000 > $(BUILDDIR)/sleepers.got; \
+	grep -Fxq '20000 slept' $(BUILDDIR)/sleepers.got; \
+	PASLANG_MAXPROCS=12 python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers --limit=1440; \
 	echo ok routinemem; \
 	: a function of one expression goes in as its expression, P266: the output of every routine a call, and Branchy one compare and a select, P307, with no call of Less; \
 	$(OUTDIR)/paslangc -inline 0 -o $(BUILDDIR)/exprinline0 testdata/exprinline.paslang; \
@@ -6446,7 +6449,7 @@ check-routine-ids: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # P751: a statement that folds to nothing, in every place a statement
 # stands, with each flag that changes the way of a loop.
 .PHONY: check-foldaway
-check-foldaway: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-foldaway: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	for profile in amd64/base amd64/native arm64/base arm64/max; do \
 	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; \
@@ -6548,7 +6551,7 @@ check-forvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # back, where that of a loop with a body has one; and the loop that
 # scripts/bench/emptyfor measures against Go and Rust is gone.
 .PHONY: check-forgone
-check-forgone: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-forgone: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	for profile in amd64/base amd64/native arm64/base arm64/max; do \
 	  target=$${profile%/*}; cpu=$${profile#*/}; units=$(BUILDDIR); runner=; arm=; \
@@ -6589,7 +6592,7 @@ check-plainfor: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 # machines with each flag that changes the way of a loop; and the
 # programs that found the compiler ending with "unknown identifier".
 .PHONY: check-unitvar
-check-unitvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-unitvar: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	while IFS= read -r f; do \
 	  n=$${f%%:*}; w=$${f#*:}; \
@@ -6648,6 +6651,10 @@ check-exclusivecopy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 check-affinefill: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_affinefill.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/affinefill-tests
 
+.PHONY: check-shiftxor
+check-shiftxor: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@python3 -I scripts/check_shiftxor.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
+
 .PHONY: check-orderedsum
 check-orderedsum: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_orderedsum.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
@@ -6684,7 +6691,7 @@ check-selectjoin: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # and what the collector hears of an arm's store, with young collections
 # audited, as testdata/gcboxstore runs.
 .PHONY: check-chanops
-check-chanops: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-chanops: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	while IFS= read -r f; do \
 	  n=$${f%%:*}; w=$${f#*:}; \
@@ -6721,7 +6728,7 @@ check-chanops: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	done
 
 # P698: runtime policy, completed-cycle statistics and concurrent readers.
-check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_gc_unit_abi.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@: a word is looked up, and sent away when it points to an old span, where it is read, P726
 	@python3 -I scripts/check_gc_mark_inplace.py $(BUILDDIR)/pasheap.s $(A64DIR)/pasheap.s
@@ -6806,7 +6813,7 @@ check-gc-policy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # marks beside the program is marked, though that mark never reads the
 # routine.
 .PHONY: check-gc-stores
-check-gc-stores: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	for profile in amd64/base amd64/native arm64/base arm64/max; do \
 	  target=$${profile%/*}; cpu=$${profile#*/}; \
@@ -7558,7 +7565,10 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	echo ok line-tables-arm; \
 	: P342 on arm64: a sleeping routine takes its record and first stack; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/sleepers-arm testdata/sleepers.paslang; \
-	python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers-arm --limit=2560 --qemu=$(QEMU_A64); \
+	: VmHWM includes the emulator threads. Exercise the host default and measure with a fixed processor count; \
+	$(QEMU_A64) $(BUILDDIR)/sleepers-arm 20000 > $(BUILDDIR)/sleepers-arm.got; \
+	grep -Fxq '20000 slept' $(BUILDDIR)/sleepers-arm.got; \
+	PASLANG_MAXPROCS=12 python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers-arm --limit=2560 --qemu=$(QEMU_A64); \
 	echo ok routinemem-arm; \
 	: P333 on arm64: the runtime of execrace, the exec lock around a new thread and an execve; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/execrace-arm testdata/execrace.paslang; \

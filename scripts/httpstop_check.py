@@ -338,7 +338,7 @@ def exhausted(what):
 
 def nopoller(what):
     with socket_path(what) as path:
-        p = start(['unix', path])
+        p = start(['nopoller', path])
         until_listening(p, what)
         ask(p, socket.AF_UNIX, path, what)
         time.sleep(0.3)
@@ -346,7 +346,7 @@ def nopoller(what):
         # as the limit every descriptor before it can be made and that one cannot
         top = max(int(x) for x in os.listdir('/proc/%d/fd' % p.pid))
         stop(p, what)
-        p = start(['unix', path], files=top)
+        p = start(['nopoller', path], files=top)
         until_listening(p, what)
         time.sleep(0.5)
         # accept4 takes its descriptor before it looks for a connection, so at the limit it answers EMFILE and never

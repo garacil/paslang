@@ -461,6 +461,7 @@ type
     FVecNeed: LongInt;        { the registers the region's deepest vector tree needs; 0 when it has none }
     FVecCLane: array of LongInt;  { the vector constants of VSplat on amd64: 32 bytes each (1.0.128) }
     FVecCVal: array of Int64;
+    FShiftXorCounts: array[1..4] of Boolean;
     FScratchMax: LongInt;   { the high-water mark of the scratch area of this routine }
     FFrameSym: string;      { the .set symbol that carries the frame size, defined after the body }
     FFrameMarked: Boolean;  { arm64: the prologue wrote the mark SetFrame fills (P308) }
@@ -1019,7 +1020,7 @@ type
     procedure CondBranch(E: PExpr; const Target: string; WhenTrue: Boolean);
     function CmpCounter(Lim: PExpr): Boolean;
     function CmpCounterR(Lim: PExpr; const R: string): Boolean;
-    function Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr): Boolean;
+    function Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr; out Shift: LongInt): Boolean;
     procedure JoinReduction(const Acc: TSym; Op: TBinOp);
     procedure FoldEndpoints(Op: TBinOp);
     function CounterReduction(S: PStmt; const Ctr: TSym): Boolean;
@@ -1035,7 +1036,8 @@ type
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
     function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
     procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
-    function ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp): Boolean;
+    function ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Shift: LongInt): Boolean;
+    procedure EmitShiftXor(Elem: PExpr; const Acc, Ctr: TSym; K: LongInt; const Body, Test: string);
     procedure EmitArrayReduction(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Down: Boolean; const Body, Test: string);
     procedure ReduceNeon(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size: LongInt; Down: Boolean);
     procedure ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down: Boolean);
@@ -13608,12 +13610,13 @@ end;
   Each caller checks which stores the body could observe. As in Go's
   ssacompile/prove.go, rely on the induction variable only inside its
   loop. The parser saves a nonconstant limit before entry. }
-function TEmitter.Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr): Boolean;
+function TEmitter.Reduction(S: PStmt; const Ctr: TSym; out Acc: TSym; out Op: TBinOp; out Arg: PExpr; out Shift: LongInt): Boolean;
 var
   putSt: PStmt;
-  e: PExpr;
+  e, lhs: PExpr;
 begin
   Result := False;
+  Shift := 0;
   if FDebug or FCheckPtr or not IsIntId(Ctr.Typ) then Exit;
   putSt := S^.Body;
   if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
@@ -13622,10 +13625,18 @@ begin
     (putSt^.Dest = nil) or (putSt^.Dest^.Kind <> ekVar) then Exit;
   e := putSt^.E;
   if (e = nil) or (e^.Kind <> ekBin) or not (e^.Bin in [boAdd, boAnd, boOr, boXor]) or
-    (e^.L = nil) or (e^.L^.Kind <> ekVar) or (e^.R = nil) or
-    not SameSym(e^.L^.Name, putSt^.Dest^.Name) or
+    (e^.L = nil) or (e^.R = nil) then Exit;
+  lhs := e^.L;
+  if (e^.Bin = boXor) and (lhs^.Kind = ekBin) and (lhs^.Bin = boShr) and
+    (lhs^.Typ = TyInteger) and (lhs^.R^.Kind = ekInt) and
+    (lhs^.R^.Num >= 1) and (lhs^.R^.Num <= 4) then
+  begin
+    Shift := lhs^.R^.Num;
+    lhs := lhs^.L;
+  end;
+  if (lhs^.Kind <> ekVar) or not SameSym(lhs^.Name, putSt^.Dest^.Name) or
     not TryFindSym(putSt^.Dest^.Name, Acc) or (Acc.Typ <> putSt^.Dest^.Typ) or
-    (Acc.Typ <> e^.Typ) or (Acc.Typ <> e^.L^.Typ) or
+    (Acc.Typ <> e^.Typ) or (Acc.Typ <> lhs^.Typ) or
     not IsIntId(Acc.Typ) or SamePlace(Acc, Ctr) then Exit;
   Op := e^.Bin;
   Arg := e^.R;
@@ -13779,9 +13790,10 @@ var
   arg: PExpr;
   op: TBinOp;
   skip, last: string;
+  shift: LongInt;
 begin
   Result := False;
-  if not FAsyncOK or not Reduction(S, Ctr, acc, op, arg) or (arg^.Kind <> ekVar) or
+  if not FAsyncOK or not Reduction(S, Ctr, acc, op, arg, shift) or (shift <> 0) or (arg^.Kind <> ekVar) or
     (arg^.Typ <> Ctr.Typ) or not SameSym(arg^.Name, Ctr.Name) then Exit;
   { Unlike general register promotion (Go's ssagen.canSSAName), this
     fold reads just two distinct integers. A global, even one imported
@@ -14783,15 +14795,17 @@ end;
 { Reuse the scalar index proof, including the saved length of a slice.
   Extension commutes with the three bitwise operations. For addition
   the packed lane must have the accumulator's width. }
-function TEmitter.ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp): Boolean;
+function TEmitter.ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Shift: LongInt): Boolean;
 var
   base: TSym;
   td: TTypeDef;
 begin
   Result := False;
   { An element may alias either variable. Keep both private here. }
-  if (Length(FVPromo) <> 0) or not Reduction(S, Ctr, Acc, Op, Elem) or
+  if (Length(FVPromo) <> 0) or not Reduction(S, Ctr, Acc, Op, Elem, Shift) or
     not PromoCand(Acc) or not PromoCand(Ctr) then Exit;
+  if (Shift <> 0) and (S^.Down or FFlat or (Acc.Reg = '') or (Acc.Typ <> TyInteger) or
+    (Ctr.Typ <> TyInteger) or (Elem^.Typ <> TyInteger) or (Elem^.Kind <> ekIndex)) then Exit;
   if (Elem^.Kind = ekUn) and (Elem^.Un = uoConv) and (Elem^.Typ = TyInteger) then
     Elem := Elem^.L;
   if (Elem = nil) or (Elem^.Kind <> ekIndex) or not IsIntId(Elem^.Typ) or
@@ -14807,6 +14821,109 @@ begin
   else
     Result := (TKind(base.Typ) = tykArray) and not IsStr(base.Typ) and
       (td.Hi - td.Lo >= 16 div TSize(td.Elem) - 1) and IndexInRange(Elem^.R, td.Lo, td.Hi);
+end;
+
+{ Logical right shift distributes over xor. After n steps each word is
+  shifted by its distance from the last word times K, and the incoming
+  state by n*K. Keep the four contributions independent, as in the
+  unrolled Rust slice fold (core/slice/iter/macros.rs). AVX2 carries
+  the xor in four lanes across groups and joins them only at the end.
+  A packed shift by 64 gives zero (Intel SDM VPSRLQ). The scalar paths
+  never shift by the word width. Arm DDI 0487 C6.2.156 and C6.2.214
+  allow the shifts on EOR and paired loads at these offsets. }
+procedure TEmitter.EmitShiftXor(Elem: PExpr; const Acc, Ctr: TSym; K: LongInt; const Body, Test: string);
+var
+  top, cursor, dest, reg, counts: string;
+  wide: Boolean;
+  j, bits: LongInt;
+begin
+  top := Lab;
+  EmitLoc(Elem^.PosLine);
+  EmitWordBase(Elem, 0);
+  cursor := OrdPool(0);
+  if FArm then
+  begin
+    Line('  sub x1, ' + FChunkReg + ', ' + Ctr.Reg);
+    Line('  add x1, x1, #1');
+    Line('  and x2, x1, #3');
+    Line('  lsr x1, x1, #2');
+    Line('  cbz x1, ' + Body);
+    AlignLoop;
+    Line(top + ':');
+    Line('  ldp x3, x4, [' + cursor + ']');
+    Line('  ldp x5, x6, [' + cursor + ', #16]');
+    Line('  eor x4, x4, x3, lsr #' + IntToStr(K));
+    Line('  eor x6, x6, x5, lsr #' + IntToStr(K));
+    Line('  eor x6, x6, x4, lsr #' + IntToStr(2 * K));
+    Line('  eor ' + Acc.Reg + ', x6, ' + Acc.Reg + ', lsr #' + IntToStr(4 * K));
+    Line('  add ' + cursor + ', ' + cursor + ', #32');
+    Line('  subs x1, x1, #1');
+    JumpCC('ne', top);
+    Line('  sub ' + Ctr.Reg + ', ' + FChunkReg + ', x2');
+  end
+  else
+  begin
+    wide := HasFeat(CpuFeatBit('avx2', False));
+    if wide then bits := 4 else bits := 2;
+    dest := '%' + Acc.Reg;
+    Line('  movq %' + FChunkReg + ', %rcx');
+    Line('  subq %' + Ctr.Reg + ', %rcx');
+    Line('  incq %rcx');
+    Line('  movl %ecx, %edx');
+    Line('  andl $' + IntToStr((1 shl bits) - 1) + ', %edx');
+    Line('  shrq $' + IntToStr(bits) + ', %rcx');
+    JumpCC('eq', Body);
+    if wide then
+    begin
+      FShiftXorCounts[K] := True;
+      counts := '.Lshiftxor' + IntToStr(K);
+      Line('  vmovq ' + dest + ', %xmm0');
+    end;
+    AlignLoop;
+    Line(top + ':');
+    if wide then
+    begin
+      for j := 0 to 3 do
+      begin
+        reg := '%ymm' + IntToStr(j + 1);
+        Line('  vmovdqu ' + IntToStr(j * 32) + '(%' + cursor + '), ' + reg);
+        Line('  vpsrlvq ' + counts + '+' + IntToStr(j * 32) + '(%rip), ' + reg + ', ' + reg);
+      end;
+      Line('  vpxor %ymm2, %ymm1, %ymm1');
+      Line('  vpxor %ymm4, %ymm3, %ymm3');
+      Line('  vpsrlq $' + IntToStr(16 * K) + ', %ymm0, %ymm0');
+      Line('  vpxor %ymm3, %ymm1, %ymm1');
+      Line('  vpxor %ymm1, %ymm0, %ymm0');
+      Line('  addq $128, %' + cursor);
+    end
+    else
+    begin
+      Line('  movq (%' + cursor + '), %rax');
+      Line('  shrq $' + IntToStr(K) + ', %rax');
+      Line('  xorq 8(%' + cursor + '), %rax');
+      Line('  shrq $' + IntToStr(K) + ', %rax');
+      Line('  xorq 16(%' + cursor + '), %rax');
+      Line('  shrq $' + IntToStr(K) + ', %rax');
+      Line('  xorq 24(%' + cursor + '), %rax');
+      Line('  shrq $' + IntToStr(4 * K) + ', ' + dest);
+      Line('  xorq %rax, ' + dest);
+      Line('  addq $32, %' + cursor);
+    end;
+    Line('  decq %rcx');
+    JumpCC('ne', top);
+    if wide then
+    begin
+      Line('  vextracti128 $1, %ymm0, %xmm1');
+      Line('  vpxor %xmm1, %xmm0, %xmm0');
+      Line('  vpsrldq $8, %xmm0, %xmm1');
+      Line('  vpxor %xmm1, %xmm0, %xmm0');
+      Line('  vmovq %xmm0, ' + dest);
+      Line('  vzeroupper');
+    end;
+    Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
+    Line('  subq %rdx, %' + Ctr.Reg);
+  end;
+  JumpCC('', Test);
 end;
 
 { Pack four independent reductions as rustc does for core/slice/iter/macros.rs.
@@ -15198,6 +15315,7 @@ var
   bound: string;
   strip, fact, ordered, affine, walking, packedFold, grouped: Boolean;
   foldOp: TBinOp;
+  foldShift: LongInt;
   walk: TPointerRun;
   recurrence: TAffineFill;
   proofs: array of TProof;
@@ -15267,7 +15385,7 @@ begin
     FProvNarrow := IsNarrowId(vs.Typ);
     ProofScanS(S^.Body);
     FProvOn := True;
-    packedFold := ArrayReduction(S, vs, elem, sum, foldOp);
+    packedFold := ArrayReduction(S, vs, elem, sum, foldOp, foldShift);
     ordered := (not packedFold) and OrderedSum(S, vs, elem, sum);
     affine := AffineFill(S, vs, recurrence);
     FProvOn := False;
@@ -15341,7 +15459,8 @@ begin
     if grouped then
     begin
       FProvOn := True;
-      if packedFold then EmitArrayReduction(elem, sum, vs, foldOp, S^.Down, body, test)
+      if packedFold and (foldShift <> 0) then EmitShiftXor(elem, sum, vs, foldShift, body, test)
+      else if packedFold then EmitArrayReduction(elem, sum, vs, foldOp, S^.Down, body, test)
       else if affine then EmitAffineFill(recurrence, vs, body, test)
       else EmitOrderedSum(elem, sum, vs, body, test);
       FProvOn := False;
@@ -60724,6 +60843,15 @@ begin
     Line('  .quad -9223372036854775808');
     Line('  .quad -9223372036854775808');
   end;
+  { The first loaded word has fifteen later shifts, the last has none. }
+  for i := 1 to 4 do
+    if FShiftXorCounts[i] then
+    begin
+      RoSec('shiftxor' + IntToStr(i));
+      Line('.balign 32');
+      Line('.Lshiftxor' + IntToStr(i) + ':');
+      for j := 0 to 15 do Line('  .quad ' + IntToStr((15 - j) * i));
+    end;
   { the vector constants (1.0.128): each lane's low bits, 32 bytes }
   for i := 0 to High(FVecCLane) do
   begin
