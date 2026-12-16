@@ -1,0 +1,143 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program hashrange;
+
+uses pasheap, sysutils;
+
+const
+  Guard = 65536;
+  Bytes = 5 * Guard;
+  Edges: array[0..20] of Integer = (503, 504, 505, 1023, 1024, 1025,
+    4031, 4032, 4033, 4095, 4096, 4097, 65535, 65536, 65537, 131073,
+    262143, 262144, 262145, Bytes - 1, Bytes);
+  Seeds: array[0..3] of Integer = (0, -7, 4294967295, 1311768467294899695);
+
+var
+  Workers: waitgroup;
+  Data: PByte;
+  MapNr, Protect, Unmap, Base, I: Integer;
+  Calls: Integer;
+
+{ Exercise concurrent first use from stack buffers, including stack
+  growth while the CRC tables are being built. }
+procedure First;
+var
+  b: array[0..4095] of Byte;
+  j: Integer;
+begin
+  FillChar(b, SizeOf(b), 0);
+  for j := 0 to 8 do b[j] := Byte(49 + j);
+  if Crc32c(@b[0], 4096) <> Crc32c(@b[9], 4087, 3808858755) then Halt(1);
+  if Crc32c(@b, 9) <> 3808858755 then Halt(2);
+  Workers.Done;
+end;
+
+procedure Check(P: PByte; N: Integer);
+var
+  s: string;
+  j, cut, seed, c: Integer;
+begin
+  SetLength(s, N);
+  if N > 0 then Move(P^, s[1], N);
+  if Crc32c(P, N) <> Crc32c(s) then Halt(3);
+  if XxHash3(P, N) <> XxHash3(s) then Halt(4);
+  if XxHash64(P, N) <> XxHash64(s) then Halt(5);
+  for j := 0 to High(Seeds) do
+  begin
+    seed := Seeds[j];
+    c := Crc32c(s, seed);
+    if Crc32c(P, N, seed) <> c then Halt(6);
+    cut := N * j div 3;
+    if Crc32c(P + cut, N - cut, Crc32c(P, cut, seed)) <> c then Halt(7);
+    if XxHash3(P, N, seed) <> XxHash3(s, seed) then Halt(8);
+    if XxHash64(P, N, seed) <> XxHash64(s, seed) then Halt(9);
+  end;
+end;
+
+procedure Invalid(P: Pointer; N: Integer; ExpectNil: Boolean);
+var
+  which, got: Integer;
+begin
+  for which := 0 to 2 do
+  begin
+    got := 0;
+    try
+      case which of
+        0: got := Crc32c(P, N);
+        1: got := XxHash3(P, N);
+        2: got := XxHash64(P, N);
+      end;
+      Halt(10);
+    except
+      on e: ERangeError do if ExpectNil then Halt(11);
+      on e: EArgumentNilException do if not ExpectNil then Halt(12);
+    end;
+  end;
+end;
+
+function EvalOnce(V: Integer): Integer;
+begin
+  Inc(Calls);
+  Result := V;
+end;
+
+procedure NoCopies;
+var
+  before, after: TGcStats;
+  k, sum, expected: Integer;
+begin
+  expected := Crc32c(Data, 4096) xor XxHash64(Data, 4096) xor XxHash3(Data, 4096);
+  sum := 0;
+  GcReadStats(before);
+  for k := 1 to 257 do
+    sum := sum xor Crc32c(Data, 4096) xor XxHash64(Data, 4096) xor XxHash3(Data, 4096);
+  GcReadStats(after);
+  if (sum <> expected) or (before.AllocatedBytes <> after.AllocatedBytes) or
+    (before.Cycles <> after.Cycles) then Halt(13);
+end;
+
+begin
+  Workers.Add(8);
+  for I := 1 to 8 do pas First;
+  Workers.Wait;
+  if Crc32c(nil, 0, -1) <> 4294967295 then Halt(14);
+  if XxHash3(nil, 0) <> 3244421341483603138 then Halt(15);
+  if XxHash64(nil, 0) <> -1205034819632174695 then Halt(16);
+  Invalid(nil, 1, True);
+  Invalid(nil, -1, False);
+  Invalid(Pointer(-2), 3, False);
+  Invalid(Pointer(1), -1, False);
+  { Linux mmap, mprotect and munmap as in Go syscall/zsysnum_linux_*.go.
+    Both ends are inaccessible and the body is read-only during hashing. }
+  if Amd64 = 1 then
+  begin
+    MapNr := 9; Protect := 10; Unmap := 11;
+  end
+  else
+  begin
+    MapNr := 222; Protect := 226; Unmap := 215;
+  end;
+  Base := Syscall(MapNr, 0, Bytes + 2 * Guard, 0, 34, -1, 0);
+  if Base < 0 then Halt(17);
+  Data := PByte(Pointer(Base + Guard));
+  if Syscall(Protect, Integer(Data), Bytes, 3) <> 0 then Halt(18);
+  for I := 0 to Bytes - 1 do Data[I] := Byte(I * 73 + (I shr 7));
+  if Syscall(Protect, Integer(Data), Bytes, 1) <> 0 then Halt(19);
+  for I := 0 to 300 do
+  begin
+    Check(Data, I);
+    Check(Data + Bytes - I, I);
+  end;
+  for I := 0 to High(Edges) do
+  begin
+    Check(Data, Edges[I]);
+    Check(Data + Bytes - Edges[I], Edges[I]);
+  end;
+  for I := 1 to 7 do Check(Data + I, 4096);
+  if XxHash3(PInteger(Data + EvalOnce(1)), EvalOnce(17), EvalOnce(4)) <>
+     XxHash3(Data + 1, 17, 4) then Halt(20);
+  if Calls <> 3 then Halt(21);
+  NoCopies;
+  if Syscall(Unmap, Base, Bytes + 2 * Guard) <> 0 then Halt(22);
+  WriteLn('hash ranges ok');
+end.

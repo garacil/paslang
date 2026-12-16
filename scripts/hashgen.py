@@ -1589,6 +1589,10 @@ function PasCrc32Base(const S: string; Crc: Integer): Integer;
 function PasCrc32Byte(State: UInt32; B: Byte): UInt32;
 function PasCrc32cCpu(const S: string; Crc: Integer): Integer;
 function PasCrc32cBase(const S: string; Crc: Integer): Integer;
+function PasCrc32cBytesCpu(P: Pointer; N, Crc: Integer): Integer;
+function PasCrc32cBytesBase(P: Pointer; N, Crc: Integer): Integer;
+function PasXxHash3Bytes(P: Pointer; N, Seed: Integer): Integer;
+function PasXxHash64Bytes(P: Pointer; N, Seed: Integer): Integer;
 function PasAdler32(const S: string; Adler: Integer): Integer;
 function PasFnv1a32(const S: string): Integer;
 function PasFnv1a64(const S: string): Integer;
@@ -1722,7 +1726,24 @@ begin
 end;
 '''
 
-X86_CRC32C = r'''    1:
+# A 4 KiB input leaves 64 bytes after the three 1344-byte chains.
+# Like rustc's unrolled remainder in scripts/bench/hashrange, consume
+# eight complete words without a branch between them (Intel SDM CRC32).
+X86_CRC32C = r'''    4:
+    cmpq $64, %rcx
+    jb 1f
+    crc32q (%rsi), %rax
+    crc32q 8(%rsi), %rax
+    crc32q 16(%rsi), %rax
+    crc32q 24(%rsi), %rax
+    crc32q 32(%rsi), %rax
+    crc32q 40(%rsi), %rax
+    crc32q 48(%rsi), %rax
+    crc32q 56(%rsi), %rax
+    addq $64, %rsi
+    subq $64, %rcx
+    jmp 4b
+    1:
     cmpq $8, %rcx
     jb 2f
     crc32q (%rsi), %rax
@@ -1959,15 +1980,23 @@ end;
   CRC-32C (RFC 3720, Castagnoli), reflected; the table of 256 entries
   built the first time a Pascal path needs it ---- }
 
-{ Two routines building the tables at once write the same values; the
-  flag is stored after them and read before them, so a routine that
-  sees it sees the tables. }
+{ As in Go hash/crc32's castagnoliInitOnce, publish only after all
+  entries are complete. The core cannot import sync. A concurrent
+  first caller yields its P while the single builder owns state -1. }
+function BeginCrcTable(var State: Integer): Boolean;
+begin
+  if AtomicLoad(State) = 1 then Exit(False);
+  if AtomicCas(@State, 0, -1) then Exit(True);
+  while AtomicLoad(State) <> 1 do Gosched;
+  Result := False;
+end;
+
 procedure BuildTabs;
 var
   i, j: Integer;
   c, cc: UInt32;
 begin
-  if AtomicLoad(TabsReady) <> 0 then
+  if not BeginCrcTable(TabsReady) then
     Exit;
   for i := 0 to 255 do
   begin
@@ -2158,7 +2187,7 @@ var
   zeros: array[0..1343] of Byte;
   b, i: Integer;
 begin
-  if AtomicLoad(CrcShiftReady) <> 0 then
+  if not BeginCrcTable(CrcShiftReady) then
     Exit;
   for i := 0 to High(zeros) do
     zeros[i] := 0;
@@ -2189,17 +2218,18 @@ end;
 function Crc32cFast(Crc: UInt32; P: Pointer; N: Integer): UInt32;
 var
   a, b, c: UInt32;
-  q, delta: Integer;
+  q: PByte;
+  delta: Integer;
 begin
   Result := Crc;
-  q := Integer(P);
+  q := PByte(P);
   if N >= CrcK1 * 3 then
   begin
-    delta := q and 7;
+    delta := Integer(q) and 7;
     if delta <> 0 then
     begin
       delta := 8 - delta;
-      Result := Crc32cCpu(Result, Pointer(q), delta);
+      Result := Crc32cCpu(Result, q, delta);
       q := q + delta;
       N := N - delta;
     end;
@@ -2210,7 +2240,7 @@ begin
     a := Result;
     b := 0;
     c := 0;
-    Crc32cTriple(a, b, c, Pointer(q), Pointer(q + CrcK2), Pointer(q + 2 * CrcK2), CrcK2 div 24);
+    Crc32cTriple(a, b, c, q, Pointer(q + CrcK2), Pointer(q + 2 * CrcK2), CrcK2 div 24);
     Result := CrcShift2(CrcShift2(a) xor b) xor c;
     q := q + 3 * CrcK2;
     N := N - 3 * CrcK2;
@@ -2220,13 +2250,13 @@ begin
     a := Result;
     b := 0;
     c := 0;
-    Crc32cTriple(a, b, c, Pointer(q), Pointer(q + CrcK1), Pointer(q + 2 * CrcK1), CrcK1 div 24);
+    Crc32cTriple(a, b, c, q, Pointer(q + CrcK1), Pointer(q + 2 * CrcK1), CrcK1 div 24);
     Result := CrcShift1(CrcShift1(a) xor b) xor c;
     q := q + 3 * CrcK1;
     N := N - 3 * CrcK1;
   end;
   if N > 0 then
-    Result := Crc32cCpu(Result, Pointer(q), N);
+    Result := Crc32cCpu(Result, q, N);
 end;
 {$endif}
 
@@ -2312,46 +2342,120 @@ begin
   Result := c;
 end;
 
-function PasCrc32cBase(const S: string; Crc: Integer): Integer;
+{ P805. As in Go runtime/unsafe.go unsafeslice for bytes, reject
+  lengths past the last address before any input load. The caller owns
+  the readable range for the duration of this synchronous call. }
+procedure CheckHashRange(P: Pointer; N: Integer); inline;
+begin
+  if (N < 0) or ((Integer(P) < 0) and (Integer(P) + N > 0)) then
+    Fatal(17, 'paslang: hash byte count out of range');
+  if (P = nil) and (N <> 0) then
+    Fatal(18, 'paslang: hash of nil with nonzero byte count');
+end;
+
+{ rt_xxh3 and rt_xxh64 already consume an address and a count in
+  registers. Use their two-word ABI only at the builtin call. Never
+  assign, share or return a string and never address the byte before P. }
+type
+  THashInput = record
+    Data: Pointer;
+    Count: Integer;
+  end;
+
+function PasXxHash3Bytes(P: Pointer; N, Seed: Integer): Integer;
+var
+  input: THashInput;
+begin
+  CheckHashRange(P, N);
+  input.Data := P;
+  input.Count := N;
+  Result := XxHash3(input as string, Seed);
+end;
+
+function PasXxHash64Bytes(P: Pointer; N, Seed: Integer): Integer;
+var
+  input: THashInput;
+begin
+  CheckHashRange(P, N);
+  input.Data := P;
+  input.Count := N;
+  Result := XxHash64(input as string, Seed);
+end;
+
+function PasCrc32cBytesBase(P: Pointer; N, Crc: Integer): Integer;
 var
   c: UInt32;
 begin
+  CheckHashRange(P, N);
+  if N = 0 then Exit(UInt32(Crc));
   BuildTabs;
   c := UInt32(Crc);
   c := not c;
-  if Length(S) > 0 then
-    c := Crc32Plain(c, Pointer(S), Length(S), True);
+  c := Crc32Plain(c, P, N, True);
   c := not c;
   Result := c;
 end;
 
-function PasCrc32cCpu(const S: string; Crc: Integer): Integer;
+function CastagnoliCpu(P: Pointer; N, Crc: Integer): Integer; inline;
 var
   c: UInt32;
-  n, done: Integer;
+{$ifdef CPUAARCH64}
+  done: Integer;
+{$endif}
 begin
+  if N = 0 then Exit(UInt32(Crc));
   c := UInt32(Crc);
   c := not c;
-  n := Length(S);
-  done := 0;
 {$ifndef CPUAARCH64}
-  if n > 0 then
+  c := Crc32cFast(c, P, N);
+{$else}
+  { Bound each assembly call for preemption (P270). }
+  done := 0;
+  while N - done > HashMaxBytes do
   begin
-    c := Crc32cFast(c, Pointer(S), n);
-    done := n;
-  end;
-{$endif}
-  { at most HashMaxBytes a call (P270); amd64's Crc32cFast goes in
-    pieces of three times CrcK2 already }
-  while n - done > HashMaxBytes do
-  begin
-    c := Crc32cCpu(c, Pointer(Integer(Pointer(S)) + done), HashMaxBytes);
+    c := Crc32cCpu(c, PByte(P) + done, HashMaxBytes);
     done := done + HashMaxBytes;
   end;
-  if done < n then
-    c := Crc32cCpu(c, Pointer(Integer(Pointer(S)) + done), n - done);
+  c := Crc32cCpu(c, PByte(P) + done, N - done);
+{$endif}
   c := not c;
   Result := c;
+end;
+
+function PasCrc32cBytesCpu(P: Pointer; N, Crc: Integer): Integer;
+{$ifndef CPUAARCH64}
+var
+  line: Integer;
+  q: PByte;
+{$endif}
+begin
+  CheckHashRange(P, N);
+{$ifndef CPUAARCH64}
+  { Request the first complete group in the order the three chains
+    read it. Each hint lies inside the supplied range. Restrict this
+    to the raw buffer path so a hot string pays no prefetch cost. }
+  if N >= 3 * CrcK2 then
+  begin
+    q := PByte(P);
+    for line := 0 to CrcK2 div 64 - 1 do
+    begin
+      Prefetch(q + line * 64);
+      Prefetch(q + CrcK2 + line * 64);
+      Prefetch(q + 2 * CrcK2 + line * 64);
+    end;
+  end;
+{$endif}
+  Result := CastagnoliCpu(P, N, Crc);
+end;
+
+function PasCrc32cBase(const S: string; Crc: Integer): Integer;
+begin
+  Result := PasCrc32cBytesBase(Pointer(S), Length(S), Crc);
+end;
+
+function PasCrc32cCpu(const S: string; Crc: Integer): Integer;
+begin
+  Result := CastagnoliCpu(Pointer(S), Length(S), Crc);
 end;
 
 { ---- Adler-32 (RFC 1950), eight bytes a step, a mebibyte between reductions ---- }

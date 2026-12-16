@@ -972,6 +972,9 @@ GOLDEN_A64 += sqllogic
 GOLDEN += sqlclosed
 GOLDEN_A64 += sqlclosed
 
+# P805. CRC-32C and xxHash over guarded byte ranges.
+GOLDEN += hashrange
+GOLDEN_A64 += hashrange
 # P548: typed arithmetic, bounds, protected memory reads and width/tune switches.
 GOLDEN += uint32legacy uint32rotate crc32width uint32bounds uint32memxor uint32tune
 GOLDEN_A64 += uint32legacy uint32rotate crc32width uint32bounds uint32memxor uint32tune
@@ -1545,6 +1548,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
 	@python3 -IB scripts/check_build_tree.py amd64
+	@python3 -IB scripts/check_hashrange.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_dist.py --offline
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
@@ -1853,7 +1857,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	diff -u testdata/stackmap.out $(BUILDDIR)/stackmap.vgot; \
 	echo ok stackmaps; \
 	echo "==== the base processor (-cpu base) ===="; \
-	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite vectors vecmore vecpool bitwords xxh3 inlineasm hash1 tree1 store1 mapsplit set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche fmafused; do \
+	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hashrange vectors vecmore vecpool bitwords xxh3 inlineasm hash1 tree1 store1 mapsplit set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche fmafused; do \
 	  $(OUTDIR)/paslangc -cpu base -o $(BUILDDIR)/$$t-base testdata/$$t.paslang; \
 	  $(BUILDDIR)/$$t-base > $(BUILDDIR)/$$t.bgot; \
 	  diff -u testdata/$$t.out $(BUILDDIR)/$$t.bgot; \
@@ -6297,7 +6301,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	test "$$ticks" -lt 20; \
 	echo "ok idlecpu ($$ticks user ticks after one second)"; \
 	echo "==== examples ===="; \
-	for t in hello values control routines varargs records scopedtypes classes registry helpers convert report money signatures systemerrors boundedfiles filemetadata directories paths environments processes temporaryresources systempaths textbuilding textencoding textbuffers valuehelpers identifiers generics errors excobjects bank concurrent blockedio fanin maps sync wordcount strings maths narrow pointers single quad bits rotations carry bigrot bitfields wide atomics views vectors machine assembly hashes closures slices properties cleanup pipeline kvstore sorting timeout digest bitmap trees dates jsonread jsonwrite jsonlang jsonbind jsonunbind jsonstream; do \
+	for t in hello values control routines varargs records scopedtypes classes registry helpers convert report money signatures systemerrors boundedfiles filemetadata directories paths environments processes temporaryresources systempaths textbuilding textencoding textbuffers valuehelpers identifiers generics errors excobjects bank concurrent blockedio fanin maps sync wordcount strings maths narrow pointers single quad bits rotations carry bigrot bitfields wide atomics views vectors machine assembly hashes blockcheck closures slices properties cleanup pipeline kvstore sorting timeout digest bitmap trees dates jsonread jsonwrite jsonlang jsonbind jsonunbind jsonstream; do \
 	  $(OUTDIR)/paslangc -o $(BUILDDIR)/ex_$$t examples/$$t.paslang; \
 	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t.got; \
@@ -6942,6 +6946,7 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR) $(QEMU_A64)
 	@python3 -IB scripts/check_build_tree.py arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_hashrange.py $(OUTDIR)/paslangc $(A64DIR) arm64
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)
@@ -7700,7 +7705,7 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	diff -u testdata/cputuse.out $(BUILDDIR)/cputuse-arm.got
 	@set -e; \
 	echo "==== the base processor arm64 ===="; \
-	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hash1 tree1 store1 vectors bitwords set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche; do \
+	for t in inotifylimits inotifyerrors selchannelindex selwalkerflow selvaluecapture selboundedwrite hashrange hash1 tree1 store1 vectors bitwords set256 strwords strkern strcmpk cmpwords sysutils1 utf8kern jsonkern longslice rtlong memmove fillkern json1 jsoncanon hmacstream hashpieces hashpieces2 cipherkat cipherwyche x25519kat ed25519kat nistwyche nistsign rsawyche rsasign rsasigwyche; do \
 	  $(OUTDIR)/paslangc -target arm64 -cpu base -o $(BUILDDIR)/$$t-arm-base testdata/$$t.paslang; \
 	  timeout 120 $(QEMU_A64) $(BUILDDIR)/$$t-arm-base > $(BUILDDIR)/$$t-arm.bgot; \
 	  diff -u testdata/$$t.out $(BUILDDIR)/$$t-arm.bgot; \
@@ -8088,7 +8093,7 @@ check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(B
 	done; \
 	echo ok deadlock-arm; \
 	echo "==== examples arm64 ===="; \
-	for t in hello values control routines varargs records scopedtypes classes registry helpers convert report money signatures systemerrors boundedfiles filemetadata directories paths environments processes temporaryresources systempaths textbuilding textencoding textbuffers valuehelpers identifiers generics errors excobjects bank concurrent blockedio fanin maps sync wordcount strings maths narrow pointers single quad bits rotations carry bigrot bitfields wide atomics views vectors machine assembly hashes closures slices properties cleanup pipeline kvstore sorting timeout digest bitmap trees dates jsonread jsonwrite jsonlang jsonbind jsonunbind jsonstream; do \
+	for t in hello values control routines varargs records scopedtypes classes registry helpers convert report money signatures systemerrors boundedfiles filemetadata directories paths environments processes temporaryresources systempaths textbuilding textencoding textbuffers valuehelpers identifiers generics errors excobjects bank concurrent blockedio fanin maps sync wordcount strings maths narrow pointers single quad bits rotations carry bigrot bitfields wide atomics views vectors machine assembly hashes blockcheck closures slices properties cleanup pipeline kvstore sorting timeout digest bitmap trees dates jsonread jsonwrite jsonlang jsonbind jsonunbind jsonstream; do \
 	  $(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/ex_$$t-arm examples/$$t.paslang; \
 	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t-arm.got; \

@@ -315,6 +315,7 @@ type
       var Args: TExprArray; HaveArgs: Boolean; out Idx: SizeInt; ALine, ACol: LongInt): Boolean;
     function PickMeth(const Meths: TMethArray; const AName: string;
       var Args: TExprArray; HaveArgs: Boolean; out Idx: SizeInt): Boolean;
+    function HashRange(const AName: string; var Args: TExprArray): PExpr;
     function StrArg(Want: LongInt; E: PExpr): PExpr;
     function VarArgFits(P, A: LongInt): Boolean;
     procedure CoerceArgs(const Typs: array of LongInt; const ByRef: array of Boolean;
@@ -3267,7 +3268,7 @@ begin
   if (N <= 0) or not KnownObj(P, obj, size, off) then
     Exit;
   off := off + Extra;
-  if (off >= 0) and (off + N <= size) then
+  if (off >= 0) and (N <= size - off) then
     Exit;
   i := Length(obj);
   while (i > 0) and (obj[i] <> '.') do
@@ -12617,6 +12618,40 @@ begin
   end;
 end;
 
+{ P805. Only these three builtins accept a raw address. The count is
+  always in bytes, including for a typed pointer. Keep the pointer typed
+  across calls so the collector and stack mover can follow it. }
+function TParser.HashRange(const AName: string; var Args: TExprArray): PExpr;
+var
+  i: SizeInt;
+  entry: string;
+begin
+  if FSafe then
+    Refuse(ToolText('safe code cannot hash a raw pointer'), FBuiltinAt);
+  if (Length(Args) < 2) or (Length(Args) > 3) then
+    Refuse(ToolFormat('%1 takes a pointer, a byte count and an optional initial value', [AName]), FBuiltinAt);
+  for i := 1 to High(Args) do
+  begin
+    if not IntOperand(Args[i]) then
+      Refuse(ToolFormat('%1 requires an integer byte count and initial value', [AName]), PosOf(Args[i]));
+    Args[i] := ValArg(TyInteger, Args[i]);
+  end;
+  if Args[1]^.Kind = ekInt then
+    CheckReach(Args[0], 0, Args[1]^.Num);
+  if Length(Args) = 2 then
+  begin
+    SetLength(Args, 3);
+    Args[2] := NewInt(0);
+  end;
+  entry := 'Pas' + AName + 'Bytes';
+  if SameId(AName, 'Crc32c') then
+  begin
+    if FArm then entry := entry + CpuSuffix('crc32')
+    else entry := entry + CpuSuffix('sse42');
+  end;
+  Result := CoreProc(entry, Args, TyInteger);
+end;
+
 function TParser.ParsePrimary0: PExpr;
 var
   name, mname, buf, fname: string;
@@ -13842,39 +13877,45 @@ begin
           { Crc32(s), Crc32(s, crc) to go on from a value, Adler32 the
             same from 1, Murmur3(s, seed) }
           args := ParseArgList;
-          if Length(args) >= 1 then
-            args[0] := StrArg(TyString, args[0]);
-          if (Length(args) < 1) or (Length(args) > 2) or (not IsStrTyp(args[0]^.Typ)) then
-            Refuse(ToolFormat('%1 takes a string and, to go on from one, the value so far', [name]), MethAt(nline, ncol));
-          if Length(args) = 2 then
-          begin
-            NoReal(args[1], 'Integer');
-            args[1] := ValArg(TyInteger, args[1]);
-          end
+          if SameId(name, 'Crc32c') and (Length(args) > 0) and
+            ((args[0]^.Kind = ekNil) or (TypeOf(args[0]^.Typ).Kind = tykPointer)) then
+            Result := HashRange(name, args)
           else
           begin
-            SetLength(args, 2);
-            if SameId(name, 'Adler32') then
-              args[1] := NewInt(1)
+            if Length(args) >= 1 then
+              args[0] := StrArg(TyString, args[0]);
+            if (Length(args) < 1) or (Length(args) > 2) or (not IsStrTyp(args[0]^.Typ)) then
+              Refuse(ToolFormat('%1 takes a string and, to go on from one, the value so far', [name]), MethAt(nline, ncol));
+            if Length(args) = 2 then
+            begin
+              NoReal(args[1], 'Integer');
+              args[1] := ValArg(TyInteger, args[1]);
+            end
             else
-              args[1] := NewInt(0);
+            begin
+              SetLength(args, 2);
+              if SameId(name, 'Adler32') then
+                args[1] := NewInt(1)
+              else
+                args[1] := NewInt(0);
+            end;
+            if SameId(name, 'Crc32') then
+            begin
+              if FArm then
+                Result := CoreProc('PasCrc32' + CpuSuffix('crc32'), args, TyInteger)
+              else
+                Result := CoreProc('PasCrc32' + CpuSuffix('pclmul sse41'), args, TyInteger);
+            end
+            else if SameId(name, 'Crc32c') then
+            begin
+              if FArm then
+                Result := CoreProc('PasCrc32c' + CpuSuffix('crc32'), args, TyInteger)
+              else
+                Result := CoreProc('PasCrc32c' + CpuSuffix('sse42'), args, TyInteger);
+            end
+            else
+              Result := CoreProc('Pas' + name, args, TyInteger);
           end;
-          if SameId(name, 'Crc32') then
-          begin
-            if FArm then
-              Result := CoreProc('PasCrc32' + CpuSuffix('crc32'), args, TyInteger)
-            else
-              Result := CoreProc('PasCrc32' + CpuSuffix('pclmul sse41'), args, TyInteger);
-          end
-          else if SameId(name, 'Crc32c') then
-          begin
-            if FArm then
-              Result := CoreProc('PasCrc32c' + CpuSuffix('crc32'), args, TyInteger)
-            else
-              Result := CoreProc('PasCrc32c' + CpuSuffix('sse42'), args, TyInteger);
-          end
-          else
-            Result := CoreProc('Pas' + name, args, TyInteger);
         end
         else if SameId(name, 'SipHash') and (FTok.Kind = tkLParen) then
         begin
@@ -14103,26 +14144,32 @@ begin
         begin
           mname := name;
           args := ParseArgList;
-          if (Length(args) < 1) or (Length(args) > 2) then
-            Refuse(ToolFormat('%1 takes 1 or 2 arguments', [mname]));
-          if not IsStrTyp(args[0]^.Typ) then
-            Refuse(ToolFormat('%1 hashes a string', [mname]));
-          if Length(args) = 2 then
-          begin
-            if TypeOf(args[1]^.Typ).Kind = tykReal then
-              Refuse(ToolFormat('%1 seed is an Integer', [mname]));
-          end
+          if (not SameId(name, 'XxHash32')) and (Length(args) > 0) and
+            ((args[0]^.Kind = ekNil) or (TypeOf(args[0]^.Typ).Kind = tykPointer)) then
+            Result := HashRange(name, args)
           else
           begin
-            SetLength(args, 2);
-            args[1] := NewInt(0);
+            if (Length(args) < 1) or (Length(args) > 2) then
+              Refuse(ToolFormat('%1 takes 1 or 2 arguments', [mname]));
+            if not IsStrTyp(args[0]^.Typ) then
+              Refuse(ToolFormat('%1 hashes a string', [mname]));
+            if Length(args) = 2 then
+            begin
+              if TypeOf(args[1]^.Typ).Kind = tykReal then
+                Refuse(ToolFormat('%1 seed is an Integer', [mname]));
+            end
+            else
+            begin
+              SetLength(args, 2);
+              args[1] := NewInt(0);
+            end;
+            if SameId(mname, 'XxHash64') then
+              Result := NewCall('rt_xxh64', args, TyInteger)
+            else if SameId(mname, 'XxHash3') then
+              Result := NewCall('rt_xxh3', args, TyInteger)
+            else
+              Result := NewCall('rt_xxh32', args, TyInteger);
           end;
-          if SameId(mname, 'XxHash64') then
-            Result := NewCall('rt_xxh64', args, TyInteger)
-          else if SameId(mname, 'XxHash3') then
-            Result := NewCall('rt_xxh3', args, TyInteger)
-          else
-            Result := NewCall('rt_xxh32', args, TyInteger);
         end
         else if SameId(name, 'Clear') and (FTok.Kind = tkLParen) then
         begin

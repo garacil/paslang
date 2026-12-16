@@ -141,6 +141,28 @@ Words with no kernel yet (the Pascal body serves every processor):
 MD5 (no instruction exists), SHA-3 (arm64 FEAT_SHA3 could serve it),
 Adler-32, FNV-1a, MurmurHash3, SipHash, the B+ tree and the heap. `Pos` searches as Go's `strings.Index` does, `IndexByte` and `MemEq` above and Rabin-Karp when the first byte keeps matching in vain; Go's brute-force `IndexString` for needles under 64 bytes is not taken, the search stays linear without it.
 
+## Hashing bytes in place
+
+The pointer forms of `Crc32c`, `XxHash3` and `XxHash64` check a byte
+count and a borrowed address in `pashash`. The string and buffer forms
+share the CRC tables, SSE4.2 triple chains, arm64 CRC32C kernel and
+`rt_xxh3` and `rt_xxh64` entries. The xxHash adapters pass the two words
+straight to the builtin. No operation on a string header is valid here.
+
+On amd64 with SSE4.2 the pointer path requests the first 21 cache lines
+of each 1344-byte lane in parallel order when at least 4032 bytes are
+available. Every hint falls within the input. The scalar chain reads
+a full 64-byte remainder with eight successive `crc32q` instructions,
+then checks the length before smaller reads. The table path remains
+the baseline on both targets. The first caller builds each table and
+publishes it only after the last write. Other routines yield while it
+is being built.
+
+[Tests](../testdata/hashrange.paslang) check both ends of a protected
+mapping, all short paths, split checksums and allocation counts.
+[Block measurements](../scripts/bench/hashrange/README.md) compare
+direct reads and copies.
+
 ## Aligned 32-bit atomic operations
 
 `src/lib/passhm.paslang` implements `ShmFetchAdd32` and `ShmCas32`

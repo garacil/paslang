@@ -42,7 +42,9 @@ and column.
   key-value store on disk.
 - **Hash words.** `Sha256`, `Sha1`, `Sha512`, `Sha3_256`, `Md5`, the
   HMACs, `Crc32`, `Crc32c`, `XxHash3` and more, each on the processor's
-  own instructions where it has them.
+  own instructions where it has them. [Hash a byte range](docs/MANUAL.md#hashing-a-byte-range)
+  with `Crc32c(p, n)`, `XxHash3(p, n)` or `XxHash64(p, n)` directly in
+  a read-only mapping or an I/O buffer.
 - **JSON.** `json` is a type of the language: a value inside a
   document that never changes, read strict as Go's `encoding/json/v2`
   by scans on the processor's vectors; records, classes and any value

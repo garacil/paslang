@@ -8461,10 +8461,47 @@ NEON on arm64), about 2.3 ns for 16 bytes and 75 GB/s for a megabyte on the
 machine it was measured on. `XxHash64` and `XxHash3` return all 64 bits
 in an `Integer`, so a hash with the top bit set prints negative.
 
+### Hashing a byte range
+
+Use `Crc32c(p, n [, crc])`, `XxHash3(p, n [, seed])` or
+`XxHash64(p, n [, seed])` to read a buffer in place. These calls take
+a `Pointer` or a typed pointer and an `Integer` count **in bytes**.
+The optional initial value defaults to zero. Each result is the same
+`Integer` as for a string containing exactly those bytes, including
+embedded zeros. Only CRC-32C can continue a previous checksum. The
+xxHash seed selects a new hash.
+
+```pascal
+program blockcheck;
+var
+  b: array[0..8] of Byte;
+  i, crc: Integer;
+begin
+  for i := 0 to 8 do b[i] := Byte(49 + i);
+  crc := Crc32c(@b[0], 4);
+  crc := Crc32c(@b[4], 5, crc);
+  WriteLn(crc, ' ', Crc32c(@b, 9));  { 3808858755 3808858755 }
+  WriteLn(XxHash3(@b, 9, 7) = XxHash3('123456789', 7));
+end.
+```
+
+The functions borrow the range only during the call. They require
+no alignment, string header, preceding byte, terminator or input copy.
+Read-only mappings are valid. Keep all `n` bytes readable and unchanged
+until the call returns, including while another routine runs. Keep the
+mapping open or the backing object alive. The caller must know its size.
+A pointer alone cannot establish that an address is mapped.
+
+A zero count reads nothing and permits `nil`. A negative count or a
+range past the last machine address raises `ERangeError`. A positive
+count with `nil` raises `EArgumentNilException`. Use `SysUtils` and
+`try ... except` to catch these errors. The compiler rejects raw ranges
+in `safe` code and constant reads beyond an object of known extent.
+
 ### The algorithms
 
-Every word here takes the bytes of a string and is written as its
-standard writes it. A digest
+All the words here accept string data. The three range forms above
+use the same algorithms and processor selection. A digest
 comes back as a string of raw bytes, a checksum or a fast hash as an
 `Integer`. The words are reserved (§21): no routine or variable of a
 program takes their names.
