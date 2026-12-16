@@ -1,0 +1,157 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program privatecell;
+
+type
+  TWords = array[1..37] of Integer;
+  PWords = ^TWords;
+  THolder = record Stamp: Integer; Value: PWords; end;
+  TAction = procedure(Seed: Integer);
+var
+  snapshot: THolder;
+  saved: PWords;
+{$ifdef INDIRECT}
+  action: TAction;
+{$endif}
+{$ifdef READER}
+  request, ack: chan of Integer;
+{$endif}
+{$ifdef WORKER}
+  joined: WaitGroup;
+{$endif}
+
+function Triangle(N: Integer): Integer;
+var terms: array[0..63] of Integer;
+begin
+  terms[N mod 64] := N;
+  if N = 0 then Result := 0
+  else Result := Triangle(N - 1) + terms[N mod 64];
+end;
+
+procedure Fill(var items: TWords; seed: Integer);
+var i: Integer;
+begin
+  for i := Low(items) to High(items) do
+  begin
+    if items[i] <> 0 then Halt(10);
+    items[i] := i + seed;
+  end;
+{$ifdef RETAIN}
+  if seed = 7 then saved := @items;
+{$endif}
+end;
+
+function Matches(a, b: PWords): Boolean;
+begin
+  Result := a = b;
+end;
+
+{$ifdef READER}
+procedure Reader;
+begin
+  if Recv(request) <> 1 then Halt(11);
+  saved := snapshot.Value;
+  Send(ack, 1);
+end;
+{$endif}
+{$ifdef OVERLAY}
+procedure Observe;
+var alias: PWords absolute snapshot.Value;
+begin
+  saved := alias;
+end;
+{$endif}
+{$ifdef ALIAS}
+procedure Observe;
+var alias: THolder absolute snapshot;
+begin
+  saved := alias.Value;
+end;
+{$endif}
+{$ifdef RETURNED}
+function Other(a: PWords): PWords;
+begin
+  Result := a;
+end;
+{$endif}
+
+procedure Publish(seed: Integer);
+var words: TWords; marker, boundary: Integer;
+begin
+  snapshot.Value := @words;
+  Fill(words, seed);
+  if seed = 7 then
+  begin
+    boundary := MemEnd(@marker) shr 8;
+    if Triangle(4096) <> 8390656 then Halt(12);
+    if boundary = (MemEnd(@marker) shr 8) then Halt(13);
+    if GcCollect <> 1 then Halt(14);
+{$ifdef READER}
+    Send(request, 1);
+    if Recv(ack) <> 1 then Halt(15);
+{$endif}
+{$if defined(ALIAS) or defined(OVERLAY)}
+    Observe;
+{$ifend}
+{$ifdef RETURNED}
+    saved := Other(snapshot.Value);
+{$endif}
+{$ifdef THROWS}
+    raise Exception.Create('interrupt publication');
+{$endif}
+{$ifdef EARLY}
+    Exit;
+{$endif}
+{$ifdef RECURSE}
+    Publish(8);
+{$endif}
+  end;
+{$ifdef RECURSE}
+  if seed <> 7 then
+{$endif}
+  if not Matches(snapshot.Value, @words) then Halt(16);
+{$ifdef WORKER}
+  if seed = 19 then joined.Done;
+{$endif}
+{$ifndef UNCLEARED}
+  snapshot.Value := nil;
+{$endif}
+end;
+
+begin
+{$ifdef READER}
+  request := MakeChan();
+  ack := MakeChan();
+  pas Reader();
+{$endif}
+{$ifdef THROWS}
+  try
+    Publish(7);
+    Halt(18);
+  except
+    saved := snapshot.Value;
+  end;
+{$else}
+{$ifdef INDIRECT}
+  action := @Publish;
+  action(7);
+{$else}
+  Publish(7);
+{$endif}
+{$endif}
+{$if defined(EARLY) or defined(UNCLEARED)}
+  saved := snapshot.Value;
+{$ifend}
+{$ifdef WORKER}
+  joined.Add(1);
+  pas Publish(19);
+  joined.Wait;
+{$else}
+  Publish(19);
+{$endif}
+{$if defined(READER) or defined(OVERLAY) or defined(ALIAS) or defined(RETURNED) or defined(RETAIN) or defined(THROWS) or defined(EARLY) or defined(UNCLEARED)}
+  if GcCollect <> 1 then Halt(19);
+  if (saved = nil) or (saved^[1] <> 8) or (saved^[37] <> 44) then Halt(20);
+{$ifend}
+  WriteLn('private cell ok');
+end.

@@ -182,3 +182,45 @@ program, a deliberately wrong pointer and a separate allocation probe.
 The probe reads heap counters around the calls with automatic collection
 disabled. The relocation tests in `testdata/typedidentity.paslang` also
 keep a second array alive after its declaring function returns.
+
+## Serial calls through a private global holder on December 16, 2026
+
+The same machine and protocol as the local comparison above gave these
+whole-process times for `global 65536` in milliseconds. Each row used
+two warm-ups and 24 timed rounds with all six orders equally frequent.
+All runs returned `65536 490000440`.
+
+| Session | paslang median (Q1–Q3) | Go median (Q1–Q3) | Rust median (Q1–Q3) |
+| --- | ---: | ---: | ---: |
+| 1 | 3.428 (3.417–3.441) | 14.710 (14.653–14.809) | 4.952 (4.943–4.968) |
+| 2 | 3.425 (3.418–3.427) | 14.671 (14.635–14.820) | 4.945 (4.937–4.955) |
+
+The preceding compiler took 12.542 and 12.548 ms. Three separate builds
+isolated the costs. Reusing the storage took 10.45 ms, also omitting
+the two write barriers took 5.43 ms, and clearing the 512 bytes with
+sixteen AVX stores took 3.42 ms. The local control still took 4.59
+and 4.60 ms. The separate fill and score phases took 0.95 and 0.62 ms.
+
+The compiler must prove that a private program routine is called only
+directly from the main block, that the first and last stores publish
+and clear the same typed field, and that no observer can retain or
+inspect the address outside this use. The field still holds a typed
+pointer and the code still reloads it. A private, fixed array of up to
+4 KiB of scalar elements is reset on entry. Its address remains valid
+when the stack moves. Both the old and new field values are either nil
+or a static address. The collector has no heap reference to shade.
+
+With automatic collection disabled, the call interval charged zero heap
+bytes for both one call and 65,536 calls, down from 8,192 and 33,554,432
+bytes respectively. Go charged 512 and 33,554,432 bytes. Rust charged
+zero for both. With normal collection the median peak resident size of
+the original paslang program fell from 6,168 to 1,688 KiB for 65,536
+calls. Minor faults fell from 1,650 to 48. A separate counter probe
+measured eight collections and 1.07 ms of pauses before the change and
+zero collections after it.
+
+`make -j$(nproc) check-aggregateidentity` checks the emitted stores,
+reset across calls, forced stack growth and collection. Escaping pointers,
+other readers, aliases, recursive and indirect calls, worker launches
+and exceptional control flow exercise ordinary heap allocation. It
+also verifies unaligned constant fills through the 512-byte boundary.

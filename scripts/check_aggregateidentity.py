@@ -16,6 +16,29 @@ def changed(source, old, new):
     return source.replace(old, new)
 
 
+def publication(image, symbol, private):
+    body = image.with_suffix('.s').read_text().split(f'_{symbol}:\n', 1)[1].split('.cfi_endproc', 1)[0]
+    if private:
+        if ('rt_alloc' in body or 'rt_gcstorep' in body or 'v_private.cell.' not in body
+                or body.count('v_snapshot') < 3):
+            raise ValueError(f'{image}: expected typed publication, reload and clear without allocation')
+    elif 'v_private.cell.' in body or 'rt_alloc' not in body or 'rt_gcstorep' not in body:
+        raise ValueError(f'{image}: expected ordinary heap storage and barriers')
+
+
+def zeroes():
+    source = ['program zeroes;', 'var bytes: array[0..519] of Byte; i: Integer;', 'begin']
+    for size in (256, 257, 287, 288, 511, 512, 513):
+        for byte in (0, 115):
+            source.extend(['  FillChar(bytes, SizeOf(bytes), 83);',
+                           f'  FillChar(bytes[3], {size}, {byte});',
+                           '  for i := 0 to High(bytes) do',
+                           f'    if (i >= 3) and (i < {size + 3}) then',
+                           f'    begin if bytes[i] <> {byte} then Halt(1); end',
+                           '    else if bytes[i] <> 83 then Halt(2);'])
+    return '\n'.join(source + ["  WriteLn('zeroes ok');", 'end.', ''])
+
+
 def check(compiler, native, arm, qemu):
     folder = native / 'aggregateidentity-tests'
     folder.mkdir(exist_ok=True)
@@ -33,13 +56,16 @@ def check(compiler, native, arm, qemu):
     mismatch = folder / 'mismatch.paslang'
     mismatch.write_text(changed(source, 'holder.Value := @group;', 'holder.Value := nil;'))
 
+    zero = folder / 'zeroes.paslang'
+    zero.write_text(zeroes())
+    fixture = Path('testdata/privatecell.paslang').read_text()
     for target, cpu in [('amd64', 'base'), ('amd64', 'native'), ('arm64', 'base'), ('arm64', 'max')]:
         a64 = target == 'arm64'
         runner = [qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if a64 else []
 
-        def build(path, *flags):
-            output = folder / f'{target}-{cpu}-{path.stem}'
-            subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu',
+        def build(path, *flags, profile=cpu):
+            output = folder / f'{target}-{profile}-{path.stem}'
+            subprocess.run([compiler, '-target', target, '-cpu', profile, '-Fu',
                             arm if a64 else native, *flags, '-o', output, path], check=True)
             return output
 
@@ -50,6 +76,7 @@ def check(compiler, native, arm, qemu):
                 raise ValueError(f'{image} {mode} {count}: {run}')
 
         image = build(SOURCE)
+        publication(image, 'publishedstep', True)
         for mode in ('local', 'global'):
             expect(image, mode, 1, '1 396923760\n')
             expect(image, mode, 65536, '65536 490000440\n')
@@ -59,8 +86,24 @@ def check(compiler, native, arm, qemu):
         for flags in ([], ['-inline', '0']):
             image = build(counters, *flags)
             for count in (1, 65536):
-                expect(image, 'local', count, '0\n', PASLANG_GC='off')
-        print(f'ok serial array identity and local allocation {target}/{cpu}', flush=True)
+                for mode in ('local', 'global'):
+                    expect(image, mode, count, '0\n', PASLANG_GC='off')
+        for case in ('private', 'reader', 'worker', 'indirect', 'recurse', 'overlay', 'alias',
+                     'returned', 'retain', 'early', 'throws', 'uncleared'):
+            path = folder / (case + '.paslang')
+            path.write_text('{$define ' + case.upper() + '}\n' + fixture)
+            image = build(path, '-checkptr', '-inline', '0')
+            publication(image, 'publish', case == 'private')
+            expect(image, case, 0, 'private cell ok\n', PASLANG_GC='off', PASLANG_GCVERIFY='1',
+                   PASLANG_GCPOISON='1', PASLANG_MAXPROCS='2' if case == 'reader' else '1')
+        expect(build(zero), 'zero', 0, 'zeroes ok\n')
+        if not a64 and cpu == 'base':
+            # Inspect v3 on every host, including machines that cannot execute it.
+            asm = build(SOURCE, profile='v3').with_suffix('.s').read_text()
+            body = asm.split('_publishedstep:\n', 1)[1].split('.cfi_endproc', 1)[0]
+            if body.count('vmovdqu %ymm0, v_private.cell.') != 16:
+                raise ValueError('expected sixteen zero stores for the fixed 512-byte array')
+        print(f'ok serial array identity, allocation and observers {target}/{cpu}', flush=True)
 
 
 if __name__ == '__main__':

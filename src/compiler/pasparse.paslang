@@ -48,6 +48,13 @@ type
     Escapes, Returned, Gathering, Formal: Boolean;
   end;
 
+  TCellProof = record
+    Home, Holder, Sym: string;
+    StoreAt, ClearAt, Source: PExpr;
+    Sites: TExprArray;
+    Main, Owner, Called, Rejected, Formal, ArrayArg: Boolean;
+  end;
+
   TReferenceQuery = record
     ProcId, Param: SizeInt;
     ByAddress: Boolean;
@@ -846,6 +853,10 @@ type
     function ReferenceValue(E: PExpr; var Flow: TAggregateFlow): Boolean;
     procedure ReferenceStores(S: PStmt; const Pr: TProc; var Flow: TAggregateFlow);
     procedure PromoteAggregates(P: SizeInt);
+    function CellArgument(const Sym: string; Arg, Typ: SizeInt; Address: Boolean): Boolean;
+    procedure CellExpr(E: PExpr; const Callee: string; Arg: SizeInt; var C: TCellProof);
+    procedure CellStmt(S: PStmt; var C: TCellProof);
+    procedure PrivateCell(P: SizeInt; var Pr: TProc);
     procedure WithValueFlow(E: PExpr; var Roots, Boxed: TStrArray);
     procedure WithAddressFlow(E: PExpr; var Roots, Boxed: TStrArray);
     procedure WithStmtFlow(S: PStmt; var Roots, Boxed: TStrArray);
@@ -24425,6 +24436,217 @@ begin
     end;
 end;
 
+{ A private global field can hold an address during one serial call.
+  Keep both stores and the reload. Never put a moving stack address in
+  the global. Use a fresh zeroed value at a fixed address on every entry,
+  but only if the calls cannot overlap and no alias survives. As in Go
+  cmd/compile/internal/staticinit/sched.go StaticName the storage is a
+  writable private symbol. The borrow proof uses the parameter effects
+  from escape/escape.go, including effects through return values. }
+function TParser.CellArgument(const Sym: string; Arg, Typ: SizeInt; Address: Boolean): Boolean;
+var p: SizeInt; c: TCellProof;
+begin
+  Result := False;
+  if (Arg < 0) or (Sym = '') then Exit;
+  p := NameGet(FReferenceProcs, Sym);
+  if (p < 0) or (Arg > High(FProg.Procs[p].Params)) or (FProg.Procs[p].Body = nil) or
+    (FFirstChild[p] >= 0) or (FProg.Procs[p].Params[Arg].Typ <> Typ) or
+    (not Address and FProg.Procs[p].Params[Arg].ByRef) or
+    (ReferenceEffect(Sym, Arg, Address) <> 0) then Exit;
+  { A non-escaping reference can still expose its storage class or
+    address as a number. Only accept bounds and subscripts of an array parameter
+    or equality on a pointer parameter. Never take their address. }
+  c := Default(TCellProof);
+  c.Formal := True;
+  c.ArrayArg := Address;
+  c.Sym := Sym;
+  c.Holder := FProg.Procs[p].Params[Arg].Name;
+  CellStmt(FProg.Procs[p].Body, c);
+  Result := not c.Rejected;
+end;
+
+procedure TParser.CellExpr(E: PExpr; const Callee: string; Arg: SizeInt; var C: TCellProof);
+var
+  i: SizeInt;
+  home: PExpr;
+  sym: string;
+  field, address, index, compare: Boolean;
+begin
+  if (E = nil) or C.Rejected then Exit;
+  if E^.Name = C.Sym then
+  begin
+    if C.Main and (E^.Kind = ekCall) then C.Called := True
+    else C.Rejected := True;
+  end;
+  if C.Owner and ((E = C.StoreAt) or (E = C.ClearAt)) then Exit;
+  home := nil;
+  field := C.Owner and (E^.Kind = ekField) and (E^.L <> nil) and (E^.L^.Kind = ekVar) and
+    SameId(E^.L^.Name, C.Holder) and (E^.Off = C.StoreAt^.Off) and (E^.Typ = C.StoreAt^.Typ);
+  if C.Owner and (E^.Kind = ekAddr) and (E^.L <> nil) and (E^.L^.Kind = ekVar) and
+    SameId(E^.L^.Name, C.Home) then home := E^.L
+  else if C.Owner and (E^.Kind = ekVar) and SameId(E^.Name, C.Home) then home := E;
+  if field or (home <> nil) then
+  begin
+    if E <> C.Source then
+    begin
+      { Only direct, non-retaining arguments. A var array passes its
+        address implicitly. An explicit @ and the field pass a pointer. }
+      address := (home <> nil) and ((E = home) or ((E^.Flags and 16) <> 0));
+      if not CellArgument(Callee, Arg, E^.Typ, address) then
+      begin
+        C.Rejected := True;
+        Exit;
+      end;
+    end;
+    if home <> nil then
+    begin
+      SetLength(C.Sites, Length(C.Sites) + 1);
+      C.Sites[High(C.Sites)] := home;
+    end;
+    Exit;
+  end;
+  if C.Formal and C.ArrayArg and (Arg = 0) and (E^.Kind = ekVar) and
+    ((Callee = 'rt_high') or (Callee = 'rt_low') or (Callee = 'rt_length')) then Exit;
+  if (E^.Kind = ekVar) and SameId(E^.Name, C.Holder) then C.Rejected := True;
+  if C.Formal and (E^.Kind = ekAddr) then C.Rejected := True;
+  index := C.Formal and C.ArrayArg and (E^.Kind = ekIndex) and
+    (E^.L <> nil) and (TypeOf(E^.L^.Typ).Kind = tykArray);
+  compare := C.Formal and not C.ArrayArg and (E^.Kind = ekBin) and (E^.Bin in [boEq, boNe]) and
+    (E^.L <> nil) and (E^.R <> nil) and (TypeOf(E^.L^.Typ).Kind = tykPointer) and
+    (E^.L^.Typ = E^.R^.Typ);
+  if not ((index or compare) and (E^.L <> nil) and (E^.L^.Kind = ekVar) and
+    SameId(E^.L^.Name, C.Holder)) then CellExpr(E^.L, '', -1, C);
+  if not (compare and (E^.R <> nil) and (E^.R^.Kind = ekVar) and
+    SameId(E^.R^.Name, C.Holder)) then CellExpr(E^.R, '', -1, C);
+  sym := '';
+  if E^.Kind = ekCall then sym := E^.Name;
+  for i := 0 to High(E^.Args) do CellExpr(E^.Args[i], sym, i, C);
+end;
+
+procedure TParser.CellStmt(S: PStmt; var C: TCellProof);
+var i: SizeInt; sym: string;
+begin
+  if (S = nil) or C.Rejected then Exit;
+  if (S^.Kind = skAsm) or SameId(S^.Name, C.Holder) or
+    ((C.Owner or C.Formal) and (S^.Name = 'rt_dumplocs')) or
+    (C.Owner and (SameId(S^.Name, C.Home) or (S^.Kind in [skExit, skRaise, skTry]))) then
+    C.Rejected := True;
+  if S^.Name = C.Sym then
+  begin
+    if C.Main and (S^.Kind = skCall) then C.Called := True
+    else C.Rejected := True;
+  end;
+  CellExpr(S^.Dest, '', -1, C);
+  CellExpr(S^.E, '', -1, C);
+  CellExpr(S^.E2, '', -1, C);
+  sym := '';
+  if S^.Kind = skCall then sym := S^.Name;
+  for i := 0 to High(S^.Args) do CellExpr(S^.Args[i], sym, i, C);
+  CellStmt(S^.ThenSt, C);
+  CellStmt(S^.ElseSt, C);
+  CellStmt(S^.Body, C);
+  for i := 0 to High(S^.Stmts) do CellStmt(S^.Stmts[i], C);
+  for i := 0 to High(S^.Arms) do CellStmt(S^.Arms[i].Body, C);
+  for i := 0 to High(S^.Sels) do
+  begin
+    if SameId(S^.Sels[i].Dest, C.Holder) or
+      (C.Owner and SameId(S^.Sels[i].Dest, C.Home)) then C.Rejected := True;
+    CellExpr(S^.Sels[i].Chan, '', -1, C);
+    CellExpr(S^.Sels[i].ValX, '', -1, C);
+    CellStmt(S^.Sels[i].Body, C);
+  end;
+end;
+
+procedure TParser.PrivateCell(P: SizeInt; var Pr: TProc);
+var
+  first, last, initialize: PStmt;
+  i, j, n, typ: SizeInt;
+  c: TCellProof;
+  name: string;
+  found: Boolean;
+begin
+  if FIsUnit or DebugMode or Pr.Boxing or Pr.IsAnon or Pr.IsExt or Pr.InIface or
+    (Pr.ClassTyp <> 0) or (Pr.ParentSym <> '') or (FFirstChild[P] >= 0) or
+    (Length(Pr.Shared) <> 1) or (Pr.Body^.Kind <> skBlock) or
+    (Length(Pr.Body^.Stmts) < 2) then Exit;
+  first := Pr.Body^.Stmts[0];
+  last := Pr.Body^.Stmts[High(Pr.Body^.Stmts)];
+  if (first = nil) or (last = nil) or (first^.Kind <> skAssign) or
+    (last^.Kind <> skAssign) or (first^.Dest = nil) or (last^.Dest = nil) or
+    (first^.E = nil) or (first^.E^.Kind <> ekAddr) or (first^.E^.L = nil) or
+    (first^.E^.L^.Kind <> ekVar) or
+    not SameId(first^.E^.L^.Name, Pr.Shared[0]) or (last^.E = nil) or
+    (last^.E^.Kind <> ekNil) then Exit;
+  c := Default(TCellProof);
+  c.StoreAt := first^.Dest;
+  c.ClearAt := last^.Dest;
+  c.Source := first^.E;
+  if (c.StoreAt^.Kind <> ekField) or (c.ClearAt^.Kind <> ekField) or
+    (c.StoreAt^.L = nil) or (c.ClearAt^.L = nil) or (c.StoreAt^.L^.Kind <> ekVar) or
+    (c.ClearAt^.L^.Kind <> ekVar) or
+    (TypeOf(c.StoreAt^.L^.Typ).Kind <> tykRecord) or (c.StoreAt^.Off <> c.ClearAt^.Off) or
+    (c.StoreAt^.Typ <> c.ClearAt^.Typ) or (TypeOf(c.StoreAt^.Typ).Kind <> tykPointer) or
+    not SameId(c.StoreAt^.L^.Name, c.ClearAt^.L^.Name) then Exit;
+  c.Holder := c.StoreAt^.L^.Name;
+  c.Home := Pr.Shared[0];
+  c.Sym := Pr.Sym;
+  for i := 0 to High(Pr.Params) do
+    if SameId(Pr.Params[i].Name, c.Holder) then Exit;
+  if OwnVar(c.Holder, Pr) or SameId(c.Holder, Pr.Name) then Exit;
+  j := 0;
+  while (j < Length(Pr.Locals)) and not SameId(Pr.Locals[j].Name, c.Home) do Inc(j);
+  if j = Length(Pr.Locals) then Exit;
+  typ := Pr.Locals[j].Typ;
+  if (TypeOf(typ).Kind <> tykArray) or IsDynTyp(typ) or TypHasPtr(typ, 0) or
+    not (TypeOf(TypeOf(typ).Elem).Kind in [tykInteger, tykBoolean, tykEnum, tykSubrange, tykReal, tykCurrency]) or
+    (ValSize(typ) <= 0) or (ValSize(typ) > 4096) or (typ <> c.Source^.L^.Typ) or
+    (TypeOf(c.StoreAt^.Typ).Elem <> typ) then Exit;
+  found := False;
+  for i := 0 to High(FVars) do
+  begin
+    if FVars[i].Alias then Exit;
+    if SameId(FVars[i].Name, c.Holder) and (FVars[i].Sym = '') and
+      not FVars[i].Pub and not FVars[i].Ext and (FVars[i].Init = '') and
+      (FVars[i].Typ = c.StoreAt^.L^.Typ) then found := True;
+  end;
+  if not found then Exit;
+  { Any indirect use of this routine, any call outside the main block
+    or any other reference to the holder keeps the ordinary heap cell. }
+  c.Main := True;
+  CellStmt(FProg.Body, c);
+  if c.Rejected or not c.Called then Exit;
+  c.Main := False;
+  for i := 0 to High(FProg.Procs) do
+  begin
+    { A local absolute can name the whole global without an alias
+      declaration in FVars. Its uses can name only the local. }
+    for n := 0 to High(FProg.Procs[i].Locals) do
+      if FProg.Procs[i].Locals[n].Sym <> '' then Exit;
+    c.Owner := i = P;
+    CellStmt(FProg.Procs[i].Body, c);
+    if c.Rejected then Exit;
+  end;
+  n := Length(FVars);
+  name := 'private.cell.' + IntToStr(n);
+  { No other expression can write the field. Its old and new values
+    can only be nil or this static address, even after an exception.
+    Neither side needs shading (Go ssacompile/writebarrier.go needwb
+    and IsGlobalAddr). Leave the typed stores in the tree. }
+  first^.Track := '';
+  last^.Track := '';
+  SetLength(FVars, n + 1);
+  FVars[n].Name := name;
+  FVars[n].Typ := typ;
+  for i := 0 to High(c.Sites) do c.Sites[i]^.Name := name;
+  for i := j + 1 to High(Pr.Locals) do Pr.Locals[i - 1] := Pr.Locals[i];
+  SetLength(Pr.Locals, Length(Pr.Locals) - 1);
+  Pr.Shared := nil;
+  initialize := NewStmt(skAssign);
+  initialize^.Dest := NewVar(name, typ);
+  initialize^.E := NewCall('rt_default', nil, typ);
+  Pr.Body := JoinStmts(initialize, Pr.Body);
+end;
+
 { Run after parameter copying, closure lowering and forward resolution.
   Each complete symbol has one body; nested bodies share lexical names. }
 procedure TParser.AnalyzeReferences;
@@ -24451,6 +24673,8 @@ begin
     end;
   for i := 0 to High(FProg.Procs) do
     if FProg.Procs[i].Body <> nil then PromoteAggregates(i);
+  for i := 0 to High(FProg.Procs) do
+    if FProg.Procs[i].Body <> nil then PrivateCell(i, FProg.Procs[i]);
   for i := 0 to High(FProg.Procs) do
     if FProg.Procs[i].InIface and (FProg.Procs[i].Body <> nil) then
     begin
