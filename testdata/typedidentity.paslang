@@ -11,7 +11,14 @@ type
     Code: ^Integer;
   end;
 
-var saved: THolder; joined: WaitGroup;
+  TWords = array[0..63] of Integer;
+  TWordsHolder = record Value: ^TWords; end;
+
+var
+  saved: THolder;
+  retained: TWordsHolder;
+  joined, observer: WaitGroup;
+  started, released: Integer;
 
 function Total(const Items: TGroup): Integer;
 var i: Integer;
@@ -90,9 +97,68 @@ begin
   if (collected <> 1) or (needMove and not moved) then Halt(3);
 end;
 
+{ Publish's array outlives its frame. Borrow's stays on the stack.
+  The pointer in the local record must follow the stack when it moves,
+  as in Go's runtime/stack.go adjustframe and adjustpointers. }
+procedure Publish;
+var words: TWords;
+begin
+  words[0] := -1;
+  words[63] := -2;
+  retained.Value := @words;
+end;
+
+procedure Release;
+begin
+  while AtomicLoad(started) = 0 do Yield;
+  AtomicStore(released, 1);
+  observer.Done;
+end;
+
+procedure Borrow(Grow: Boolean);
+var words: TWords; local: TWordsHolder;
+    i, boundary, attempts, collected: Integer;
+    moved, needMove: Boolean;
+begin
+  for i := 0 to High(words) do words[i] := 3 * i + 7;
+  local.Value := @words;
+  if (HeapMaskOf(@words) <> -1) or (MemSize(@words) <= SizeOf(words)) then Halt(10);
+  Publish;
+  if (retained.Value = local.Value) or (HeapMaskOf(retained.Value) = -1) then Halt(11);
+  if Grow then
+  begin
+    boundary := MemEnd(@words) shr 8;
+    if Triangle(192) <> 18528 then Halt(12);
+    if boundary = (MemEnd(@words) shr 8) then Halt(13);
+    if local.Value <> @words then Halt(14);
+    { Both routines use one P. There is no yield in the waiting loop. }
+    observer.Add(1);
+    pas Release;
+    AtomicStore(started, 1);
+    while AtomicLoad(released) = 0 do
+      if local.Value <> @words then Halt(15);
+    observer.Wait;
+  end;
+  needMove := ParamStr(1) = 'move';
+  attempts := 0;
+  repeat
+    Inc(attempts);
+    boundary := MemEnd(@words) shr 8;
+    collected := GcCollect;
+    moved := boundary <> (MemEnd(@words) shr 8);
+    if (local.Value <> @words) or (retained.Value = local.Value) then Halt(16);
+    for i := 0 to High(words) do
+      if local.Value^[i] <> 3 * i + 7 then Halt(17);
+    if (retained.Value^[0] <> -1) or (retained.Value^[63] <> -2) then Halt(18);
+  until ((collected = 1) and (moved or not needMove)) or (attempts = 8);
+  if (collected <> 1) or (needMove and not moved) then Halt(19);
+  retained.Value := nil;
+end;
+
 procedure Worker;
 begin
   Observe(3, True);
+  Borrow(True);
   joined.Done;
 end;
 
@@ -108,6 +174,7 @@ begin
     Observe(0, False);
     Observe(3, False);
     Observe(7, False);
+    Borrow(False);
   end;
   WriteLn('typed aggregate identity ok');
 end.

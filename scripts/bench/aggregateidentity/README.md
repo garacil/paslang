@@ -156,3 +156,29 @@ to compare the four-word and packed loops on AVX2 hardware. The
 | 64 | `phases 65536` | `65536 837777878` |
 | 67 | `phases 65536` | `65536 1175150038` |
 | 1,027 | `phases 4096` | `4096 1962651248` |
+
+## Serial calls through a local holder on December 16, 2026
+
+The 64-word fill and reduction now run together with all 65,536 seed
+dependencies and the original identity check. The table gives elapsed
+milliseconds for the whole process, including startup and teardown.
+Each session used two warm-ups and 24 rounds in balanced order on
+Ryzen 9 5950X logical CPU 10, GNU/Linux amd64, x86-64-v3, one runtime
+processor. The controls used Go 1.27.5 and Rust 1.100.1.
+
+| Session | paslang median (Q1–Q3) | Go median (Q1–Q3) | Rust median (Q1–Q3) |
+| --- | ---: | ---: | ---: |
+| 1 | 4.603 (4.594–4.614) | 10.757 (10.725–10.818) | 5.115 (5.090–5.126) |
+| 2 | 4.598 (4.592–4.611) | 10.730 (10.711–10.772) | 5.106 (5.095–5.122) |
+
+All three programs returned `65536 490000440`. In a separate control
+with inlining disabled, paslang still called all three functions and
+took 4.655 and 4.647 ms. At the default setting it inlined the pointer
+comparison and kept both array operations as calls. The local program
+charged zero bytes to the heap with either setting.
+
+Run `make -j$(nproc) check-aggregateidentity` to check the original
+program, a deliberately wrong pointer and a separate allocation probe.
+The probe reads heap counters around the calls with automatic collection
+disabled. The relocation tests in `testdata/typedidentity.paslang` also
+keep a second array alive after its declaring function returns.
