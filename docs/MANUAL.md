@@ -4,8 +4,8 @@ paslang is Pascal with the good parts of Go underneath: 64-bit integers,
 UTF-8 strings, routines that park instead of blocking a thread, channels,
 a hash map in the language, and the sync types of a modern runtime. The
 compiler, `paslangc`, emits native code for GNU/Linux on amd64 and arm64.
-A program does not link libc, and a garbage collector gives back the
-memory it no longer reaches.
+Programs link statically unless they declare external C routines. A
+garbage collector gives back the memory a program no longer reaches.
 
 Every program in this manual lives in `examples/` with the output it must
 print beside it. `make check` compiles and runs them all, so what you read
@@ -2570,6 +2570,75 @@ a feature. Bit 0 of `CpuFeatures` is 1 on both machines because it is
 `sse2` on amd64 and `fp` on arm64, each part of the base. Two reads of
 `CycleCount` in a row go forward, and their difference divided by
 `CycleFreq` (`/`, so a real) is seconds on both.
+
+### Calling C libraries
+
+Use a top-level Pascal declaration for a function or procedure exported by
+a GNU/Linux shared object. For example, declare
+`function CLength(text: PChar): SizeInt; cdecl; external 'libc.so.6' name 'strlen';`
+and call `CLength(PChar('paslang'))` to get 7. A procedure has no result.
+When you omit `name`, the linker uses the spelling in the declaration,
+including its case. A short library name such as `'m'` selects
+`libm.so`. Use the complete name, such as `'libsqlite3.so.0'`, to request
+that file. The [SQLite example](../scripts/bench/external/query.paslang)
+opens a database, prepares a query and releases both handles.
+
+A declaration may stand in a program or in either section of a unit.
+The compiler collects library names through compiled units, including
+private dependencies. With any such declaration, install the target
+glibc development files and shared objects for linking. Repeat
+`-Fl <directory>` to add linker search directories. The dynamic loader
+uses its own runtime search path. A private installation can use
+`LD_LIBRARY_PATH` when running the executable. Check the dependencies
+with `readelf -Wld`. Ordinary programs, the compiler and bootstrap keep
+their original static startup.
+
+**Match the C prototype exactly.** The compiler reads your Pascal
+signature. It cannot infer a prototype from an exported symbol.
+Use `ctypes` for the LP64 names in this table.
+
+| C declaration | Pascal declaration |
+|---|---|
+| `_Bool` | `Boolean` by value or `CBool` for a byte in memory |
+| signed or unsigned char | `CSChar` or `CUChar` |
+| short or unsigned short | `CShort` or `CUShort` |
+| int or unsigned int | `CInt` or `CUInt` (32 bits) |
+| long or unsigned long | `CLong` or `CULong` (64 bits) |
+| long long or unsigned long long | `CLongLong` or `CULongLong` |
+| `size_t` | `CSize_t` |
+| float or double | `CFloat` or `CDouble` |
+| long double | `CLongDouble` |
+| float, double or long double with `_Complex` | `CFloatComplex`, `CDoubleComplex` or `CLongDoubleComplex` |
+| `void *`, `char *`, `T *` | `Pointer`, `PChar`, `^T` or a `var` / `out` argument of type `T` |
+
+Pascal `Integer` and `LongInt` are 64 bits. The unsigned 64-bit aliases
+preserve the bits and use Pascal's signed arithmetic. `Extended` is a
+Double. Use `CLongDouble` to carry C's native 16-byte slot unchanged.
+Its storage holds an x87 extended value with padding on amd64 and a
+binary128 value on arm64. Only the latter is numerically a Pascal
+`Quad`. A `Quad` parameter itself uses the binary128 ABI. The complex
+types have `Re` and `Im` fields. Pass ordinary records by address and
+check field offsets, alignment and total size against the C definition.
+
+**Borrowed storage.** `PChar(text)` makes a writable UTF-8 snapshot
+with a trailing zero. An empty string has a terminator. An embedded
+zero ends a C string at that byte. Keep Pascal storage live while C
+uses it. A synchronous call keeps its arguments rooted. Do not retain
+addresses into a moving Pascal stack or write managed Pascal references
+from C. Use library-owned memory for retained data and release it with
+the matching library function. Synchronize shared writes explicitly.
+
+The call runs on a system thread stack. Other pasroutines can run while
+it blocks, even with one P. A pasroutine may resume on a different
+thread on return. Use explicit error results. A separate call cannot
+reliably recover the same thread's `errno`. At normal termination libc
+runs the library finalizers. `Halt` still exits immediately.
+
+These declarations support fixed signatures. Variadic calls, callbacks
+into Pascal, passing arbitrary records by value and runtime symbol lookup
+are outside this interface. A Pascal procedural value for the wrapper
+still follows the Pascal calling convention. A bare `cdecl` on an
+ordinary Pascal body does not export a C entry point.
 
 ### Inline assembly
 
@@ -16032,8 +16101,8 @@ deliberately blocking pipe reads. Even with one-CPU affinity (one P),
 main must run to release four readers; the output is `completed 4`.
 Higher-level units use the same runtime, not a private pool.
 
-The program does not link libc. Every operation is a system call from
-the runtime or from a Pascal unit: `Syscall(nr, a, b, ...)` takes 1 to 7
+The runtime and Pascal units can make system calls directly, including
+in a program linked to libc. `Syscall(nr, a, b, ...)` takes 1 to 7
 arguments and gives the kernel's answer, a negative error number when
 the call failed: `n := Syscall(...)`. As a statement it makes the call
 and drops the answer (1.0.136; the statement put the number in the
@@ -16914,7 +16983,7 @@ the commands on standard input, under `--debug-mode` and under
   before it. So do the sections and the routines of a unit's
   implementation: a `const` after a routine is seen by the routines
   below it.
-- No `Text`, no `file`, no `file of`. No C foreign function interface.
+- No `Text`, no `file`, no `file of`. For C libraries see §3.
 - JSON (§12) is a word of the language, not a library of objects to
   build and free (Free Pascal's fcl-json, `TJSONData`): a `json` is one
   word of a document that never changes, and the parse is strict I-JSON
@@ -16990,7 +17059,8 @@ the commands on standard input, under `--debug-mode` and under
   inside changes the caller's: a static array is refused there, and a
   slice variable goes.
 - No default value on `var` or `out`, or in a record.
-- `cdecl` and `nostackframe` are skipped; `inline` after a routine's
+- Use `cdecl` for `external` declarations. The compiler skips
+  `nostackframe`. The `inline` directive after a routine's
   head puts it in place wherever it is called, whatever its size (§5;
   under `-inline 0` it stays a call). A routine whose body
   is `assembler` or `asm ... end` has that body discarded; the statement
@@ -17369,6 +17439,7 @@ paslangc [options] file.paslang
 | `-inline <n>` | inline by measure (§5): a plain routine of the unit whose body counts `n` statements and expression nodes or fewer goes in place where it is called; a routine declared `inline` goes in whatever its size; `-inline 0` keeps one copy of every routine and every loop; 40 by default |
 | `-inline-trace` | say on the error output why each routine of the unit stays a call |
 | `-debug` | the debugger inside the executable (§19): `uses pasdebug`, a call of the debugger at every statement, the tables of the routines, variables and lines; `-inline 0` and no variable in a register; run with `PASLANG_DEBUG=<socket>` and speak to it with `pasdbg <socket>` |
+| `-Fl <dir>` | add a search directory for shared libraries at link time, repeatable |
 | `-Fu <dir>` | a directory of compiled units, repeatable; units are looked for in these, then in the installed library (`lib/paslang` beside `bin`, `$PASLANG_LIB` first), `build` (`build/a64` before it for arm64), the current directory and the source's; a core unit found in none stops the compile with its name and where it was looked for, and a place that cannot be looked at (`access` failing for another reason than absence) stops it too (1.1.132) |
 | `-install <dir>` | compile a package and install its units there |
 | `-target amd64`, `-target intel64`, `-target arm64` | the machine to emit for; on amd64 the arm64 output is cross-assembled with `aarch64-linux-gnu-as` and `-ld`, and an arm64 machine uses its own `as` and `ld` |
@@ -17466,7 +17537,9 @@ sha256sum --check --strict app.sha256
 
 The checksum list names the compiler and tools used by the invocation,
 the Pascal source and interfaces it read, the objects passed to the
-linker and the assembler's tracked `.include` and `.incbin` files. Keep
+linker and the assembler's tracked `.include` and `.incbin` files. For a
+dynamic link it includes the startup object, scripts and libraries
+reported by GNU ld. Keep
 these files stable throughout the build. The list uses absolute paths
 to let `sha256sum` find the same files from any directory. File names
 that contain a newline in the assembler dependency rule cannot be

@@ -434,6 +434,7 @@ type
     FOwnPas: array of string;
     FOwnSyms: array of array of TSym;
     FArm: Boolean;
+    FDynamic: Boolean;  { only a program with external declarations needs libc }
     FSrc: string;
     FCurLine: LongInt;
     FOpLine: LongInt;       { the line of the innermost operation being emitted that may stop the program (P341) }
@@ -1453,6 +1454,8 @@ type
     procedure RangeCmp(X: PExpr; Lo, Hi: Int64);
     procedure EmitProc(const Pr: TProc);
     procedure EmitProcAt(const Pr: TProc);
+    procedure ExternalCall(const Pr: TProc);
+    procedure ExternalAdapter(const Pr: TProc);
     function MainFrameVars(const Prog: TProgram): LongInt;
     procedure LoadGlobals(const Prog: TProgram);
     procedure EmitJournalRuntime;
@@ -46741,6 +46744,203 @@ begin
   end;
 end;
 
+procedure TEmitter.ExternalCall(const Pr: TProc);
+begin
+  { The standard Pascal prologue has homed all register arguments. The
+    stack check can move the frame before this point. From rt_ccall to
+    rt_cdone the collector sees the same saved frame as in rt_syscall. }
+  if FArm then
+  begin
+    LeaS('.Lc.' + Pr.Sym, 'x17');
+    Line('  bl rt_ccall');
+  end
+  else
+  begin
+    Line('  leaq .Lc.' + Pr.Sym + '(%rip), %r11');
+    Line('  call rt_ccall');
+  end;
+end;
+
+{ AMD64 psABI 3.2.3 and AAPCS64 6.8-6.9. Pascal passes floats as bits,
+  the wider C scalars by address. Allocate integer and FP registers
+  independently and lay out overflow arguments at the bottom of the C
+  frame. rbp/x29 still addresses the Pascal frame. r12/x20 holds its
+  saved sp. Like Go runtime/asm_*.s asmcgocall this code runs on the
+  system stack, outside both GC maps and the asynchronous PC table. }
+procedure TEmitter.ExternalAdapter(const Pr: TProc);
+type
+  TArg = record
+    Kind: TCScalar;
+    Off, Reg, Width, Count, Stack: LongInt;
+  end;
+var
+  i, j, limit, ints, fps, bytes, size, offset: LongInt;
+  args: array[0..MaxParams - 1] of TArg;
+  arg: TArg;
+  resultKind: TCScalar;
+  mem, reg, prefix: string;
+
+  function FpReg(Width: LongInt): string;
+  begin
+    if Width = 4 then Result := 's'
+    else if Width = 8 then Result := 'd'
+    else Result := 'q';
+  end;
+
+begin
+  Line('.Lc.' + Pr.Sym + ':');
+  ints := 0;
+  fps := 0;
+  bytes := 0;
+  if FArm then limit := 8 else limit := 6;
+  for i := 0 to High(Pr.Params) do
+  begin
+    arg.Kind := CScalar(FTypes[Pr.Params[i].Typ], Pr.Params[i].ByRef);
+    if i < limit then arg.Off := -8 * (i + 1)
+    else arg.Off := 16 + 8 * (i - limit);
+    arg.Reg := -1;
+    arg.Stack := 0;
+    arg.Width := 8;
+    arg.Count := 1;
+    if arg.Kind in [csQuad, csLong, csComplexL] then arg.Width := 16;
+    if (arg.Kind = csComplexF) and FArm then arg.Width := 4;
+    if (arg.Kind in [csComplexD, csComplexL]) or (arg.Width = 4) then arg.Count := 2;
+    if arg.Kind = csWord then
+    begin
+      if ints < limit then arg.Reg := ints;
+      Inc(ints);
+    end
+    else if FArm or not (arg.Kind in [csLong, csComplexL]) then
+    begin
+      { An HFA which does not fit exhausts the Arm FP bank. AMD64
+        rolls back the whole argument and may use xmm7 for the next. }
+      if fps + arg.Count <= 8 then
+      begin
+        arg.Reg := fps;
+        Inc(fps, arg.Count);
+      end
+      else if FArm then fps := 8;
+    end;
+    if arg.Reg < 0 then
+    begin
+      if arg.Width = 16 then bytes := (bytes + 15) and (-16);
+      arg.Stack := bytes;
+      Inc(bytes, arg.Width * arg.Count);
+    end;
+    args[i] := arg;
+  end;
+  bytes := (bytes + 15) and (-16);
+  if bytes > 0 then
+    if FArm then Line('  sub sp, sp, #' + IntToStr(bytes))
+    else Line('  subq $' + IntToStr(bytes) + ', %rsp');
+  for i := 0 to High(Pr.Params) do
+  begin
+    arg := args[i];
+    { As in Rust's direct call, keep an argument already in its ABI
+      register. rt_ccall preserves all eight Arm arguments and all
+      but rcx on amd64 until the branch here. Mixed signatures may
+      need to repack one of the two banks. }
+    if (arg.Kind = csWord) and (arg.Reg = i) and (FArm or (i <> 3)) and not FHasRes then Continue;
+    mem := IntToStr(arg.Off) + '(%rbp)';
+    if arg.Kind in [csWord, csFloat] then
+    begin
+      if FArm then
+      begin
+        if arg.Reg < 0 then
+        begin
+          LdFP('x9', arg.Off);
+          Line('  str x9, [sp, #' + IntToStr(arg.Stack) + ']');
+        end
+        else if arg.Kind = csFloat then LdFP('d' + IntToStr(arg.Reg), arg.Off)
+        else LdFP(ArgR(arg.Reg), arg.Off);
+      end
+      else if arg.Reg < 0 then
+      begin
+        Line('  movq ' + mem + ', %rax');
+        Line('  movq %rax, ' + IntToStr(arg.Stack) + '(%rsp)');
+      end
+      else if arg.Kind = csFloat then Line('  movq ' + mem + ', %xmm' + IntToStr(arg.Reg))
+      else Line('  movq ' + mem + ', %' + ArgReg(arg.Reg));
+      Continue;
+    end;
+    if FArm then LdFP('x10', arg.Off)
+    else Line('  movq ' + mem + ', %r10');
+    if arg.Reg < 0 then
+    begin
+      size := arg.Width * arg.Count;
+      for j := 0 to (size div 8) - 1 do
+      begin
+        offset := j * 8;
+        if FArm then
+        begin
+          Line('  ldr x9, [x10, #' + IntToStr(offset) + ']');
+          Line('  str x9, [sp, #' + IntToStr(arg.Stack + offset) + ']');
+        end
+        else
+        begin
+          Line('  movq ' + IntToStr(offset) + '(%r10), %rax');
+          Line('  movq %rax, ' + IntToStr(arg.Stack + offset) + '(%rsp)');
+        end;
+      end;
+    end
+    else
+      for j := 0 to arg.Count - 1 do
+      begin
+        reg := IntToStr(arg.Reg + j);
+        offset := j * arg.Width;
+        if FArm then
+          Line('  ldr ' + FpReg(arg.Width) + reg + ', [x10, #' + IntToStr(offset) + ']')
+        else
+        begin
+          if arg.Width = 8 then prefix := 'movq' else prefix := 'movdqu';
+          Line('  ' + prefix + ' ' + IntToStr(offset) + '(%r10), %xmm' + reg);
+        end;
+      end;
+  end;
+  resultKind := csInvalid;
+  if Pr.IsFunc then resultKind := CScalar(FTypes[Pr.RetTyp], False);
+  { A result wider than one Pascal register goes straight to the
+    wrapper's private, pointer-free Result slot before exitsyscall. }
+  if FArm then
+  begin
+    Line('  bl ' + Pr.CSymbol);
+    case resultKind of
+      csFloat: Line('  fmov x0, d0');
+      csQuad, csLong: StFP('q0', FResOff);
+      csComplexF, csComplexD, csComplexL:
+        begin
+          size := TSize(Pr.RetTyp) div 2;
+          StFP(FpReg(size) + '0', FResOff);
+          StFP(FpReg(size) + '1', FResOff + size);
+        end;
+    end;
+    Line('  b rt_cdone');
+  end
+  else
+  begin
+    if HasFeat(CpuFeatBit('avx', False)) then Line('  vzeroupper');
+    Line('  call *' + Pr.CSymbol + '@GOTPCREL(%rip)');
+    mem := IntToStr(FResOff) + '(%rbp)';
+    case resultKind of
+      csFloat: Line('  movq %xmm0, %rax');
+      csQuad: Line('  movdqu %xmm0, ' + mem);
+      csComplexF, csComplexD:
+        begin
+          Line('  movq %xmm0, ' + mem);
+          if resultKind = csComplexD then
+            Line('  movq %xmm1, ' + IntToStr(FResOff + 8) + '(%rbp)');
+        end;
+      csLong, csComplexL:
+        begin
+          Line('  fstpt ' + mem);
+          if resultKind = csComplexL then
+            Line('  fstpt ' + IntToStr(FResOff + 16) + '(%rbp)');
+        end;
+    end;
+    Line('  jmp rt_cdone');
+  end;
+end;
+
 procedure TEmitter.EmitProc(const Pr: TProc);
 var
   sq: TProc;
@@ -46919,7 +47119,10 @@ begin
       FSym[n].Off := 16 + (i + Ord(HasSelf(Pr)) - nlim) * 8;
     Inc(n);
   end;
-  FHasRes := Pr.IsFunc and (Length(FSplitNow) = 0);
+  { Scalar C results survive exitsyscall in the return register.
+    Only the multiword forms need a Pascal Result slot. }
+  FHasRes := Pr.IsFunc and (Length(FSplitNow) = 0) and
+    ((Pr.CSymbol = '') or IsBlob(Pr.RetTyp) or IsFat(Pr.RetTyp));
   if FHasRes then
   begin
     sz := Align8(TSize(Pr.RetTyp));
@@ -47112,12 +47315,19 @@ begin
     else if FHasRes and (not FDaResKeep) and not ResNested(Pr) then
       StFP('xzr', FResOff);
     BoxSetup(Pr);
-    EmitStmt(Pr.Body);
+    if Pr.CSymbol <> '' then ExternalCall(Pr)
+    else EmitStmt(Pr.Body);
     if FDaOn then
       FCurDa := DaBit('result');
     DropJumpTo(FEpi);
     Line(FEpi + ':');
-    if Pr.IsCtor then
+    if (Pr.CSymbol <> '') and Pr.IsFunc and not FHasRes then
+    begin
+      if (Pr.RetTyp = TyChar) or (Pr.RetTyp = TyBoolean) then CanonReg('x0', TyByte)
+      else if Pr.RetTyp = TySingle then CanonReg('x0', TyUInt32)
+      else CanonReg('x0', Pr.RetTyp);
+    end
+    else if Pr.IsCtor then
       LdFP('x0', -8 * LongInt(1 + Ord(Pr.Nest > 0)))
     else if Length(FSplitNow) > 0 then
     begin
@@ -47191,12 +47401,19 @@ begin
     if FHasRes and (not FDaResKeep) and not ResNested(Pr) then
       ZeroFrame(FResOff, Align8(TSize(Pr.RetTyp)));
     BoxSetup(Pr);
-    EmitStmt(Pr.Body);
+    if Pr.CSymbol <> '' then ExternalCall(Pr)
+    else EmitStmt(Pr.Body);
     if FDaOn then
       FCurDa := DaBit('result');
     DropJumpTo(FEpi);
     Line(FEpi + ':');
-    if Pr.IsCtor then
+    if (Pr.CSymbol <> '') and Pr.IsFunc and not FHasRes then
+    begin
+      if (Pr.RetTyp = TyChar) or (Pr.RetTyp = TyBoolean) then CanonReg('rax', TyByte)
+      else if Pr.RetTyp = TySingle then CanonReg('rax', TyUInt32)
+      else CanonReg('rax', Pr.RetTyp);
+    end
+    else if Pr.IsCtor then
       Line('  movq -8(%rbp), %rax')
     else if Length(FSplitNow) > 0 then
     begin
@@ -47255,6 +47472,7 @@ begin
     SetFrame(FFrameSym, LongInt(slot))
   else
     MapEnd(FFrame);
+  if Pr.CSymbol <> '' then ExternalAdapter(Pr);
   if FArm and not HasAsm(Pr.Body) then
   begin
     TbzPass(ck0);
@@ -48418,8 +48636,12 @@ begin
   Line('  ja .gsb_run');
   Line('  cmpq $0, rt_maindone(%rip)');
   Line('  je .gsb_run');
-  Line('  xorq %rdi, %rdi');
-  Line('  jmp rt_exit');
+  if FDynamic then Line('  jmp rt_creturn')
+  else
+  begin
+    Line('  xorq %rdi, %rdi');
+    Line('  jmp rt_exit');
+  end;
   Line('.gsb_run:');
   Line('  movq 136(%r14), %rdi');
   Line('  movq 144(%r14), %rsi');
@@ -48513,8 +48735,12 @@ begin
   Line('  ja rt_mloop');
   Line('  cmpq $0, rt_maindone(%rip)');
   Line('  je rt_mloop');
-  Line('  xorq %rdi, %rdi');
-  Line('  jmp rt_exit');
+  if FDynamic then Line('  jmp rt_cfinish')
+  else
+  begin
+    Line('  xorq %rdi, %rdi');
+    Line('  jmp rt_exit');
+  end;
   Line('');
   { The scheduler loop, in the shape of Go's schedule/findRunnable (P90).
     r13 is the M and r14 is 0 on g0, so rt_curm can tell the two worlds
@@ -48864,8 +49090,12 @@ begin
   Line('  xorq %rbp, %rbp');
   Line('  jmp rt_mloop');
   Line('.wa_ret:');
-  Line('  xorq %rdi, %rdi');
-  Line('  jmp rt_exit');
+  if FDynamic then Line('  jmp rt_creturn')
+  else
+  begin
+    Line('  xorq %rdi, %rdi');
+    Line('  jmp rt_exit');
+  end;
   Line('');
   { Wake one M, and only when none is spinning and one is idle: the
     spinning M will find the work by itself. The waker claims the spin
@@ -49129,6 +49359,12 @@ begin
   Line('  movq %r12, 0(%r13)');
   Line('  movq %rbx, 8(%r13)');
   Line('  movq %r13, 8(%rbx)');
+  if FDynamic then
+  begin
+    Line('  movq rt_syssp(%rip), %rax');
+    Line('  testq %r12, %r12');
+    Line('  jz .is_stack');
+  end;
   Line('  movq $32768, %rdi');
   Line('  call rt_mmap');
   Line('  movq %rax, %rdi');
@@ -49136,6 +49372,7 @@ begin
   Line('  call rt_guard');
   Line('  popq %rax');
   Line('  addq $32768, %rax');
+  if FDynamic then Line('.is_stack:');
   Line('  movq %rax, 32(%r13)');
   { Only M0 runs from the start (P91): the others wait idle for the
     collector (MState 1, a cycle counts them as stopped) and off rt_midle
@@ -49180,15 +49417,61 @@ begin
   Line('  call rt_execrl');
   Line('  xorl %r12d, %r12d');
   Line('.nm_try:');
-  Line('  movq $0x50f00, %rdi');
-  Line('  movq 32(%rbx), %rsi');
-  Line('  xorq %rdx, %rdx');
-  Line('  xorq %r10, %r10');
-  Line('  xorq %r8, %r8');
-  Line('  movq $56, %rax');
-  Line('  syscall');
-  Line('  testq %rax, %rax');
-  Line('  jz .nm_child');
+  if FDynamic then
+  begin
+    { Go proc.go newm1 and runtime/cgo/cgo_unix.go cgoThreadStart.
+      A raw clone would share libc TLS. Call pthread_create on the
+      guarded stack reserved for this M, never on a small G stack.
+      The child uses its own pthread stack for g0 and C. The creating
+      thread recycles the scratch stack after success. A nil M is
+      sysmon, started on the initial thread before any G runs. }
+    Line('  pushq %r9');
+    Line('  pushq %r15');
+    Line('  movq %rsp, %r15');
+    Line('  testq %rbx, %rbx');
+    Line('  jz .nm_boot');
+    Line('  movq 32(%rbx), %rsp');
+    Line('.nm_boot:');
+    Line('  andq $-16, %rsp');
+    Line('  subq $16, %rsp');
+    Line('  movq %rsp, %rdi');
+    Line('  xorq %rsi, %rsi');
+    Line('  leaq .nm_child(%rip), %rdx');
+    Line('  movq %rbx, %rcx');
+    Line('  call pthread_create@PLT');
+    Line('  testl %eax, %eax');
+    Line('  jnz .nm_error');
+    Line('  movq (%rsp), %rdi');
+    Line('  call pthread_detach@PLT');
+    Line('  leaq -32752(%rsp), %rdi');
+    Line('  movq %r15, %rsp');
+    Line('  testq %rbx, %rbx');
+    Line('  jz .nm_ok');
+    Line('  movq $32768, %rsi');
+    Line('  call rt_stackfree');
+    Line('.nm_ok:');
+    Line('  popq %r15');
+    Line('  popq %r9');
+    Line('  jmp .nm_made');
+    Line('.nm_error:');
+    Line('  movq %r15, %rsp');
+    Line('  popq %r15');
+    Line('  popq %r9');
+    Line('  movl %eax, %eax');
+    Line('  negq %rax');
+  end
+  else
+  begin
+    Line('  movq $0x50f00, %rdi');
+    Line('  movq 32(%rbx), %rsi');
+    Line('  xorq %rdx, %rdx');
+    Line('  xorq %r10, %r10');
+    Line('  xorq %r8, %r8');
+    Line('  movq $56, %rax');
+    Line('  syscall');
+    Line('  testq %rax, %rax');
+    Line('  jz .nm_child');
+  end;
   Line('  jns .nm_made');
   Line('  cmpq $-11, %rax');
   Line('  jne .nm_fail');
@@ -49266,8 +49549,19 @@ begin
   Line('  lock btrq $32, rt_execlk(%rip)');
   Line('  ret');
   Line('.nm_child:');
-  Line('  movq %rbx, %r13');
-  Line('  movq 32(%r13), %rsp');
+  if FDynamic then
+  begin
+    Line('  subq $8, %rsp');
+    Line('  testq %rdi, %rdi');
+    Line('  jz rt_sysmon');
+    Line('  movq %rdi, %r13');
+    Line('  movq %rsp, 32(%r13)');
+  end
+  else
+  begin
+    Line('  movq %rbx, %r13');
+    Line('  movq 32(%r13), %rsp');
+  end;
   Line('  xorq %rbp, %rbp');
   Line('  xorq %r14, %r14');
   Line('  call rt_sigstack');
@@ -55854,18 +56148,26 @@ begin
   Line('  movq $2, rt_stderr+32(%rip)');
   Line('  movq $1, rt_nlive(%rip)');
   Line('  call rt_initsched');
-  Line('  movq $8192, %rdi');
-  Line('  call rt_mmap');
-  Line('  leaq 8192(%rax), %rsi');
-  Line('  movq $0x50f00, %rdi');
-  Line('  xorq %rdx, %rdx');
-  Line('  xorq %r10, %r10');
-  Line('  xorq %r8, %r8');
-  Line('  movq $56, %rax');
-  Line('  syscall');
-  Line('  testq %rax, %rax');
-  Line('  jnz .boot_sm');
-  Line('  jmp rt_sysmon');
+  if FDynamic then
+  begin
+    Line('  xorq %rdi, %rdi');
+    Line('  call rt_newm');
+  end
+  else
+  begin
+    Line('  movq $8192, %rdi');
+    Line('  call rt_mmap');
+    Line('  leaq 8192(%rax), %rsi');
+    Line('  movq $0x50f00, %rdi');
+    Line('  xorq %rdx, %rdx');
+    Line('  xorq %r10, %r10');
+    Line('  xorq %r8, %r8');
+    Line('  movq $56, %rax');
+    Line('  syscall');
+    Line('  testq %rax, %rax');
+    Line('  jnz .boot_sm');
+    Line('  jmp rt_sysmon');
+  end;
   Line('.boot_sm:');
   Line('  movq $' + IntToStr(RuntimeMainStackBytes) + ', %rdi');
   Line('  call rt_mmap');
@@ -56388,6 +56690,19 @@ begin
   Line('  movq $1, %rdx');
   Line('  jmp rt_write');
   Line('');
+  if FDynamic then
+  begin
+    Line('rt_creturn:');
+    Line('  movq 32(%r14), %r13');
+    Line('  movq 32(%r13), %rsp');
+    Line('rt_cfinish:');
+    { Main and the last worker can both observe completion. Only one
+      may enter the library finalizers. exit terminates the process. }
+    Line('  leaq rt_cexitlock(%rip), %rdi');
+    Line('  call rt_lock');
+    Line('  xorq %rdi, %rdi');
+    Line('  call exit@PLT');
+  end;
   Line('rt_exit:');
   Line('  movq $231, %rax');
   Line('  syscall');
@@ -57409,6 +57724,13 @@ begin
   Line('  jne .sy_go');
   Line('  call rt_closeout');
   Line('.sy_go:');
+  if FDynamic then
+  begin
+    { Go runtime/cgocall.go entersyscall and exitsyscall. A separate
+      entry keeps every integer syscall number available to Syscall. }
+    Line('  xorq %r11, %r11');
+    Line('rt_ccall:');
+  end;
   Line('  pushq %rbx');
   Line('  pushq %rbp');
   Line('  pushq %r12');
@@ -57428,6 +57750,19 @@ begin
   Line('  incq 88(%r13)');
   Line('  movq $2, %rcx');
   Line('  xchgq %rcx, 120(%r13)');
+  if FDynamic then
+  begin
+    Line('  testq %r11, %r11');
+    Line('  jz .sy_kernel');
+    Line('  movq %rsp, %r12');
+    Line('  movq 32(%r13), %rsp');
+    Line('  jmp *%r11');
+    Line('rt_cdone:');
+    Line('  movq %r12, %rsp');
+    Line('  movq %rax, %rbx');
+    Line('  jmp .sy_x');
+    Line('.sy_kernel:');
+  end;
   { P185: current Go runtime_BeforeFork/AfterFork. Block on the original
     M and restore on that M before GC/retake can migrate G. M+24 is the
     saved kernel mask; M+40 is the all-signals mask and child marker.
@@ -60090,6 +60425,7 @@ begin
   ScanAddrS(Prog.FiniBody);
   FFrameSym := '.Lfrpas_main';
   FSrc := Prog.SrcName;
+  FDynamic := Length(Prog.CLibs) <> 0;
   FCurLine := 0;
   FLineLabs := nil;
   FLineNums := nil;
@@ -60136,25 +60472,57 @@ begin
   end;
   if not Prog.IsUnit then
   begin
-    Line('.globl _start');
-    Line('_start:');
+    if FDynamic then
+    begin
+      { crt1 enters main with argc and argv in registers. Capture both
+        before the startup syscalls and keep the original C stack for M0. }
+      Line('.globl main');
+      Line('main:');
+      if FArm then
+      begin
+        Line('  mov w0, w0');
+        StS('x0', 'rt_argc');
+        StS('x1', 'rt_argv');
+        Line('  mov x9, sp');
+        StS('x9', 'rt_syssp');
+      end
+      else
+      begin
+        Line('  subq $8, %rsp');
+        Line('  movq %rsp, rt_syssp(%rip)');
+        Line('  movl %edi, %edi');
+        Line('  movq %rdi, rt_argc(%rip)');
+        Line('  movq %rsi, rt_argv(%rip)');
+      end;
+    end
+    else
+    begin
+      Line('.globl _start');
+      Line('_start:');
+    end;
     SparsePages('pasgcwork');
     SparsePages('pasrtwork');
     if FArm then
     begin
       Line('  mov x29, xzr');
-      Line('  ldr x0, [sp]');
-      StS('x0', 'rt_argc');
-      Line('  add x0, sp, #8');
-      StS('x0', 'rt_argv');
+      if not FDynamic then
+      begin
+        Line('  ldr x0, [sp]');
+        StS('x0', 'rt_argc');
+        Line('  add x0, sp, #8');
+        StS('x0', 'rt_argv');
+      end;
       Line('  bl rt_boot');
     end
     else
     begin
-      Line('  movq (%rsp), %rax');
-      Line('  movq %rax, rt_argc(%rip)');
-      Line('  leaq 8(%rsp), %rax');
-      Line('  movq %rax, rt_argv(%rip)');
+      if not FDynamic then
+      begin
+        Line('  movq (%rsp), %rax');
+        Line('  movq %rax, rt_argc(%rip)');
+        Line('  leaq 8(%rsp), %rax');
+        Line('  movq %rax, rt_argv(%rip)');
+      end;
       Line('  xorq %rbp, %rbp');
       Line('  call rt_boot');
     end;
@@ -61247,6 +61615,11 @@ begin
     Line('  .quad 0');
     Line('rt_maindone:');
     Line('  .quad 0');
+    if FDynamic then
+    begin
+      Line('rt_cexitlock:');
+      Line('  .quad 0');
+    end;
     Line('rt_gqn:');
     Line('  .quad 0');
     { Stack memory (routine slabs, grown stacks, M stacks) is counted
@@ -67614,8 +67987,12 @@ begin
   Line('  b.hi .gsb_run');
   LdS('rt_maindone', 'x9');
   Line('  cbz x9, .gsb_run');
-  Line('  mov x0, xzr');
-  Line('  b rt_exit');
+  if FDynamic then Line('  b rt_creturn')
+  else
+  begin
+    Line('  mov x0, xzr');
+    Line('  b rt_exit');
+  end;
   Line('.gsb_run:');
   Line('  ldr x0, [x28, #136]');
   Line('  ldr x1, [x28, #144]');
@@ -67718,8 +68095,12 @@ begin
   Line('  b.hi rt_mloop');
   LdS('rt_maindone', 'x9');
   Line('  cbz x9, rt_mloop');
-  Line('  mov x0, xzr');
-  Line('  b rt_exit');
+  if FDynamic then Line('  b rt_cfinish')
+  else
+  begin
+    Line('  mov x0, xzr');
+    Line('  b rt_exit');
+  end;
   { The scheduler loop, as on amd64 (P90): x21 is the M, x28 is 0 on g0.
     Spin (M+56, rt_nspinning, at most two), drop the count and look once
     more, with leave to take a P's runnext (M+72, P727), then sleep: one
@@ -68081,8 +68462,12 @@ begin
   Line('  mov x29, xzr');
   Line('  b rt_mloop');
   Line('.wa_ret:');
-  Line('  mov x0, xzr');
-  Line('  b rt_exit');
+  if FDynamic then Line('  b rt_creturn')
+  else
+  begin
+    Line('  mov x0, xzr');
+    Line('  b rt_exit');
+  end;
   { Wake one sleeping M when none spins and one is idle; the waker
     claims the spin count for it. With no sleeper, poke the poller. A
     producer that can wake nobody leaves the mark rt_needspin, as on
@@ -68333,6 +68718,11 @@ begin
   Line('  str x20, [x21]');
   Line('  str x19, [x21, #8]');
   Line('  str x21, [x19, #8]');
+  if FDynamic then
+  begin
+    LdS('rt_syssp', 'x0');
+    Line('  cbz x20, .is_stack');
+  end;
   Imm('x0', 32768);
   Psh('x21');
   Line('  bl rt_mmap');
@@ -68346,6 +68736,7 @@ begin
   LeaS('rt_allm', 'x21');
   Line('  lsl x9, x20, #7');
   Line('  add x21, x21, x9');
+  if FDynamic then Line('.is_stack:');
   Line('  str x0, [x21, #32]');
   { Only M0 runs from the start, as on amd64 (P91). }
   Line('  cbnz x20, .is_idle');
@@ -68384,16 +68775,51 @@ begin
   Line('  bl rt_execrl');
   Line('  mov x22, xzr');
   Line('.anm_try:');
-  Line('  ldr x1, [x21, #32]');
-  Line('  sub x1, x1, #16');
-  Line('  str x21, [x1]');
-  Imm('x0', $50F00);
-  Line('  mov x2, xzr');
-  Line('  mov x3, xzr');
-  Line('  mov x4, xzr');
-  Line('  mov x8, #220');
-  Line('  svc #0');
-  Line('  cbz x0, .anm_child');
+  if FDynamic then
+  begin
+    { pthread_create and the two stacks as in amd64 rt_newm. }
+    Line('  stp x19, x20, [sp, #-16]!');
+    Line('  mov x19, sp');
+    Line('  cbz x21, .anm_boot');
+    Line('  ldr x9, [x21, #32]');
+    Line('  mov sp, x9');
+    Line('.anm_boot:');
+    Line('  sub sp, sp, #16');
+    Line('  mov x0, sp');
+    Line('  mov x1, xzr');
+    LeaS('.anm_child', 'x2');
+    Line('  mov x3, x21');
+    Line('  bl pthread_create');
+    Line('  cbnz w0, .anm_error');
+    Line('  ldr x0, [sp], #16');
+    Line('  bl pthread_detach');
+    Line('  sub x0, sp, #32768');
+    Line('  mov sp, x19');
+    Line('  cbz x21, .anm_ok');
+    Imm('x1', 32768);
+    Line('  bl rt_stackfree');
+    Line('.anm_ok:');
+    Line('  ldp x19, x20, [sp], #16');
+    Line('  b .anm_made');
+    Line('.anm_error:');
+    Line('  mov sp, x19');
+    Line('  ldp x19, x20, [sp], #16');
+    Line('  mov w0, w0');
+    Line('  neg x0, x0');
+  end
+  else
+  begin
+    Line('  ldr x1, [x21, #32]');
+    Line('  sub x1, x1, #16');
+    Line('  str x21, [x1]');
+    Imm('x0', $50F00);
+    Line('  mov x2, xzr');
+    Line('  mov x3, xzr');
+    Line('  mov x4, xzr');
+    Line('  mov x8, #220');
+    Line('  svc #0');
+    Line('  cbz x0, .anm_child');
+  end;
   Line('  tbz x0, #63, .anm_made');
   Line('  cmn x0, #11');
   Line('  b.ne .anm_fail');
@@ -68486,9 +68912,19 @@ begin
   Line('  ldp x16, x17, [sp], #16');
   Line('  ret');
   Line('.anm_child:');
-  Line('  ldr x21, [sp]');
-  Line('  ldr x9, [x21, #32]');
-  Line('  mov sp, x9');
+  if FDynamic then
+  begin
+    Line('  mov x21, x0');
+    Line('  mov x9, sp');
+    Line('  cbz x21, .anm_sysmon');
+    Line('  str x9, [x21, #32]');
+  end
+  else
+  begin
+    Line('  ldr x21, [sp]');
+    Line('  ldr x9, [x21, #32]');
+    Line('  mov sp, x9');
+  end;
   Line('  mov x29, xzr');
   Line('  mov x28, xzr');
   Line('  bl rt_sigstack');
@@ -70923,22 +71359,35 @@ begin
   LeaS('rt_stderr', 'x9');
   Line('  str x0, [x9, #32]');
   Line('  bl rt_initsched');
-  { sysmon, on a thread of its own with an 8 KB stack, as on amd64. It was
-    never started on arm64, so nothing asked a routine that loops without
-    calls to leave its M (found by P93). }
-  Imm('x0', 8192);
-  Line('  bl rt_mmap');
-  AddImmArmT('x1', 'x0', 8192, 'x9');
-  Imm('x0', $50F00);
-  Line('  mov x2, xzr');
-  Line('  mov x3, xzr');
-  Line('  mov x4, xzr');
-  Line('  mov x8, #220');
-  Line('  svc #0');
-  Line('  cbnz x0, .boot_sm');
-  Line('  mov x29, xzr');
-  Line('  mov x28, xzr');
-  Line('  b rt_sysmon');
+  if FDynamic then
+  begin
+    Line('  mov x0, xzr');
+    Line('  bl rt_newm');
+    Line('  b .boot_sm');
+    Line('.anm_sysmon:');
+    Line('  mov x29, xzr');
+    Line('  mov x28, xzr');
+    Line('  b rt_sysmon');
+  end
+  else
+  begin
+    { sysmon, on a thread of its own with an 8 KB stack, as on amd64. It was
+      never started on arm64, so nothing asked a routine that loops without
+      calls to leave its M (found by P93). }
+    Imm('x0', 8192);
+    Line('  bl rt_mmap');
+    AddImmArmT('x1', 'x0', 8192, 'x9');
+    Imm('x0', $50F00);
+    Line('  mov x2, xzr');
+    Line('  mov x3, xzr');
+    Line('  mov x4, xzr');
+    Line('  mov x8, #220');
+    Line('  svc #0');
+    Line('  cbnz x0, .boot_sm');
+    Line('  mov x29, xzr');
+    Line('  mov x28, xzr');
+    Line('  b rt_sysmon');
+  end;
   Line('.boot_sm:');
   Imm('x0', RuntimeMainStackBytes);
   Line('  bl rt_mmap');
@@ -71836,6 +72285,18 @@ begin
   LeaS('.Lnl', 'x1');
   Line('  mov x2, #1');
   Line('  b rt_write');
+  if FDynamic then
+  begin
+    Line('rt_creturn:');
+    Line('  ldr x9, [x28, #32]');
+    Line('  ldr x9, [x9, #32]');
+    Line('  mov sp, x9');
+    Line('rt_cfinish:');
+    LeaS('rt_cexitlock', 'x0');
+    Line('  bl rt_lock');
+    Line('  mov x0, xzr');
+    Line('  bl exit');
+  end;
   Line('rt_exit:');
   Line('  mov x8, #94');
   Line('  svc #0');
@@ -72741,6 +73202,14 @@ begin
   Line('  ldp x2, x3, [sp], #16');
   Line('  ldp x0, x1, [sp], #16');
   Line('.asy_go:');
+  if FDynamic then
+  begin
+    Line('  mov x17, xzr');
+    Line('  b .asy_save');
+    Line('rt_ccall:');
+    Line('  stp x16, x17, [sp, #-16]!');
+    Line('.asy_save:');
+  end;
   Line('  stp x29, x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
   Line('  stp x21, x22, [sp, #-16]!');
@@ -72757,6 +73226,7 @@ begin
   Line('  stp x14, x15, [sp, #-16]!');
   Line('  sub sp, sp, #16');
   Line('  str x8, [sp, #8]');
+  if FDynamic then Line('  mov x19, x17');
   Line('  mov x16, sp');
   Line('  str x16, [x28, #40]');
   Line('  str x29, [x28, #56]');
@@ -72769,6 +73239,19 @@ begin
   Line('  mov x17, #2');
   Line('  stlr x17, [x16]');
   Line('  dmb ish');
+  if FDynamic then
+  begin
+    Line('  cbz x19, .asy_kernel');
+    Line('  mov x20, sp');
+    Line('  ldr x16, [x21, #32]');
+    Line('  mov sp, x16');
+    Line('  br x19');
+    Line('rt_cdone:');
+    Line('  mov sp, x20');
+    Line('  mov x19, x0');
+    Line('  b .asy_x');
+    Line('.asy_kernel:');
+  end;
   { P333: an execve of the process itself under the exec lock, as on
     amd64 }
   Line('  cmp x8, #221');

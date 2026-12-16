@@ -1,0 +1,109 @@
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check optional dynamic linking, C call frames and scheduler progress."""
+
+from pathlib import Path
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def run(argv, *, env=None, fail=False):
+    p = subprocess.run(argv, capture_output=True, timeout=90, env=env, text=True)
+    if (p.returncode != 0) != fail:
+        raise RuntimeError(f'{argv} returned {p.returncode}\n{p.stdout}{p.stderr}')
+    return p.stderr if fail else p.stdout
+
+
+def check(compiler, units, qemu, arch, directory):
+    cross = arch == 'arm64' and platform.machine() not in ('arm64', 'aarch64')
+    cc = 'aarch64-linux-gnu-gcc' if cross else 'cc'
+    root = Path(os.getenv('PASLANG_ARM64_SYSROOT', '/usr/aarch64-linux-gnu'))
+    runner = [qemu, '-L', root, '-E', 'LD_LIBRARY_PATH=' + str(directory)] if cross else []
+    fixture = directory / 'libfixture.so'
+    run([cc, '-Wall', '-Wextra', '-O2', '-pthread', '-fPIC', '-shared',
+         'testdata/external_fixture.c', '-o', fixture])
+    if cross:
+        sqlite = root / 'lib/libsqlite3.so.0'
+        if not sqlite.is_file():
+            amalg = Path(__file__).resolve().parents[1] / 'docs/ref/sqlite/amalg'
+            source = amalg / 'sqlite-amalgamation-3540100/sqlite3.c'
+            if not source.is_file():
+                raise RuntimeError(f'Provide either {sqlite} or {source} for the arm64 test')
+            run([cc, '-shared', '-fPIC', '-Wl,-soname,libsqlite3.so.0',
+                 source, '-o', directory / sqlite.name, '-lpthread', '-ldl', '-lm'])
+
+    def execute(program, procs, *args):
+        env = dict(os.environ, PASLANG_MAXPROCS=str(procs), EXTERNAL_CHECK='ready')
+        if not cross:
+            env['LD_LIBRARY_PATH'] = str(directory)
+        return run([*runner, program, *args], env=env)
+
+    def verify_elf(image, *libraries):
+        elf = run(['readelf', '-Wld', image])
+        interp = '/lib/ld-linux-aarch64.so.1' if arch == 'arm64' else '/lib64/ld-linux-x86-64.so.2'
+        if libraries:
+            assert f'Requesting program interpreter: {interp}' in elf and 'BIND_NOW' in elf, elf
+            for lib in libraries:
+                assert f'[{lib}]' in elf, elf
+        else:
+            assert 'INTERP' not in elf and 'DYNAMIC' not in elf and 'NEEDED' not in elf, elf
+
+    def build(src, name, *flags, fail=False):
+        image = directory / name
+        output = run([compiler, '-target', arch, '-cpu', cpu, '-Fu', directory, '-Fu', units,
+                      '-Fl', directory, *flags, '-o', image, src], fail=fail)
+        if fail:
+            return output
+        if '-build-inputs' in flags:
+            assert str(fixture) in output and 'crt1.o' in output, output
+            for line in output.splitlines():
+                assert not line.endswith('  ' + str(image) + '.o'), line
+        return image
+
+    for cpu in ('base', 'max' if cross else 'native'):
+        build('testdata/externalunit.paslang', 'externalunit', '-c')
+        control = build('testdata/hello.paslang', 'control')
+        verify_elf(control)
+        assert execute(control, 1) == 'hello world\n'
+        # Neither the source of the unit nor a local declaration is required.
+        indirect = directory / 'indirect.paslang'
+        indirect.write_text("program indirect; uses externalunit; begin "
+                            "WriteLn(CLength(PChar('check')), ' ', Norm(3, 4):0:1) end.\n")
+        image = build(indirect, 'indirect')
+        verify_elf(image, 'libc.so.6', 'libm.so.6')
+        assert execute(image, 1) == '5 5.0\n'
+        image = build('testdata/external.paslang', 'external', '-build-inputs')
+        verify_elf(image, 'libfixture.so', 'libm.so.6', 'libc.so.6')
+        for workers in (1, 4):
+            got = execute(image, workers, 'hello')
+            assert got == 'C scalars\nC workers 12\nC finalization\n', got
+        query = build('scripts/bench/external/query.paslang', 'query')
+        verify_elf(query, 'libsqlite3.so.0', 'libc.so.6')
+        got = execute(query, 1, 'one')
+        assert re.fullmatch(r'2098176 [0-9]+\n', got), got
+        print(f'ok external {arch} {cpu} libc libm libsqlite3 and 12 blocking calls')
+
+    for declaration, diagnostic in (
+        ("procedure f; external 'c';", 'declare cdecl'),
+        ("procedure f(p: string); cdecl; external 'c';", 'C scalar'),
+        ("type T = record x: Integer end; function f: T; cdecl; external 'c';", 'C scalar'),
+        ("procedure f(var b: Boolean); cdecl; external 'c';", 'CBool'),
+        ("procedure f; cdecl; external '-bad';", 'invalid external library'),
+        ("procedure f; cdecl; external 'c' name 'bad@symbol';", 'invalid external function'),
+        ("procedure f; cdecl; external 'libMissingPaslang.so';", 'libMissingPaslang.so'),
+        ("procedure f; cdecl; external 'c' name 'NoSuchPaslangSymbol';", 'NoSuchPaslangSymbol'),
+    ):
+        bad = directory / 'bad.paslang'
+        bad.write_text('program bad; ' + declaration + ' begin f() end.\n')
+        message = build(bad, 'bad', fail=True)
+        assert diagnostic in message, message
+
+
+if __name__ == '__main__':
+    compiler, units, qemu, arch = sys.argv[1:]
+    with tempfile.TemporaryDirectory(dir=units, prefix='external-') as tmp:
+        check(compiler, units, qemu, arch, Path(tmp).resolve())

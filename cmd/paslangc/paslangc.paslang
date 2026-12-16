@@ -280,6 +280,30 @@ begin
     Die(ToolFormat('assembler dependencies omit %1', [Assembly]));
 end;
 
+procedure TraceLink(const Linker, Obj: string; Args: TStrArray);
+var trace, path: string; i, first: SizeInt;
+begin
+  { GNU ld --trace also names the startup object, scripts, and shared
+    objects selected by its own target-specific search. Do not put
+    this reporting option in the reproducible .link recipe. }
+  AddPath(Args, '--trace');
+  if RunCapture(Linker, Args, trace) <> 0 then
+  begin
+    Write(ErrOutput, trace);
+    Die(ToolText('ld failed'));
+  end;
+  first := 1;
+  for i := 1 to Length(trace) do
+    if trace[i] = #10 then
+    begin
+      path := Copy(trace, first, i - first);
+      first := i + 1;
+      if path = Obj then Continue;
+      if FileExists(path) then AddBuildFile(path)
+      else WriteLn(ErrOutput, path);
+    end;
+end;
+
 { GNU SHA-256 checksum format, including its escaped-name marker.
   Keep paths byte for byte, including names that are not valid UTF-8. }
 procedure PrintBuildInputs;
@@ -557,7 +581,7 @@ var
   i: LongInt;
   prog: TProgram;
   asmText: string;
-  upath, fu, pkgPath: TStrArray;
+  upath, fu, fl, pkgPath: TStrArray;
   compileOnly, doLex, arm: Boolean;
   ldBin: string;
   ldArgs: array of string;
@@ -575,6 +599,7 @@ begin
     arm := True;
   upath := nil;
   fu := nil;
+  fl := nil;
   pkgPath := nil;
   ldArgs := nil;
   inlineMax := DefaultInlineLimit;
@@ -636,6 +661,13 @@ begin
       if i > ParamCount then
         Die(ToolText('missing argument for -tune'));
       tuneSpec := ParamStr(i);
+    end
+    else if ParamStr(i) = '-Fl' then
+    begin
+      Inc(i);
+      if (i > ParamCount) or (ParamStr(i) = '') then
+        Die(ToolText('missing argument for -Fl'));
+      AddPath(fl, ParamStr(i));
     end
     else if ParamStr(i) = '-Fu' then
     begin
@@ -970,6 +1002,28 @@ begin
     end
     else
       ldBin := '/usr/bin/ld';
+    if Length(prog.CLibs) > 0 then
+    begin
+      { ELF psABI ch. 5. Use the target's crt1 to enter libc and run
+        constructors before main. Eager binding keeps the resolver out
+        of the stack switch. A plain link still has its own _start. }
+      AddPath(ldArgs, '--dynamic-linker');
+      if arm then
+        AddPath(ldArgs, '/lib/ld-linux-aarch64.so.1')
+      else
+        AddPath(ldArgs, '/lib64/ld-linux-x86-64.so.2');
+      AddPath(ldArgs, '-z');
+      AddPath(ldArgs, 'now');
+      AddPath(ldArgs, '-l:crt1.o');
+      for u := 0 to High(fl) do AddPath(ldArgs, '-L' + fl[u]);
+      for u := 0 to High(prog.CLibs) do
+        if Pos('.so', prog.CLibs[u]) > 0 then
+          AddPath(ldArgs, '-l:' + prog.CLibs[u])
+        else
+          AddPath(ldArgs, '-l:lib' + prog.CLibs[u] + '.so');
+      AddPath(ldArgs, '-lpthread');
+      AddPath(ldArgs, '-lc');
+    end;
     { The link line beside the link script (P262): the bootstrap seed of
       paslangc (scripts/bootstrap_seed.py) links its objects with it. }
     linkText := '';
@@ -979,7 +1033,9 @@ begin
       Die(ToolFormat('cannot write %1.link', [base]));
     if reportInputs then
       AddBuildFile(ldBin);
-    if Run(ldBin, ldArgs) <> 0 then
+    if reportInputs and (Length(prog.CLibs) > 0) then
+      TraceLink(ldBin, oPath, ldArgs)
+    else if Run(ldBin, ldArgs) <> 0 then
       Die(ToolText('ld failed'));
   end;
   PrintBuildInputs;

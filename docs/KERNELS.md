@@ -185,6 +185,17 @@ counter must agree with the 32-bit total. The base path needs an
 atomic operation even on machines without LSE, since an ordinary
 Pascal read followed by a write can lose an update.
 
+## Native C calls
+
+`TEmitter.ExternalAdapter` in `src/compiler/pasemit.paslang` allocates
+registers and aligned overflow slots using AMD64 psABI 3.2 and AAPCS64
+6.8 and 6.9. `rt_ccall` and `rt_cdone` share the syscall save, GC stop,
+P handoff and resume paths on each machine. Both base targets implement
+the full contract. AMD64 with AVX clears the upper vector lanes at the
+boundary. The ELF target chooses the ABI at compile time. Run
+`make -j$(nproc) check-external` for the C oracle, scalar boundaries,
+thread stacks, GC, shared library calls and the static control.
+
 ## Adding a kernel
 
 1. Read the instruction in the manual and Go's routine for that

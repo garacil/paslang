@@ -6,6 +6,13 @@ I/O. Blocking kernel calls release scheduler capacity so other pasroutines
 can run. The self-hosted compiler emits native GNU/Linux executables for amd64
 and arm64, with a garbage collector and direct system calls.
 
+Programs link statically by default. To call a shared C library, write a
+Pascal declaration such as
+`function Len(p: PChar): SizeInt; cdecl; external 'libc.so.6' name 'strlen';`.
+The compiler selects dynamic linking for that program. See
+[Calling C libraries](docs/MANUAL.md#calling-c-libraries) for the ABI,
+ownership rules and [a SQLite query](scripts/bench/external/query.paslang).
+
 [Download the latest release](https://github.com/garacil/paslang/releases/latest) ·
 [Installation](https://github.com/garacil/paslang/wiki/Installation) ·
 [Pascal dialects and Go](docs/VISION.md#paslang-gnu-pascal-free-pascal-and-go) ·
@@ -435,6 +442,14 @@ Python 3.11 or later, Git, GNU Info (`info`), `gdb`, `cc` and Go for the
 test helpers and oracles. The suite uses `Xvfb` for X11 tests when available.
 QEMU's build also uses `tar`, `xz`, `patch`, `meson`, `ninja` and GLib
 development headers.
+
+The external-call tests also require glibc development files and
+`libsqlite3.so.0` on amd64, plus `aarch64-linux-gnu-gcc` with target
+glibc. The default arm64 sysroot is `/usr/aarch64-linux-gnu`. Set
+`PASLANG_ARM64_SYSROOT` for QEMU if yours differs. Supply the arm64
+library as `lib/libsqlite3.so.0` in that sysroot, or unpack the SQLite
+3.54.1 amalgamation under `docs/ref/sqlite/amalg/sqlite-amalgamation-3540100/`.
+The test builds its own temporary copy from that source when needed.
 
 The [QEMU build script](scripts/build_qemu.py) downloads the pinned
 source archive on first use. To supply it in advance, place

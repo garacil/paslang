@@ -1038,6 +1038,7 @@ CORE_UNITS := \
 # project outside this tree (lazlang, for one) can compile against
 # them. Order matters: each one only uses the ones before it.
 LIB_UNITS := \
+	src/lib/ctypes.paslang \
 	src/lib/paslinux.paslang \
 	src/lib/paslib.paslang \
 	src/lib/pasnet.paslang \
@@ -1546,7 +1547,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-shiftxor check-aggregateidentity $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-shiftxor check-aggregateidentity check-external $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
@@ -6470,8 +6471,9 @@ check-foldaway: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 # P754: the variable of a for. What the statement refuses, each with its
 # words, for both machines; and every kind of counter, of end and of set
 # variable it takes, with each flag that changes the way of a loop.
+# A -debug compile implicitly uses pasdebug from LIB_UNITS on both targets.
 .PHONY: check-forvar
-check-forvar: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-forvar: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	for f in \
 	  'ctr_double:the counter of a for is an integer, a Char, a Boolean, an enumeration or a subrange: x is a Real; count with an integer and work x out of it at 10:7' \
@@ -6576,7 +6578,7 @@ check-forgone: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	done
 
 .PHONY: check-reductions
-check-reductions: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-reductions: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_reductions.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/reduction-tests
 
 .PHONY: check-plainfor
@@ -6648,8 +6650,15 @@ check-exclusivecopy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_publishedcopy.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/publishedcopy
 
 .PHONY: check-affinefill
-check-affinefill: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-affinefill: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_affinefill.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/affinefill-tests
+
+.PHONY: check-external check-external-amd64 check-external-arm64
+check-external: check-external-amd64 check-external-arm64
+check-external-amd64: $(OUTDIR)/paslangc libs
+	@python3 -I scripts/check_external.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64) amd64
+check-external-arm64: $(OUTDIR)/paslangc libs-arm64 $(QEMU_A64)
+	@python3 -I scripts/check_external.py $(OUTDIR)/paslangc $(A64DIR) $(QEMU_A64) arm64
 
 .PHONY: check-aggregateidentity
 check-aggregateidentity: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
@@ -6660,7 +6669,7 @@ check-shiftxor: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_shiftxor.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 
 .PHONY: check-orderedsum
-check-orderedsum: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-orderedsum: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_orderedsum.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 
 .PHONY: check-signedtodouble
@@ -6670,7 +6679,7 @@ check-signedtodouble: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 # P772: distinct arm effects, observable assignments, the stepped value,
 # and the code of the measured receive loop on both architectures.
 .PHONY: check-selectjoin
-check-selectjoin: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-selectjoin: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
 	for target in amd64 arm64; do \
 	  units=$(BUILDDIR); runner=; \
@@ -6956,7 +6965,7 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  echo "ok lowestbit $$profile"; \
 	done
 
-check-arm64: check-po $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
+check-arm64: check-po check-external-arm64 $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR) $(QEMU_A64)

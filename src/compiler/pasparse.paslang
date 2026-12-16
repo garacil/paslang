@@ -466,6 +466,8 @@ type
     function CoreLockStmt(E: PExpr; Shared: Boolean; Body: PStmt): PStmt;
     function CoreOnceStmt(E: PExpr; Body: PStmt): PStmt;
     function FindPi(const AName: string): string;
+    procedure AddCLib(const Lib: string);
+    procedure ExternalProc(var Pr: TProc);
     function ParseProcHead: TProc;
     procedure ParseProcBody(var Pr: TProc);
     function WideParam(T: LongInt): Boolean;
@@ -21327,6 +21329,8 @@ begin
       [path, FirstLine(data), AName]));
   if not ParseIface(data, iface) then
     Refuse(ToolFormat('bad compiled interface %1', [path]));
+  if not FIsUnit then
+    for i := 0 to High(iface.CLibs) do AddCLib(iface.CLibs[i]);
   AppendStr(FLoading, AName);
   for i := 0 to High(iface.UsesNames) do
     LoadUnit(iface.UsesNames[i], LinkOnly);
@@ -23100,13 +23104,80 @@ begin
   OutS := ds;
 end;
 
+{ Free Pascal Reference Guide 14.7. Keep the two ELF names case-sensitive.
+  A soname is a single linker argument and a symbol is one assembler token. }
+function CNameOK(const S: string; LibraryName: Boolean): Boolean;
+var i: SizeInt; c: Char;
+begin
+  Result := False;
+  if S = '' then Exit;
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if ((c >= 'A') and (c <= 'Z')) or ((c >= 'a') and (c <= 'z')) or (c = '_') then
+      Continue;
+    if (i > 1) and (((c >= '0') and (c <= '9')) or
+      (LibraryName and ((c = '.') or (c = '-') or (c = '+')))) then Continue;
+    Exit;
+  end;
+  Result := True;
+end;
+
+procedure TParser.AddCLib(const Lib: string);
+var i: SizeInt;
+begin
+  if not CNameOK(Lib, True) then Refuse(ToolText('invalid external library name'));
+  for i := 0 to High(FProg.CLibs) do
+    if FProg.CLibs[i] = Lib then Exit;
+  AppendStr(FProg.CLibs, Lib);
+end;
+
+procedure TParser.ExternalProc(var Pr: TProc);
+var i: SizeInt; lib: string;
+
+  function Literal: string;
+  begin
+    if FTok.Kind <> tkString then Expected(ToolText('a quoted external name'));
+    Result := FTok.Lexeme;
+    FTok := FLex.Next;
+  end;
+
+  procedure CheckType(T: LongInt; ByRef: Boolean);
+  begin
+    if CScalar(TypeOf(T), ByRef) = csInvalid then
+      Refuse(ToolText('external needs a C scalar, a pointer or a record by reference'));
+    if ByRef and (TypeOf(T).Kind = tykBoolean) then
+      Refuse(ToolText('use CBool for a C boolean passed by reference'));
+  end;
+
+begin
+  if (FNest <> 0) or (Pr.ClassTyp <> 0) or Pr.IsCtor or Pr.InPlace or Pr.Safe or FSafeAll then
+    Refuse(ToolText('external needs an ordinary top-level routine outside safe code'));
+  for i := 0 to High(Pr.Params) do CheckType(Pr.Params[i].Typ, Pr.Params[i].ByRef);
+  if Pr.IsFunc then CheckType(Pr.RetTyp, False);
+  FTok := FLex.Next;
+  lib := Literal;
+  AddCLib(lib);
+  Pr.CSymbol := Pr.Name;
+  if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'name') then
+  begin
+    FTok := FLex.Next;
+    Pr.CSymbol := Literal;
+  end;
+  if not CNameOK(Pr.CSymbol, False) then Refuse(ToolText('invalid external function name'));
+  Eat(tkSemi);
+  { An opaque, non-inlinable body for flow analysis and the async PC table.
+    The emitter writes the call in an ordinary checked Pascal frame. }
+  Pr.Body := NewStmt(skAsm);
+end;
+
 function TParser.ParseProcHead: TProc;
 var
   pr: TProc;
   names, pats: array of string;
   nn, i, n, oi: SizeInt;
   t, saveScope: LongInt;
-  byref, isconst, seenDef, eqm: Boolean;
+  byref, isconst, seenDef, eqm, ccall: Boolean;
   dv: Int64;
   ds: string;
   args: TExprArray;
@@ -23296,6 +23367,7 @@ begin
     Exit;
   end;
   Eat(tkSemi);
+  ccall := False;
   while (FTok.Kind = tkIdent) and
     (SameId(FTok.Lexeme, 'nostackframe') or SameId(FTok.Lexeme, 'inline') or
      SameId(FTok.Lexeme, 'cdecl') or SameId(FTok.Lexeme, 'overload')) do
@@ -23304,18 +23376,24 @@ begin
       pr.IsOver := True;
     if SameId(FTok.Lexeme, 'inline') then
       pr.InPlace := True;
+    if SameId(FTok.Lexeme, 'cdecl') then ccall := True;
     FTok := FLex.Next;
     if FTok.Kind = tkSemi then
       FTok := FLex.Next;
   end;
-  if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'forward') then
+  if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'external') then
+  begin
+    if not ccall then Refuse(ToolText('declare cdecl before external'));
+    ExternalProc(pr);
+  end
+  else if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'forward') then
   begin
     FTok := FLex.Next;
     if FTok.Kind = tkSemi then
       FTok := FLex.Next;
     pr.IsFwd := True;
   end;
-  if FTok.Kind = tkAsm then
+  if (pr.Body = nil) and (FTok.Kind = tkAsm) then
   begin
     FTok := FLex.Next;
     if FTok.Kind = tkSemi then
@@ -26886,6 +26964,7 @@ begin
     end;
     FProg.Procs[pidx].Params := pr.Params;
     FProg.Procs[pidx].IsFwd := False;
+    FProg.Procs[pidx].CSymbol := pr.CSymbol;
     if pr.InPlace then
       FProg.Procs[pidx].InPlace := True;
     ApplyParams(pr.Name, pr.Params);
@@ -29886,7 +29965,7 @@ begin
           begin
             pr := ParseProcHead;
             pr.InIface := True;
-            pr.Body := nil;
+            if pr.CSymbol = '' then pr.Body := nil;
             { the unit's routine hides a used unit's names (P158) }
             HideUnitNames(pr.Name, 'p', pr.Params, '');
             OwnDup(pr.Name, 'p');

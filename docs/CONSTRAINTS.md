@@ -5,8 +5,8 @@ Code that violates this file is wrong. Do not add “just one exception”.
 1. **New language, new compiler.** The language follows Object Pascal. The runtime follows Go's scheduler design.
 2. **Targets:** GNU/Linux amd64 and arm64 only. Nothing 32-bit. No 8086, no i386, no JVM, no ObjC.
 3. **GNU/Linux, kernel ≥ 6.13.** `MADV_GUARD_INSTALL` is required. `EINVAL` is a hard error. No `mprotect(PROT_NONE)` dual path. No `#ifdef` for 5.x / 6.1 / 6.12.
-4. **No C libraries in v1.** No `.h`, no `importc`, no cgo, no libclang. Syscalls are owned by the runtime. FFI may return later; until then user code does not call libc.
-5. **A pasroutine runs on a worker thread.** The runtime uses the Linux `clone` system call to create workers. Each worker can run many pasroutines.
+4. **Static by default.** The compiler, bootstrap and standard units require no C runtime. Only explicit `cdecl; external` declarations select GNU/Linux shared libraries. The compiler reads Pascal declarations and emits the ABI bridge itself. No C headers, cgo, libclang or C helper enter a product build. The runtime owns its syscalls.
+5. **A pasroutine runs on a worker thread.** Static programs use Linux `clone`. Programs that declare external functions use pthreads for independent libc thread state. Each worker can run many pasroutines.
 6. **Every compiled function talks to the scheduler.** Prologue: stackguard / `morestack`, except a wrapper whose body is only `Result := Syscall(...)`, which must not grow or be preempted in the middle of the call (TYPES.md). `g` in r14 (amd64) / x28 (arm64).
 7. **IO must preserve scheduler capacity.** Pollable waits park G; a necessarily blocking kernel call releases its P centrally so other Ms can run it. A raw blocking `write` that pins the P does not ship. This applies to every unit and API, not a SysUtils adapter. Ownership and synchronization of shared mutable resources remain explicit.
 8. **Golden rule: the compiler must be compilable by itself.** Compiler sources are **`.paslang`**, written in the same Pascal we implement (Go-shaped engine underneath). A feature the compiler uses, paslangc must eventually compile. No dialect the product cannot parse. `bin/paslangc` is built by an earlier `paslangc` of `BOOT_MIN` or later (the installed one, else `bin/`), then again by itself (Makefile `stage`), as Go builds itself with an earlier Go; on a machine with none, from the seed in `bootstrap/`, the assembly paslangc writes for itself, which GNU `as` and `ld` build (`scripts/bootstrap_seed.py`, P262). Free Pascal supplies a language reference. Some development tests compile Go programs to check the results of paslang programs.
@@ -51,8 +51,7 @@ not the spec. We do **not** invent a smaller language and call it Pascal.
 
 All seven are done.
 
-**Still out of the product (not Pascal features):** C FFI for now,
-Windows, macOS, 32-bit. The collector (P95, `GC.md`, decided
+**Still outside the product** are Windows, macOS, 32-bit. The collector (P95, `GC.md`, decided
 2026-09-26) exists: it scanned stacks conservatively first (1.0.58) and
 reads compiled frames by the stack maps the compiler writes at every
 call since 1.0.60 (P95c), the runtime's own frames word by word. The
