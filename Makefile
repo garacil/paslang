@@ -208,6 +208,9 @@ GOLDEN_A64 += hmacstream
 # P678: RFC vectors, exact-byte boundaries and per-routine roots.
 GOLDEN += pbkdf2 pbkdf2bytes pbkdf2routines pbkdf2args
 GOLDEN_A64 += pbkdf2 pbkdf2bytes pbkdf2routines pbkdf2args
+# P850: ordinary routine lookup after the innermost with operands.
+GOLDEN += withcalls
+GOLDEN_A64 += withcalls
 # P172: with on an object.
 GOLDEN += withobj
 GOLDEN_A64 += withobj
@@ -2703,12 +2706,13 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	  done; \
 	  grep -qF 'R is a const parameter: a closure in a with may not change it at line 12' $(BUILDDIR)/withbad_constcapture-$$target.err; \
 	  grep -qF 'R is a var parameter of Capture, which has a closure inside' $(BUILDDIR)/withbad_varcapture-$$target.err; \
-	  for n in intwith strictwith unknownwith; do \
+	  for n in intwith required strictwith unknownwith; do \
 	    if $(OUTDIR)/paslangc -target $$target -o $(BUILDDIR)/withbad_$$n-$$target testdata/withbad/$$n.paslang >$(BUILDDIR)/withbad_$$n-$$target.err 2>&1; then \
 	      echo "$$n should fail"; exit 1; \
 	    fi; \
 	  done; \
 	  grep -qF 'Integer has no members: with takes a record or an object at 11:8' $(BUILDDIR)/withbad_intwith-$$target.err; \
+	  grep -qF 'wrong number of arguments for Need at 11:18' $(BUILDDIR)/withbad_required-$$target.err; \
 	  grep -qF 'Hidden is strict private to TSecret at 21:5' $(BUILDDIR)/withbad_strictwith-$$target.err; \
 	  grep -qF 'unknown identifier M at 16:5' $(BUILDDIR)/withbad_unknownwith-$$target.err; \
 	done; \

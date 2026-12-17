@@ -4001,6 +4001,15 @@ record's fields, methods and properties before names around it.
 `testdata/recmeth.paslang` and `testdata/units/recuse.paslang` exercise
 these operations, including records exported by a compiled unit.
 
+Inside `with`, the compiler looks for a member on each operand from
+last to first. If none matches, ordinary name lookup continues. For
+example, in `with Row do begin Reset; A := ReadValue end`, `Reset` can
+be an outer procedure and `ReadValue` an outer function. Parentheses
+are optional when the call needs no explicit arguments. Overloads and
+default arguments work as they do outside the statement. A field named
+`ReadValue` on `Row` takes precedence over that function. See
+`testdata/withcalls.paslang`.
+
 `with E do` evaluates `E` exactly once, even for an empty body. For a
 variable, indexed element or dereference it saves that place's address;
 for a function result it saves a record of its own. Thus `with a[Next]
