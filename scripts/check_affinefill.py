@@ -27,6 +27,14 @@ def expected():
     yield seed
 
     yield from words(7, range(4), MASK)
+    seed = (1 << 63) - 1
+    for i in range(-2, 2):
+        seed = (seed * 65539 + i + 257) & 0x1ffff
+        yield seed
+    last = list(words(-1, range(4), MASK))[-1]
+    yield last
+    yield from words(13, range(3), MASK)
+    yield last
     idx = range(17)
     ordinary = list(words(12, idx, MASK))
     aliased = ordinary.copy()
@@ -47,6 +55,22 @@ def expected():
         seed = checked[i] = seed * 33 + i + 17
     yield from checked
     yield from words(37, range(BOTTOM, BOTTOM + 64), MASK)
+    yield from words(-(1 << 63), range(4), MASK)
+
+
+def check_leaf(assembly, arm, vector):
+    for name in ('shortfill', 'shiftedfill'):
+        code = re.search(rf'^p_f\.0_\d+_{name}:\n(.*?)^\s*\.cfi_endproc', assembly, re.M | re.S)[1]
+        if re.search(r'^  (?:call|bl?|j\w+|b\.\w+) ', code, re.M):
+            raise ValueError(f'{name}: expected a straight-line leaf')
+        if arm:
+            if 'mla v2.4s' not in code or code.count('stp q0, q1, [x0]') != 1:
+                raise ValueError(f'{name}: missing four widened NEON results')
+        elif vector:
+            if 'vpmulld' not in code or code.count('vmovdqu %ymm0, (%rdi)') != 1:
+                raise ValueError(f'{name}: missing 32-byte AVX2 store')
+        elif len(re.findall(r'movq %rax, (?:0|8|16|24)\(%rdi\)', code)) != 4:
+            raise ValueError(f'{name}: missing four scalar stores')
 
 
 def check_shape(assembly, arm):
@@ -78,14 +102,17 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     want = [str(x) for x in expected()]
     store_line = SOURCE.read_text().splitlines().index('    data[i] := seed;') + 1
+    partial_line = SOURCE.read_text().split('procedure Partial(')[0].count('\n') + 1
+    partial_line = SOURCE.read_text().splitlines().index('    data[i] := seed;', partial_line) + 1
     env = dict(os.environ, PASLANG_MAXPROCS='1')
     # Check AVX2 selection even when the host only executes the base ISA.
     v3 = build / 'amd64-v3'
     subprocess.run([compiler, '-target', 'amd64', '-cpu', 'v3', '-inline', '0',
                     '-Fu', native_units, '-o', v3, SOURCE], check=True)
     asm = v3.with_suffix('.s').read_text()
+    check_leaf(asm, False, True)
     for name in ('fill', 'other', 'asyncfill', 'cooperative', 'aliased', 'holes',
-                 'shortfill', 'narrow', 'unsignedfill', 'beforeupdate', 'checked'):
+                 'keepseed', 'partial', 'narrow', 'unsignedfill', 'beforeupdate', 'checked'):
         code = re.search(rf'^p_f\.0_\d+_{name}:\n(.*?)^\s*\.cfi_endproc', asm, re.M | re.S)[1]
         grouped = name in ('fill', 'other', 'asyncfill', 'cooperative')
         if ('vpmulld' in code) != grouped:
@@ -113,8 +140,13 @@ def main():
                 error = f'index {index} out of range [{BOTTOM}..{TOP}] at line {store_line}'
                 if result.returncode != 1 or error not in result.stderr:
                     raise ValueError(f'{binary} {arg}: expected {error}, got {result.stderr}')
+            result = subprocess.run([*run, 'partial'], capture_output=True, text=True, timeout=60, env=env)
+            if result.returncode != 1 or f'index 4 out of range [0..3] at line {partial_line}' not in result.stderr:
+                raise ValueError(f'{binary}: lost dynamic bounds check, got {result.stderr}')
             if mode == 'ordinary':
-                check_shape(binary.with_suffix('.s').read_text(), arm)
+                assembly = binary.with_suffix('.s').read_text()
+                check_leaf(assembly, arm, 'vpmulld' in assembly)
+                check_shape(assembly, arm)
             print(f'ok affine fills {target}/{cpu}/{mode}', flush=True)
 
 

@@ -1041,7 +1041,7 @@ type
     function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym): Boolean;
     procedure EmitByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string);
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
-    function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
+    function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill; FixedLeaf: Boolean): Boolean;
     procedure AffineVectors(const F: TAffineFill; const T: TAffineTable; StepPower: Int64; const Cursor, Scalar, Finish: string);
     procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
     function ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Shift: LongInt): Boolean;
@@ -1423,6 +1423,8 @@ type
     function LeafE(E: PExpr; const Par: TStrArray): Boolean;
     function LeafProc(const Pr: TProc; out St: PStmt): Boolean;
     procedure LeafReg(const N, R: string; Dw: LongInt; const Proc, EndLab: string);
+    function AffineLeaf(const Pr: TProc; out F: TAffineFill): Boolean;
+    procedure EmitAffineLeaf(const Pr: TProc; const F: TAffineFill);
     procedure EmitLeaf(const Pr: TProc; St: PStmt);
     function ChainQuiet(E: PExpr): Boolean;
     function RightReads(E: PExpr; const R: string): Boolean;
@@ -14641,7 +14643,7 @@ end;
 { Match source-width integer arithmetic on a private seed, followed by
   exactly one store at the ascending counter. A cast, checked operation,
   non-contiguous mask or unproved array index uses the original body. }
-function TEmitter.AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill): Boolean;
+function TEmitter.AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill; FixedLeaf: Boolean): Boolean;
 var
   update, putSt: PStmt;
   e, index: PExpr;
@@ -14658,7 +14660,8 @@ begin
   if (update = nil) or (update^.Kind <> skAssign) or (update^.Track <> '') or
     (update^.Dest = nil) or (update^.Dest^.Kind <> ekVar) or (update^.Dest^.Typ <> TyInteger) or
     not TryFindSym(update^.Dest^.Name, F.Seed) or (F.Seed.Typ <> TyInteger) or
-    (F.Seed.Reg = '') or (F.Seed.Reg = Ctr.Reg) or F.Seed.Global or F.Seed.ByRef or
+    ((not FixedLeaf) and ((F.Seed.Reg = '') or (F.Seed.Reg = Ctr.Reg))) or
+    SameSym(F.Seed.Name, Ctr.Name) or F.Seed.Global or F.Seed.ByRef or
     F.Seed.Boxed or (F.Seed.Up <> 0) or LocAddrTaken(F.Seed.Name) then Exit;
   if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') or
     (putSt^.E = nil) or (putSt^.E^.Kind <> ekVar) or (putSt^.E^.Typ <> TyInteger) or
@@ -14672,8 +14675,10 @@ begin
   index := F.Elem^.R;
   if (td.Elem <> TyInteger) or (td.Hi - td.Lo < 3) or IsDyn(base.Typ) or
     (index = nil) or (index^.Kind <> ekVar) or (index^.Typ <> TyInteger) or
-    not SameSym(index^.Name, Ctr.Name) or not IndexInRange(index, td.Lo, td.Hi) or
-    not OrdSimple(F.Elem, 0) then Exit;
+    not SameSym(index^.Name, Ctr.Name) then Exit;
+  { AffineLeaf proves both bounds and uses the incoming array pointer. }
+  if not FixedLeaf and (not IndexInRange(index, td.Lo, td.Hi) or
+    not OrdSimple(F.Elem, 0)) then Exit;
   e := update^.E;
   if (e = nil) or (e^.Kind <> ekBin) or (e^.Typ <> TyInteger) or (e^.Bin <> boAnd) or
     (e^.R^.Kind <> ekInt) then Exit;
@@ -15473,7 +15478,7 @@ begin
     FProvOn := True;
     packedFold := ArrayReduction(S, vs, elem, sum, foldOp, foldShift);
     ordered := (not packedFold) and OrderedSum(S, vs, elem, sum);
-    affine := AffineFill(S, vs, recurrence);
+    affine := AffineFill(S, vs, recurrence, False);
     FProvOn := False;
     proofs := FProv;
     FProv := nil;
@@ -45012,6 +45017,143 @@ begin
     end;
 end;
 
+{ One complete group, no back edge. The only observable effect must be
+  the four stores. The incoming seed is private and the counter dies here.
+  Match both a literal limit and HoistLimit's temporary for High(array).
+  No evaluation of a receiver or of a dynamic bound may disappear. }
+function TEmitter.AffineLeaf(const Pr: TProc; out F: TAffineFill): Boolean;
+var
+  s, limit: PStmt;
+  ctr: TSym;
+  td: TTypeDef;
+  i: SizeInt;
+begin
+  Result := False;
+  if (Length(Pr.Params) <> 2) or (Pr.Nest <> 0) or Pr.IsFunc or Pr.IsCtor or
+    Pr.RecCtor or HasSelf(Pr) or Pr.Boxing or (Length(Pr.Shared) <> 0) or
+    (Length(Pr.Pins) <> 0) or FRtUnit or not Pr.Params[0].ByRef or
+    Pr.Params[0].IsConst or (TKind(Pr.Params[0].Typ) <> tykArray) or
+    Pr.Params[1].ByRef or (Pr.Params[1].Typ <> TyInteger) then Exit;
+  td := FTypes[Pr.Params[0].Typ];
+  if (td.Hi - td.Lo <> 3) or (td.Elem <> TyInteger) then Exit;
+  s := Pr.Body;
+  while (s <> nil) and (s^.Kind = skBlock) and (Length(s^.Stmts) = 1) do
+    s := s^.Stmts[0];
+  limit := nil;
+  if (s <> nil) and (s^.Kind = skBlock) and (Length(s^.Stmts) = 2) then
+  begin
+    limit := s^.Stmts[0];
+    if (limit = nil) or (limit^.Kind <> skAssign) or (limit^.Track <> '') or
+      (limit^.Dest = nil) or (limit^.Dest^.Kind <> ekVar) or
+      (Copy(limit^.Dest^.Name, 1, 7) <> 'for.lim') or (limit^.E = nil) or
+      (limit^.E^.Kind <> ekCall) or (limit^.E^.Name <> 'rt_high') or
+      (Length(limit^.E^.Args) <> 1) or (limit^.E^.Args[0]^.Kind <> ekVar) or
+      not SameSym(limit^.E^.Args[0]^.Name, Pr.Params[0].Name) then Exit;
+    s := s^.Stmts[1];
+  end;
+  if (s = nil) or (s^.Kind <> skFor) or (s^.E = nil) or (s^.E^.Kind <> ekInt) or
+    (s^.E^.Num <> td.Lo) or (s^.E2 = nil) or not TryFindSym(s^.Name, ctr) or
+    (Length(Pr.Locals) <> 1 + Ord(limit <> nil)) or
+    not SameSym(Pr.Locals[0].Name, ctr.Name) then Exit;
+  if limit = nil then
+  begin
+    if (s^.E2^.Kind <> ekInt) or (s^.E2^.Num <> td.Hi) then Exit;
+  end
+  else if (s^.E2^.Kind <> ekVar) or not SameSym(s^.E2^.Name, limit^.Dest^.Name) or
+    not SameSym(Pr.Locals[1].Name, limit^.Dest^.Name) then Exit;
+  for i := 0 to High(Pr.Locals) do
+    if (Pr.Locals[i].Typ <> TyInteger) or (Pr.Locals[i].Init <> '') then Exit;
+  for i := 0 to High(FProgProcs) do
+    if FProgProcs[i].ParentSym = Pr.Sym then Exit;
+  Result := AffineFill(s, ctr, F, True) and
+    SameSym(F.Seed.Name, Pr.Params[1].Name) and
+    SameSym(F.Elem^.L^.Name, Pr.Params[0].Name);
+end;
+
+{ As in Go's ssa/_gen/AMD64.rules for nested MULLconst, compose the
+  affine steps at compile time. Reduction modulo a power of two commutes
+  with both operations, including a wrapped source product. AVX2 keeps
+  every odd dword zero to store full Integers without a widening shuffle.
+  Arm ARM C7.2.239 and C7.2.457 give the same residues by MLA and UXTL.
+  Both arguments remain in their incoming registers throughout. }
+procedure TEmitter.EmitAffineLeaf(const Pr: TProc; const F: TAffineFill);
+var
+  stepPower, bias, first: Int64;
+  j: LongInt;
+  t: TAffineTable;
+  tab, item, finish: string;
+begin
+  stepPower := 1;
+  bias := 0;
+  first := FTypes[F.Elem^.L^.Typ].Lo;
+  for j := 0 to 3 do
+  begin
+    stepPower := (stepPower * F.Multiplier) and F.Mask;
+    bias := (bias * F.Multiplier + ((first + j) and F.Mask) + F.Bias) and F.Mask;
+    t.Factor[j] := stepPower;
+    t.Offset[j] := bias;
+  end;
+  finish := Lab;
+  Line('  .cfi_startproc');
+  if FArm then
+  begin
+    LeafReg(Pr.Params[0].Name, 'x0', 0, Pr.Sym, finish);
+    LeafReg(Pr.Params[1].Name, 'x1', 1, Pr.Sym, finish);
+  end
+  else
+  begin
+    LeafReg(Pr.Params[0].Name, 'rdi', 5, Pr.Sym, finish);
+    LeafReg(Pr.Params[1].Name, 'rsi', 4, Pr.Sym, finish);
+  end;
+  EmitLoc(F.Elem^.PosLine);
+  if FArm or HasFeat(CpuFeatBit('avx2', False)) then
+  begin
+    tab := Lab;
+    Line('.pushsection .rodata.' + Pr.Sym + ',"a"');
+    if FArm then item := '  .long ' else item := '  .quad ';
+    Line('  .p2align 5');
+    Line(tab + ':');
+    for j := 0 to 3 do Line(item + IntToStr(t.Factor[j]));
+    for j := 0 to 3 do Line(item + IntToStr(t.Offset[j]));
+    for j := 0 to 3 do Line(item + IntToStr(F.Mask));
+    Line('.popsection');
+    if FArm then
+    begin
+      Line('  adrp x2, ' + tab);
+      Line('  add x2, x2, :lo12:' + tab);
+      Line('  dup v0.4s, w1');
+      Line('  ldp q1, q2, [x2]');
+      Line('  ldr q3, [x2, #32]');
+      Line('  mla v2.4s, v0.4s, v1.4s');
+      Line('  and v2.16b, v2.16b, v3.16b');
+      Line('  uxtl v0.2d, v2.2s');
+      Line('  uxtl2 v1.2d, v2.4s');
+      Line('  stp q0, q1, [x0]');
+    end
+    else
+    begin
+      Line('  vmovd %esi, %xmm0');
+      Line('  vpbroadcastd %xmm0, %ymm0');
+      Line('  vpmulld ' + tab + '(%rip), %ymm0, %ymm0');
+      Line('  vpaddd ' + tab + '+32(%rip), %ymm0, %ymm0');
+      Line('  vpand ' + tab + '+64(%rip), %ymm0, %ymm0');
+      Line('  vmovdqu %ymm0, (%rdi)');
+      Line('  vzeroupper');
+    end;
+  end
+  else
+    for j := 0 to 3 do
+    begin
+      Line('  imull $' + IntToStr(t.Factor[j]) + ', %esi, %eax');
+      if t.Offset[j] <> 0 then Line('  addl $' + IntToStr(t.Offset[j]) + ', %eax');
+      Line('  andl $' + IntToStr(F.Mask) + ', %eax');
+      Line('  movq %rax, ' + IntToStr(8 * j) + '(%rdi)');
+    end;
+  Line('  ret');
+  Line(finish + ':');
+  Line('  .cfi_endproc');
+end;
+
 { A leaf's body (P288): its parameters stay in the registers they came
   in (DWARF 5, 4 and 1 for rdi, rsi and rdx; 0 to 7 for x0 to x7), where
   the debugger reads them; the expression is worked out in the pool past
@@ -46974,7 +47116,8 @@ var
   savedTD: array of LongInt;
   savedTR: array of Boolean;
   loc0, loc1: SizeInt;
-  leaf, flat: Boolean;
+  leaf, flat, shortFill: Boolean;
+  recurrence: TAffineFill;
   lst: PStmt;
   ck0, ck1, ms0: SizeInt;
   savedSel: PStmt;
@@ -47217,6 +47360,7 @@ begin
   end;
   FLocAddr := FAddrNames;
   FAddrNames := savedAddr;
+  shortFill := (not sysw) and (not leaf) and AffineLeaf(Pr, recurrence);
   FScratchOff := -LongInt(slot);
   FFrameSym := '.Lfr' + Pr.Sym;
   if sysw then
@@ -47240,7 +47384,7 @@ begin
   CpuNote(Pr.Sym, FCpuSet, FTune);
   { arm64: every routine on 32 bytes (P267; the runtime's in Line, and
     why not amd64 there) }
-  if FArm then
+  if FArm or shortFill then
     Line('  .p2align 5');
   FOwnSec := Pr.Sym;
   FDbgFn := Pr.Sym;
@@ -47259,12 +47403,14 @@ begin
   FAsyncFrom := '';
   { a routine that calls nothing, every variable in a register and no
     frame (P296) }
-  flat := (not sysw) and (not leaf) and FlatProc(Pr) and EmitFlat(Pr);
+  flat := shortFill or ((not sysw) and (not leaf) and FlatProc(Pr) and EmitFlat(Pr));
   if (not sysw) and (not leaf) and (not flat) then
     EmitStackCheck(Pr.Sym, FFrameSym);
   ck1 := FLen;
   if leaf then
     EmitLeaf(Pr, lst)
+  else if shortFill then
+    EmitAffineLeaf(Pr, recurrence)
   else if flat then
   else if FArm then
   begin

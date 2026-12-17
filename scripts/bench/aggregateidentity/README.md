@@ -224,3 +224,38 @@ reset across calls, forced stack growth and collection. Escaping pointers,
 other readers, aliases, recursive and indirect calls, worker launches
 and exceptional control flow exercise ordinary heap allocation. It
 also verifies unaligned constant fills through the 512-byte boundary.
+
+## Four-word fills on December 17, 2026
+
+Change only the width constant from 64 to 4 in each identity source.
+Build as above and run `phases 65536` with both runtime limits set to 1.
+The programs fill batches of 128 rows and score them in a separate
+interval. All three printed `65536 410648583`. The table gives only the
+fill interval in milliseconds, with medians and first and third quartiles.
+
+The Ryzen 9 5950X ran each program on CPU 10 with its sibling idle.
+Each series used two warm-ups and 24 balanced rounds in shuffled order.
+The first two included the preceding compiler. Two further series used
+only the current builds. All used x86-64-v3, Go 1.27.5 and Rust 1.100.1
+with LLVM 23.1.7.
+
+| Series | Before | paslang | Rust | Go |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.389 (0.383–0.397) | 0.161 (0.153–0.165) | 0.168 (0.167–0.173) | 0.325 (0.310–0.335) |
+| 2 | 0.393 (0.385–0.404) | 0.154 (0.152–0.165) | 0.168 (0.167–0.168) | 0.328 (0.317–0.343) |
+| 3 | — | 0.157 (0.153–0.164) | 0.168 (0.167–0.172) | 0.325 (0.317–0.336) |
+| 4 | — | 0.159 (0.153–0.163) | 0.168 (0.167–0.175) | 0.327 (0.311–0.339) |
+
+Rust folds the four steps into independent expressions and packs their
+results. Go retains a counted loop. The paslang compiler now computes
+each coefficient and offset at compile time. AVX2 evaluates all four
+expressions together, leaving the high half of each word zero for a
+single 32-byte store. For this input the older grouped loop spends more
+time preparing the run than computing its one group.
+
+The optimization requires a complete fixed four-word fill with a private
+seed. A dynamic bound or an observable final seed still needs the ordinary
+loop machinery. The longer controls took 0.957–0.958 ms for 64 words,
+1.132–1.134 ms for 67 words and 1.292–1.294 ms for 1,027 words (4,096
+rows for the last control). Their quartiles overlapped the preceding
+build. The arm64 runs under QEMU checked results only.
