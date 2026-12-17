@@ -333,6 +333,28 @@ def check_parallel(argv, pmd):
                 p.communicate(timeout=5)
 
 
+def check_private(compiler, units, launch, work, target):
+    for mode in ('ordinary', 'checkptr', 'debug'):
+        image = work / f'{target}-private-{mode}'
+        flags = [] if mode == 'ordinary' else ['-' + mode]
+        subprocess.run([compiler, '-target', target, '-cpu', 'base', '-inline', '0',
+                        *flags, '-Fu', units, '-o', image, 'testdata/privatepages.paslang'],
+                       check=True, timeout=90)
+        asm = image.with_suffix('.s').read_text()
+        for name in ('batch', 'changing', 'publish'):
+            code = re.search(rf'^p_f\.0_\d+_{name}:\n(.*?)^\s*\.cfi_endproc', asm, re.M | re.S)[1]
+            eligible = mode == 'ordinary' and name == 'batch'
+            if ('_scopedcopies' in code) != eligible or ('_releasecopies' in code) != eligible:
+                raise RuntimeError(f'{image}: incorrect lifetime for {name}')
+            if 'rt_strcopy' not in code:
+                raise RuntimeError(f'{image}: lost the ordinary copy path in {name}')
+        env = dict(os.environ, PASLANG_MAXPROCS='1', PASLANG_GCVERIFY='1', PASLANG_GCPOISON='1')
+        args = ['scoped'] if mode == 'ordinary' else []
+        run = subprocess.run([*launch, image, *args], env=env, capture_output=True, timeout=60)
+        if (run.returncode, run.stdout, run.stderr) != (0, b'ok private copies\n', b''):
+            raise RuntimeError(f'{image}: private copies failed, {run}')
+
+
 def check(compiler, sdk, work, qemu, pmd):
     source = work / 'heapusage.paslang'
     source.write_text(PROGRAM.replace('PMD_BYTES', str(pmd)))
@@ -341,6 +363,7 @@ def check(compiler, sdk, work, qemu, pmd):
     timer_source = work / 'timerusage.paslang'
     timer_source.write_text(TIMER_PROGRAM)
     for target, units, launch in (('amd64', sdk, []), ('arm64', sdk / 'a64', [str(qemu)])):
+        check_private(compiler, units, launch, work, target)
         for cpu in ('base', 'native' if target == 'amd64' else 'max'):
             parallel = work / f'{target}-parallel-{cpu}'
             subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
@@ -350,6 +373,9 @@ def check(compiler, sdk, work, qemu, pmd):
             subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
                             '-o', pages, 'scripts/bench/readplace/lifetime/pages/pages.paslang'],
                            check=True, timeout=90)
+            asm = pages.with_suffix('.s').read_text()
+            if '_scopedcopies' not in asm or '_releasecopies' not in asm:
+                raise RuntimeError(f'{pages}: missing private storage or cleanup')
             for size, workers, score in ((65539, 4, 33658112), (65539, 1, 33655808),
                                          (65535, 4, 33656064), (65535, 1, 33653760),
                                          (0, 4, None), (65539, 3, None)):

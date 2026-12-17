@@ -8809,4 +8809,72 @@ begin
   end;
 end;
 
+{ Compiler-private backing for a complete pass of non-escaping copies.
+  The local descriptor and the compiler's finally own the entire region.
+  Its only pointers are to its own bytes. Neither a traced object nor an
+  alias can retain one. Charge mapped bytes under the same cap as MapMore
+  and release them with the mapping, as Go runtime/mem.go sysAlloc and
+  sysFree do. The normal allocator handles short and irregular groups. }
+function ScopedCopies(Descriptor: Pointer; Count: Integer; const Source: string; Requested: Integer): Integer;
+const
+  MaxBytes = 16 * MapStep;
+var
+  h0, n, stride, bytes, base, slot, item, i: Integer;
+begin
+  Result := 0;
+  h0 := GcHeapState;
+  if (h0 = 0) or (Count < 2) or (Requested < 4096) then Exit;
+  n := Length(Source);
+  if n > Requested then n := Requested;
+  if (n < 4096) or (n >= MaxBytes) then Exit;
+  stride := (n + 64) and (-64);
+  if Count > MaxBytes div (stride + 16) then Exit;
+  bytes := ((stride + 16) * Count + 4095) and (-4096);
+  if bytes < MapStep div 4 then Exit;
+  SpinLock(PInt(h0 + HLock));
+  if RdW(h0 + HMapped) + bytes > RdW(h0 + HCap) then
+  begin
+    SpinUnlock(PInt(h0 + HLock));
+    Exit;
+  end;
+  AtomicAdd(PInt(h0 + HMapped), bytes);
+  SpinUnlock(PInt(h0 + HLock));
+  base := SysMmap(0, bytes, 3, 34);
+  if MapFailed(base) then
+  begin
+    AtomicAdd(PInt(h0 + HMapped), -bytes);
+    Exit;
+  end;
+  { Fully populated private mapping only. MAP_ANONYMOUS supplies a
+    zero ownership byte for each string. No advice on the sparse heap. }
+  if bytes >= -MHugePageMask then SysMadvise(base, bytes, AdviseHugePage);
+  slot := base;
+  item := base + Count * 16;
+  for i := 1 to Count do
+  begin
+    Move(Source[1], PByte(item + 1)^, n);
+    WrW(slot, item + 1);
+    WrW(slot + 8, n);
+    Inc(slot, 16);
+    Inc(item, stride);
+  end;
+  WrW(Integer(Descriptor), base);
+  WrW(Integer(Descriptor) + 8, Count);
+  WrW(Integer(Descriptor) + 16, Count);
+  Result := bytes;
+end;
+
+procedure ReleaseCopies(Descriptor: Pointer; Bytes: Integer);
+var base: Integer;
+begin
+  base := RdW(Integer(Descriptor));
+  WrW(Integer(Descriptor), 0);
+  WrW(Integer(Descriptor) + 8, 0);
+  WrW(Integer(Descriptor) + 16, 0);
+  { Release in the owning worker. Linux madvise(2) MADV_DONTNEED lets
+    different workers drop their private pages before removing the VMAs. }
+  SysMadvise(base, Bytes, AdviseDontNeed);
+  if SysMunmap(base, Bytes) = 0 then AtomicAdd(PInt(GcHeapState + HMapped), -Bytes);
+end;
+
 end.

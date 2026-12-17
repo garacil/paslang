@@ -175,6 +175,8 @@ type
     function CopyCount(E, Src: PExpr): Boolean;
     function StringRead(E: PExpr; const N: string): Boolean;
     function ExclusiveCopies(S: PStmt; const N: string; var Sites: TStmtArray): Boolean;
+    function ReadOnlyRows(S: PStmt; const N: string): Boolean;
+    procedure ScopeCopies(Body: PStmt);
     procedure ReuseCopies(Body: PStmt);
     function NameUses(E: PExpr; const N: string): LongInt;
     function SafeArg(E: PExpr): Boolean;
@@ -3913,6 +3915,132 @@ begin
   site^ := branch^;
 end;
 
+{ Only the length and loaded bytes of a private row may leave this
+  scope. Reject writes, addresses, calls receiving the descriptor and
+  statements with implicit destinations. A select has separate children
+  and a receive may bind directly to a variable. }
+function TOpt.ReadOnlyRows(S: PStmt; const N: string): Boolean;
+var i: SizeInt;
+begin
+  if S = nil then Exit(True);
+  if (S^.Kind in [skAsm, skTry, skSelect, skWith, skForIn]) or
+    SameId(S^.Name, N) or (S^.Name = 'rt_dumplocs') or
+    (NameUses(S^.Dest, N) + NameUses(S^.E2, N) <> 0) then Exit(False);
+  if NameUses(S^.E, N) <> 0 then
+    if (S^.Kind <> skAssign) or not ArrayObservation(S^.E, N, '') then Exit(False);
+  for i := 0 to High(S^.Args) do
+    if NameUses(S^.Args[i], N) <> 0 then Exit(False);
+  if not ReadOnlyRows(S^.ThenSt, N) or not ReadOnlyRows(S^.ElseSt, N) or
+    not ReadOnlyRows(S^.Body, N) then Exit(False);
+  for i := 0 to High(S^.Stmts) do if not ReadOnlyRows(S^.Stmts[i], N) then Exit(False);
+  for i := 0 to High(S^.Arms) do if not ReadOnlyRows(S^.Arms[i].Body, N) then Exit(False);
+  Result := True;
+end;
+
+{ A complete ascending pass of independent Copy operations into a fresh
+  dynamic array. Like Go's escape/assign.go, reason about the destination
+  before moving storage out of the traced heap. No application address
+  may refer to a descriptor or character after the last read. As with
+  Rust Vec<String> destruction, release the private storage in the
+  producer, including on unwinding. The runtime can decline the whole
+  group, preserving the original allocation and loop in that case. }
+procedure TOpt.ScopeCopies(Body: PStmt);
+var
+  i, j, last, t: LongInt;
+  init, pass, bound, putSt, fallback, choose, region, releaseSt, finish, st: PStmt;
+  dest, count, limit, value, bytes, counter: PExpr;
+  ok: Boolean;
+begin
+  if (Body = nil) or (Body^.Kind <> skBlock) or (Length(Body^.Stmts) < 3) or
+    FProcs[FCur].Boxing or (FProcs[FCur].Nest <> 0) or (Length(FNested[FCur]) <> 0) or
+    (Length(FProcs[FCur].Shared) <> 0) or (Length(FProcs[FCur].Pins) <> 0) then Exit;
+  for i := 0 to High(Body^.Stmts) - 2 do
+  begin
+    init := Body^.Stmts[i];
+    if (init = nil) or (init^.Kind <> skCall) or (init^.Name <> 'rt_setlength') or
+      (Length(init^.Args) <> 2) or (init^.Args[0]^.Kind <> ekAddr) then Continue;
+    dest := init^.Args[0]^.L;
+    count := init^.Args[1];
+    if not PrivateArray(dest, False) or not PrivateInteger(count) then Continue;
+    t := dest^.Typ;
+    if FProg^.Types[t].Hi >= FProg^.Types[t].Lo then Continue;
+    pass := Body^.Stmts[i + 1];
+    if (pass = nil) or (pass^.Kind <> skBlock) or (Length(pass^.Stmts) <> 2) then Continue;
+    bound := pass^.Stmts[0];
+    pass := pass^.Stmts[1];
+    if (pass = nil) or (pass^.Kind <> skFor) or pass^.Down or (pass^.E^.Kind <> ekInt) or
+      (pass^.E^.Num <> 0) or (bound = nil) or (bound^.Kind <> skAssign) or
+      (bound^.Dest = nil) or (bound^.Dest^.Kind <> ekVar) or
+      (Copy(bound^.Dest^.Name, 1, 7) <> 'for.lim') or
+      not Named(pass^.E2, bound^.Dest^.Name) then Continue;
+    limit := bound^.E;
+    if (limit = nil) or (limit^.Kind <> ekBin) or (limit^.Bin <> boSub) or
+      not Named(limit^.L, count^.Name) or (limit^.R^.Kind <> ekInt) or
+      (limit^.R^.Num <> 1) or SameId(pass^.Name, count^.Name) then Continue;
+    counter := NewVar(pass^.Name, TyInteger);
+    if not PrivateInteger(counter) then Continue;
+    putSt := pass^.Body;
+    if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
+      putSt := putSt^.Stmts[0];
+    if (putSt = nil) or (putSt^.Kind <> skAssign) or
+      not StringSlot(putSt^.Dest, dest^.Name, pass^.Name) then Continue;
+    value := putSt^.E;
+    if (value = nil) or (value^.Kind <> ekCall) or (value^.Name <> 'rt_copy') or
+      (Length(value^.Args) <> 3) or not StringLocal(value^.Args[0]) or
+      (value^.Args[1]^.Kind <> ekInt) or (value^.Args[1]^.Num <> 1) or
+      not CopyCount(value^.Args[2], value^.Args[0]) or Named(value^.Args[2], pass^.Name) then Continue;
+    ok := True;
+    last := i + 1;
+    for j := 0 to High(Body^.Stmts) do
+    begin
+      st := Body^.Stmts[j];
+      if (j <> i) and (j <> i + 1) then
+      begin
+        if not ReadOnlyRows(st, dest^.Name) then ok := False;
+        if NamesS(st, dest^.Name) then
+        begin
+          if j < i then ok := False;
+          last := j;
+        end;
+      end;
+    end;
+    if (not ok) or (last <= i + 1) then Continue;
+    Inc(FN);
+    bytes := Hidden('copy.bytes', TyInteger);
+    st := OwnerFlag(bytes, 0);
+    st^.Line := init^.Line;
+    st^.E := NewCall(ProcSym('pasheap', 'ScopedCopies'),
+      [NewAddr(CloneE(dest)), CloneE(count), CloneE(value^.Args[0]), CloneE(value^.Args[2])], TyInteger);
+    fallback := NewStmt(skBlock);
+    AddStmt(fallback, init);
+    AddStmt(fallback, Body^.Stmts[i + 1]);
+    choose := NewStmt(skIf);
+    choose^.E := NewBin(boNe, CloneE(bytes), NewInt(0));
+    choose^.ThenSt := OwnerFlag(counter, 0);
+    choose^.ThenSt^.E := CloneE(limit);
+    choose^.ElseSt := fallback;
+    region := NewStmt(skTry);
+    region^.Line := init^.Line;
+    region^.Name := 'finally';
+    region^.ThenSt := NewStmt(skBlock);
+    AddStmt(region^.ThenSt, choose);
+    for j := i + 2 to last do AddStmt(region^.ThenSt, Body^.Stmts[j]);
+    releaseSt := NewStmt(skCall);
+    releaseSt^.Name := ProcSym('pasheap', 'ReleaseCopies');
+    releaseSt^.Args := [NewAddr(CloneE(dest)), CloneE(bytes)];
+    finish := NewStmt(skIf);
+    finish^.E := CloneE(choose^.E);
+    finish^.ThenSt := releaseSt;
+    region^.ElseSt := NewStmt(skBlock);
+    AddStmt(region^.ElseSt, finish);
+    Body^.Stmts[i] := st;
+    Body^.Stmts[i + 1] := region;
+    for j := last + 1 to High(Body^.Stmts) do Body^.Stmts[j - last + i + 1] := Body^.Stmts[j];
+    SetLength(Body^.Stmts, Length(Body^.Stmts) - (last - i - 1));
+    Exit;
+  end;
+end;
+
 procedure TOpt.ReuseCopies(Body: PStmt);
 var
   i, j: SizeInt;
@@ -4196,7 +4324,11 @@ begin
     if (not Prog.Procs[i].IsExt) and (Prog.Procs[i].Body <> nil) then
     begin
       FCur := LongInt(i);
-      if not Prog.Debug then ReuseCopies(Prog.Procs[i].Body);
+      if not Prog.Debug then
+      begin
+        ReuseCopies(Prog.Procs[i].Body);
+        if not Prog.CheckPtr then ScopeCopies(Prog.Procs[i].Body);
+      end;
       Prog.Procs[i].Body := FoldStmt(Prog.Procs[i].Body);
     end;
   FProcs := Prog.Procs;

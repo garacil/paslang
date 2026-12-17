@@ -225,3 +225,53 @@ times across workers rose from 0.26 to 3.85 ms while elapsed time
 between first and last copy fell from 6.81 to 4.82 ms. The two
 architectures also ran the copy, independence, pointer, collection
 and release checks. ARM64 under emulation contributed no timings.
+
+## P844 private batches on Linux, December 17, 2026
+
+The unchanged `pages` programs retain all 512 copies at the barrier.
+These are whole-process median milliseconds from process creation to
+`wait4` completion on a Ryzen 9 5950X, Linux 7.3.7, x86-64-v3, Go 1.27.5
+and Rust 1.100.1 with LLVM 23.1.7. Each pair reports two independent
+series. Each used two warm-ups and 24 balanced rounds per case, with
+the six orders shuffled. Worker limits and CPU affinity match P841.
+Only the child processes changed the transparent huge page policy.
+
+| Bytes | Workers | THP | Previous paslang | Updated paslang | Rust | Go |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 65,539 | 4 | Host | 5.225 / 5.234 | 4.062 / 4.139 | 6.264 / 6.180 | 9.462 / 9.526 |
+| 65,539 | 4 | Off | 9.362 / 9.240 | 5.819 / 5.878 | 6.189 / 6.130 | 10.633 / 10.225 |
+| 65,539 | 1 | Host | 6.549 / 6.584 | 5.208 / 5.259 | 19.431 / 19.576 | 6.079 / 6.137 |
+| 65,539 | 1 | Off | 19.583 / 19.722 | 17.919 / 17.940 | 18.659 / 18.688 | 20.997 / 20.932 |
+| 65,535 | 4 | Host | 9.423 / 9.478 | 4.018 / 4.065 | 6.225 / 6.294 | 8.710 / 8.416 |
+| 65,535 | 4 | Off | 9.528 / 9.353 | 5.743 / 5.752 | 6.190 / 6.094 | 9.983 / 9.863 |
+| 65,535 | 1 | Host | 19.397 / 19.652 | 5.194 / 5.240 | 19.330 / 19.501 | 5.820 / 5.748 |
+| 65,535 | 1 | Off | 19.303 / 19.325 | 17.815 / 17.854 | 18.708 / 18.711 | 19.982 / 19.825 |
+
+Two more series confirmed the lower median in all eight cases. The
+middle half of the samples overlapped the fastest control in nine of
+32 comparisons. With four workers, that happened in five series with
+THP disabled and one host series at 65,535 bytes, all against Rust.
+The remaining three overlaps were single-worker host runs against Go.
+Emulated arm64 results verify the same checksums without timing claims.
+
+The ownership byte takes the shorter payload to exactly 64 KiB, outside
+the packed classes. That case previously faulted almost all the data on
+base pages even with THP enabled. At 65,539 bytes the packed path reached
+huge pages, but a single worker still spent about 1 ms in three collections.
+The instrumented single-worker copy interval on the host fell from
+16.73 to 4.30 ms for the shorter payload and from 5.18 to 3.89 ms for
+the longer one. The private regions now incur no traced allocation debt.
+
+Rust releases private arena pages in the workers. The paslang workers
+now also return their private pages before sending their scores. With
+four workers and THP disabled, the observed delay from output to process
+completion dropped from about 2.3 to 0.1 ms. The longest worker interval
+for scoring and release was about 0.86 ms. All figures in the table
+include both release and exit. On the host the peak resident size for
+four workers and 65,539 bytes fell from about 36 to 32 MiB.
+
+See [the memory contract](../../../../docs/GC.md) and
+`scripts/check_heap_hugepages.py`. A separate long-running test repeated
+64 waves per size, worker count and target with explicit collections,
+heap checks, verification and poisoning. Mapped bytes returned to 4 MiB
+after each wave. Escaping strings keep independent, traced allocations.

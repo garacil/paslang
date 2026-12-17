@@ -242,6 +242,35 @@ conservatively, word by word, and does not move what it finds that way.
    the allocator packs several slots per span. Fully released spans
    reduce the capacity used to size subsequent allocations. The 256 MiB cap goes; the limit is the machine's
    (as built, the heap grows in place up to 64 GiB, `HeapReserve`).
+
+   The compiler can also prove a single lifetime for a complete pass of
+   independent string copies into a fresh local dynamic array. Only
+   lengths and loaded bytes may escape. The array, its rows and their
+   addresses stay private. A changing copy count, capture, publication
+   or later mutation disqualifies this transformation. Debug and
+   checked-pointer builds retain the original loop.
+
+   In `pasopt`, `ScopeCopies` places the reads inside a `try..finally`.
+   `pasheap.ScopedCopies` reserves a private anonymous mapping for the
+   descriptors and disjoint, cache-line-rounded rows, including one
+   ownership byte per row. The region contains no pointers into the
+   managed heap. The ordinary source string stays rooted during the
+   copies, which use the usual interruptible `Move` implementation.
+   The compiler preserves the counter value on completion. Normal
+   return, early exit and unwinding all run `ReleaseCopies` after the
+   last possible observation.
+
+   At least two rows of at least 4 KiB each must fit in a mapping of
+   1 through 64 MiB. The runtime checks the size before multiplication.
+   It reserves the charge under the heap lock, releases the lock before
+   mapping or copying, and includes the mapping in `HeapStat(3)` until
+   unmapping. The bytes are outside the traced allocation count.
+   A failed reservation or mapping takes the original allocation path.
+   Huge-page advice applies only to this densely written region. Each
+   worker can return its pages with `MADV_DONTNEED` before `munmap`.
+   The [whole-process measurements](../scripts/bench/readplace/lifetime/README.md)
+   include that cost.
+
 2. **Allocation.** `rt_alloc(size, type)`. The fast path stays in
    assembly and takes no lock: the P's `mcache` span for the class, the
    next free slot from a 64-bit window of the alloc bits (count trailing
