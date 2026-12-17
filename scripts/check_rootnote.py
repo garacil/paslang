@@ -69,6 +69,27 @@ PLACES = (("fresh", "never used, read after the last stop of the mark", (b"monit
           ("full", "taken in the last stop of the mark with the list full", (b"monitor",)))
 
 
+def check_batch(binary, target):
+    """The owner can enter a collection before it schedules again (P845)."""
+    text = binary.with_suffix(".s").read_text()
+    batch = text.split("\nrt_globgetbatch:\n", 1)[1].split(".gb_done:", 1)[0]
+    # The last spinning worker can have checked both queues after the
+    # detach and before the publish. A singleton has nothing to publish.
+    if target == "amd64":
+        steps = ("call rt_unlock", "jz .gb_done", ".gb_put:", "movq 64(%rcx), %rcx",
+                 "jnz .gb_put", "xchgl %eax, 20(%rbx)", "call rt_wakep")
+    else:
+        steps = ("bl rt_unlock", "cbz x3, .gb_done", ".gb_put:", "ldr x3, [x3, #64]",
+                 "cbnz x3, .gb_put", "stlr w5, [x7]", "dmb ish", "bl rt_wakep")
+    remainder = batch
+    for step in steps:
+        _, found, remainder = remainder.partition(step + "\n")
+        if not found:
+            raise SystemExit(f"check_rootnote {target}: missing batch publication step {step}")
+    if batch.count(steps[5]) != 1 or batch.count(steps[-1]) != 1:
+        raise SystemExit(f"check_rootnote {target}: expected one publication and wake per batch")
+
+
 def native(binary, place):
     process = subprocess.Popen([*gdb, "-ex", "source scripts/inject_rootnote.py", "--args", str(binary), place,
                                 "held"],
@@ -113,6 +134,14 @@ for target in ("amd64", "arm64"):
     subprocess.run([compiler, "-target", target, "-Fu", str(build if target == "amd64" else build / "a64"),
                     "-o", str(binary), "testdata/gcrootnote.paslang"], check=True, timeout=300)
     runner = [] if target == "amd64" else qemu
+    check_batch(binary, target)
+    # Exercise the original two-processor gate with forced stack moves
+    # as well as the uninstrumented and debugger-held runs below.
+    verified = dict(env, PASLANG_MAXPROCS="2", PASLANG_GCVERIFY="1")
+    r = subprocess.run([*runner, str(binary)], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, env=verified, timeout=120)
+    if r.returncode != 0 or r.stdout != expected:
+        raise SystemExit(f"check_rootnote {target}: GC verification ended {r.returncode}: {r.stdout[-400:]!r}")
     for place in ("", *(p[0] for p in PLACES)):
         for procs in ("2", "4"):
             r = subprocess.run([*runner, str(binary), *([place] if place else [])], stdout=subprocess.PIPE,

@@ -48247,7 +48247,16 @@ begin
   Line('');
   { A batch from the global list into this P's empty local queue: n =
     length / nproc + 1, at most 128, Go's globrunqget. The first is
-    returned to run, the rest are stored at the tail (ours) (P98). }
+    returned to run, the rest are stored at the tail (ours) (P98).
+
+    Publish the entire batch with one release, as in runqputbatch in
+    Go's runtime/proc.go. A thief can run a G and reuse its link as
+    soon as it sees the new tail. No link may be read after that.
+    Between detaching the batch and publishing it another M can finish
+    its last search and go to sleep. Our first G can enter a collection
+    without scheduling again, so repeat the wake after publishing any
+    extra work (P845). Order the tail before rt_wakep samples the spin
+    count, paired with the barrier after rt_spindown. }
   Line('rt_globgetbatch:');
   Line('  pushq %rbx');
   Line('  pushq %r12');
@@ -48289,17 +48298,19 @@ begin
   Line('  leaq rt_glock(%rip), %rdi');
   Line('  call rt_unlock');
   Line('  movq 64(%r12), %rcx');
-  Line('.gb_put:');
   Line('  testq %rcx, %rcx');
   Line('  jz .gb_done');
   Line('  movl 20(%rbx), %eax');
+  Line('.gb_put:');
   Line('  movl %eax, %edx');
   Line('  andl $255, %edx');
   Line('  movq %rcx, 40(%rbx,%rdx,8)');
   Line('  incl %eax');
-  Line('  movl %eax, 20(%rbx)');
   Line('  movq 64(%rcx), %rcx');
-  Line('  jmp .gb_put');
+  Line('  testq %rcx, %rcx');
+  Line('  jnz .gb_put');
+  Line('  xchgl %eax, 20(%rbx)');
+  Line('  call rt_wakep');
   Line('.gb_done:');
   Line('  movq %r12, %rax');
   Line('  popq %r12');
@@ -67675,17 +67686,20 @@ begin
   LeaS('rt_glock', 'x0');
   Line('  bl rt_unlock');
   Line('  ldr x3, [x20, #64]');
-  Line('.gb_put:');
   Line('  cbz x3, .gb_done');
   Line('  ldr w5, [x19, #20]');
+  Line('.gb_put:');
   Line('  and w6, w5, #255');
   Line('  add x7, x19, x6, lsl #3');
   Line('  str x3, [x7, #40]');
   Line('  add w5, w5, #1');
+  Line('  ldr x3, [x3, #64]');
+  Line('  cbnz x3, .gb_put');
+  { See amd64. Order the release before the ordinary loads in rt_wakep. }
   Line('  add x7, x19, #20');
   Line('  stlr w5, [x7]');
-  Line('  ldr x3, [x3, #64]');
-  Line('  b .gb_put');
+  Line('  dmb ish');
+  Line('  bl rt_wakep');
   Line('.gb_done:');
   Line('  mov x0, x20');
   Line('  ldp x19, x20, [sp], #16');

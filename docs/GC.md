@@ -517,6 +517,27 @@ and under gdb `scripts/check_runnext.py` holds the only other thread
 at each of the two moments while the routine is made, on both
 machines: the routine must run (P727, 1.3.119).
 
+A second handoff matters when a worker takes a batch from the global
+queue (P845). The worker reserves the first routine for itself and puts
+the rest on its P. Another worker can finish its last search while the
+batch is in transit and then sleep in the poller. If the first routine
+starts a collection, the collector can wait for a routine that only
+its own worker knows about.
+
+As in Go's `runtime.runqputbatch`, `rt_globgetbatch` reads every link
+while it still owns the batch and publishes the local tail once. A
+thief may reuse a link as soon as the tail advances. When the batch
+has more than one routine, publication precedes a new `rt_wakep` check.
+The locked exchange on amd64 and the release store followed by a
+barrier on arm64 order the tail update before the spinning count is
+read. The last worker to stop spinning orders its count change before
+its final search. A singleton returns directly.
+
+`scripts/check_rootnote.py` checks the generated sequence and runs
+the two-processor case with GC verification as well as the ordinary
+and debugger-held cases. The original four-second gate still requires
+another routine to run during the mark.
+
 A frame's locals are read by the map only where they hold something
 (P284, 1.1.138). The prologue used to clear every local with a pointer
 word, since each call's map counted it from the routine's start, the

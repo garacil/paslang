@@ -580,6 +580,34 @@ Build the programs as for `nodes` above, `echo.rs` with
 `--edition 2021`, and run them with four cores, `PASLANG_MAXPROCS=4`
 and `GOMAXPROCS=4`.
 
+## Publishing work after a global queue transfer (P845)
+
+On 17 December 2026 the unmodified two-processor `gcrootnote` program
+reached the four-second mark deadline 44 times in 7,200 runs under
+load on AArch64 QEMU. In the captured failures one worker was asleep
+in the poller and a routine was waiting in the collector's local queue.
+The worker moving a batch now publishes the entire tail and asks for
+a worker when there is extra work. The original gate passed 8,000
+loaded runs after this change. QEMU checks correctness only.
+
+For a scheduler control, `spawnargs` ran on four physical cores of a
+Ryzen 9 5950X with four processors for Paslang and Go. Each series
+used two warm-ups and 24 rotating rounds per program, including
+startup and exit. All programs produced 33,710,080. The builds used
+`-cpu v3`, `GOAMD64=v3` and `-O -C target-cpu=x86-64-v3`.
+
+| Whole process in ms, median [Q1, Q3] | First series | Second series |
+|---|---:|---:|
+| Paslang 1.3.173 | 3.54 [2.93, 4.06] | 3.73 [3.12, 4.21] |
+| Paslang 1.3.174 | 3.57 [3.15, 4.46] | 3.62 [2.95, 4.07] |
+| Go 1.27.5 | 4.48 [4.30, 5.28] | 4.39 [4.15, 5.44] |
+| Rust 1.100.1 | 143.78 [142.55, 144.53] | 143.80 [142.43, 145.17] |
+
+The Paslang distributions overlap. Go's first series also overlaps
+the new compiler's. Rust starts a scoped OS thread per reply, so this
+comparison includes the cost of that choice. The test exercises
+routine creation and scheduling. It does not isolate a queue operation.
+
 ## The end of a young mark beside routines that run (P733)
 
 On 2026-12-05 the three `deepstacks` programs ran on the sixteen
