@@ -197,6 +197,14 @@ boundary. The ELF target chooses the ABI at compile time. Run
 `make -j$(nproc) check-external` for the C oracle, scalar boundaries,
 thread stacks, GC, shared library calls and the static control.
 
+The shared monitor keeps its scan count and delay when the sole
+foreground routine returns from C or a syscall with its P attached.
+A successful P handoff still restarts the fast scans. Both targets
+recheck the syscall generation after arming the note. The debugger
+test in `scripts/inject_syscall_handoff.py` forces the return between
+arming the note and entering the wait. See
+[the SQLite comparison](../scripts/bench/external/README.md).
+
 ## Adding a kernel
 
 1. Read the instruction in the manual and Go's routine for that

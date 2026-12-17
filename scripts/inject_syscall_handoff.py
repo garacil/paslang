@@ -147,7 +147,18 @@ def monitor_syscalls():
     expect("wait")
     if int.from_bytes(inferior.read_memory(note, 4), "little") != 2:
         raise gdb.GdbError("blocked sole routine did not arm its syscall note")
+    # A worker returning before FUTEX_WAIT clears the note. The kernel
+    # then returns EAGAIN. No P changed hands, so even this race must
+    # leave the monitor's accumulated delay and scan count intact.
+    delay = top - 64 + 16
+    state = (320000).to_bytes(8, "little") + (50).to_bytes(8, "little")
+    inferior.write_memory(delay, state)
     inferior.write_memory(note, bytes(4))
+    poll = gdb.Breakpoint("*'.sm_poll'", internal=True)
+    expect("poll")
+    poll.delete()
+    if inferior.read_memory(delay, len(state)).tobytes() != state:
+        raise gdb.GdbError("sole routine return restarted the monitor's short scans")
     setregister(pc, sleep)
     check = gdb.Breakpoint("*'.sm_syscall'", internal=True)
     expect("syscall")

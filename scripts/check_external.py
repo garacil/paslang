@@ -85,6 +85,11 @@ def check(compiler, units, qemu, arch, directory):
         verify_elf(query, 'libsqlite3.so.0', 'libc.so.6')
         got = execute(query, 1, 'one')
         assert re.fullmatch(r'2098176 [0-9]+\n', got), got
+        short = build('scripts/bench/external/short/query.paslang', 'short')
+        verify_elf(short, 'libsqlite3.so.0', 'libc.so.6')
+        for args, count in ((['one'], 1), ([], 1000000)):
+            got = execute(short, 1, *args)
+            assert re.fullmatch(rf'{count} [0-9]+\n', got), got
         print(f'ok external {arch} {cpu} libc libm libsqlite3 and 12 blocking calls')
 
     for declaration, diagnostic in (
