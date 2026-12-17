@@ -469,7 +469,7 @@ type
     procedure AddCLib(const Lib: string);
     procedure ExternalProc(var Pr: TProc);
     function ParseProcHead: TProc;
-    procedure ParseProcBody(var Pr: TProc);
+    procedure ParseProcBody(var Pr: TProc; SingleStmt: Boolean = False);
     function WideParam(T: LongInt): Boolean;
     function RootIs(E: PExpr; const N: string): Boolean;
     function ArgByRef(const Sym: string; E: PExpr; I: SizeInt): Boolean;
@@ -841,6 +841,8 @@ type
     function NamePosE(E: PExpr; const N: string): string;
     function NamePosS(S: PStmt; const N: string): string;
     function ParseAnon: PExpr;
+    function FinishAnon(var Pr: TProc; SingleStmt: Boolean): PExpr;
+    function ParseParallelFor: PStmt;
     procedure MarkBoxing;
     procedure ComputeShared(var Pr: TProc; K0: SizeInt);
     function InlineBase(E: PExpr): PExpr;
@@ -19414,6 +19416,7 @@ var
   csym, vsym, vat: string;
   fi: SizeInt;
   fl: PExpr;
+  after: TTokKind;
 begin
   st := nil;
   nst := nil;
@@ -19928,7 +19931,11 @@ begin
       end;
     tkIdent:
       begin
-        if SameId(FTok.Lexeme, 'WriteLn') or SameId(FTok.Lexeme, 'Write') then
+        { Keep an existing procedure or variable called parallel. }
+        if SameId(FTok.Lexeme, 'parallel') and
+          (FLex.PeekDotsAfter(after) = '') and (after = tkFor) then
+          st := ParseParallelFor
+        else if SameId(FTok.Lexeme, 'WriteLn') or SameId(FTok.Lexeme, 'Write') then
         begin
           if SameId(FTok.Lexeme, 'WriteLn') then
           begin
@@ -24032,12 +24039,18 @@ end;
 function TParser.ParseAnon: PExpr;
 var
   pr: TProc;
+begin
+  FAnonHead := True;
+  pr := ParseProcHead;
+  Result := FinishAnon(pr, False);
+end;
+
+function TParser.FinishAnon(var Pr: TProc; SingleStmt: Boolean): PExpr;
+var
   ptyps: array of LongInt;
   prefs: array of Boolean;
   i, n: SizeInt;
 begin
-  FAnonHead := True;
-  pr := ParseProcHead;
   Inc(FAnonN);
   pr.IsAnon := True;
   pr.Name := 'anon.' + IntToStr(FAnonN);
@@ -24054,7 +24067,7 @@ begin
   else
     pr.Sym := AnonSym(ProcSym(FUnitName, ''), FAnonN);
   FAnonBody := True;
-  ParseProcBody(pr);
+  ParseProcBody(pr, SingleStmt);
   n := Length(FProg.Procs);
   SetLength(FProg.Procs, n + 1);
   FProg.Procs[n] := pr;
@@ -24070,6 +24083,92 @@ begin
   Result := NewProcPtr(pr.Sym, InternProc(pr.IsFunc, pr.RetTyp, ptyps, prefs));
   { Flags 2: the value carries its parent's link (a closure) }
   Result^.Flags := 2;
+end;
+
+{
+  parallel for I [, Slot] := First to Last
+    [workers N] [chunk K] [spin Microseconds] do Statement
+
+  A pass is a call of a closure. Its two const parameters belong to that
+  pass even when another closure keeps them (Go's cmd/compile/internal/
+  loopvar). All header expressions are arguments evaluated by the caller.
+  No new kind of statement has to survive inlining or code generation. }
+function TParser.ParseParallelFor: PStmt;
+var
+  pr: TProc;
+  args: TExprArray;
+  first, c: PExpr;
+  line: LongInt;
+  procedure Binding(I: SizeInt);
+  begin
+    CheckDeclarationName('the for''s variable');
+    if SameId(FTok.Lexeme, 'self') then
+      Refuse(ToolText('duplicate identifier Self'));
+    if (I = 1) and SameId(FTok.Lexeme, pr.Params[0].Name) then
+      Refuse(ToolFormat('duplicate identifier %1', [FTok.Lexeme]));
+    pr.Params[I].Name := FTok.Lexeme;
+    pr.Params[I].At := HerePos;
+    FTok := FLex.Next;
+  end;
+  function Number: PExpr;
+  var
+    x: PExpr;
+  begin
+    x := BitOperand('parallel for', ParseExpr);
+    Result := ValArg(TyInteger, x);
+  end;
+  function Option(const KeyName: string; Fallback: Integer): PExpr;
+  begin
+    if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, KeyName) then
+    begin
+      FTok := FLex.Next;
+      Result := Number;
+    end
+    else
+      Result := NewInt(Fallback);
+  end;
+begin
+  line := FTok.Line;
+  FTok := FLex.Next;
+  Eat(tkFor);
+  pr := Default(TProc);
+  pr.RetTyp := TyNone;
+  SetLength(pr.Params, 2);
+  pr.Params[0].Typ := TyInteger;
+  pr.Params[0].IsConst := True;
+  pr.Params[1].Typ := TyInteger;
+  pr.Params[1].IsConst := True;
+  pr.Params[1].Name := 'parallel.slot';
+  Binding(0);
+  if FTok.Kind = tkComma then
+  begin
+    FTok := FLex.Next;
+    Binding(1);
+  end;
+  Eat(tkAssign);
+  SetLength(args, 6);
+  first := Number;
+  if FTok.Kind = tkDownto then
+  begin
+    args[4] := NewInt(-1);
+    FTok := FLex.Next;
+  end
+  else
+  begin
+    Eat(tkTo);
+    args[4] := NewInt(1);
+  end;
+  args[0] := Number;
+  args[1] := Option('workers', 0);
+  args[2] := Option('chunk', 0);
+  args[3] := Option('spin', 300);
+  Eat(tkDo);
+  args[5] := FinishAnon(pr, True);
+  c := CoreCall('PasParallelFor', first, args);
+  Result := NewStmt(skCall);
+  Result^.Name := c^.Name;
+  Result^.Args := c^.Args;
+  Result^.Line := line;
 end;
 
 { Every routine being parsed holds a closure: each keeps a box. }
@@ -26572,9 +26671,9 @@ begin
   end;
 end;
 
-procedure TParser.ParseProcBody(var Pr: TProc);
+procedure TParser.ParseProcBody(var Pr: TProc; SingleStmt: Boolean);
 var
-  i, n, savedNest, savedClass: SizeInt;
+  i, n, savedNest, savedClass, savedParamN: SizeInt;
   savedLocals: TVarDeclArray;
   savedLimits: TVarDeclArray;
   savedInBody: Boolean;
@@ -26609,6 +26708,7 @@ begin
   cpuGen := FLex.CpuGen;
   savedExc := FExcDepth;
   FExcDepth := 0;
+  savedParamN := FParamN;
   savedLocals := FLocals;
   savedLimits := FLimits;
   savedInBody := FInBody;
@@ -26717,7 +26817,7 @@ begin
   { The sections and the nested routines in any order, as in FPC
     (1.0.116): a var after a nested routine was a syntax error. A nested
     routine sees what is declared before it. }
-  while True do
+  while not SingleStmt do
   begin
     if FTok.Kind = tkVar then
     begin
@@ -26776,7 +26876,16 @@ begin
   if FProbeStores then
     for i := 0 to High(Pr.Params) do
       if Pr.Params[i].ByRef then AppendStr(FProbeRefs, Pr.Params[i].Name);
-  Pr.Body := Self.ParseBlock;
+  if SingleStmt then
+  begin
+    { CopyValueParams checks const bindings in a block, including a
+      single assignment written without begin and end. }
+    Pr.Body := NewStmt(skBlock);
+    AppendStmt(Pr.Body, Self.ParseStmt);
+  end
+  else
+    Pr.Body := Self.ParseBlock;
+  FParamN := savedParamN;
   FProbeRefs := savedProbeRefs;
   CpuHeld(cpuGen, 'the body of ' + Pr.Name);
   { the variables with a value take it first (P144) }

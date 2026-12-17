@@ -1567,7 +1567,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-shiftxor check-aggregateidentity check-external check-pasbind $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-parallelfor check-shiftxor check-aggregateidentity check-external check-pasbind $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
@@ -6338,7 +6338,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	$(OUTDIR)/paslangc -Fu $(BUILDDIR) -o $(BUILDDIR)/ex_clock examples/clock.paslang; \
 	$(BUILDDIR)/ex_clock > $(BUILDDIR)/ex_clock.got; \
 	diff -u examples/clock.out $(BUILDDIR)/ex_clock.got; \
-	for t in cond once readwrite who workers; do \
+	for t in cond once readwrite who workers squares; do \
 	  $(OUTDIR)/paslangc -o $(BUILDDIR)/ex_$$t examples/pasroutines/$$t.paslang; \
 	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
 	  diff -u examples/pasroutines/$$t.out $(BUILDDIR)/ex_$$t.got; \
@@ -6669,6 +6669,10 @@ check-unitvar: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 check-exclusivecopy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_exclusivecopy.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 	@python3 -I scripts/check_publishedcopy.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/publishedcopy
+
+.PHONY: check-parallelfor
+check-parallelfor: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_parallelfor.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 
 .PHONY: check-affinefill
 check-affinefill: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
@@ -8157,7 +8161,7 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 $(OUTDIR)/paslang
 	$(OUTDIR)/paslangc -target arm64 -Fu $(A64DIR) -o $(BUILDDIR)/ex_clock-arm examples/clock.paslang; \
 	timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_clock-arm > $(BUILDDIR)/ex_clock-arm.got; \
 	diff -u examples/clock.out $(BUILDDIR)/ex_clock-arm.got; \
-	for t in cond once readwrite who workers; do \
+	for t in cond once readwrite who workers squares; do \
 	  $(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/ex_$$t-arm examples/pasroutines/$$t.paslang; \
 	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \
 	  diff -u examples/pasroutines/$$t.out $(BUILDDIR)/ex_$$t-arm.got; \

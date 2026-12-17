@@ -205,6 +205,35 @@ test in `scripts/inject_syscall_handoff.py` forces the return between
 arming the note and entering the wait. See
 [the SQLite comparison](../scripts/bench/external/README.md).
 
+## Parallel loop scheduling
+
+The scheduler in `src/lib/pasroutines.paslang` uses the ordinary Pascal
+atomic words, wait group and condition on all CPU profiles. LoopCapacity
+and LoopCpus read the runtime's P limit and startup CPU count with MOV
+on AMD64 or ADRP and LDR on ARM64. LoopBackground and SetLoopBackground
+read and write the current routine's background byte with MOVZX and MOV
+or LDRB and STRB. The flag at G+257 follows a routine across migrations.
+A worker uses the caller's flag for children and restores its own before
+waiting. LoopLive locates the foreground count with LEA or ADRP and
+ADD. The caller counts the cached helpers once per foreground dispatch
+so the monitor can hand off processors during blocking calls.
+
+In `src/compiler/pasemit.paslang`, rt_teamwake takes one idle thread
+under the scheduler lock. It increments the spin count with LOCK INC on
+AMD64 or an LDAXR and STLXR loop on base ARM64. ARM64 with CPU_ATOMICS
+(for example `-cpu v8.2`) uses LDADDAL. The existing rt_wakep code
+publishes the new owner and wakes its futex. The parallel loop asks
+for extra idle threads only when multiple helpers were parked.
+The entry has its own text section. Type and instance descriptors
+also have separate read-only sections. References from live code,
+global roots and method tables retain their descriptors. The linker
+can discard the team entry and unused descriptors in plain programs.
+
+Run `make -j$(nproc) check-parallelfor` for the index, lifetime and
+single-processor controls on both targets. The
+[dispatch comparison](../scripts/bench/parallelfor/README.md) measures
+active and parked teams separately.
+
 ## Adding a kernel
 
 1. Read the instruction in the manual and Go's routine for that

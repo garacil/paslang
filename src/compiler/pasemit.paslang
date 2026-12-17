@@ -6942,6 +6942,10 @@ var
 begin
   k := (LongInt(Length(W)) + 63) div 64;
   masks := '';
+  { Keep the descriptors referenced by live code, roots and VMTs.
+    Like the relocation walk in Go cmd/link/internal/ld/deadcode.go,
+    let ld --gc-sections follow each descriptor independently. }
+  Line('.pushsection .rodata' + Sym + ',"a"');
   Line('.balign 8');
   Line(Sym + ':');
   Line('  .quad ' + IntToStr(Size));
@@ -6958,6 +6962,7 @@ begin
   { The line a test greps: the name, the size, the mask words. }
   Line('/* gctype ' + Name + ' size ' + IntToStr(Size) + ' words ' + IntToStr(k) +
     ' mask' + masks + ' */');
+  Line('.popsection');
 end;
 
 procedure TEmitter.EmitGcTypes;
@@ -48957,8 +48962,8 @@ begin
   Line('');
   { The scheduler loop, in the shape of Go's schedule/findRunnable (P90).
     r13 is the M and r14 is 0 on g0, so rt_curm can tell the two worlds
-    apart. An M with nothing to run spins for a while (at most two spin
-    at once, counted in rt_nspinning; M+56 says this one is spinning),
+    apart. An M with nothing to run spins if fewer than two are looking
+    (rt_nspinning also counts explicit wakes, M+56 marks this M),
     looking at every queue; then it drops the count, looks once more (the
     "delicate dance" of Go's findRunnable: drop first, then recheck, so
     a producer that saw the count cannot be missed), and sleeps. One
@@ -49332,6 +49337,27 @@ begin
     after the mark. A P handed over in a system call leaves the mark
     as it is, where Go's handoffp clears it: a mark left set costs the
     next M about to sleep one more round of looks. }
+  { A batch of independent jobs can start several idle Ms, as in Go
+    runtime/proc.go injectglist. The first job uses ordinary wakep.
+    For each further job claim only an existing idle M under glock.
+    Charge its spin before publishing its wake, exactly once. }
+  Line('.pushsection .text.rt_teamwake,"ax",@progbits');
+  Line('rt_teamwake:');
+  Line('  cmpq $0, rt_midle(%rip)');
+  Line('  je .wp_done');
+  Line('  pushq %rbx');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_lock');
+  Line('  movq rt_midle(%rip), %rbx');
+  Line('  testq %rbx, %rbx');
+  Line('  jz .tw_empty');
+  Line('  lock incq rt_nspinning(%rip)');
+  Line('  jmp .wp_take');
+  Line('.tw_empty:');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  popq %rbx');
+  Line('  jmp rt_unlock');
+  Line('.popsection');
   Line('rt_wakep:');
   Line('  cmpq $0, rt_nspinning(%rip)');
   Line('  jne .wp_done');
@@ -49351,6 +49377,7 @@ begin
   Line('  movq rt_midle(%rip), %rbx');
   Line('  testq %rbx, %rbx');
   Line('  jz .wp_nom');
+  Line('.wp_take:');
   Line('  movq 64(%rbx), %rax');
   Line('  movq %rax, rt_midle(%rip)');
   { The marks go in before the lock is let go (P98). Written after it,
@@ -68401,7 +68428,8 @@ begin
     Line('  b rt_exit');
   end;
   { The scheduler loop, as on amd64 (P90): x21 is the M, x28 is 0 on g0.
-    Spin (M+56, rt_nspinning, at most two), drop the count and look once
+    Spin if fewer than two are looking (explicit wakes also count in
+    rt_nspinning, M+56 marks this M), drop the count and look once
     more, with leave to take a P's runnext (M+72, P727), then sleep: one
     M polls (rt_pollerm), the rest push themselves on rt_midle (M+64)
     and wait on their futex word (M+48). An M counted idle reads the
@@ -68772,6 +68800,40 @@ begin
     producer that can wake nobody leaves the mark rt_needspin, as on
     amd64 (P727): stored with release, and the idle count or
     rt_pollerm read after it with acquire. }
+  { A team broadcast, as on amd64. Xadd64 in Go's atomic_arm64.s
+    uses LDADDAL or the acquire/release exclusive pair. }
+  { Keep short conditional branches inside the removable section. }
+  Line('.pushsection .text.rt_teamwake,"ax",%progbits');
+  Line('rt_teamwake:');
+  Line('  str x30, [sp, #-16]!');
+  Line('  stp x19, x20, [sp, #-16]!');
+  LdS('rt_midle', 'x9');
+  Line('  cbz x9, .tw_done');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_lock');
+  LdS('rt_midle', 'x19');
+  Line('  cbz x19, .tw_empty');
+  LeaS('rt_nspinning', 'x9');
+  if HasFeat(CpuFeatBit('atomics', True)) then
+  begin
+    Line('  mov w11, #1');
+    Line('  ldaddal x11, x10, [x9]');
+  end
+  else
+  begin
+    Line('.tw_inc:');
+    Line('  ldaxr x10, [x9]');
+    Line('  add x10, x10, #1');
+    Line('  stlxr w11, x10, [x9]');
+    Line('  cbnz w11, .tw_inc');
+  end;
+  Line('  b .wp_take');
+  Line('.tw_empty:');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_unlock');
+  Line('.tw_done:');
+  Line('  b .wp_done');
+  Line('.popsection');
   Line('rt_wakep:');
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
@@ -68795,6 +68857,7 @@ begin
   Line('  bl rt_lock');
   LdS('rt_midle', 'x19');
   Line('  cbz x19, .wp_nom');
+  Line('.wp_take:');
   Line('  ldr x9, [x19, #64]');
   StS('x9', 'rt_midle');
   { The marks before the lock is let go, as on amd64 (P98). }

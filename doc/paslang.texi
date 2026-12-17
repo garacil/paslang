@@ -7254,6 +7254,7 @@ risky ended, main goes on
 @chapter Routines that run concurrently: pas, channels, select
 @cindex Routines that run concurrently, pas, channels, select
 @menu
+* Parallel loops::
 * Fan-in with select::
 * Channel timeouts::
 * A worker pool::
@@ -7436,6 +7437,89 @@ stands, as Go's @code{closechan} panics. Before 1.3.12 all four were
 is the only sign of a closed
 channel a receiver gets, so a stream that ends by a @code{Close} must not
 carry the zero value as data: @code{pipeline} below sends job numbers from 1.
+
+@node Parallel loops
+@section Parallel loops
+@cindex Parallel loops
+
+Use @code{parallel for} when independent iterations share a result array.
+Each iteration gets its own read-only index. A second name gives the
+worker number. The caller runs slot zero and waits for every worker
+before continuing. For example, each slot can own a scratch buffer or
+a partial sum.
+
+@smallexample
+program squares;
+var
+  partial: array[0..3] of Integer;
+  total, j: Integer;
+begin
+  parallel for i, slot := 1 to 100 workers 4 chunk 8 spin 300 do
+    Inc(partial[slot], i*i);
+  for j := 0 to 3 do Inc(total, partial[j]);
+  WriteLn(total);   @{ 338350 @}
+end.
+@end smallexample
+
+The simple form is @code{parallel for i := lowIndex to highIndex do Work(i)}.
+The names after @code{for} are local to the body, even when a variable of
+the same name surrounds the loop. Each is an @code{Integer}. The two bounds
+are inclusive. Use @code{downto} for decreasing indices. A reversed range
+runs no iterations. The caller evaluates both bounds and the optional
+arguments once. A loop can cover at most @code{High(Integer)} items.
+
+The following clauses are optional and appear in this order.
+
+* @code{workers N} limits the team to N members including the caller. The
+  default (also zero) is the scheduler's processor count. The team
+  never exceeds that count or the number of items. Worker numbers run
+  from zero through the actual team size minus one. A slot belongs to
+  one worker for the whole call, even if it parks and resumes on a
+  different thread. Separate and nested loops have independent slots.
+  Give each team its own scratch space.
+* @code{chunk K} lets an available worker claim the next K items. The last
+  group can be shorter. Omit the clause or use zero for contiguous
+  partitions with at most one item of difference. Lower worker numbers
+  get the extra items. Dynamic scheduling can change which slot handles
+  an index between runs.
+* @code{spin U} budgets up to U microseconds of active waiting for the next
+  call after a worker finishes. The default is 300. Set zero for
+  immediate parking. For a sequence of short loops, choose a budget
+  that covers the work between them and measure the idle CPU cost.
+  Other queued work can shorten the wait. Spinning is disabled for a
+  single processor and for a team larger than the startup CPU count.
+  A sleeping worker parks on a condition. A reused team can serve a
+  different loop body. A competing or nested call can run with its
+  own temporary group without waiting for the cached team.
+
+A worker number identifies a slot in the loop. It does not reserve a
+processor or an operating system thread. For example, a separate routine
+blocked in a disk read through @code{Syscall} initially keeps its processor.
+With competing work, the runtime monitor can give that processor to
+another thread after seeing the same call on two scans (@ref{Runtime}). The monitor
+runs independently of @code{spin}. A 1500 µs budget gives no guarantee about
+handoff time. If the read is inside the loop, the blocked body keeps its
+slot until it resumes. With @code{chunk}, other workers can claim unstarted
+chunks in the meantime.
+
+Negative options and an interval too large to represent in nanoseconds
+raise an exception. With one worker the caller runs the complete range.
+A successful loop runs every index exactly once. Execution order between
+workers is unspecified. Writes to the same location still need
+synchronization. Do not rely on two iterations being runnable together.
+
+The body is a closure (@ref{Routines}). It can be a single statement or a
+@code{begin … end} block. @code{Exit} returns from the current invocation of that
+body. A @code{break} or @code{continue} needs an ordinary loop inside it. A closure
+created in the body can keep its own index and slot. The usual restrictions
+on capturing a @code{var} parameter apply.
+
+If a body raises, workers stop taking new work once they see the failure.
+The caller waits for the other bodies, including their @code{finally} blocks,
+and raises the first exception recorded, preserving the object. A bare
+raise stays bare. Concurrent failures can arrive in either order. The
+loop does not roll back completed writes or interrupt an iteration
+blocked in user code.
 
 @node Fan-in with select
 @section Fan-in with select

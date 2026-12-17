@@ -1,0 +1,300 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program loopteams;
+
+uses paslinux;
+
+type
+  TGet = function: Integer;
+  TFailure = class(Exception);
+var
+  calls, joined, ready, seen, mask, n, expected: Integer;
+  done: waitgroup;
+  saved: array[0..15] of TGet;
+  roots: array[0..15] of Integer;
+  problem: TFailure;
+  got: Boolean;
+  identities: array[0..3] of Integer;
+  pipes: array[0..3, 0..1] of Int32;
+  waiting: Integer;
+
+procedure Parallel;
+begin
+  Inc(calls);
+end;
+
+function Arg(V: Integer): Integer;
+begin
+  Inc(calls);
+  Result := V;
+end;
+
+procedure Bindings;
+var i, j: Integer;
+begin
+  Parallel;
+  i := 73;
+  parallel { look ahead over comments } for i, worker := Arg(0) to Arg(15)
+    workers Arg(4) chunk Arg(0) spin Arg(0) do
+  begin
+    roots[i] := worker;
+    saved[i] := function: Integer begin Result := i * 10 + worker end;
+  end;
+  if (calls <> 6) or (i <> 73) then Halt(2);
+  GcCollect;
+  for j := 0 to 15 do
+  begin
+    if roots[j] <> j div (16 div expected) then Halt(3);
+    if saved[j]() <> j * 10 + roots[j] then Halt(4);
+  end;
+  parallel for i := 2 to -1 do Halt(5);
+  parallel for i := -1 downto 2 do Halt(6);
+  parallel for i := High(Integer)-1 to High(Integer) do
+    if AtomicAdd(@seen, i-(High(Integer)-2)) < 0 then Halt(7);
+  parallel for j := Low(Integer)+1 downto Low(Integer) do
+    if AtomicAdd(@seen, (Low(Integer)+2)-j) < 0 then Halt(8);
+  if seen <> 6 then Halt(9);
+end;
+
+function Deep(Level: Integer; S: string): Integer;
+var pad: array[0..127] of Integer;
+begin
+  pad[Level] := Level;
+  if Level = 0 then
+    Result := Length(S)
+  else
+    Result := Deep(Level-1, S) + pad[Level];
+end;
+
+procedure Distribution(Tag, Part: Integer);
+var
+  visits: array[0..256] of Integer;
+  slots: array[0..3] of Integer;
+  i: Integer;
+  label0: string;
+begin
+  label0 := 'local' + Chr(65 + Tag);
+  parallel for k, s := 128 downto -128 workers 4 chunk Part spin 50 do
+  begin
+    if (s < 0) or (s >= expected) then Halt(10);
+    if AtomicExchange(slots[s], 1) <> 0 then Halt(11);
+    if (k and 15) = 0 then Yield;
+    if (k = 0) and (Tag = 0) then GcCollect;
+    if Deep(24, label0) <> 306 then Halt(12);
+    if AtomicAdd(@visits[k + 128], 1) <> 1 then Halt(13);
+    if AtomicExchange(slots[s], 0) <> 1 then Halt(14);
+  end;
+  for i := 0 to 256 do if visits[i] <> 1 then Halt(15);
+end;
+
+{ Hold the worker that claims the first chunk. Another worker must
+  be able to claim and finish every remaining chunk without it. }
+procedure Skew;
+var finished, owner, last: Integer;
+begin
+  if expected = 1 then Exit;
+  parallel for i, s := 0 to 64 workers 4 chunk 1 spin 0 do
+  begin
+    if i = 0 then
+    begin
+      owner := s;
+      while AtomicLoad(finished) < 64 do Yield;
+    end
+    else
+    begin
+      if i = 64 then last := s;
+      AtomicAdd(@finished, 1);
+    end;
+  end;
+  if (owner = last) or (finished <> 64) then Halt(38);
+end;
+
+procedure Compete(Tag: Integer);
+var i: Integer;
+begin
+  for i := 0 to 7 do Distribution(Tag, i mod 4);
+  done.Done;
+end;
+
+procedure Nested;
+var total: Integer;
+begin
+  parallel for outer := 1 to 5 workers 4 do
+    parallel for inner := 1 to 7 workers 2 chunk 2 do
+      if AtomicAdd(@total, outer*inner) <= 0 then Halt(16);
+  if total <> 420 then Halt(17);
+end;
+
+procedure Failure;
+var handled: Boolean;
+begin
+  problem := TFailure.Create('lost block');
+  try
+    parallel for item, slot := 0 to 3 workers 4 do
+    begin
+      try
+        if item = 3 then raise problem;
+      finally
+        if AtomicAdd(@joined, 1) <= 0 then Halt(18);
+      end;
+    end;
+  except
+    on e: TFailure do
+    begin
+      GcCollect;
+      if (e <> problem) or (e.Message <> 'lost block') then Halt(19);
+      handled := True;
+    end;
+  end;
+  if not handled or (joined < 1) or (joined > 4) then Halt(20);
+  handled := False;
+  try
+    parallel for k := 1 to 7 workers 4 chunk 1 do raise;
+  except
+    handled := True;
+  end;
+  if not handled then Halt(21);
+  handled := False;
+  try
+    parallel for k := 1 to 4 workers 4 do raise TFailure.Create('racing');
+  except
+    on e: TFailure do handled := e.Message = 'racing';
+  end;
+  if not handled then Halt(22);
+  Distribution(0, 3);
+end;
+
+procedure Notify;
+begin
+  Sleep(2);
+  AtomicStore(ready, 1);
+  done.Done;
+end;
+
+procedure Reuse;
+var pass, i: Integer;
+begin
+  for pass := 0 to 99 do
+  begin
+    if pass = 50 then Sleep(4);
+    parallel for k, s := 0 to 3 workers 4 spin 400 do
+    begin
+      if pass = 0 then identities[s] := GId
+      else if identities[s] <> GId then Halt(27);
+      if (pass > 0) and (GCount < expected) then Halt(37);
+    end;
+  end;
+  if identities[0] <> GId then Halt(28);
+  for i := 1 to expected-1 do
+    if (identities[i] = 0) or (identities[i] = identities[0]) then Halt(29);
+end;
+
+procedure Progress;
+begin
+  done.Add(1);
+  pas Notify;
+  parallel for x := 1 to 4 workers 4 do
+    while AtomicLoad(ready) = 0 do Yield;
+  done.Wait;
+end;
+
+{ Every P can be in a blocking read at once. The writer still has to
+  resume, even with one P. Use pipes so the test needs no slow disk. }
+procedure ReleaseReaders;
+var i: Integer; token: Byte;
+begin
+  while AtomicLoad(waiting) < expected do Yield;
+  Sleep(5);
+  GcCollect;
+  for i := 0 to expected-1 do
+  begin
+    token := Byte(42 + i);
+    if OsWrite(pipes[i,1], Integer(@token), 1) <> 1 then Halt(31);
+  end;
+  done.Done;
+end;
+
+procedure ReadOne(Slot: Integer);
+var bytes: Integer; token: Byte;
+begin
+  AtomicAdd(@waiting, 1);
+  repeat
+    bytes := OsRead(pipes[Slot,0], Integer(@token), 1);
+  until bytes <> -4;
+  if (bytes <> 1) or (token <> 42 + Slot) then Halt(32);
+end;
+
+procedure Blocking;
+var i: Integer;
+begin
+  for i := 0 to expected-1 do
+    if OsPipe(Integer(@pipes[i,0])) <> 0 then Halt(33);
+  done.Add(1);
+  pas ReleaseReaders;
+  parallel for k, s := 0 to expected-1 workers expected spin 1500 do
+  begin
+    ReadOne(s);
+    if (k <> s) or (identities[s] <> GId) then Halt(34);
+  end;
+  done.Wait;
+  for i := 0 to expected-1 do
+  begin
+    if OsClose(pipes[i,0]) <> 0 then Halt(35);
+    if OsClose(pipes[i,1]) <> 0 then Halt(36);
+  end;
+end;
+
+procedure Foreground;
+begin
+  Sleep(5);
+  WriteLn('child');
+end;
+
+begin
+  Val(ParamStr(1), expected, n);
+  Bindings;
+  Reuse;
+  Blocking;
+  Skew;
+  Distribution(0, 0);
+  Distribution(0, High(Integer));
+  Nested;
+  Progress;
+  Failure;
+  done.Add(3);
+  for n := 1 to 3 do pas Compete(n);
+  done.Wait;
+  for n := 1 to 80 do
+  begin
+    mask := 0;
+    parallel for k := 0 to 15 workers 1+(n mod 4) spin 0 do
+      if AtomicOr(mask, 1 shl k) < 0 then Halt(23);
+    if mask <> 65535 then Halt(24);
+  end;
+  for n := 1 to 5 do
+  begin
+    mask := 0;
+    try
+      case n of
+        1: parallel for i := 0 to 3 workers 4 chunk -1 do Halt(25);
+        2: parallel for i := 0 to 3 workers -1 do Halt(25);
+        3: parallel for i := 0 to 3 spin -1 do Halt(25);
+        4: parallel for i := 0 to 3 spin High(Integer) do Halt(25);
+        5: parallel for i := Low(Integer) to High(Integer) do Halt(25);
+      end;
+    except
+      mask := 1;
+    end;
+    if mask <> 1 then Halt(26);
+  end;
+  got := False;
+  try
+    parallel for k := 1 to 5 do raise problem;
+  except
+    on e: TFailure do got := e = problem;
+  end;
+  if not got then Halt(30);
+  WriteLn('ok');
+  parallel for k := 0 to 3 workers 4 do
+    if k = 3 then pas Foreground;
+end.

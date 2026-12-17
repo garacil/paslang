@@ -75,6 +75,10 @@ type
     Head, Tail: Integer;
   end;
 
+{$if PASLANG_FULLVERSION >= 1003180}
+  TPasLoopBody = procedure(Index, Slot: Integer);
+{$endif}
+
   { Fired, not Done: a field named Done hid the Boolean init.Done, so not
     init.Done flipped the bits of the Integer (1.0.74). }
   TPasOnce = record
@@ -97,6 +101,10 @@ procedure PasWaitGroupWait(var W: TPasWaitGroup);
 procedure PasCondWait(var C: TPasCond; var M: TPasMutex);
 procedure PasCondSignal(var C: TPasCond);
 procedure PasCondBroadcast(var C: TPasCond);
+{$if PASLANG_FULLVERSION >= 1003180}
+procedure PasParallelFor(First, Last, Workers, Chunk, SpinUs, Stride: Integer;
+  Body: TPasLoopBody);
+{$endif}
 function PasOnceBegin(var O: TPasOnce): Boolean;
 procedure PasOnceEnd(var O: TPasOnce);
 function PasOnceDone(var O: TPasOnce): Boolean;
@@ -156,7 +164,7 @@ function PasWaitEvents(Ep: Integer; const Fds: array of Integer; Ev, Ms: Integer
 
 implementation
 
-uses passtr;
+uses passtr, pasobject;
 
 function PasDitEnter: Boolean;
 begin
@@ -636,6 +644,379 @@ begin
     g := QWake1(@head);
   end;
 end;
+
+{ The shipped seed predates pas background. The first stage needs
+  no parallel loops. The new compiler builds its own complete core. }
+{$if PASLANG_FULLVERSION >= 1003180}
+{ ---- parallel for ----
+
+  One reusable team of ordinary pasroutines. A concurrent caller, including
+  a nested loop, never waits to own another caller's team. It joins its
+  own short-lived group. The collecting and scheduling points are those
+  of any other loop. The condition is a generation change. A worker
+  rechecks it under the queue lock before parking its G (Go runtime/
+  sema.go, notifyListWait). Every change releases all the waiters. }
+
+type
+  PLoopTeam = ^TLoopTeam;
+  TLoopTeam = record
+    Epoch: Integer;
+    Pad1: array[0..6] of Integer;
+    Done: TPasWaitGroup;
+    Pad2: array[0..6] of Integer;
+    Body: TPasLoopBody;
+    First, Stride, Count, Chunk, Budget, Background: Integer;
+    Slots, Width, Extra, Failed: Integer;
+    Error: TObject;
+    Gate, Sleepers: Integer;
+    Pad3: array[0..6] of Integer;
+    Next: Integer;
+  end;
+
+var
+  LoopCache: PLoopTeam;
+  LoopOwned: Integer;
+
+{ The immutable startup values used by rt_canspin and rt_mloop.
+  Respect the P override as well as a one-CPU affinity mask (P787). }
+function LoopCapacity: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq rt_nproc(%rip), %rax
+  end;
+  asm arm64 (Result: out x0)
+    adrp x0, rt_nproc
+    ldr x0, [x0, :lo12:rt_nproc]
+  end;
+end;
+
+function LoopCpus: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq rt_bootcpus(%rip), %rax
+  end;
+  asm arm64 (Result: out x0)
+    adrp x0, rt_bootcpus
+    ldr x0, [x0, :lo12:rt_bootcpus]
+  end;
+end;
+
+{ rt_gstartbg removes an idle worker from GCount. Count the whole
+  foreground team until the join, including helpers blocked in a
+  syscall. Otherwise rt_retake could mistake the caller for the only
+  live routine. The caller itself stays counted across both updates. }
+function LoopLive: PInt64;
+begin
+  asm amd64 (Result: out rax)
+    leaq rt_nlive(%rip), %rax
+  end;
+  asm arm64 (Result: out x0)
+    adrp x0, rt_nlive
+    add x0, x0, :lo12:rt_nlive
+  end;
+end;
+
+{ A cached G waits as a background routine. While the caller holds the
+  join, children of its body must inherit the caller's background flag
+  (rt_pas, P639). Change only that byte of this G. }
+function LoopBackground: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movzbq 257(%r14), %rax
+  end;
+  asm arm64 (Result: out x0)
+    ldrb w0, [x28, #257]
+  end;
+end;
+
+procedure SetLoopBackground(Flag: Integer);
+begin
+  asm amd64 (Flag: in rdi)
+    movb %dil, 257(%r14)
+  end;
+  asm arm64 (Flag: in x0)
+    strb w0, [x28, #257]
+  end;
+end;
+
+procedure LoopRange(T: PLoopTeam; Slot, Start, Stop: Integer);
+var
+  i: Integer;
+  action: TPasLoopBody;
+begin
+  action := T^.Body;
+  i := Start;
+  while (i < Stop) and (AtomicLoad(T^.Failed) = 0) do
+  begin
+    action(T^.First + i * T^.Stride, Slot);
+    Inc(i);
+  end;
+end;
+
+procedure LoopWork(T: PLoopTeam; Slot: Integer);
+var
+  width, extra, start, stop: Integer;
+begin
+  if T^.Chunk = 0 then
+  begin
+    { Contiguous balanced partitions. The first Count mod Slots have
+      one extra item. No Count * Slot intermediate can overflow. }
+    width := T^.Width;
+    extra := T^.Extra;
+    start := Slot * width;
+    if Slot < extra then
+    begin
+      Inc(start, Slot);
+      Inc(width);
+    end
+    else
+      Inc(start, extra);
+    LoopRange(T, Slot, start, start + width);
+    Exit;
+  end;
+  while AtomicLoad(T^.Failed) = 0 do
+  begin
+    start := AtomicLoad(T^.Next);
+    if start >= T^.Count then Exit;
+    stop := T^.Count;
+    if T^.Chunk < stop - start then
+      stop := start + T^.Chunk;
+    if AtomicCas(@T^.Next, start, stop) then
+      LoopRange(T, Slot, start, stop);
+  end;
+end;
+
+procedure LoopFailure(T: PLoopTeam; Obj: TObject);
+begin
+  { Only the winner writes Error. It finishes before Done, so the caller
+    observes the object only after the join. A bare raise has no object. }
+  if AtomicCas(@T^.Failed, 0, 1) then T^.Error := Obj;
+end;
+
+procedure LoopRun(T: PLoopTeam; Slot: Integer);
+var
+  action: TPasLoopBody;
+begin
+  try
+    { One item per slot needs neither the partition calculation nor
+      another call. A dynamic claim must still compete for its slot. }
+    if (T^.Chunk = 0) and (T^.Count = T^.Slots) then
+    begin
+      if AtomicLoad(T^.Failed) = 0 then
+      begin
+        action := T^.Body;
+        action(T^.First + Slot * T^.Stride, Slot);
+      end;
+    end
+    else
+      LoopWork(T, Slot);
+  except
+    on E: TObject do LoopFailure(T, E);
+  else
+    LoopFailure(T, nil);
+  end;
+end;
+
+procedure LoopOnce(T: PLoopTeam; Slot: Integer);
+begin
+  LoopRun(T, Slot);
+  PasWaitGroupDone(T^.Done);
+end;
+
+{ Use a time budget instead of counting scheduler searches (P730).
+  Check the clock once per small batch. Give queued work the P as
+  soon as CanSpin says that the P has other work (Go runtime/proc.go). }
+procedure LoopSpin(var WordToWatch: Integer; Seen, Budget: Integer);
+var
+  since, i: Integer;
+begin
+  if Budget = 0 then Exit;
+  since := Nanotime;
+  repeat
+    for i := 1 to 16 do
+    begin
+      if AtomicLoad(WordToWatch) <> Seen then Exit;
+      Pause;
+    end;
+  until (Nanotime - since >= Budget) or not CanSpin;
+end;
+
+procedure LoopWorker(T: PLoopTeam; Slot: Integer);
+var
+  seen, budget: Integer;
+begin
+  seen := 0;
+  repeat
+    if AtomicLoad(T^.Epoch) = seen then
+    begin
+      SpinLock(@T^.Gate);
+      if AtomicLoad(T^.Epoch) = seen then
+      begin
+        QWait(@T^.Sleepers);
+        ParkUnlock(@T^.Gate);
+      end
+      else
+        SpinUnlock(@T^.Gate);
+    end;
+    seen := AtomicLoad(T^.Epoch);
+    if seen < 0 then Exit;
+    budget := T^.Budget;
+    SetLoopBackground(T^.Background);
+    LoopRun(T, Slot);
+    SetLoopBackground(1);
+    PasWaitGroupDone(T^.Done);
+    { No access to this dispatch after Done. The caller can already be
+      preparing another one. Only the generation and gate live on. }
+    LoopSpin(T^.Epoch, seen, budget);
+  until False;
+end;
+
+{ As with Go's injectglist, request idle processors for a whole
+  batch without waiting for each new spinner to wake the next. }
+procedure LoopWakeIdle;
+begin
+  asm amd64
+    call rt_teamwake
+  end;
+  asm arm64
+    bl rt_teamwake
+  end;
+end;
+
+procedure LoopPublish(T: PLoopTeam; Token: Integer);
+var
+  head, g, queued: Integer;
+begin
+  { Detach under the lock and ready outside it, as notifyListNotifyAll
+    does in Go. No member needs to reacquire the lock after waking. }
+  SpinLock(@T^.Gate);
+  head := T^.Sleepers;
+  T^.Sleepers := 0;
+  AtomicStore(T^.Epoch, Token);
+  SpinUnlock(@T^.Gate);
+  if head = 0 then Exit;
+  queued := 0;
+  while head <> 0 do
+  begin
+    g := QWake1(@head);
+    ReadyG(g);
+    Inc(queued);
+  end;
+  if Token < 0 then Exit;
+  while queued > 1 do
+  begin
+    LoopWakeIdle;
+    Dec(queued);
+  end;
+end;
+
+function LoopAcquire(Slots: Integer; Cached: Boolean): PLoopTeam;
+var
+  t: PLoopTeam;
+  i: Integer;
+begin
+  t := nil;
+  if Cached then t := LoopCache;
+  if (t <> nil) and (t^.Slots <> Slots) then
+  begin
+    LoopPublish(t, -1);
+    LoopCache := nil;
+    t := nil;
+  end;
+  if t = nil then
+  begin
+    New(t);
+    t^.Slots := Slots;
+    if Cached then
+    begin
+      for i := 1 to Slots - 1 do pas background LoopWorker(t, i);
+      LoopCache := t;
+    end;
+  end;
+  Result := t;
+end;
+
+procedure PasParallelFor(First, Last, Workers, Chunk, SpinUs, Stride: Integer;
+  Body: TPasLoopBody);
+var
+  t: PLoopTeam;
+  n, capacity, i, budget, started: Integer;
+  cached, failed: Boolean;
+  err: TObject;
+begin
+  if ((Stride <> 1) and (Stride <> -1)) or (Workers < 0) or (Chunk < 0) or
+     (SpinUs < 0) or (SpinUs > High(Integer) div 1000) or not Assigned(Body) then
+    raise Exception.Create('invalid parallel for options');
+  if ((Stride = 1) and (First > Last)) or ((Stride = -1) and (First < Last)) then Exit;
+  n := (Last - First) * Stride + 1;
+  if n <= 0 then raise Exception.Create('parallel for range too large');
+  capacity := LoopCapacity;
+  if (Workers = 0) or (Workers > capacity) then Workers := capacity;
+  if Workers > n then Workers := n;
+  if Workers = 1 then
+  begin
+    i := 0;
+    while i < n do
+    begin
+      Body(First + i * Stride, 0);
+      Inc(i);
+    end;
+    Exit;
+  end;
+  cached := AtomicCas(@LoopOwned, 0, 1);
+  try
+    t := LoopAcquire(Workers, cached);
+    t^.First := First;
+    t^.Stride := Stride;
+    if (Chunk = 0) and (n <> Workers) then
+    begin
+      t^.Width := n div Workers;
+      t^.Extra := n - t^.Width * Workers;
+    end;
+    t^.Count := n;
+    t^.Chunk := Chunk;
+    t^.Next := 0;
+    t^.Failed := 0;
+    t^.Body := Body;
+    t^.Background := LoopBackground;
+    budget := 0;
+    if cached and (Workers <= LoopCpus) then budget := SpinUs * 1000;
+    t^.Budget := budget;
+    PasWaitGroupAdd(t^.Done, Workers - 1);
+    if cached then
+    begin
+      if t^.Background = 0 then AtomicAdd(LoopLive, Workers - 1);
+      { Every member acknowledged the previous epoch before the join. }
+      if AtomicLoad(t^.Epoch) = 1 then LoopPublish(t, 2)
+      else LoopPublish(t, 1);
+    end
+    else
+      for i := 1 to Workers - 1 do pas LoopOnce(t, i);
+    LoopRun(t, 0);
+    if (budget > 0) and (AtomicLoad(t^.Done.Count) <> 0) then
+    begin
+      started := Nanotime;
+      if budget > 32000 then budget := 32000;
+      while (AtomicLoad(t^.Done.Count) <> 0) and CanSpin and
+        (Nanotime - started < budget) do Pause;
+    end;
+    PasWaitGroupWait(t^.Done);
+    if cached and (t^.Background = 0) then AtomicAdd(LoopLive, 1 - Workers);
+    failed := AtomicLoad(t^.Failed) <> 0;
+    err := t^.Error;
+    t^.Body := nil;
+    t^.Error := nil;
+  finally
+    if cached then AtomicStore(LoopOwned, 0);
+  end;
+  if failed then
+  begin
+    if err <> nil then raise err;
+    raise;
+  end;
+end;
+
+{$endif}
 
 { ---- once ---- }
 
