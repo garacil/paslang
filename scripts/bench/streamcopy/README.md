@@ -60,8 +60,8 @@ ordinary copies won in all three languages. Use `Move` for the hot
 case. The streaming hint can cost more than it saves when the data
 already fits in cache.
 
-The amd64 paslang loop uses four AVX stores per 128 bytes and
-orders them before scheduler checks and return. The handwritten
+The P806 amd64 loop used four AVX stores per 128 bytes and
+ordered them before scheduler checks and return. The handwritten
 control reconstructs a loop with one unaligned load and one streaming
 store per 32 bytes and a final fence. It requires disjoint, aligned
 blocks of a positive multiple of 32 bytes. Rust's AVX loop checks
@@ -71,3 +71,58 @@ streaming store per 32 bytes and one fence per block. Go's
 hints and four streaming stores per 128 bytes. Go chooses its own
 path at run time. These measurements concern copying alone and
 cannot predict an inference rate.
+
+## Results on 17 December 2026
+
+AMD Ryzen 9 5950X, GNU/Linux amd64, logical processor 10 with its
+SMT sibling idle. The same six programs ran in two series of 12
+rotating rounds per workload, with one warmup round per series.
+The second series started three positions later. The table shows
+medians in milliseconds and the first and third quartiles, as above.
+The compilers were paslang P842, Go 1.27.5 and Rust 1.100.1, with
+glibc 2.44. The inputs and timing boundaries are unchanged.
+
+| Workload and implementation | First series | Second series |
+|---|---:|---:|
+| Cold, paslang `MoveNT` | 53.764 (53.489–55.124) | 54.043 (53.303–55.521) |
+| Cold, Rust AVX streaming | 57.483 (57.124–58.107) | 58.048 (57.657–59.582) |
+| Cold, Go `copy` | 53.974 (53.482–55.377) | 54.071 (53.354–54.564) |
+| Cold, paslang `Move` | 83.740 (83.398–84.198) | 84.206 (83.628–85.089) |
+| Cold, Rust `copy_from_slice` | 87.474 (85.963–87.972) | 87.847 (86.846–89.774) |
+| Cold, paslang handwritten AVX | 56.551 (55.916–57.019) | 56.369 (55.457–56.929) |
+| Hot, paslang `MoveNT` | 48.230 (48.102–48.319) | 48.610 (48.221–49.491) |
+| Hot, Rust AVX streaming | 47.983 (47.945–48.062) | 48.761 (47.915–50.243) |
+| Hot, Go `copy` | 20.820 (20.815–20.826) | 20.808 (20.799–20.818) |
+| Hot, paslang `Move` | 20.593 (20.547–20.626) | 20.563 (20.553–20.585) |
+| Hot, Rust `copy_from_slice` | 20.558 (20.547–20.577) | 20.563 (20.558–20.570) |
+| Hot, paslang handwritten AVX | 48.169 (48.076–48.301) | 48.782 (48.004–49.793) |
+
+For an independent comparison, rotate just the matching paslang
+routine before and after P842, Go and Rust. The cold medians fell
+from 54.726 to 54.024 ms and from 55.442 to 54.441 ms. The hot
+medians fell from 20.763 to 20.554 ms and from 20.772 to 20.556 ms.
+The distributions overlap those of Go on cold buffers and Rust on
+reused buffers. The order can change between runs.
+
+The streaming loop prefetches 448 and 640 bytes ahead as in Go,
+only while both addresses lie in the current piece. Each 2 MiB
+block still has eight scheduler checks. The worker fences its
+streaming stores before a yield and before the tail or return.
+With no yield, the block needs one fence.
+
+For reuse, tracing the linked Rust program through the resolved
+`memcpy` showed a backward loop with four 32-byte AVX loads and
+aligned stores per iteration. A backward pass alone left a gap.
+For disjoint buffers with matching offsets in their pages, the
+paslang AVX loop can alternate between two runs of cache lines.
+It starts the second run five lines past the midpoint for better
+cache set distribution on power-of-two lengths. The ordinary loop
+copies the ten lines between runs. This applies to 32-byte aligned
+ranges of at least 32 KiB in whole groups of 128 bytes.
+
+Placement matters. A separate control with an extra page of
+allocation per buffer took 1.274 microseconds per reused 64 KiB
+copy against 1.257 for Rust and 1.294 for Go. Offsetting only the
+destination by 64 bytes took 1.412, 1.263 and 1.296 microseconds
+respectively. The main result applies to the layout above. ARM64
+runs under QEMU checked the bytes and both checksums only.

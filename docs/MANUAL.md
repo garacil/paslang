@@ -2211,8 +2211,11 @@ barrier for a destination that can contain managed references.
 The streaming path handles disjoint ranges of at least 512 bytes.
 It first reaches a 64-byte destination boundary with ordinary stores.
 It streams complete 128-byte groups on amd64 and 64-byte groups on
-arm64. The remaining bytes use the ordinary copy. Each streaming
-piece ends with a store fence before the routine can yield or return.
+arm64. The remaining bytes use the ordinary copy. On amd64 the
+runtime fences streaming stores before yielding to the scheduler and
+before copying the tail or returning. A scheduler check that continues
+on the same worker needs no fence. On arm64 each streaming piece
+ends with a store barrier.
 Long copies let the scheduler run other routines at least as often
 as `Move`, with at most 256 KiB between checks.
 

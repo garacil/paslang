@@ -76,6 +76,18 @@ def main():
             kernel = asm.split('\nrt_movent:\n', 1)[1].split('\n.globl rt_', 1)[0]
             if not (0 <= kernel.find(bulk) < kernel.find(fence) < kernel.find(call + 'rt_yieldpoint')):
                 raise SystemExit(f'{target} {cpu} needs a fenced, preemptible copy')
+            if not arm:
+                nt = kernel.split('.popsection', 1)[0]
+                # Keep every scheduler poll. Only a taken poll and the
+                # exit need to publish the preceding streaming stores.
+                if ('jne .mnt_ny\n  sfence\n  call rt_yieldpoint' not in nt or
+                        '.mnt_tail:\n  sfence' not in nt or nt.count('sfence') != 2):
+                    raise SystemExit(f'{cpu}: missing migration or exit fence')
+                if 'jbe .mnt_step\n  prefetchnta 448(%rsi)\n  prefetchnta 640(%rsi)' not in nt:
+                    raise SystemExit(f'{cpu}: prefetch must stay inside the piece')
+                split = '.mcp_split:' in asm
+                if split != (cpu == 'v3'):
+                    raise SystemExit(f'{cpu}: unexpected split copy selection')
     print('ok streaming words', target)
 
 
