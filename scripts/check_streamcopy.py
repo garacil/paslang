@@ -20,6 +20,7 @@ def main():
             prefix = 'safe ' if safe else ''
             source.write_text(f'{prefix}program probe; var p: Pointer; n: Integer; '
                               'a, b: V256; v: V128; s, t: string; '
+                              'src, dst: PByte; i, j: Integer; '
                               f'begin {code}; end.\n')
             result = subprocess.run(
                 [cc, '-target', target, '-cpu', cpu, '-Fu', units, '-o', exe, source],
@@ -36,6 +37,18 @@ def main():
 
         compile_case('Move(a,b,n)')
         check_link(False)
+        if not arm:
+            # With plain variables and the same byte index, materialize
+            # the offset once. A different destination index must survive.
+            for index in ('i', 'j'):
+                compile_case(f'Move(src[i], dst[{index}], n)')
+                user = exe.with_suffix('.s').read_text().split('pas_main:', 1)[1]
+                before = user.split('call rt_memcpy', 1)[0]
+                if index == 'i' and ('pushq %rax' in before or
+                                     before.count('v_i(%rip)') != 1):
+                    raise SystemExit('repeated or spilled shared Move index')
+                if index == 'j' and 'v_j(%rip)' not in before:
+                    raise SystemExit('lost independent Move index')
         for code, error in [
             ('MoveNT(a,b,0.5)', 'integer byte count'),
             ('MoveNT(a,b,33)', 'pointer outside its object'),
@@ -85,9 +98,26 @@ def main():
                     raise SystemExit(f'{cpu}: missing migration or exit fence')
                 if 'jbe .mnt_step\n  prefetchnta 448(%rsi)\n  prefetchnta 640(%rsi)' not in nt:
                     raise SystemExit(f'{cpu}: prefetch must stay inside the piece')
-                split = '.mcp_split:' in asm
-                if split != (cpu == 'v3'):
-                    raise SystemExit(f'{cpu}: unexpected split copy selection')
+                # An ordinary copy may use either direction only after
+                # ruling out overlap. Check both prefetch bounds as well.
+                copy = asm.split('\nrt_memcpy:\n', 1)[1].split('\n.mcp_words:', 1)[0]
+                reverse = '.mcp_rev:' in copy
+                if reverse != (cpu == 'v3'):
+                    raise SystemExit(f'{cpu}: unexpected reverse AVX copy selection')
+                if reverse:
+                    bulk = copy.split('.mcp_long:', 1)[1]
+                    if copy.split('.mcp_long:', 1)[0].count('jb .mcp_words') != 2:
+                        raise SystemExit('missing disjointness checks')
+                    for block, distance, label, base, sign in (
+                            ('rev', 1280, 'body', '%rdi,%rcx', '-'),
+                            ('bulk', 1024, 'step', '%rdi', '')):
+                        expected = (f'.mcp_{block}:\n  cmpl ${distance + 64}, %ecx\n'
+                                    f'  jbe .mcp_{label}\n'
+                                    f'  prefetcht0 {sign}{distance}({base})\n'
+                                    f'  prefetcht0 {sign}{distance + 64}({base})\n'
+                                    f'.mcp_{label}:')
+                        if expected not in bulk:
+                            raise SystemExit(f'unbounded ordinary copy hints in {block}')
     print('ok streaming words', target)
 
 

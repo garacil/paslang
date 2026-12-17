@@ -1110,6 +1110,7 @@ type
     function RegLeaf(E: PExpr; out Op: string; out Ty: LongInt): Boolean;
     function RegPlace(E: PExpr; out R: string; out Off: Int64): Boolean;
     function MoveLeaf(E: PExpr; const R: string; Put: Boolean; out Reads: string): Boolean;
+    function EmitIndexedMoveX86(S: PStmt): Boolean;
     function EmitMoveRegs(S: PStmt): Boolean;
     function SliceOps(B: PExpr; out P, L: string): Boolean;
     function SliceRefOps(B: PExpr; out Pre, P, L: string): Boolean;
@@ -1462,7 +1463,7 @@ type
     procedure LoadGlobals(const Prog: TProgram);
     procedure EmitJournalRuntime;
     procedure EmitCopyForwardX86(const Op, LoopLabel: string);
-    procedure EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; TwoRuns: Boolean = False);
+    procedure EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; Backward: Boolean = False);
     procedure EmitMemcpyX86;
     procedure EmitStreamArm;
     procedure EmitRuntime;
@@ -10447,6 +10448,60 @@ begin
   end;
 end;
 
+{ For Move(p[i], q[i], n), use one index register for both addresses.
+  The bases and variable count must be plain memory loads. The index
+  may already be in a register that survives the call. Keep the general
+  path for pointer checks and expressions with side effects. }
+function TEmitter.EmitIndexedMoveX86(S: PStmt): Boolean;
+var
+  a, b: PExpr;
+  src, dst, idx, count: TSym;
+  scale: Int64;
+  index: string;
+begin
+  Result := False;
+  if FCheckPtr or (S^.Args[0]^.Kind <> ekAddr) or (S^.Args[1]^.Kind <> ekAddr) then
+    Exit;
+  a := S^.Args[0]^.L;
+  b := S^.Args[1]^.L;
+  if (a = nil) or (b = nil) or (a^.Kind <> ekIndex) or (b^.Kind <> ekIndex) or
+    not LateBase(a^.L, src) or not LateBase(b^.L, dst) or
+    (TKind(src.Typ) <> tykPointer) or (src.Typ <> dst.Typ) or
+    (a^.L^.Typ <> src.Typ) or (b^.L^.Typ <> dst.Typ) or
+    not WordVar(a^.R, idx) or idx.Boxed or (TSize(idx.Typ) <> 8) or
+    (a^.R^.Typ <> idx.Typ) or
+    (b^.R = nil) or (b^.R^.Kind <> ekVar) or (a^.R^.Name <> b^.R^.Name) or
+    (b^.R^.Typ <> idx.Typ) or
+    ((S^.Args[2]^.Kind <> ekInt) and not LateBase(S^.Args[2], count)) or
+    not DirectArg(S^.Args[2], 'rcx', False) then
+    Exit;
+  scale := TSize(FTypes[src.Typ].Elem);
+  if (scale <> 1) and (scale <> 2) and (scale <> 4) and (scale <> 8) then
+    Exit;
+  index := idx.Reg;
+  if (index = 'rsi') or (index = 'rdi') or (index = 'rcx') or (index = 'rax') then Exit;
+  LoadWordVar(src, 'rsi');
+  LoadWordVar(dst, 'rdi');
+  if index = '' then
+  begin
+    index := 'rax';
+    LoadWordVar(idx, index);
+  end;
+  if scale = 1 then
+  begin
+    Line('  addq %' + index + ', %rsi');
+    Line('  addq %' + index + ', %rdi');
+  end
+  else
+  begin
+    Line('  leaq (%rsi,%' + index + ',' + IntToStr(scale) + '), %rsi');
+    Line('  leaq (%rdi,%' + index + ',' + IntToStr(scale) + '), %rdi');
+  end;
+  DirectArg(S^.Args[2], 'rcx', True);
+  EmitMoveCall(S);
+  Result := True;
+end;
+
 { Move(a, b, n) whose arguments call nothing (P399): each leaf straight
   into its register, rsi, rdi and rcx on amd64, x1, x0 and x2 on arm64,
   as rt_memcpy takes them, and at most one argument that is no leaf
@@ -10477,6 +10532,7 @@ begin
   end
   else
   begin
+    if EmitIndexedMoveX86(S) then Exit(True);
     tg[0] := 'rsi';
     tg[1] := 'rdi';
     tg[2] := 'rcx';
@@ -53574,30 +53630,36 @@ begin
   Line('  ' + Op + ' %xmm15, (%rax)');
 end;
 
-procedure TEmitter.EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; TwoRuns: Boolean);
+procedure TEmitter.EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; Backward: Boolean);
 var
-  pair, offset, step: LongInt;
+  pair, offset: LongInt;
   first, second, index: string;
 begin
-  if TwoRuns then step := 64 else step := 128;
+  if Backward then index := ',%rcx' else index := '';
   for pair := 0 to (128 div (2 * Width)) - 1 do
   begin
     offset := pair * 2 * Width;
-    index := '';
-    if TwoRuns and (offset >= 64) then
+    if Backward then
     begin
-      Dec(offset, 64);
-      index := ',%rax';
+      first := IntToStr(-offset - Width);
+      second := IntToStr(-offset - 2 * Width);
+    end
+    else
+    begin
+      first := IntToStr(offset);
+      second := IntToStr(offset + Width);
     end;
-    first := IntToStr(offset);
-    second := IntToStr(offset + Width);
     Line('  ' + LoadOp + ' ' + first + '(%rsi' + index + '), ' + lo);
     Line('  ' + LoadOp + ' ' + second + '(%rsi' + index + '), ' + hi);
     Line('  ' + StoreOp + ' ' + lo + ', ' + first + '(%rdi' + index + ')');
     Line('  ' + StoreOp + ' ' + hi + ', ' + second + '(%rdi' + index + ')');
   end;
-  Line('  addq $' + IntToStr(step) + ', %rsi');
-  Line('  addq $' + IntToStr(step) + ', %rdi');
+  if not Backward then
+  begin
+    { -128 fits a signed byte immediate. The caller sets flags again. }
+    Line('  subq $-128, %rsi');
+    Line('  subq $-128, %rdi');
+  end;
 end;
 
 procedure TEmitter.EmitMemcpyX86;
@@ -53609,7 +53671,7 @@ begin
     Up to 16 bytes both ends are read before either store. Larger
     overlapping ranges follow the safe direction. Short disjoint copies
     use fixed head and tail words through the same entry as string Copy.
-    Disjoint moves of 2 KiB or more use aligned vector stores. Beyond
+    Disjoint bulk moves use aligned vector stores. Beyond
     256 KiB the outer loop yields between pieces in the safe direction. }
   if HasFeat(CpuFeatBit('avx', False)) then
   begin
@@ -53629,39 +53691,46 @@ begin
     lo := '%xmm14';
     hi := '%xmm15';
   end;
+  { Load one byte separately at the front for 1..3 bytes, as in
+    glibc's less_vec. Like Go's move_1or2, read two individual bytes
+    for a pair. This lets a preceding byte store forward to the load. }
   Line('rt_memcpy:');
+  Line('  cmpq $1, %rcx');
+  Line('  ja .mcp_gt1');
+  Line('  jb .mc_done');
+  Line('  movzbl (%rsi), %eax');
+  Line('  movb %al, (%rdi)');
+  Line('.mc_done:');
+  Line('  ret');
+  Line('.mcp_gt1:');
   Line('  cmpq $16, %rcx');
   Line('  ja .mcp_vec');
-  Line('.mcp_small:');
+  Line('  cmpq $3, %rcx');
+  Line('  ja .mcp_gt3');
+  Line('  movzbl (%rsi), %eax');
+  Line('  je .mcp_three');
+  Line('  movzbl 1(%rsi), %esi');
+  Line('  movb %al, (%rdi)');
+  Line('  movb %sil, 1(%rdi)');
+  Line('  ret');
+  Line('.mcp_three:');
+  Line('  movzwl 1(%rsi), %esi');
+  Line('  movb %al, (%rdi)');
+  Line('  movw %si, 1(%rdi)');
+  Line('  ret');
+  Line('.mcp_gt3:');
   Line('  cmpq $8, %rcx');
   Line('  jb .mcp_lt8');
-  Line('  movq (%rsi), %rax');
-  Line('  movq -8(%rsi,%rcx), %rsi');
-  Line('  movq %rax, (%rdi)');
-  Line('  movq %rsi, -8(%rdi,%rcx)');
+  Line('  movq -8(%rsi,%rcx), %rax');
+  Line('  movq (%rsi), %rsi');
+  Line('  movq %rax, -8(%rdi,%rcx)');
+  Line('  movq %rsi, (%rdi)');
   Line('  ret');
   Line('.mcp_lt8:');
-  Line('  cmpq $4, %rcx');
-  Line('  jb .mcp_lt4');
   Line('  movl (%rsi), %eax');
   Line('  movl -4(%rsi,%rcx), %esi');
   Line('  movl %eax, (%rdi)');
   Line('  movl %esi, -4(%rdi,%rcx)');
-  Line('  ret');
-  Line('.mcp_lt4:');
-  Line('  cmpq $2, %rcx');
-  Line('  jb .mcp_1');
-  Line('  movzwl (%rsi), %eax');
-  Line('  movzwl -2(%rsi,%rcx), %esi');
-  Line('  movw %ax, (%rdi)');
-  Line('  movw %si, -2(%rdi,%rcx)');
-  Line('  ret');
-  Line('.mcp_1:');
-  Line('  testq %rcx, %rcx');
-  Line('  jz .mc_done');
-  Line('  movzbl (%rsi), %eax');
-  Line('  movb %al, (%rdi)');
-  Line('.mc_done:');
   Line('  ret');
   { Legacy 128-bit MOVDQU leaves the upper half of the scratch register
     intact. Ordinary short copies stay in the SSE state used by the base
@@ -53718,38 +53787,44 @@ begin
   end;
   Line('  ret');
   Line('.mcp_long:');
-  Line('  cmpq $2048, %rcx');
+  { The count fits in ECX after the 256 KiB poll bound. At 160 bytes
+    even the largest AVX alignment adjustment leaves a full step. }
+  if wordBytes = 32 then Line('  cmpl $160, %ecx')
+  else Line('  cmpl $2048, %ecx');
   Line('  jb .mcp_words');
   Line('  subq $' + IntToStr(2 * wordBytes) + ', %rsp');
   Line('  ' + wordMove + ' ' + lo + ', (%rsp)');
   Line('  ' + wordMove + ' ' + hi + ', ' + IntToStr(wordBytes) + '(%rsp)');
-  { P842. Matching page offsets compete for the same cache sets
-    (AMD 56665 sections 2.6 and 2.12). For whole AVX groups beyond
-    the L1 working set, alternate between two runs of cache lines.
-    RAX still holds source minus destination. Both runs have length
-    N/2 - 320. Bias the second by five lines so power-of-two halves
-    visit different sets. The ordinary loop fills the ten-line gap.
-    The existing disjointness and 256 KiB poll bounds apply to both. }
   if wordBytes = 32 then
   begin
-    Line('  testl $4095, %eax');
-    Line('  jnz .mcp_linear');
-    Line('  cmpl $32768, %ecx');
-    Line('  jb .mcp_linear');
-    Line('  testb $31, %dil');
-    Line('  jnz .mcp_linear');
-    Line('  testb $127, %cl');
-    Line('  jnz .mcp_linear');
-    Line('  movq %rcx, %rax');
-    Line('  shrq $1, %rax');
-    Line('  addq $320, %rax');
-    Line('  subq $640, %rcx');
-    Line('.mcp_split:');
-    EmitCopyStepX86(wordBytes, wordMove, alignedMove, hi, lo, True);
-    Line('  subq $128, %rcx');
-    Line('  jnz .mcp_split');
-    Line('  movl $640, %ecx');
-    Line('  jmp .mcp_bulk');
+    { Both directions are safe here. A nearby store with the same low
+      twelve address bits can delay a following load (AMD 56665, 2.12).
+      Use the page-distance test from glibc memmove-vec-unaligned-erms.S
+      in reverse. Choose forward when (src - dst) mod 4096 is 1..256.
+      Otherwise work from the end, including for matching offsets. }
+    Line('  decl %eax');
+    Line('  testl $3840, %eax');
+    Line('  jz .mcp_linear');
+    { As in Go's copy_backward, cover the unaligned end and round down.
+      Keep the original bases so the remainder is a contiguous prefix.
+      Prefetch two destination lines for reuse only inside this piece. }
+    Line('  leal (%rdi,%rcx), %eax');
+    Line('  andl $31, %eax');
+    Line('  jz .mcp_rev');
+    Line('  vmovdqu -32(%rsi,%rcx), %ymm14');
+    Line('  vmovdqu %ymm14, -32(%rdi,%rcx)');
+    Line('  subl %eax, %ecx');
+    Line('.mcp_rev:');
+    Line('  cmpl $1344, %ecx');
+    Line('  jbe .mcp_body');
+    Line('  prefetcht0 -1280(%rdi,%rcx)');
+    Line('  prefetcht0 -1344(%rdi,%rcx)');
+    Line('.mcp_body:');
+    EmitCopyStepX86(wordBytes, wordMove, alignedMove, lo, hi, True);
+    Line('  addl $-128, %ecx');
+    Line('  cmpl $127, %ecx');
+    Line('  ja .mcp_rev');
+    Line('  jmp .mcp_last');
     Line('.mcp_linear:');
   end;
   { Go's memmove_amd64.s avxUnaligned aligns the destination and
@@ -53757,20 +53832,31 @@ begin
     word can overlap the aligned body. No load or store crosses an end. }
   Line('  ' + wordMove + ' (%rsi), ' + lo);
   Line('  ' + wordMove + ' ' + lo + ', (%rdi)');
-  Line('  movq %rdi, %rax');
-  Line('  negq %rax');
+  Line('  movl %edi, %eax');
+  Line('  negl %eax');
   Line('  andl $' + IntToStr(wordBytes - 1) + ', %eax');
   Line('  addq %rax, %rsi');
   Line('  addq %rax, %rdi');
-  Line('  subq %rax, %rcx');
+  Line('  subl %eax, %ecx');
   Line('.mcp_bulk:');
+  if wordBytes = 32 then
+  begin
+    Line('  cmpl $1088, %ecx');
+    Line('  jbe .mcp_step');
+    Line('  prefetcht0 1024(%rdi)');
+    Line('  prefetcht0 1088(%rdi)');
+    Line('.mcp_step:');
+  end;
   EmitCopyStepX86(wordBytes, wordMove, alignedMove, lo, hi);
-  Line('  subq $128, %rcx');
-  Line('  cmpq $128, %rcx');
-  Line('  jae .mcp_bulk');
-  Line('  cmpq $16, %rcx');
+  Line('  addl $-128, %ecx');
+  Line('  cmpl $127, %ecx');
+  Line('  ja .mcp_bulk');
+  Line('.mcp_last:');
+  Line('  testl %ecx, %ecx');
+  Line('  jz .mcp_bulk_done');
+  Line('  cmpl $16, %ecx');
   Line('  ja .mcp_wide17');
-  Line('  call .mcp_small');
+  Line('  call rt_memcpy');
   Line('  jmp .mcp_bulk_done');
   Line('.mcp_wide17:');
   EmitCopyForwardX86(wordMove, '.mcp_wf');
