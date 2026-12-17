@@ -36,6 +36,7 @@ mandir ?= $(datarootdir)/man
 infodir ?= $(datarootdir)/info
 localedir ?= $(datarootdir)/locale
 MSGFMT ?= msgfmt
+SQLAPI_JOBS ?= $(shell nproc)
 MSGCMP ?= msgcmp
 srcdir ?= .
 INSTALL ?= install
@@ -1095,7 +1096,7 @@ LINGUAS := $(basename $(notdir $(wildcard $(PODIR)/*.po)))
 MOFILES := $(foreach l,$(LINGUAS),$(BUILDDIR)/locale/$(l)/LC_MESSAGES/paslang.mo)
 POT := $(if $(filter .,$(srcdir)),po,$(BUILDDIR)/po)/paslang.pot
 
-all: $(OUTDIR)/paslangc $(if $(AMD64),core libs) $(if $(ARM64),core-arm64 libs-arm64) $(OUTDIR)/pasdbg $(MOFILES)
+all: $(OUTDIR)/paslangc $(if $(AMD64),core libs) $(if $(ARM64),core-arm64 libs-arm64) $(OUTDIR)/pasdbg $(MOFILES) $(OUTDIR)/pasbind
 
 pot:
 	mkdir -p $(dir $(POT))
@@ -1115,7 +1116,7 @@ check-po: $(MOFILES)
 	done
 
 # GNU etags recognizes Pascal by its older file suffixes.
-TAGS: $(sort $(PASLANG_SRC) $(CORE_UNITS) $(LIB_UNITS) cmd/pasdbg/pasdbg.paslang)
+TAGS: $(sort $(PASLANG_SRC) $(CORE_UNITS) $(LIB_UNITS) cmd/pasdbg/pasdbg.paslang cmd/pasbind/pasbind.paslang)
 	$(ETAGS) --language=pascal -o $@ $^
 
 # Update the combined book and the three distributed editions together.
@@ -1509,6 +1510,22 @@ $(BUILDDIR)/dbg-%/pasdbg: $(OUTDIR)/paslangc src/compiler/pasast.paslang src/com
 $(OUTDIR)/pasdbg: $(BUILDDIR)/dbg-$(MACHINE)/pasdbg | $(OUTDIR)
 	cp $< $@
 
+# The translator is a static Pascal program. Clang is invoked only to
+# translate a header. Keep both target builds independent.
+$(BUILDDIR)/bind-amd64/pasbind: libs
+$(BUILDDIR)/bind-arm64/pasbind: libs-arm64
+$(BUILDDIR)/bind-%/pasbind: $(OUTDIR)/paslangc src/compiler/pasast.paslang src/compiler/pashelp.paslang cmd/pasbind/pasbind.paslang scripts/check_predefined_names.py
+	@mkdir -p $(@D)
+	@set -e; units="$(if $(filter arm64,$*),$(A64DIR),$(BUILDDIR))"; \
+	python3 -IB scripts/check_predefined_names.py --emit-pasbind "$$units" "$(@D)/pasbindnames.paslang"; \
+	for u in src/compiler/pasast src/compiler/pashelp $(@D)/pasbindnames; do \
+	  $(OUTDIR)/paslangc -target $* -cpu base -c -Fu $(@D) -Fu "$$units" -o $(@D)/$${u##*/} $$u.paslang; \
+	done; \
+	$(OUTDIR)/paslangc -target $* -cpu base -Fu $(@D) -Fu "$$units" -o $@ cmd/pasbind/pasbind.paslang
+
+$(OUTDIR)/pasbind: $(BUILDDIR)/bind-$(MACHINE)/pasbind | $(OUTDIR)
+	cp $< $@
+
 # The four servers against their Go twins: scripts/bench/servers.py.
 # The pairs again in alternating rounds (scripts/bench/rounds.py), the
 # median of each round's ratio: steadier than a median of runs on a
@@ -1547,7 +1564,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-shiftxor check-aggregateidentity check-external $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-shiftxor check-aggregateidentity check-external check-pasbind $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
@@ -3436,7 +3453,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: SQLite whole, P405: every script of testdata/sqlite through the C interface as SQLite 3.54.1 answers it, on UTF-8 and UTF-16 databases, and its corpora; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/sqlapi testdata/sqlapi.paslang; \
 	$(OUTDIR)/paslangc -cpu base -inline 0 -o $(BUILDDIR)/sqlapi0 testdata/sqlapi.paslang; \
-	python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi $(BUILDDIR)/sqlapi.d --corpus; \
+	python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi $(BUILDDIR)/sqlapi.d --corpus --jobs $(SQLAPI_JOBS); \
 	python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi0 $(BUILDDIR)/sqlapi0.d; \
 	PASLANG_GCSTRESS=1 PASLANG_GCVERIFY=1 python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi0 $(BUILDDIR)/sqlapi0gc.d --only d1,j1,w2,v2,fn1,coll1; \
 	: P411: the math functions on 20000 arguments each as SQLite on glibc 2.44 answers them, the FMA instruction and the integer FMA; \
@@ -6653,6 +6670,13 @@ check-exclusivecopy: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 check-affinefill: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_affinefill.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64) $(BUILDDIR)/affinefill-tests
 
+.PHONY: check-pasbind check-pasbind-amd64 check-pasbind-arm64
+check-pasbind: check-pasbind-amd64 check-pasbind-arm64
+check-pasbind-amd64: $(OUTDIR)/pasbind
+	@python3 -IB scripts/check_pasbind.py $(OUTDIR)/pasbind $(OUTDIR)/paslangc $(BUILDDIR) amd64
+check-pasbind-arm64: $(BUILDDIR)/bind-arm64/pasbind $(QEMU_A64)
+	@python3 -IB scripts/check_pasbind.py $(BUILDDIR)/bind-arm64/pasbind $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
+
 .PHONY: check-external check-external-amd64 check-external-arm64
 check-external: check-external-amd64 check-external-arm64
 check-external-amd64: $(OUTDIR)/paslangc libs
@@ -6965,7 +6989,7 @@ check-bmi1: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  echo "ok lowestbit $$profile"; \
 	done
 
-check-arm64: check-po check-external-arm64 $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
+check-arm64: check-po check-pasbind-arm64 check-external-arm64 $(OUTDIR)/paslangc core-arm64 $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/qemu-aarch64 libs-arm64 $(BUILDDIR)/dbg-arm64/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc-arm64 $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR) $(QEMU_A64)
@@ -8561,7 +8585,7 @@ check-arm64: check-po check-external-arm64 $(OUTDIR)/paslangc core-arm64 $(OUTDI
 	: P405 on arm64: every script of testdata/sqlite as SQLite answers it, the unit beside the system SQLite, routines; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/sqlapi-arm testdata/sqlapi.paslang; \
 	$(OUTDIR)/paslangc -target arm64 -cpu base -inline 0 -Fu $(A64DIR) -o $(BUILDDIR)/sqlapi0-arm testdata/sqlapi.paslang; \
-	python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi-arm $(BUILDDIR)/sqlapi-arm.d $(QEMU_A64) --corpus; \
+	python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi-arm $(BUILDDIR)/sqlapi-arm.d $(QEMU_A64) --corpus --jobs $(SQLAPI_JOBS); \
 	python3 -I scripts/check_sqlapi.py $(BUILDDIR)/sqlapi0-arm $(BUILDDIR)/sqlapi0-arm.d $(QEMU_A64); \
 	: P411 on arm64: the math functions with FMADD, as on amd64; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/sqlmath-arm testdata/sqlmath.paslang; \
@@ -8675,6 +8699,7 @@ install: all installdirs install-info $(MOFILES)
 	$(INSTALL_DATA) $(NOTICES) "$(DESTDIR)$(docdir)/"
 	$(INSTALL_PROGRAM) $(OUTDIR)/paslangc "$(DESTDIR)$(bindir)/paslangc"
 	$(INSTALL_PROGRAM) $(OUTDIR)/pasdbg "$(DESTDIR)$(bindir)/pasdbg"
+	$(INSTALL_PROGRAM) $(OUTDIR)/pasbind "$(DESTDIR)$(bindir)/pasbind"
 	if [ -x $(OUTDIR)/paslangc-arm64 ]; then \
 	  $(INSTALL_PROGRAM) $(OUTDIR)/paslangc-arm64 "$(DESTDIR)$(bindir)/paslangc-arm64"; \
 	fi
@@ -8739,7 +8764,7 @@ install-strip:
 BOOKDIR = $(if $(filter $(BUILDDIR)/doc,$(TEXIDIR)),$(BUILDDIR)/docs,docs)
 PKGDOCS = README.md $(NOTICES) $(BOOKDIR)/MANUAL.md docs/HELP.md docs/TYPES.md \
 	docs/GC.md docs/QUAD.md docs/KERNELS.md docs/VISION.md docs/CONSTRAINTS.md docs/SQLITE_GUIDE.md
-package: all $(MOFILES) compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
+package: all $(MOFILES) compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR)/bind-arm64/pasbind
 	@set -e; \
 	v=$$($(OUTDIR)/paslangc -v | grep -o 'paslangc  *[0-9][0-9.]*' | head -1 | awk '{print $$2}'); \
 	test -n "$$v"; \
@@ -8750,7 +8775,7 @@ package: all $(MOFILES) compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	    $$d/share/doc/paslang/manual $$d/share/paslang; \
 	  if [ $$m = amd64 ]; then \
 	    cp $(OUTDIR)/paslangc-base $$d/bin/paslangc; \
-	    cp $(OUTDIR)/pasdbg $$d/bin/; \
+	    cp $(OUTDIR)/pasdbg $(OUTDIR)/pasbind $$d/bin/; \
 	    for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	      b=$$(basename $$u .paslang); cp $(BUILDDIR)/$$b.pi $(BUILDDIR)/$$b.o $$d/lib/paslang/; \
 	      cp $(BUILDDIR)/$(LVL_X64)/$$b.o $$d/lib/paslang/$(LVL_X64)/; \
@@ -8762,7 +8787,7 @@ package: all $(MOFILES) compilers $(OUTDIR)/pasdbg $(BUILDDIR)/dbg-arm64/pasdbg
 	    done; \
 	  else \
 	    cp $(OUTDIR)/paslangc-arm64 $$d/bin/paslangc; \
-	    cp $(BUILDDIR)/dbg-arm64/pasdbg $$d/bin/; \
+	    cp $(BUILDDIR)/dbg-arm64/pasdbg $(BUILDDIR)/bind-arm64/pasbind $$d/bin/; \
 	  fi; \
 	  for u in $(CORE_UNITS) $(LIB_UNITS); do \
 	    b=$$(basename $$u .paslang); cp $(A64DIR)/$$b.pi $(A64DIR)/$$b.o $$d/lib/paslang/aarch64/; \
@@ -8814,7 +8839,7 @@ uninstall: uninstall-manual
 	done
 	for f in $(NOTICES); do rm -f "$(DESTDIR)$(docdir)/$$f"; done
 	@rmdir "$(DESTDIR)$(docdir)" 2>/dev/null || :
-	rm -f "$(DESTDIR)$(bindir)/paslangc" "$(DESTDIR)$(bindir)/pasdbg"
+	rm -f "$(DESTDIR)$(bindir)/paslangc" "$(DESTDIR)$(bindir)/pasdbg" "$(DESTDIR)$(bindir)/pasbind"
 	if [ -x $(OUTDIR)/paslangc-arm64 ]; then rm -f "$(DESTDIR)$(bindir)/paslangc-arm64"; fi
 	@set -e; d="$(SDK_LIB)"; \
 	if [ -n '$(AMD64)' ]; then \
@@ -8843,7 +8868,7 @@ installdirs:
 level_objects = $(foreach u,$(2),"$(SDK_LIB)/$(1)/$(notdir $(basename $(u))).o")
 installcheck: | $(BUILDDIR)
 	cmp "$(INFO_FILE)" "$(INFO_DEST)/paslang.info"
-	@set -e; for tool in paslangc pasdbg; do \
+	@set -e; for tool in paslangc pasdbg pasbind; do \
 	  PASLANG_LOCALEDIR="$(DESTDIR)$(localedir)" LC_ALL=es_ES.UTF-8 "$(DESTDIR)$(bindir)/$$tool" -h > $(BUILDDIR)/$$tool-help.es; \
 	  grep -q '^Uso:' $(BUILDDIR)/$$tool-help.es; \
 	done

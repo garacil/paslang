@@ -15,7 +15,9 @@ concise usage, then exits 0. The same summary is available with `-h`, `--help in
 The output is plain text without terminal-dependent framing or escape
 sequences. Use `LC_ALL=C` in scripts that rely on English headings.
 For Spanish help or diagnostics, use `LC_ALL=es LANGUAGE=es` before
-either `paslangc` or `pasdbg`. Topic names such as `flags` stay the same.
+`paslangc`, `pasdbg` or `pasbind`. Topic names such as `flags` stay the same.
+Use `pasbind --help` for header translation options and see
+[Generating a binding](MANUAL.md#generating-a-binding-with-pasbind) for a complete example.
 See [Getting started](MANUAL.md#1-getting-started) for the search path.
 On an amd64 compiler the English summary reads as follows.
 

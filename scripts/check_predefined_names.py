@@ -17,7 +17,7 @@ SYNTAX = 'is a reserved word, not a name'
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
 
 
-def inventory(sdk):
+def inventory(sdk, *, for_binding=False):
     parser = (ROOT / 'src/compiler/pasparse.paslang').read_text()
     lexer = (ROOT / 'src/compiler/paslex.paslang').read_text()
     keyword = lexer.split('function Keyword(', 1)[1].split('\nend;', 1)[0]
@@ -57,6 +57,8 @@ def inventory(sdk):
             if lower in keywords or (lower == 'exception' and kind in {'TYPE', 'ALIAS'}):
                 continue
             names.setdefault(lower, (uses, PREDEFINED))
+    if for_binding:
+        return sorted(keywords | {name for name, (uses, _) in names.items() if not uses})
     return names
 
 
@@ -213,6 +215,14 @@ end.
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--emit-pasbind':
+        # Reuse the compiler and target SDK inventory for the installed tool.
+        # Pascal folds case, so protect both keywords and the implicit core.
+        names = inventory(Path(sys.argv[2]), for_binding=True)
+        Path(sys.argv[3]).write_text(
+            "unit pasbindnames;\ninterface\nconst ReservedNames = ' " +
+            " ".join(names) + " ';\nimplementation\nend.\n", encoding='ascii')
+        return
     compiler, build = (Path(arg).resolve() for arg in sys.argv[1:])
     work = Path(mkdtemp(prefix='predefined-names-', dir=build))
     for target, sdk in [('amd64', build), ('arm64', build / 'a64')]:

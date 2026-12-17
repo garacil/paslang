@@ -1,6 +1,6 @@
 # Translating paslang
 
-The compiler and debugger share the GNU gettext domain `paslang`.
+The compiler, debugger and binding generator share the GNU gettext domain `paslang`.
 The English message is the lookup key. The editable Spanish catalog
 is [es.po](es.po). The [template](paslang.pot) lists the source file
 and line of every use. The tools read UTF-8 MO files directly in
@@ -15,6 +15,7 @@ After `make all`, run these commands from the build directory.
 export PASLANG_LOCALEDIR="$PWD/build/locale"
 LC_ALL=es_ES.UTF-8 LANGUAGE=es bin/paslangc --help flags
 LC_ALL=es_MX.UTF-8 LANGUAGE=es bin/pasdbg -h
+LC_ALL=es LANGUAGE=es bin/pasbind -h
 LC_ALL=C bin/paslangc -h
 ~~~
 
@@ -88,6 +89,7 @@ sources and template. MO files are build products.
 |---|---|---|
 | `cmd/paslangc`, `src/compiler/pashelp` | Usage, topics, option explanations, license and support text | Version line, target and CPU metadata, topic keys, commands, URLs |
 | `paslex`, `pasparse`, `pasiface`, `pasemit`, `pasopt`, `paslib` and the driver | Errors, warnings, hints, diagnostic context and optimization explanations | Source text and positions, identifiers, user directives, file names, token dumps, build inputs, generated code |
+| `cmd/pasbind` | Usage, summaries and diagnostics | C identifiers, Clang output and generated Pascal |
 | `cmd/pasdbg` and `src/lib/pasdebug` | Usage, console prompts, status and error descriptions | Commands, program output, source listings, protocol requests and replies |
 
 These are the two installed command-line tools. Build scripts, tests,

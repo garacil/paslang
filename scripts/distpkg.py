@@ -25,7 +25,7 @@ lib/paslang, share), this writes, into build/pkg/dist:
   paslang-<v>-1-x86_64.pkg.tar.zst, ...-aarch64.pkg.tar.zst  Arch
   paslang-<v>-x86_64-1.tgz, paslang-<v>-aarch64-1.tgz        Slackware
 
-Each installs the compiler and the debugger's terminal in /usr/bin, the
+Each installs paslangc, pasdbg and pasbind in /usr/bin, the
 units in /usr/lib/paslang (the arm64 ones in /usr/lib/paslang/aarch64),
 the documentation in /usr/share/doc/paslang and the examples in
 /usr/share/paslang/examples; the compiler finds its units beside its
@@ -56,8 +56,9 @@ LONG = [
     "select, maps, ordered trees, heaps and an on-disk store in the language,",
     "the sync types, the hash words on the processor's instructions, and the",
     "network on parked routines. paslangc compiles it to static executables",
-    "for GNU/Linux on amd64 and arm64, with no libc; a program compiled with",
-    "-debug carries its own debugger, and pasdbg is its terminal.",
+    "for GNU/Linux on amd64 and arm64 by default. Programs compiled with",
+    "-debug include a debugger with pasdbg as its terminal. The pasbind",
+    "tool translates C headers for optional shared library calls.",
 ]
 LICENSE = ["GPL-3.0-or-later", "GPL-3.0-or-later WITH AdditionRef-paslang-Runtime-Library-exception-1.0",
            "GFDL-1.3-no-invariants-or-later", "BSD-3-Clause", "Unicode-3.0",
@@ -286,6 +287,7 @@ cp -a %(root)s/usr %%{buildroot}/
 %%files
 /usr/bin/paslangc
 /usr/bin/pasdbg
+/usr/bin/pasbind
 /usr/lib/paslang
 /usr/share/doc/paslang
 /usr/share/locale/*/LC_MESSAGES/paslang.mo

@@ -12,8 +12,10 @@ answer is not the UTF-8 one). A group A+B runs its scripts on one
 database, in order. With --corpus, the corpora of corpus.tar.xz too,
 each script's answer against the SHA-256 of SQLite's in corpus.sha256.
 QEMU runs PROG when it is an arm64 program; --only runs the groups whose
-first script is named."""
+first script is named. --jobs N runs independent corpus inputs on separate
+databases. A+B groups always retain their original ordering."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -75,6 +77,13 @@ def run_checked(arguments, directory, evidence, number, label):
 
 def main():
     args = sys.argv[1:]
+    jobs = 1
+    if '--jobs' in args:
+        k = args.index('--jobs')
+        if k + 1 == len(args) or not args[k+1].isdigit() or int(args[k+1]) < 1:
+            sys.exit('check_sqlapi: --jobs needs a positive integer')
+        jobs = int(args[k+1])
+        del args[k:k+2]
     groups = GROUPS
     with_corpus = '--corpus' in args
     args = [a for a in args if a != '--corpus']
@@ -116,18 +125,42 @@ def main():
         os.makedirs(cd, exist_ok=True)
         with tarfile.open(corpus, 'r:xz') as t:
             t.extractall(cd, filter='data')
-        for line in open(os.path.join(SRC, 'corpus.sha256')):
-            name, want = line.split()
-            for f in ('t.db', 't.db-journal', 't.db-wal', 't.db-shm', 'vac_into.db', 'bk_dest.db', 'bk_dest.db-journal'):
-                if os.path.exists(os.path.join(d, f)):
-                    os.remove(os.path.join(d, f))
+        with open(os.path.join(SRC, 'corpus.sha256')) as manifest:
+            cases = [line.split() for line in manifest]
+
+        def check_case(case):
+            number, (name, want) = case
+            # Only the extracted inputs are shared. The non-corpus tests
+            # above keep their serial cwd, launcher and evidence contract.
+            directory = d
+            if jobs > 1:
+                directory = tempfile.mkdtemp(prefix='db-', dir=d)
+            else:
+                for f in ('t.db', 't.db-journal', 't.db-wal', 't.db-shm',
+                          'vac_into.db', 'bk_dest.db', 'bk_dest.db-journal'):
+                    if os.path.exists(os.path.join(d, f)):
+                        os.remove(os.path.join(d, f))
             got = run_checked(run + [prog, 't.db', os.path.join(cd, name + '.sql')],
-                              d, evidence, n + 1, name)
+                              directory, evidence, number, name)
             if hashlib.sha256(got).hexdigest() != want:
-                open(os.path.join(d, name + '.got'), 'wb').write(got)
-                sys.exit('check_sqlapi: corpus %s differs from SQLite (%s; SQLite\'s answer is '
-                         'scripts/sqlapi_oracle.c\'s)' % (name, os.path.join(d, name + '.got')))
-            n += 1
+                path = os.path.join(directory, name + '.got')
+                with open(path, 'wb') as output:
+                    output.write(got)
+                sys.exit('check_sqlapi: corpus %s differs from SQLite (%s)' % (name, path))
+
+        pending = list(enumerate(cases, n + 1))
+        if jobs == 1:
+            for case in pending:
+                check_case(case)
+        else:
+            # Start large scripts first. Evidence numbers follow the
+            # manifest even if the child processes finish out of order.
+            pending.sort(key=lambda c: os.stat(os.path.join(cd, c[1][0] + '.sql')).st_size,
+                         reverse=True)
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for _ in pool.map(check_case, pending):
+                    pass
+        n += len(cases)
     print('check_sqlapi: %d runs as SQLite answers them' % n)
 
 

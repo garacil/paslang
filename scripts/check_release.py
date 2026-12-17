@@ -43,6 +43,7 @@ version = re.search(rb'paslangc\s+([0-9.]+)', run([repo / 'bin/paslangc', '-v'])
 # Independently compile the distributed tools for the baseline, rather than
 # accepting a package that merely copies a host-native build of pasdbg.
 debugger_hashes = {}
+binding_hashes = {}
 for target in ('amd64', 'arm64'):
     # GAS records the object basename as an ELF FILE symbol. Match the real
     # tool's basename so the comparison includes every byte, without stripping
@@ -56,6 +57,12 @@ for target in ('amd64', 'arm64'):
         run([*build, '-c', '-o', reference.parent / unit, f'src/compiler/{unit}.paslang'], cwd=repo)
     run([*build, '-o', reference, 'cmd/pasdbg/pasdbg.paslang'], cwd=repo)
     debugger_hashes[target] = digest(reference)
+    names = reference.with_name('pasbindnames.paslang')
+    run(['python3', '-IB', 'scripts/check_predefined_names.py', '--emit-pasbind', core, names], cwd=repo)
+    run([*build, '-c', '-o', names.with_suffix(''), names], cwd=repo)
+    binding = reference.with_name('pasbind')
+    run([*build, '-o', binding, 'cmd/pasbind/pasbind.paslang'], cwd=repo)
+    binding_hashes[target] = digest(binding)
 records = (assets / 'SHA256SUMS').read_text().splitlines()
 if len(records) != 10:
     raise RuntimeError('release must contain ten packages and SHA256SUMS')
@@ -99,6 +106,8 @@ for record in records:
     debugger = compiler.with_name('pasdbg')
     if not debugger.is_file() or digest(debugger) != debugger_hashes[target]:
         raise RuntimeError(f'package debugger is not the baseline build: {name}')
+    if digest(compiler.with_name('pasbind')) != binding_hashes[target]:
+        raise RuntimeError(f'package pasbind is not the baseline build: {name}')
     header = run(['readelf', '-h', compiler])
     if (b'AArch64' if target == 'arm64' else b'X86-64') not in header:
         raise RuntimeError(f'wrong package architecture: {name}')
@@ -164,6 +173,8 @@ for target in ('amd64', 'arm64'):
     compiler = package / 'bin/paslangc'
     if run([*launch, package / 'bin/pasdbg', '--version']).splitlines()[0] != f'pasdbg (paslang) {version}'.encode():
         raise RuntimeError('wrong packaged debugger version')
+    if run([*launch, package / 'bin/pasbind', '--version']).splitlines()[0] != f'pasbind (paslang) {version}'.encode():
+        raise RuntimeError('wrong packaged pasbind version')
     if version.encode() not in run([*launch, compiler, '-v']):
         raise RuntimeError('wrong packaged compiler version')
     for name in fixtures:

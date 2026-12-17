@@ -13,6 +13,12 @@ The compiler selects dynamic linking for that program. See
 [Calling C libraries](docs/MANUAL.md#calling-c-libraries) for the ABI,
 ownership rules and [a SQLite query](scripts/bench/external/query.paslang).
 
+To [generate a binding](docs/MANUAL.md#generating-a-binding-with-pasbind)
+from a C header, run `pasbind -unit myapi -lib libexample.so example.h`,
+compile `myapi.paslang` with `paslangc -c` and write `uses myapi;` in the
+client. The installer places `pasbind` beside `paslangc`. Put `clang` on
+`PATH` when translating headers. Use `pasbind -h` for options.
+
 [Download the latest release](https://github.com/garacil/paslang/releases/latest) ·
 [Installation](https://github.com/garacil/paslang/wiki/Installation) ·
 [Pascal dialects and Go](docs/VISION.md#paslang-gnu-pascal-free-pascal-and-go) ·
@@ -400,14 +406,15 @@ sudo make -o all install
 make installcheck
 ```
 
-`make all` builds `bin/paslangc`, `bin/pasdbg`, the selected units and
+`make all` builds `bin/paslangc`, `bin/pasdbg`, `bin/pasbind`, the selected units and
 the message catalogs. Try `LC_ALL=es LANGUAGE=es paslangc -h` after
-installation, or `LC_ALL=C paslangc -h` for English. Both tools read
+installation, or `LC_ALL=C paslangc -h` for English. All three tools read
 GNU gettext catalogs directly. See the [translator guide](po/README.md)
 for locale selection, custom installations and `make check-po`.
 
 `./configure --version` identifies the source release before you build.
-The first line of `bin/paslangc --version` and `bin/pasdbg --version`
+The first line of `bin/paslangc --version`, `bin/pasdbg --version` and
+`bin/pasbind --version`
 ends with the same release number.
 After that build, `-o all` lets the install step reuse its outputs.
 The default prefix is `/usr/local`. Use `./configure --prefix=...`
@@ -438,10 +445,14 @@ and directory overrides.
 
 Run the full suite on amd64. It runs amd64 programs natively and arm64
 programs under QEMU user-mode emulation. Add the cross binutils above,
-Python 3.11 or later, Git, GNU Info (`info`), `gdb`, `cc` and Go for the
+Python 3.11 or later, Git, GNU Info (`info`), `gdb`, `cc`, `clang` and Go for the
 test helpers and oracles. The suite uses `Xvfb` for X11 tests when available.
 QEMU's build also uses `tar`, `xz`, `patch`, `meson`, `ninja` and GLib
 development headers.
+
+Independent SQL corpus tests run in parallel by default. Use
+`make -j$(nproc) SQLAPI_JOBS=1 check` to run the corpus serially.
+Groups that share a database always run in order.
 
 The external-call tests also require glibc development files and
 `libsqlite3.so.0` on amd64, plus `aarch64-linux-gnu-gcc` with target
@@ -556,7 +567,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 Check that the result names your archive and says `OK` before unpacking it.
 
-Distribution packages install `paslangc` and `pasdbg` in `/usr/bin`, the
+Distribution packages install `paslangc`, `pasdbg` and `pasbind` in `/usr/bin`, the
 units in `/usr/lib/paslang`, the manual in `/usr/share/doc/paslang` and
 the examples in `/usr/share/paslang/examples`. The compiler uses GNU
 binutils for `as` and `ld`. On Slackware and with the relocatable archive,
@@ -716,7 +727,7 @@ explain how to reproduce the invoice with free fonts.
 
 | Part | License |
 |---|---|
-| The compiler (`src/compiler`, `cmd/paslangc`), `pasdbg`, the scripts, the tests and the examples | [GNU General Public License](COPYING), version 3 or any later version |
+| The compiler (`src/compiler`, `cmd/paslangc`), `pasdbg`, `pasbind`, the scripts, the tests and the examples | [GNU General Public License](COPYING), version 3 or any later version |
 | Runtime library and emitted runtime | GPL version 3 or later. See the [paslang Runtime Library Exception](COPYING.RUNTIME) and the notices on the covered portions |
 | The manual and the documentation in `docs/` | [GNU Free Documentation License](COPYING.DOC), version 1.3 or any later version, with no Invariant Sections, no Front-Cover Texts and no Back-Cover Texts |
 

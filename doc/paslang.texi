@@ -123,7 +123,7 @@ examples with one scheduler processor. See INSTALL (@file{../INSTALL}) for the
 prerequisites and how to run with the network disconnected.
 
 The build uses GNU gettext @code{msgfmt} to compile the message catalogs.
-It produces @code{bin/paslangc}, @code{bin/pasdbg} and the host's core and library units. On amd64, configure with @code{--enable-arm64} to build
+It produces @code{bin/paslangc}, @code{bin/pasdbg}, @code{bin/pasbind} and the host's core and library units. On amd64, configure with @code{--enable-arm64} to build
 the arm64 units as well. Use @code{bin/paslangc} from the checkout if you
 skip installation.
 
@@ -162,7 +162,7 @@ If you set @code{bindir} and @code{libdir} independently and move the units away
 from this layout, pass @code{-Fu} with the actual unit directory when compiling
 a client. For arm64 use its @code{aarch64} subdirectory.
 
-Both tools translate their help, warnings and errors. Try
+All three tools translate their help, warnings and errors. Try
 @code{LC_ALL=es LANGUAGE=es paslangc -h} after installation. Use @code{LC_ALL=C}
 for English output in scripts. The first nonempty value of @code{LC_ALL},
 @code{LC_MESSAGES} and @code{LANG} selects the locale. An unset locale, C or POSIX
@@ -197,8 +197,8 @@ to remove @code{bin/}, @code{build/}, the configuration and the links created by
 
 Use @code{./configure --version} to identify the sources before building.
 The last field on the first line is the release number. Compare it
-with the same field from @code{bin/paslangc --version} and
-@code{bin/pasdbg --version} to check the tools you built.
+with the same field from @code{bin/paslangc --version},
+@code{bin/pasdbg --version} and @code{bin/pasbind --version} to check the tools you built.
 
 For help, bug reports, patches and corrections to this manual, email
 @code{garacilb@@gmail.com}. Include the relevant section or a small example,
@@ -770,6 +770,7 @@ directive writes it without braces (@code{$CPU}).
 * Vectors::
 * Machine words::
 * Calling C libraries::
+* Generating a binding with pasbind::
 * Inline assembly::
 @end menu
 
@@ -3813,6 +3814,115 @@ into Pascal, passing arbitrary records by value and runtime symbol lookup
 are outside this interface. A Pascal procedural value for the wrapper
 still follows the Pascal calling convention. A bare @code{cdecl} on an
 ordinary Pascal body does not export a C entry point.
+
+@node Generating a binding with pasbind
+@section Generating a binding with pasbind
+@cindex Generating a binding with pasbind
+
+A binding is an ordinary Pascal unit. Choose its name with @code{-unit} and
+the shared object with @code{-lib}. For example, @code{-unit textapi} writes
+@code{textapi.paslang} in the current directory. Compile that unit once,
+then put @code{uses textapi;} in each client. The unit contains declarations.
+The shared library supplies the implementation.
+
+Install Clang on @code{PATH} and the target's development headers on the
+machine that generates the unit. The translator runs @code{clang} as a
+separate process in GNU C11 mode. It uses Clang's JSON syntax tree and
+record layout dumps, tested with Clang 23. These formats can change
+between versions. Generating the unit is an explicit step. Building
+the tools or compiling an existing unit requires no Clang installation.
+
+Run this example with the installed tools and the glibc development
+files. It translates one prototype, calls the real @code{strlen} from libc
+and prints @code{7}. The subshell removes the temporary project on exit.
+
+@smallexample
+(
+  set -eu
+  project=$(mktemp -d)
+  trap 'rm -rf "$project"' EXIT
+  cd "$project"
+  printf '#include <stddef.h>\nsize_t strlen(const char *text);\n' > lengths.h
+  pasbind -unit textapi -lib libc.so.6 -strict lengths.h
+  paslangc -c textapi.paslang
+  cat > countbytes.paslang <<'EOF'
+program countbytes;
+uses textapi;
+begin
+  WriteLn(strlen(PChar('paslang')));
+end.
+EOF
+  paslangc -Fu . -o countbytes countbytes.paslang
+  ./countbytes
+)
+@end smallexample
+
+The generated interface imports @code{ctypes} and declares
+@code{function strlen(a1: PChar): CULong; cdecl; external 'libc.so.6';}.
+Here @code{size_t} resolves to @code{unsigned long}. The unit name is a Pascal
+identifier. Use the same spelling for the source and compiled files on
+case-sensitive file systems.
+
+Run @code{pasbind -unit NAME -lib SONAME [options] HEADER} with one header.
+
+@table @asis
+@item pasbind option -- @code{-o FILE}
+@emph{Effect} -- Create a new file. Use @code{-o -} to preview the unit on standard output. Existing files are protected.
+
+@item pasbind option -- @code{-target amd64} or @code{-target arm64}
+@emph{Effect} -- Select the Linux ABI and preprocessor defaults. The default is the machine running the tool.
+
+@item pasbind option -- @code{-I DIR}, @code{-D NAME[=VALUE]}, @code{-U NAME}
+@emph{Effect} -- Add a header search directory, define a macro or remove a macro. Repeat as needed, in order.
+
+@item pasbind option -- @code{-prefix TEXT}
+@emph{Effect} -- Select function names beginning with this exact text. Keep the prefix in the unit. Records and constants are still considered.
+
+@item pasbind option -- @code{-strict}
+@emph{Effect} -- Fail before writing a unit if any selected declaration is skipped.
+
+@item pasbind option -- @code{-h}, @code{--help}, @code{-v}, @code{--version}
+@emph{Effect} -- Show usage or version and license.
+
+@end table
+
+For a cross build, supply the target's include directories and generate
+separate units for each architecture. Use the matching @code{paslangc -target}
+for both the unit and the client. Pass @code{-Fu} for directories containing
+compiled units and @code{-Fl} for directories containing shared objects.
+Recreate the binding when the header, feature macros or ABI change.
+Preview the new file and compare it with the version in use.
+
+@strong{What to review.} Only declarations in the input header are exported.
+Included files supply definitions for type resolution. Function arguments
+are named @code{a1}, @code{a2} and so on. The tool prefixes conflicting names with
+@code{c_} until they are distinct under Pascal's case rules. An explicit
+@code{name} preserves the C symbol when the Pascal spelling changes.
+
+* Scalar types follow the preceding table. A pointer to @code{char} becomes
+  @code{PChar}. Other data pointers become @code{Pointer}, including opaque handles
+  and pointers to pointers. For an output parameter of type @code{T **},
+  declare a @code{Pointer} variable and pass its address with @code{@@}. Check the
+  library's rules for ownership, lifetime and writable memory.
+* A supported @code{struct Point} becomes @code{TPoint}. An anonymous struct can
+  take its name from a typedef. Fields may include fixed one-dimensional
+  arrays. The tool checks size, alignment and every field offset against
+  Clang for the selected target. Pass a record by address with @code{@@point}.
+* Enumerators and simple object macros with an integer literal become
+  constants. Macro expressions, strings and function-like macros are
+  ignored, including in strict mode. Typedefs help resolve types and
+  need no separate Pascal aliases.
+* The tool reports unsupported declarations on standard error. These
+  include external variables, inline or static functions, callbacks,
+  variadic or unprototyped functions, signatures with more than 32
+  parameters, structures by value, unions, bit-fields and layouts the
+  tool cannot verify. By default it emits the supported subset. A parse
+  error or an empty selection fails the command.
+
+Check that the chosen library exports each routine you intend to call.
+The translator reads declarations without opening the shared object.
+Review diagnostics and test a call against the installed library before
+distributing the unit.
 
 @node Inline assembly
 @section Inline assembly

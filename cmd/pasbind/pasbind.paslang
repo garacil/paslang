@@ -1,0 +1,723 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+
+  paslang is free software: you can redistribute it and/or modify it
+  under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  paslang is distributed in the hope that it will be useful, but
+  WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with paslang.  If not, see <https://www.gnu.org/licenses/>. }
+
+program pasbind;
+uses paslib, paslinux, pasbindnames, pashelp;
+
+{ Translate a header, never the text of a prototype. Clang resolves the
+  preprocessor, typedefs and enum values on the selected Linux target.
+  See clang/AST/JSONNodeDumper.h and clang -cc1 -help. The JSON is not
+  a stable interchange format. Check the translation unit and compare
+  each record with the front end's own bit offsets before publishing it. }
+type
+  TNames = map[string] of string;
+  TLayout = record
+    Name: string;
+    Bytes, Alignment: Integer;
+    HasPointer: Boolean;
+  end;
+  TLayouts = map[string] of TLayout;
+
+var
+  UnitName, LibraryName, Header, OutputPath, Target, Prefix: string;
+  Extra: array of string;
+  StrictMode: Boolean;
+  Aliases, Tags, Reserved, Functions, Layouts: TNames;
+  Types: TLayouts;
+  Constants, Records, Routines: string;
+  Skipped, Bound, Structs: Integer;
+
+procedure Fail(const Msg: string);
+begin
+  WriteLn(ErrOutput, 'pasbind: ', Msg);
+  Halt(1);
+end;
+
+procedure Skip(const Name, Why: string);
+begin
+  Inc(Skipped);
+  WriteLn(ErrOutput, 'pasbind: ', ToolFormat('skipped %1 (%2)', [Name, Why]));
+end;
+
+procedure Help;
+begin
+  WriteLn(ToolText('Usage: pasbind -unit NAME -lib SONAME [options] HEADER'));
+  WriteLn(ToolText('Generate NAME.paslang for use with paslangc. Requires clang on PATH.'));
+  WriteLn(ToolText('  -o FILE           Write a new file, or - for standard output'));
+  WriteLn(ToolText('  -target ARCH      amd64 or arm64 (default: host)'));
+  WriteLn(ToolText('  -prefix TEXT      Select C functions starting with TEXT'));
+  WriteLn(ToolText('  -I DIR            Add an include directory'));
+  WriteLn(ToolText('  -D NAME[=VALUE]   Define a preprocessor macro'));
+  WriteLn(ToolText('  -U NAME           Undefine a preprocessor macro'));
+  WriteLn(ToolText('  -strict           Fail if a declaration must be skipped'));
+  WriteLn(ToolText('  -h, --help        Show this help'));
+  WriteLn(ToolText('  -v, --version     Show version and license'));
+  WriteLn(ToolText('Example: pasbind -unit numbers -lib libnumbers.so numbers.h'));
+end;
+
+function Starts(const S, Key: string): Boolean;
+begin
+  Result := Copy(S, 1, Length(Key)) = Key;
+end;
+
+function Strip(const S: string): string;
+var a, b: Integer;
+begin
+  a := 1;
+  b := Length(S);
+  while (a <= b) and (S[a] <= ' ') do Inc(a);
+  while (b >= a) and (S[b] <= ' ') do Dec(b);
+  Result := Copy(S, a, b - a + 1);
+end;
+
+function Tail(const S: string; At: Integer): string;
+begin
+  Result := Copy(S, At, Length(S));
+end;
+
+function Ident(const S: string; Lib: Boolean): Boolean;
+var i: Integer; c: Char;
+begin
+  Result := False;
+  if S = '' then Exit;
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if (c = '_') or ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) then Continue;
+    if (i > 1) and (((c >= '0') and (c <= '9')) or
+      (Lib and ((c = '.') or (c = '-') or (c = '+')))) then Continue;
+    Exit;
+  end;
+  Result := True;
+end;
+
+{ As in Go cmd/cgo/gcc.go typeConv.Struct, avoid keywords and then
+  collisions with other renamed fields. Pascal lookup folds case too. }
+function Usable(const Name: string): Boolean;
+begin
+  Result := Ident(Name, False) and
+    (Pos(' ' + ToLower(Name) + ' ', ReservedNames) = 0);
+end;
+
+function Unique(const Name: string; var Used: TNames): string;
+var s: string;
+begin
+  s := Name;
+  if not Usable(s) then s := 'c_' + s;
+  while Used[ToLower(s)] <> '' do s := 'c_' + s;
+  Used[ToLower(s)] := Name;
+  Result := s;
+end;
+
+procedure Arg(const S: string);
+var n: Integer;
+begin
+  n := Length(Extra);
+  SetLength(Extra, n + 1);
+  Extra[n] := S;
+end;
+
+procedure Options;
+var i: Integer; s: string;
+  function Value: string;
+  begin
+    Inc(i);
+    if (i > ParamCount) or (ParamStr(i) = '') then Fail(ToolFormat('missing argument for %1', [s]));
+    Result := ParamStr(i);
+  end;
+begin
+  if ParamCount = 0 then begin Help; Halt(0); end;
+  if Amd64 = 1 then Target := 'amd64' else Target := 'arm64';
+  i := 1;
+  while i <= ParamCount do
+  begin
+    s := ParamStr(i);
+    if (s = '-h') or (s = '--help') then begin Help; Halt(0); end
+    else if (s = '-v') or (s = '--version') then
+    begin
+      WriteLn('pasbind (paslang) ', PaslangVersion());
+      PrintLicense;
+      Halt(0);
+    end
+    else if s = '-unit' then UnitName := Value()
+    else if s = '-lib' then LibraryName := Value()
+    else if s = '-o' then OutputPath := Value()
+    else if s = '-target' then Target := Value()
+    else if s = '-prefix' then Prefix := Value()
+    else if s = '-strict' then StrictMode := True
+    else if (s = '-I') or (s = '-D') or (s = '-U') then Arg(s + Value())
+    else if Starts(s, '-I') or Starts(s, '-D') or Starts(s, '-U') then Arg(s)
+    else if Starts(s, '-') then Fail(ToolFormat('unknown option %1', [s]))
+    else if Header <> '' then Fail(ToolText('expected exactly one C header'))
+    else Header := s;
+    Inc(i);
+  end;
+  if not Usable(UnitName) or (ToLower(UnitName) = 'ctypes') then Fail(ToolText('expected a valid Pascal -unit name'));
+  if not Ident(LibraryName, True) then Fail(ToolText('expected a shared library name after -lib'));
+  if (Target <> 'amd64') and (Target <> 'arm64') then Fail(ToolText('expected -target amd64 or arm64'));
+  if (Header = '') or not FileExists(Header) then Fail(ToolText('expected a readable C header'));
+  if OutputPath = '' then OutputPath := UnitName + '.paslang';
+  if (OutputPath <> '-') and FileExists(OutputPath) then Fail(ToolFormat('file already exists: %1', [OutputPath]));
+  if not Starts(Header, '/') then Header := './' + Header;
+end;
+
+function TextOf(Node: json; const Key: string): string;
+var v: json;
+begin
+  Result := '';
+  if Node.Kind <> jkObject then Exit;
+  v := Node.Find(Key);
+  if v.Kind = jkString then Result := v.AsString;
+end;
+
+function Has(Node: json; const Key: string): Boolean;
+begin
+  Result := (Node.Kind = jkObject) and not Node.Find(Key).IsNull;
+end;
+
+function MainFile(Node: json): Boolean;
+var loc: json;
+begin
+  loc := Node.Find('loc');
+  if Has(loc, 'expansionLoc') then loc := loc.Find('expansionLoc');
+  Result := Has(loc, 'offset') and not Has(loc, 'includedFrom') and not Has(Node, 'isImplicit');
+end;
+
+function Plain(const Raw: string): string;
+var s: string;
+begin
+  s := Strip(Raw);
+  repeat
+    if Starts(s, 'const ') then s := Tail(s, 7)
+    else if Starts(s, 'volatile ') then s := Tail(s, 10)
+    else if Starts(s, 'restrict ') then s := Tail(s, 10)
+    else if HasSuffix(s, ' restrict') then s := Copy(s, 1, Length(s) - 9)
+    else if HasSuffix(s, ' const') then s := Copy(s, 1, Length(s) - 6)
+    else if HasSuffix(s, ' volatile') then s := Copy(s, 1, Length(s) - 9)
+    else Break;
+  until False;
+  Result := s;
+end;
+
+function CType(Node: json): string;
+var t: json;
+begin
+  t := Node.Find('type');
+  Result := TextOf(t, 'desugaredQualType');
+  if Result = '' then Result := TextOf(t, 'qualType');
+end;
+
+procedure Define(const C, Pascal: string; Size, Align: Integer; HasPointer: Boolean = False);
+var item: TLayout;
+begin
+  item.Name := Pascal;
+  item.Bytes := Size;
+  item.HasPointer := HasPointer;
+  item.Alignment := Align;
+  Types[C] := item;
+  Reserved[ToLower(Pascal)] := Pascal;
+end;
+
+procedure Builtins;
+begin
+  New(Aliases);
+  New(Tags);
+  New(Reserved);
+  New(Functions);
+  New(Types);
+  New(Layouts);
+  Reserved[ToLower(UnitName)] := UnitName;
+  Reserved['ctypes'] := 'ctypes';
+  Reserved['csize_t'] := 'CSize_t';
+  Reserved['pointer'] := 'Pointer';
+  Reserved['pchar'] := 'PChar';
+  Reserved['boolean'] := 'Boolean';
+  Define('_Bool', 'CBool', 1, 1);
+  Define('signed char', 'CSChar', 1, 1);
+  Define('unsigned char', 'CUChar', 1, 1);
+  if Target = 'amd64' then Define('char', 'CSChar', 1, 1)
+  else Define('char', 'CUChar', 1, 1);
+  Define('short', 'CShort', 2, 2);
+  Define('unsigned short', 'CUShort', 2, 2);
+  Define('int', 'CInt', 4, 4);
+  Define('unsigned int', 'CUInt', 4, 4);
+  Define('long', 'CLong', 8, 8);
+  Define('unsigned long', 'CULong', 8, 8);
+  Define('long long', 'CLongLong', 8, 8);
+  Define('unsigned long long', 'CULongLong', 8, 8);
+  Define('float', 'CFloat', 4, 4);
+  Define('double', 'CDouble', 8, 8);
+  Define('long double', 'CLongDouble', 16, 16);
+  Define('__float128', 'Quad', 16, 16);
+  Define('_Complex float', 'CFloatComplex', 8, 4);
+  Define('_Complex double', 'CDoubleComplex', 16, 8);
+  Define('_Complex long double', 'CLongDoubleComplex', 32, 16);
+end;
+
+function Canonical(const Raw: string): string;
+var s, a: string; i: Integer;
+begin
+  s := Plain(Raw);
+  for i := 1 to 32 do
+  begin
+    a := Aliases[s];
+    if (a = '') or (a = s) then Break;
+    s := Plain(a);
+  end;
+  Result := s;
+end;
+
+{ Like Go's cmd/cgo/gcc.go typeConv.FuncType, separate pointer
+  transport from the representation of a pointed-to object. }
+function Resolve(const Raw: string; Field: Boolean): TLayout;
+var s, base: string; item: TLayout; p, n: Integer;
+begin
+  Result := Default(TLayout);
+  s := Canonical(Raw);
+  if (s = '') or (Pos('(', s) > 0) or (Pos(')', s) > 0) then Exit;
+  if HasSuffix(s, '*') then
+  begin
+    base := Canonical(Copy(s, 1, Length(s) - 1));
+    if Pos('(', base) > 0 then Exit;
+    item.Name := 'Pointer';
+    if base = 'char' then item.Name := 'PChar';
+    item.Bytes := 8;
+    item.HasPointer := True;
+    item.Alignment := 8;
+    Exit(item);
+  end;
+  p := Pos('[', s);
+  if Field and (p > 1) and HasSuffix(s, ']') then
+  begin
+    if not StrToInt64(Copy(s, p + 1, Length(s) - p - 1), n) or (n < 1) or (n > 2147483647) then Exit;
+    item := Resolve(Copy(s, 1, p - 1), True);
+    if (item.Name = '') or (item.Bytes > 2147483647 div n) then Exit;
+    item.Name := 'array[0..' + IntToStr(n - 1) + '] of ' + item.Name;
+    item.Bytes := item.Bytes * n;
+    Exit(item);
+  end;
+  if not Field and Starts(s, 'struct ') then Exit;
+  item := Types[s];
+  if (s = '_Bool') and not Field then item.Name := 'Boolean';
+  Result := item;
+end;
+
+function FieldText(const S, Key: string): string;
+var pos1, last: Integer;
+begin
+  Result := '';
+  pos1 := Pos(Key, S);
+  if pos1 = 0 then Exit;
+  Inc(pos1, Length(Key));
+  last := pos1;
+  while (last <= Length(S)) and (S[last] <> #10) do Inc(last);
+  Result := Strip(Copy(S, pos1, last - pos1));
+end;
+
+{ -fdump-record-layouts-simple gives sizes, alignments and offsets in
+  bits. Do not silently substitute the host's layout for another CPU. }
+procedure ReadLayouts(const S: string);
+var i, j: Integer; part, tag: string;
+begin
+  i := 1;
+  while i <= Length(S) do
+  begin
+    j := i;
+    while (j <= Length(S)) and (S[j] <> '>') do Inc(j);
+    part := Copy(S, i, j - i);
+    tag := FieldText(part, 'Type: ');
+    if tag <> '' then Layouts[tag] := part;
+    i := j + 1;
+  end;
+end;
+
+function DeclName(Node: json): string;
+begin
+  Result := TextOf(Node, 'name');
+  if Result = '' then Result := Tags[TextOf(Node, 'id')];
+end;
+
+procedure IndexTypes(const Nodes: json);
+var node, child, decl: json; key, tag: string;
+begin
+  for node in Nodes do
+  begin
+    if TextOf(node, 'kind') <> 'TypedefDecl' then Continue;
+    key := TextOf(node, 'name');
+    Aliases[key] := CType(node);
+    if not Has(node, 'inner') then Continue;
+    for child in node['inner'] do
+    begin
+      decl := child.Find('decl');
+      if decl.IsNull then decl := child.Find('ownedTagDecl');
+      tag := TextOf(decl, 'id');
+      if (tag <> '') and (Tags[tag] = '') then Tags[tag] := key;
+    end;
+  end;
+end;
+
+function EnumValue(Node: json; out Value: Integer): Boolean;
+var child: json; s: string;
+begin
+  s := TextOf(Node, 'value');
+  if s <> '' then Exit(StrToInt64(s, Value));
+  if Has(Node, 'inner') then
+    for child in Node['inner'] do
+      if EnumValue(child, Value) then Exit(True);
+  Result := False;
+end;
+
+procedure Enumeration(Node: json);
+var child: json; n: Integer; key, cn, pn: string; ok: Boolean;
+begin
+  if not Has(Node, 'inner') then Exit;
+  key := DeclName(Node);
+  n := -1;
+  ok := not Has(Node, 'fixedUnderlyingType');
+  for child in Node['inner'] do
+  begin
+    if TextOf(child, 'kind') = 'PackedAttr' then ok := False;
+    if TextOf(child, 'kind') <> 'EnumConstantDecl' then Continue;
+    cn := TextOf(child, 'name');
+    if not Ident(cn, False) then begin Skip(cn, ToolText('enumerator name')); Continue; end;
+    if Has(child, 'inner') then
+    begin
+      if not EnumValue(child, n) then
+      begin
+        Skip(cn, ToolText('enumerator value'));
+        Exit;
+      end;
+    end
+    else Inc(n);
+    if (n < -2147483648) or (n > 2147483647) then ok := False;
+    pn := Unique(cn, Reserved);
+    Constants := Constants + '  ' + pn + ' = ' + IntToStr(n) + ';' + #10;
+  end;
+  if (key <> '') and ok then Define('enum ' + key, 'CInt', 4, 4);
+end;
+
+function RoundTo(N, A: Integer): Integer;
+begin
+  Result := (N + A - 1) and (-A);
+end;
+
+procedure Structure(Node: json);
+var
+  child, loc: json;
+  key, cname, body, field, layout, offsets, tag, pasname, kind: string;
+  members: TNames;
+  item: TLayout;
+  size, align: Integer;
+  hasPointer: Boolean;
+begin
+  if not Has(Node, 'completeDefinition') then Exit;
+  key := DeclName(Node);
+  if key = '' then begin Skip(ToolText('anonymous record'), ToolText('no tag or typedef')); Exit; end;
+  if not Ident(key, False) or (TextOf(Node, 'tagUsed') <> 'struct') then
+  begin
+    Skip(key, ToolText('only named structs have a Pascal record layout'));
+    Exit;
+  end;
+  cname := 'struct ' + key;
+  tag := cname;
+  if TextOf(Node, 'name') = '' then
+  begin
+    loc := Node.Find('loc');
+    if Has(loc, 'expansionLoc') then loc := loc.Find('expansionLoc');
+    if Has(loc, 'line') and Has(loc, 'col') then
+      tag := 'struct (unnamed at ' + Header + ':' + IntToStr(loc['line'].AsInteger) +
+        ':' + IntToStr(loc['col'].AsInteger) + ')';
+  end;
+  layout := Layouts[tag];
+  New(members);
+  body := '';
+  offsets := '[';
+  size := 0;
+  align := 1;
+  hasPointer := False;
+  if not Has(Node, 'inner') then begin Skip(key, ToolText('empty record')); Exit; end;
+  for child in Node['inner'] do
+  begin
+    kind := TextOf(child, 'kind');
+    if kind <> 'FieldDecl' then
+    begin
+      if (kind = 'PackedAttr') or (kind = 'AlignedAttr') then
+      begin
+        Skip(key, ToolText('non-default alignment'));
+        Exit;
+      end;
+      Continue;
+    end;
+    field := TextOf(child, 'name');
+    if Has(child, 'isBitfield') or not Ident(field, False) then
+    begin
+      Skip(key, ToolText('bit-field or anonymous member'));
+      Exit;
+    end;
+    item := Resolve(CType(child), True);
+    if item.Name = '' then begin Skip(key + '.' + field, CType(child)); Exit; end;
+    if item.HasPointer then hasPointer := True;
+    size := RoundTo(size, item.Alignment);
+    if align < item.Alignment then align := item.Alignment;
+    if body <> '' then offsets := offsets + ', ';
+    offsets := offsets + IntToStr(size * 8);
+    Inc(size, item.Bytes);
+    body := body + '    ' + Unique(field, members) + ': ' + item.Name + ';' + #10;
+  end;
+  size := RoundTo(size, align);
+  { TParser.AlignOf aligns aggregates containing pointers to a word
+    when nested. Reject one that C would align more strictly. }
+  if (hasPointer and (align > 8)) or (size = 0) or (size > 2147483647) or
+     (FieldText(layout, 'Size:') <> IntToStr(8 * size)) or
+     (FieldText(layout, 'Alignment:') <> IntToStr(8 * align)) or
+     (FieldText(layout, 'FieldOffsets:') <> offsets + ']') then
+  begin
+    Skip(key, ToolText('cannot verify record layout'));
+    Exit;
+  end;
+  pasname := Unique('T' + key, Reserved);
+  Define(cname, pasname, size, align, hasPointer);
+  Records := Records + '  ' + pasname + ' = record' + #10 + body + '  end;' + #10;
+  Inc(Structs);
+end;
+
+{ FPC Reference Guide 14.7. Preserve the C symbol separately even when
+  Pascal must spell the wrapper differently. All foreign pointers are
+  opaque except a single pointer to char. }
+procedure Routine(Node: json);
+var
+  cname, symbol, pasname, sig, rettype, params, line, why: string;
+  item, ret: TLayout;
+  n, i: Integer;
+  arg: json;
+begin
+  cname := TextOf(Node, 'name');
+  if (Prefix <> '') and not Starts(cname, Prefix) then Exit;
+  if (TextOf(Node, 'storageClass') = 'static') or Has(Node, 'inline') then
+  begin
+    Skip(cname, ToolText('static or inline definition'));
+    Exit;
+  end;
+  symbol := TextOf(Node, 'mangledName');
+  if symbol = '' then symbol := cname;
+  if not Ident(cname, False) or not Ident(symbol, False) then
+  begin
+    Skip(cname, ToolText('unsupported symbol name'));
+    Exit;
+  end;
+  sig := TextOf(Node.Find('type'), 'qualType');
+  if (sig <> '') and (Functions[cname] = sig) then Exit;
+  i := Pos('(', sig);
+  if (i < 2) or (Copy(sig, i, 2) = '(*') or Has(Node, 'variadic') or (Pos('...', sig) <> 0) or
+    (Pos('__attribute__', sig) <> 0) or HasSuffix(sig, '()') then
+  begin
+    Skip(cname, ToolText('requires a fixed C prototype'));
+    Exit;
+  end;
+  rettype := Canonical(Copy(sig, 1, i - 1));
+  why := '';
+  if rettype <> 'void' then
+  begin
+    ret := Resolve(rettype, False);
+    if ret.Name = '' then why := ToolFormat('result %1', [rettype]);
+  end;
+  params := '';
+  n := 0;
+  if Has(Node, 'inner') then
+    for arg in Node['inner'] do
+    begin
+      if TextOf(arg, 'kind') <> 'ParmVarDecl' then Continue;
+      Inc(n);
+      item := Resolve(CType(arg), False);
+      if item.Name = '' then why := ToolFormat('parameter %1 %2', [IntToStr(n), CType(arg)]);
+      if n > 1 then params := params + '; ';
+      params := params + 'a' + IntToStr(n) + ': ' + item.Name;
+    end;
+  if n > 32 then why := ToolText('more than 32 parameters');
+  if why <> '' then begin Skip(cname, why); Exit; end;
+  Functions[cname] := sig;
+  pasname := Unique(cname, Reserved);
+  if n > 0 then params := '(' + params + ')';
+  if rettype = 'void' then line := 'procedure ' + pasname + params
+  else line := 'function ' + pasname + params + ': ' + ret.Name;
+  line := line + '; cdecl; external ' + #39 + LibraryName + #39;
+  if symbol <> pasname then line := line + ' name ' + #39 + symbol + #39;
+  Routines := Routines + line + ';' + #10;
+  Inc(Bound);
+end;
+
+{ Preprocess once more with line markers so an include guard or a
+  #define in a system header cannot leak into this unit. Accept a
+  literal only. Never copy a C expression into Pascal source. }
+function IntegerLiteral(const Raw: string): string;
+var s: string; i, first, radix, digit, n: Integer; negative: Boolean;
+begin
+  Result := '';
+  s := Strip(Raw);
+  while Starts(s, '(') and HasSuffix(s, ')') do s := Strip(Copy(s, 2, Length(s) - 2));
+  negative := Starts(s, '-');
+  if negative then s := Strip(Tail(s, 2));
+  s := ToLower(s);
+  radix := 10;
+  if Starts(s, '0x') then
+  begin
+    s := Tail(s, 3);
+    radix := 16;
+  end
+  else if Starts(s, '0') then radix := 8;
+  n := 0;
+  i := 1;
+  while i <= Length(s) do
+  begin
+    digit := Pos(Copy(s, i, 1), '0123456789abcdef') - 1;
+    if (digit < 0) or (digit >= radix) then Break;
+    if n > (9223372036854775807 - digit) div radix then Exit;
+    n := n * radix + digit;
+    Inc(i);
+  end;
+  if i = 1 then Exit;
+  first := i;
+  while (i <= Length(s)) and ((s[i] = 'l') or ((s[i] = 'u') and not negative)) do Inc(i);
+  if (i <= Length(s)) or (i - first > 3) then Exit;
+  if negative then n := -n;
+  Result := IntToStr(n);
+end;
+
+procedure ReadDefines;
+var
+  args, names: array of string;
+  values: TNames;
+  raw, row, name, value, marker: string;
+  i, j, k, n: Integer;
+  own: Boolean;
+begin
+  n := Length(Extra);
+  SetLength(args, n + 5);
+  for i := 0 to n - 1 do args[i] := Extra[i];
+  args[n] := '-E';
+  args[n + 1] := '-dD';
+  args[n + 2] := '-w';
+  args[n + 3] := '--';
+  args[n + 4] := Header;
+  if RunCapture('clang', args, raw) <> 0 then Fail(ToolFormat('preprocessing failed on %1', [Header]) + #10 + raw);
+  New(values);
+  marker := '"' + Header + '"';
+  own := False;
+  i := 1;
+  while i <= Length(raw) do
+  begin
+    j := i;
+    while (j <= Length(raw)) and (raw[j] <> #10) do Inc(j);
+    row := Copy(raw, i, j - i);
+    i := j + 1;
+    if Starts(row, '# ') then own := Pos(marker, row) <> 0
+    else if Starts(row, '#undef ') then values[Strip(Tail(row, 8))] := ''
+    else if own and Starts(row, '#define ') then
+    begin
+      row := Tail(row, 9);
+      k := Pos(' ', row);
+      if k <= 1 then Continue;
+      name := Copy(row, 1, k - 1);
+      if not Ident(name, False) then Continue;
+      value := IntegerLiteral(Tail(row, k + 1));
+      if value <> '' then
+      begin
+        n := Length(names);
+        SetLength(names, n + 1);
+        names[n] := name;
+      end;
+      values[name] := value;
+    end;
+  end;
+  for i := 0 to High(names) do
+  begin
+    name := names[i];
+    value := values[name];
+    if value = '' then Continue;
+    values[name] := '';
+    Constants := Constants + '  ' + Unique(name, Reserved) + ' = ' + value + ';' + #10;
+  end;
+end;
+
+
+function Translate: string;
+var raw, kind: string; pos1: Integer; doc, nodes, node: json; err: EJsonError;
+begin
+  if Target = 'amd64' then Arg('--target=x86_64-linux-gnu')
+  else Arg('--target=aarch64-linux-gnu');
+  Arg('-x'); Arg('c'); Arg('-std=gnu11');
+  if LookPath('clang') = 'clang' then Fail(ToolText('clang is required on PATH'));
+  { Keep the declared prototype. Clang's built-in strlen uses an internal
+    __size_t even when the header declares size_t. }
+  Arg('-fno-builtin');
+  ReadDefines;
+  Arg('-w'); Arg('-fsyntax-only'); Arg('-fno-color-diagnostics');
+  Arg('-Xclang'); Arg('-fdump-record-layouts-complete');
+  Arg('-Xclang'); Arg('-fdump-record-layouts-simple');
+  Arg('-Xclang'); Arg('-ast-dump=json');
+  Arg('--'); Arg(Header);
+  if RunCapture('clang', Extra, raw) <> 0 then Fail(ToolFormat('clang failed on %1', [Header]) + #10 + raw);
+  pos1 := Pos('{' + #10, raw);
+  if pos1 = 0 then Fail(ToolFormat('expected Clang JSON output for %1', [Header]));
+  ReadLayouts(Copy(raw, 1, pos1 - 1));
+  if not TryJsonParse(Tail(raw, pos1), doc, err) then Fail(ToolFormat('invalid Clang JSON for %1', [Header]));
+  if (TextOf(doc, 'kind') <> 'TranslationUnitDecl') or not Has(doc, 'inner') then
+    Fail(ToolText('unsupported Clang AST'));
+  nodes := doc['inner'];
+  IndexTypes(nodes);
+  for node in nodes do
+  begin
+    if not MainFile(node) then Continue;
+    kind := TextOf(node, 'kind');
+    if kind = 'EnumDecl' then Enumeration(node)
+    else if kind = 'RecordDecl' then Structure(node);
+  end;
+  for node in nodes do
+  begin
+    if not MainFile(node) then Continue;
+    kind := TextOf(node, 'kind');
+    if kind = 'FunctionDecl' then Routine(node)
+    else if kind = 'VarDecl' then Skip(TextOf(node, 'name'), ToolText('external data'));
+  end;
+  if (Bound = 0) and ((Prefix <> '') or ((Constants = '') and (Records = ''))) then
+    Fail(ToolFormat('no supported declarations in %1', [Header]));
+  if StrictMode and (Skipped > 0) then Fail(ToolText('incomplete binding in strict mode'));
+  Result := '{ Generated by pasbind for GNU/Linux ' + Target + '. }' + #10 +
+    'unit ' + UnitName + ';' + #10 + 'interface' + #10 + 'uses ctypes;' + #10;
+  if Constants <> '' then Result := Result + #10 + 'const' + #10 + Constants;
+  if Records <> '' then Result := Result + #10 + 'type' + #10 + Records;
+  Result := Result + #10 + Routines + #10 + 'implementation' + #10 + 'end.' + #10;
+end;
+
+procedure Publish(const Data: string);
+var path: PChar; fd, n, status: Integer;
+begin
+  if OutputPath = '-' then begin Write(Data); Exit; end;
+  path := CString(OutputPath);
+  fd := OsOpen(Integer(path), OWronly or OCreat or OExcl or OCloexec, 420);
+  if fd < 0 then Fail(ToolFormat('cannot create %1', [OutputPath]));
+  n := FileWrite(fd, Data);
+  status := OsClose(fd);
+  if (n <> Length(Data)) or (status <> 0) then Fail(ToolFormat('cannot write %1', [OutputPath]));
+  WriteLn(ErrOutput, 'pasbind: ', ToolFormat('%1 (%2 routines, %3 records, %4 skipped)',
+    [OutputPath, IntToStr(Bound), IntToStr(Structs), IntToStr(Skipped)]));
+end;
+
+begin
+  Options;
+  Builtins;
+  Publish(Translate());
+end.

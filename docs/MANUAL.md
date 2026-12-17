@@ -67,7 +67,7 @@ examples with one scheduler processor. See [INSTALL](../INSTALL) for the
 prerequisites and how to run with the network disconnected.
 
 The build uses GNU gettext `msgfmt` to compile the message catalogs.
-It produces `bin/paslangc`, `bin/pasdbg` and the host's core and library units. On amd64, configure with `--enable-arm64` to build
+It produces `bin/paslangc`, `bin/pasdbg`, `bin/pasbind` and the host's core and library units. On amd64, configure with `--enable-arm64` to build
 the arm64 units as well. Use `bin/paslangc` from the checkout if you
 skip installation.
 
@@ -106,7 +106,7 @@ If you set `bindir` and `libdir` independently and move the units away
 from this layout, pass `-Fu` with the actual unit directory when compiling
 a client. For arm64 use its `aarch64` subdirectory.
 
-Both tools translate their help, warnings and errors. Try
+All three tools translate their help, warnings and errors. Try
 `LC_ALL=es LANGUAGE=es paslangc -h` after installation. Use `LC_ALL=C`
 for English output in scripts. The first nonempty value of `LC_ALL`,
 `LC_MESSAGES` and `LANG` selects the locale. An unset locale, C or POSIX
@@ -141,8 +141,8 @@ to remove `bin/`, `build/`, the configuration and the links created by
 
 Use `./configure --version` to identify the sources before building.
 The last field on the first line is the release number. Compare it
-with the same field from `bin/paslangc --version` and
-`bin/pasdbg --version` to check the tools you built.
+with the same field from `bin/paslangc --version`,
+`bin/pasdbg --version` and `bin/pasbind --version` to check the tools you built.
 
 For help, bug reports, patches and corrections to this manual, email
 `garacilb@gmail.com`. Include the relevant section or a small example,
@@ -2639,6 +2639,101 @@ into Pascal, passing arbitrary records by value and runtime symbol lookup
 are outside this interface. A Pascal procedural value for the wrapper
 still follows the Pascal calling convention. A bare `cdecl` on an
 ordinary Pascal body does not export a C entry point.
+
+### Generating a binding with pasbind
+
+A binding is an ordinary Pascal unit. Choose its name with `-unit` and
+the shared object with `-lib`. For example, `-unit textapi` writes
+`textapi.paslang` in the current directory. Compile that unit once,
+then put `uses textapi;` in each client. The unit contains declarations.
+The shared library supplies the implementation.
+
+Install Clang on `PATH` and the target's development headers on the
+machine that generates the unit. The translator runs `clang` as a
+separate process in GNU C11 mode. It uses Clang's JSON syntax tree and
+record layout dumps, tested with Clang 23. These formats can change
+between versions. Generating the unit is an explicit step. Building
+the tools or compiling an existing unit requires no Clang installation.
+
+Run this example with the installed tools and the glibc development
+files. It translates one prototype, calls the real `strlen` from libc
+and prints `7`. The subshell removes the temporary project on exit.
+
+```sh
+(
+  set -eu
+  project=$(mktemp -d)
+  trap 'rm -rf "$project"' EXIT
+  cd "$project"
+  printf '#include <stddef.h>\nsize_t strlen(const char *text);\n' > lengths.h
+  pasbind -unit textapi -lib libc.so.6 -strict lengths.h
+  paslangc -c textapi.paslang
+  cat > countbytes.paslang <<'EOF'
+program countbytes;
+uses textapi;
+begin
+  WriteLn(strlen(PChar('paslang')));
+end.
+EOF
+  paslangc -Fu . -o countbytes countbytes.paslang
+  ./countbytes
+)
+```
+
+The generated interface imports `ctypes` and declares
+`function strlen(a1: PChar): CULong; cdecl; external 'libc.so.6';`.
+Here `size_t` resolves to `unsigned long`. The unit name is a Pascal
+identifier. Use the same spelling for the source and compiled files on
+case-sensitive file systems.
+
+Run `pasbind -unit NAME -lib SONAME [options] HEADER` with one header.
+
+| pasbind option | Effect |
+|---|---|
+| `-o FILE` | Create a new file. Use `-o -` to preview the unit on standard output. Existing files are protected. |
+| `-target amd64` or `-target arm64` | Select the Linux ABI and preprocessor defaults. The default is the machine running the tool. |
+| `-I DIR`, `-D NAME[=VALUE]`, `-U NAME` | Add a header search directory, define a macro or remove a macro. Repeat as needed, in order. |
+| `-prefix TEXT` | Select function names beginning with this exact text. Keep the prefix in the unit. Records and constants are still considered. |
+| `-strict` | Fail before writing a unit if any selected declaration is skipped. |
+| `-h`, `--help`, `-v`, `--version` | Show usage or version and license. |
+
+For a cross build, supply the target's include directories and generate
+separate units for each architecture. Use the matching `paslangc -target`
+for both the unit and the client. Pass `-Fu` for directories containing
+compiled units and `-Fl` for directories containing shared objects.
+Recreate the binding when the header, feature macros or ABI change.
+Preview the new file and compare it with the version in use.
+
+**What to review.** Only declarations in the input header are exported.
+Included files supply definitions for type resolution. Function arguments
+are named `a1`, `a2` and so on. The tool prefixes conflicting names with
+`c_` until they are distinct under Pascal's case rules. An explicit
+`name` preserves the C symbol when the Pascal spelling changes.
+
+* Scalar types follow the preceding table. A pointer to `char` becomes
+  `PChar`. Other data pointers become `Pointer`, including opaque handles
+  and pointers to pointers. For an output parameter of type `T **`,
+  declare a `Pointer` variable and pass its address with `@`. Check the
+  library's rules for ownership, lifetime and writable memory.
+* A supported `struct Point` becomes `TPoint`. An anonymous struct can
+  take its name from a typedef. Fields may include fixed one-dimensional
+  arrays. The tool checks size, alignment and every field offset against
+  Clang for the selected target. Pass a record by address with `@point`.
+* Enumerators and simple object macros with an integer literal become
+  constants. Macro expressions, strings and function-like macros are
+  ignored, including in strict mode. Typedefs help resolve types and
+  need no separate Pascal aliases.
+* The tool reports unsupported declarations on standard error. These
+  include external variables, inline or static functions, callbacks,
+  variadic or unprototyped functions, signatures with more than 32
+  parameters, structures by value, unions, bit-fields and layouts the
+  tool cannot verify. By default it emits the supported subset. A parse
+  error or an empty selection fails the command.
+
+Check that the chosen library exports each routine you intend to call.
+The translator reads declarations without opening the shared object.
+Review diagnostics and test a call against the installed library before
+distributing the unit.
 
 ### Inline assembly
 

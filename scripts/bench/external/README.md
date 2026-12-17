@@ -28,3 +28,28 @@ program twice, then rotate execution order over all six permutations four
 times. Report the median and quartiles of the internal times. This measures
 a complete SQLite workload, including the cost of the calls across the ABI.
 Use emulation for correctness checks only.
+
+## Using a generated binding
+
+Run this from the same directory with Clang and the SQLite header installed.
+The temporary client uses the same loop and queries. The generated interface
+uses `Pointer` for the two output arguments, so the client supplies their
+addresses. Review the diagnostics. SQLite also declares callbacks and
+variadic functions that this workload does not use.
+
+```sh
+(
+  set -eu
+  d=$(mktemp -d)
+  trap 'rm -rf "$d"' EXIT
+  sed -e '/^function sqlite3_open/,/^function sqlite3_close/c\uses sqlapi;' \
+      -e 's/-1, stmt, nil/-1, @stmt, nil/' -e 's/), db)/), @db)/' \
+      query.paslang > "$d/query.paslang"
+  cd "$d"
+  pasbind -unit sqlapi -lib libsqlite3.so.0 -prefix sqlite3_ /usr/include/sqlite3.h
+  paslangc -c -cpu v3 sqlapi.paslang
+  paslangc -Fu . -cpu v3 -o query query.paslang
+  PASLANG_MAXPROCS=1 ./query one
+  PASLANG_MAXPROCS=1 ./query
+)
+```

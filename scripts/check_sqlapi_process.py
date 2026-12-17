@@ -69,13 +69,15 @@ sys.exit(settings['codes'].get(label,0))
     return folder, source, stub
 
 
-def invoke(checker, folder, source, program, *, launcher=None, timeout=False):
+def invoke(checker, folder, source, program, *, launcher=None, timeout=False, jobs=None):
     module = load(checker)
     module.SRC, module.GROUPS = str(source), ["one"]
     arguments = [str(checker), str(program), str(folder / "results")]
     if launcher:
         arguments.append(str(launcher))
     arguments.append("--corpus")
+    if jobs:
+        arguments.extend(["--jobs", str(jobs)])
     output = io.StringIO()
     code, diagnostic = 0, ""
     with patch.object(sys, "argv", arguments), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -93,7 +95,7 @@ def invoke(checker, folder, source, program, *, launcher=None, timeout=False):
     return code, diagnostic
 
 
-def evidence(folder):
+def evidence(folder, parallel=False):
     runs = sorted((folder / "results").glob("process-*/*"))
     found = []
     for run in runs:
@@ -101,7 +103,11 @@ def evidence(folder):
             require((run / name).is_file(), "missing process evidence " + str(run / name))
         command = json.loads((run / "command.json").read_text())
         status = json.loads((run / "status.json").read_text())
-        require(command["timeout_seconds"] == 900 and command["cwd"] == str(folder / "results"), "command contract changed")
+        directory = Path(command["cwd"])
+        if parallel and command["label"].startswith("c_"):
+            require(directory.name.startswith("db-"), "missing private corpus database")
+            directory = directory.parent
+        require(command["timeout_seconds"] == 900 and directory == folder / "results", "command contract changed")
         found.append((command, status, (run / "stdout").read_bytes(), (run / "stderr").read_bytes()))
     return found
 
@@ -132,6 +138,24 @@ def main():
     require([out for _, _, out, _ in runs] == [*NORMAL.values(), CORPUS], "UTF8/UTF16/corpus output contract changed")
     require(all(err == b"successful diagnostic\n" for _, _, _, err in runs), "successful stderr not preserved")
     verdicts.append("zero exit, distinct UTF8/16 answers and corpus accepted; stderr preserved")
+    for rc in (0, 7):
+        folder, source, program = fixture(work, "parallel-" + str(rc), {"c_stub": rc})
+        with tarfile.open(source / "corpus.tar.xz", "w:xz") as archive:
+            for tag in ("c_stub", "c_other"):
+                archive.add(source / "c_stub.sql", arcname=tag + ".sql")
+        with (source / "corpus.sha256").open("a") as manifest:
+            manifest.write("c_other " + hashlib.sha256(CORPUS).hexdigest() + "\n")
+        program.write_text(program.read_text().replace("stem=='c_stub'", "stem.startswith('c_')"))
+        code, diagnostic = invoke(checker, folder, source, program, jobs=2)
+        require((code == 0) == (rc == 0), "parallel status lost: " + diagnostic)
+        if rc:
+            require("exited 7" in diagnostic, "wrong parallel diagnostic")
+        cases = evidence(folder, parallel=True)[3:]
+        require([item[0]["label"] for item in cases] == ["c_stub", "c_other"], "parallel order changed")
+        require(len({item[0]["cwd"] for item in cases}) == 2, "shared a corpus database")
+        require(all(item[1]["returncode"] == rc and item[2] == CORPUS for item in cases),
+                "parallel evidence changed")
+    verdicts.append("parallel cases have separate databases and preserve output, status and order")
     launcher = work / "launch-program"
     launcher.write_text("#!/bin/sh\nexec \"$@\"\n")
     launcher.chmod(0o755)

@@ -26,7 +26,7 @@ def compare(obj, prefix, arm):
     build = obj / 'build'
     units = build / 'a64' if arm else build
     library = Path('lib/paslang/aarch64' if arm else 'lib/paslang')
-    expected = {Path('bin') / name: obj / 'bin' / name for name in ('paslangc', 'pasdbg')}
+    expected = {Path('bin') / name: obj / 'bin' / name for name in ('paslangc', 'pasdbg', 'pasbind')}
     expected[Path('share/info/paslang.info')] = SOURCE / 'doc/paslang.info'
     for name in NOTICES:
         expected[Path('share/doc/paslang') / name] = SOURCE / name
@@ -114,7 +114,7 @@ def check(work):
     run('make', 'installcheck')
     library = compare(obj, prefix, arm)
     compiler = prefix / 'bin/paslangc'
-    for tool in (compiler, prefix / 'bin/pasdbg'):
+    for tool in (compiler, prefix / 'bin/pasdbg', prefix / 'bin/pasbind'):
         run(tool, '--version')
     for name in ('examples/pasroutines/cond', 'testdata/chanany'):
         example(name, client, compiler, library, env)
