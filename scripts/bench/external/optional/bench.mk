@@ -1,7 +1,9 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 S := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-PC ?= paslangc
+ifneq ($(filter default undefined,$(origin PC)),)
+PC = paslangc
+endif
 RUST_ARM ?= rustc
 .PHONY: programs arm
 programs: paslang-amd64 required-amd64 rust-amd64 go-amd64

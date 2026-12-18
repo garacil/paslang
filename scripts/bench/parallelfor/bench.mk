@@ -1,7 +1,9 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 src := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-PC ?= paslangc
+ifneq ($(filter default undefined,$(origin PC)),)
+PC = paslangc
+endif
 OLD_PC ?= $(PC)
 .PHONY: programs
 programs: paslang manual go rust c
