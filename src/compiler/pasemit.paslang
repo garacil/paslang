@@ -6816,6 +6816,31 @@ begin
     Line('  call rt_fillbig');
     Exit;
   end;
+  if (Bytes >= 256) and HasFeat(CpuFeatBit('avx', False)) then
+  begin
+    { Go runtime/memclr_amd64.s loop_avx2, four words per step.
+      Cover the first 32 bytes and start at the next aligned word
+      (AMD 56665 section 2.6.2). RCX is the last legal 128-byte
+      start. A step that reaches or passes it leaves at most the
+      final 128 bytes, even for an eight-byte-aligned frame slot.
+      Arguments are home and no promoted vector is live on entry. }
+    a := Lab;
+    Line('  vpxor %xmm0, %xmm0, %xmm0');
+    Line('  leaq ' + IntToStr(Bytes - 128) + '(%rdi), %rcx');
+    Line('  vmovdqu %ymm0, (%rdi)');
+    Line('  addq $32, %rdi');
+    Line('  andq $-32, %rdi');
+    Line(a + ':');
+    for k := 0 to 3 do
+      Line('  vmovdqa %ymm0, ' + IntToStr(32 * k) + '(%rdi)');
+    Line('  subq $-128, %rdi');
+    Line('  cmpq %rcx, %rdi');
+    Line('  jb ' + a);
+    for k := 0 to 3 do
+      Line('  vmovdqu %ymm0, ' + IntToStr(32 * k) + '(%rcx)');
+    Line('  vzeroupper');
+    Exit;
+  end;
   Line('  movq $' + IntToStr(n) + ', %rcx');
   Line('  xorq %rax, %rax');
   Line('  rep stosq');
@@ -7316,6 +7341,10 @@ begin
     { the offset the layout gave it, a slot a hidden variable may share
       (P378) }
     slot := -FLayOff[i];
+    { Like Go ssagen/ssa.go, keep the frame and GC maps independent
+      of the ranges to clear. A noinit slot is never a pointer root.
+      The adjacency test below cannot merge across the skipped slot. }
+    if Pr.Locals[i].NoInitAt <> '' then Continue;
     { a P284 candidate starts as it is (DaSetup) }
     if FDaOn and (DaBit(Pr.Locals[i].Name) <> 0) then
       Continue;
@@ -9627,7 +9656,18 @@ begin
   if S^.Name = 'rt_movent' then target := 'rt_movent'
   else target := 'rt_memcpy';
   if FArm then Line('  bl ' + target)
-  else Line('  call ' + target);
+  else
+  begin
+    Line('  call ' + target);
+    { AMD 56665 section 2.11.6, Intel SDM VZEROUPPER and Go
+      runtime/memmove_amd64.s. Like an inline wide move, leave AVX
+      before scalar SSE resumes. The shared copier itself must always
+      preserve live upper lanes, including across scheduler polls. }
+    if (target = 'rt_memcpy') and (FVecTop = 0) and (FVecCopy = 0) and
+      (S^.Args[2]^.Kind = ekInt) and (S^.Args[2]^.Num > SmallMax) and
+      HasFeat(CpuFeatBit('avx', False)) then
+      Line('  vzeroupper');
+  end;
 end;
 
 { Move(a, b, n): a constant count up to 128 in line, fixed places with no

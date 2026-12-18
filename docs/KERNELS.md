@@ -146,6 +146,29 @@ Words with no kernel yet (the Pascal body serves every processor):
 MD5 (no instruction exists), SHA-3 (arm64 FEAT_SHA3 could serve it),
 Adler-32, FNV-1a, MurmurHash3, SipHash, the B+ tree and the heap. `Pos` searches as Go's `strings.Index` does, `IndexByte` and `MemEq` above and Rabin-Karp when the first byte keeps matching in vain; Go's brute-force `IndexString` for needles under 64 bytes is not taken, the search stays linear without it.
 
+## Stack arrays and bulk moves
+
+`TEmitter.ZeroFrame` in [pasemit](../src/compiler/pasemit.paslang)
+clears ordinary frame ranges on amd64 with AVX (`-cpu avx` or `v3`)
+from 256 bytes through 256 KiB. Like Go's `runtime/memclr_amd64.s`,
+it clears four 32-byte words per step. The first unaligned store covers
+the gap up to the aligned loop. The last four stores end exactly at the
+range boundary. The base path uses `rep stosq` for these sizes. Larger
+ranges retain the scheduler checks in `rt_fillbig`. Arm64 uses paired
+stores and `rt_zerobig`. On either target the frame layout and pointer
+maps stay the same when `ZeroLocals` omits a checked `{$noinit}` array.
+
+On amd64, `EmitMoveCall` emits `vzeroupper` after a constant bulk
+`Move` beyond the inline AVX limit when no promoted vector is live.
+This avoids paying for a transition to scalar SSE. The shared copier
+preserves the caller's upper lanes. See AMD 56665 §2.11.6, Intel SDM
+`VZEROUPPER` and Go's `runtime/memmove_amd64.s`.
+
+[scripts/check_noinit.py](../scripts/check_noinit.py) checks the
+generated code, frame descriptors, zeroed bytes and live vector lanes.
+[The comparison programs](../scripts/bench/noinit/README.md) exercise
+a borrowed address and a full overwrite.
+
 ## Guarded first-byte tests in string arrays
 
 [`StringWalk` and `EmitStringWalk`](../src/compiler/pasemit.paslang)

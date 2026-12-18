@@ -495,7 +495,7 @@ type
     function IsDynTyp(Id: LongInt): Boolean;
     function IsFatTyp(Id: LongInt): Boolean;
     function IsBlobTyp(Id: LongInt): Boolean;
-    function TypHasPtr(Id, Depth: LongInt): Boolean;
+    function TypHasPtr(Id, Depth: LongInt; RequirePlain: Boolean = False): Boolean;
     function FieldAt(Off, T: LongInt): LongInt;
     function AlignOf(T: LongInt): LongInt;
     function RecEnd(const Td: TTypeDef; Off: LongInt): LongInt;
@@ -2586,15 +2586,18 @@ end;
 { Does a value of type Id hold a pointer the collector must see: a
   string, pointer, class, channel, map, interface, method value or
   dynamic array, or an array or record with one inside. }
-function TParser.TypHasPtr(Id, Depth: LongInt): Boolean;
+function TParser.TypHasPtr(Id, Depth: LongInt; RequirePlain: Boolean): Boolean;
 var
   st: TTypeDef;
   i: SizeInt;
 begin
-  Result := False;
+  { P854 needs a proof of plain data. Reject an unknown layout or a
+    class reference even when the collector would skip the word. }
+  Result := RequirePlain;
   if (Id < 0) or (Depth > 32) then
     Exit;
   st := TypeOf(Id);
+  Result := False;
   case st.Kind of
     tykString, tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore,
     tykJson, tykInterface, tykMethod, tykProc,
@@ -2604,14 +2607,14 @@ begin
       if st.Hi < st.Lo then
         Result := True
       else
-        Result := TypHasPtr(st.Elem, Depth + 1);
+        Result := TypHasPtr(st.Elem, Depth + 1, RequirePlain);
     tykRecord:
       for i := 0 to High(st.Fields) do
-        if TypHasPtr(st.Fields[i].Typ, Depth + 1) then
-        begin
-          Result := True;
-          Exit;
-        end;
+        if TypHasPtr(st.Fields[i].Typ, Depth + 1, RequirePlain) then
+          Exit(True);
+  else
+    Result := RequirePlain and not (st.Kind in [tykInteger, tykBoolean, tykEnum,
+      tykSubrange, tykSet, tykReal, tykQuad, tykCurrency]);
   end;
 end;
 
@@ -20416,7 +20419,7 @@ var
   names, ats: array of string;
   nn, i, n, k, fi: SizeInt;
   t, tt, sz, aoff: LongInt;
-  tname, tsym, img, hid, vname: string;
+  tname, tsym, img, hid, vname, noInitAt: string;
   d: TVarDecl;
 begin
   Eat(tkVar);
@@ -20442,6 +20445,19 @@ begin
     t := ParseType;
     { the type may declare names of its own (an enumeration's) }
     FDeclAt := ats[0];
+    noInitAt := '';
+    if FTok.Kind = tkNoInit then
+    begin
+      if FTok.Lexeme <> '' then Refuse(ToolText('noinit takes no arguments'));
+      if FSafe then Refuse(ToolText('noinit is forbidden in safe code'));
+      if not Local or (nn <> 1) or (TypeOf(t).Kind <> tykArray) or
+        TypHasPtr(t, 0, True) then
+        Refuse(ToolText('noinit requires one fixed-size local array without pointers'));
+      noInitAt := HerePos;
+      FTok := FLex.Next;
+      if FTok.Kind <> tkSemi then
+        Refuse(ToolText('noinit must end the declaration'));
+    end;
     { x: T absolute y (P144): another name for the variable y, of its
       type; no storage of its own. A view, PT(@y)^, sees y as another
       type. }
@@ -20591,6 +20607,7 @@ begin
       SetLength(Vars, n + 1);
       Vars[n].Name := names[i];
       Vars[n].Typ := t;
+      Vars[n].NoInitAt := noInitAt;
     end;
   end;
 end;
@@ -25012,7 +25029,18 @@ begin
       end;
     end;
   for i := 0 to High(FProg.Procs) do
-    if FProg.Procs[i].Body <> nil then PromoteAggregates(i);
+    if FProg.Procs[i].Body <> nil then
+    begin
+      PromoteAggregates(i);
+      { A promoted local names a pointer slot or a field of a closure.
+        Check before PrivateCell can replace it with static storage. }
+      if Length(FProg.Procs[i].Shared) <> 0 then
+        for j := 0 to High(FProg.Procs[i].Locals) do
+          if (FProg.Procs[i].Locals[j].NoInitAt <> '') and
+            HasStr(FProg.Procs[i].Shared, FProg.Procs[i].Locals[j].Name) then
+            Refuse(ToolFormat('noinit array %1 may escape its routine',
+              [FProg.Procs[i].Locals[j].Name]), FProg.Procs[i].Locals[j].NoInitAt);
+    end;
   for i := 0 to High(FProg.Procs) do
     if FProg.Procs[i].Body <> nil then PrivateCell(i, FProg.Procs[i]);
   for i := 0 to High(FProg.Procs) do

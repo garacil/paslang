@@ -4323,6 +4323,45 @@ slice is a slice: `Length` 0, `High` -1, `= nil` true, `for x in` over
 it does nothing, and `Append` or `SetLength` gives it a block; a
 function that builds one starts with `Result := nil` or `Result := []`.
 
+### Local scratch arrays
+
+A local fixed array normally starts at zero on each call. If the routine
+writes its own data before reading it, place `{$noinit}` after the type
+and before the semicolon to skip that first clear.
+
+```pascal
+procedure BuildRow;
+var
+  a: array[0..8191] of Single {$noinit};
+  i: Integer;
+begin
+  for i := 0 to High(a) do
+    a[i] := Single(i);
+  WriteLn(a[8191]);
+end;
+```
+
+The directive applies to exactly one variable in a routine's `var`
+section. Other declarations retain their usual initialization. The array
+still occupies its full stack slot and the same stack checks apply,
+including in debug builds. You can pass its address to a routine that
+borrows it for the call. A nested procedure can fill it through the
+enclosing frame. The compiler rejects a variable that needs a closure
+box or whose address may escape the routine.
+
+The array must have fixed bounds and contain only plain data. The check
+descends into records and arrays. Pointers, class references, managed
+values such as strings and slices, and layouts the compiler cannot
+verify are rejected. You cannot combine the directive with an initializer,
+an `absolute` alias or a second name, or use it in `safe` code.
+
+**Write each value before its first read on every path.** This includes
+reads through aliases, calls, error handlers and `finally` blocks. A
+short read initializes only the bytes returned. Before copying raw bytes,
+initialize every byte to be copied, including padding. Reading unwritten
+storage can disclose data from a previous call. The compiler does not
+check this obligation. Use the default initialization when in doubt.
+
 ### Pointers and views
 
 A pointer is an address; what it points at has the type of the view it
