@@ -243,6 +243,27 @@ single-processor controls on both targets. The
 [dispatch comparison](../scripts/bench/parallelfor/README.md) measures
 active and parked teams separately.
 
+## Select deadlines and task completion
+
+A timed select in `src/compiler/pasemit.paslang` shares the existing
+per-processor timer heap. The low bit in the timer token marks the
+select control on the parked stack. Under the heap lock, a due timer
+claims the control before removing the timer. A channel can then
+cancel the wait without leaving a stack pointer in the wake batch.
+The claimed value is 1 for a channel and 2 for a deadline.
+The selector and its two private try operations share the ELF section
+`.text.rt_select`. The linker drops it when no reachable code selects.
+
+AMD64 uses LOCK CMPXCHG. ARM64 shares ArmSelectClaim between channel
+and timer paths. It uses LDAXR and STLXR with CLREX on a failed
+comparison, or CASAL on CPU_ATOMICS targets. See the queue in Go
+runtime/chan.go and Cas64 in internal/runtime/atomic. The Pascal
+fallback for an application is a buffered channel and a sleeping
+routine, as in the [comparison](../scripts/bench/futures/README.md).
+Futures and task groups in `src/lib/pasroutines.paslang` use the same
+wait group and atomic primitives as parallel loops. Run
+`make -j$(nproc) check-futures` for both targets.
+
 ## Adding a kernel
 
 1. Read the instruction in the manual and Go's routine for that

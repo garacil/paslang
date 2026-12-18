@@ -77,6 +77,12 @@ type
 
 {$if PASLANG_FULLVERSION >= 1003180}
   TPasLoopBody = procedure(Index, Slot: Integer);
+{$if PASLANG_FULLVERSION >= 1003182}
+  TPasTaskBody = procedure;
+  TaskGroup = record
+    Ticket: Pointer;
+  end;
+{$endif}
 {$endif}
 
   { Fired, not Done: a field named Done hid the Boolean init.Done, so not
@@ -104,6 +110,13 @@ procedure PasCondBroadcast(var C: TPasCond);
 {$if PASLANG_FULLVERSION >= 1003180}
 procedure PasParallelFor(First, Last, Workers, Chunk, SpinUs, Stride: Integer;
   Body: TPasLoopBody);
+{$endif}
+{$if PASLANG_FULLVERSION >= 1003182}
+procedure PasTaskRun(var Group: TaskGroup; Body: TPasTaskBody);
+procedure PasTaskWait(var Group: TaskGroup);
+function PasFutureStart(Data: Pointer; Body: TPasTaskBody): Pointer;
+function PasFutureRead(Handle: Pointer): Pointer;
+function PasSelectTime(Ms: Integer): Integer;
 {$endif}
 function PasOnceBegin(var O: TPasOnce): Boolean;
 procedure PasOnceEnd(var O: TPasOnce);
@@ -648,6 +661,112 @@ end;
 { The shipped seed predates pas background. The first stage needs
   no parallel loops. The new compiler builds its own complete core. }
 {$if PASLANG_FULLVERSION >= 1003180}
+{$if PASLANG_FULLVERSION >= 1003182}
+{ Like Go x/sync/errgroup, count before launch and join every worker
+  before reporting the winner. Here a Pascal exception is a GC root.
+  Keep the original object, just as a parallel loop does. An action
+  runs on its own G and the owner may move or leave its stack frame.
+  Only the ticket crosses the launch boundary. }
+type
+  PTaskState = ^TTaskState;
+  PTaskBody = ^TPasTaskBody;
+  TTaskState = record
+    Pending: TPasWaitGroup;
+    Failed: Integer;
+    Failure: TObject;
+    Data: Pointer;
+    Action: TPasTaskBody;
+  end;
+
+{ The start fits the runtime's two pointer arguments. Like Rust
+  std/thread/lifecycle.rs Packet, a future holds all its shared state
+  in one allocation. Drop the action before invoking it so keeping
+  the result alive need not keep its captured arguments too. }
+procedure TaskWorker(State: PTaskState; Entry: PTaskBody);
+var
+  body: TPasTaskBody;
+begin
+  try
+    try
+      body := Entry^;
+      Entry^ := nil;
+      body();
+    except
+      on E: TObject do
+        if AtomicCas(@State^.Failed, 0, 1) then State^.Failure := E;
+    else
+      AtomicCas(@State^.Failed, 0, 1);
+    end;
+  finally
+    PasWaitGroupDone(State^.Pending);
+  end;
+end;
+
+procedure TaskJoin(State: PTaskState);
+begin
+  PasWaitGroupWait(State^.Pending);
+  if AtomicLoad(State^.Failed) <> 0 then
+  begin
+    if State^.Failure <> nil then raise State^.Failure;
+    raise;
+  end;
+end;
+
+procedure PasTaskRun(var Group: TaskGroup; Body: TPasTaskBody);
+var
+  state: PTaskState;
+  entry: PTaskBody;
+begin
+  if not Assigned(Body) then raise Exception.Create('nil task');
+  state := PTaskState(Group.Ticket);
+  if state = nil then
+  begin
+    New(state);
+    Group.Ticket := state;
+  end;
+  New(entry);
+  entry^ := Body;
+  PasWaitGroupAdd(state^.Pending, 1);
+  pas TaskWorker(state, entry);
+end;
+
+procedure PasTaskWait(var Group: TaskGroup);
+begin
+  if Group.Ticket <> nil then TaskJoin(PTaskState(Group.Ticket));
+end;
+
+{ A future is a single task with a typed heap cell for its result.
+  Joining is non-consuming. Every observer sees the same outcome. }
+function PasFutureStart(Data: Pointer; Body: TPasTaskBody): Pointer;
+var
+  state: PTaskState;
+begin
+  New(state);
+  state^.Data := Data;
+  state^.Pending.Count := 1;
+  state^.Action := Body;
+  pas TaskWorker(state, @state^.Action);
+  Result := state;
+end;
+
+function PasFutureRead(Handle: Pointer): Pointer;
+var
+  state: PTaskState;
+begin
+  state := PTaskState(Handle);
+  if state = nil then raise Exception.Create('nil future');
+  TaskJoin(state);
+  Result := state^.Data;
+end;
+
+function PasSelectTime(Ms: Integer): Integer;
+begin
+  if Ms <= 0 then Exit(0);
+  if Ms > 1099511627776 then Ms := 1099511627776;
+  Result := Nanotime + Ms * 1000000;
+end;
+{$endif}
+
 { ---- parallel for ----
 
   One reusable team of ordinary pasroutines. A concurrent caller, including

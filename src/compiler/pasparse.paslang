@@ -720,7 +720,7 @@ type
     function SliceEdit(E: PExpr): PStmt;
     function ClassOfTarget: LongInt;
     function ParseIfaceType(const AName: string): LongInt;
-    function InternChan(Elem: LongInt): LongInt;
+    function InternChan(Elem: LongInt; Kind: TTypeKind = tykChan): LongInt;
     function InternMap(Key, valx: LongInt): LongInt;
     function InternTree(Key, valx: LongInt): LongInt;
     function InternHeap(Elem: LongInt): LongInt;
@@ -880,9 +880,9 @@ type
     function NamedVar(const What: string; var Nm, At: string): string;
     function ChannelOperand(const What: string): PExpr;
     procedure RecvInto(var Arm: TSelArm; Place: PExpr; Owner: SizeInt);
-    function ParsePas: PStmt;
+    function ParsePas(Dest: PExpr = nil): PStmt;
     procedure MarkBackground(S: PStmt);
-    function PasThunk(Call: PStmt; const Typs: array of LongInt): PStmt;
+    function PasThunk(Call: PStmt; const Typs: array of LongInt; Value, Dest: PExpr): PStmt;
     function ParsePostfix(E: PExpr): PExpr;
     function DotMember(E: PExpr; const AName: string; ALine, ACol: LongInt): PExpr;
     function PropAccess(E: PExpr; I: SizeInt; ALine, ACol: LongInt): PExpr;
@@ -1167,7 +1167,7 @@ begin
   { nil where a reference goes }
   if E^.Kind = ekNil then
   begin
-    if (tk = tykClass) or (tk = tykInterface) or (tk = tykPointer) or (tk = tykProc) or
+    if (tk = tykClass) or (tk = tykInterface) or (tk = tykPointer) or (tk = tykFuture) or (tk = tykProc) or
       (tk = tykMethod) or (tk = tykClassRef) or (IsDynTyp(T) and not IsConstArr(T)) then
       Result := 10;
     Exit;
@@ -1491,6 +1491,8 @@ begin
     what := 'an object'
   else if kd = tykMap then
     what := 'a map'
+  else if kd = tykFuture then
+    what := 'a future'
   else if kd = tykChan then
     what := 'a channel'
   else if (kd = tykProc) or (kd = tykMethod) then
@@ -1508,7 +1510,7 @@ end;
   made by a declaration and keep their name. }
 function ShapeKind(K: TTypeKind): Boolean;
 begin
-  Result := K in [tykPointer, tykArray, tykChan, tykMethod, tykSubrange, tykSet, tykMap, tykProc, tykTree, tykHeap,
+  Result := K in [tykPointer, tykArray, tykFuture, tykChan, tykMethod, tykSubrange, tykSet, tykMap, tykProc, tykTree, tykHeap,
     tykClassRef];
 end;
 
@@ -1516,7 +1518,9 @@ end;
   gives a value (P655): its word, or '' }
 function ValueOnlyWord(const Rt: string): string;
 begin
-  if (Rt = 'rt_append') or (Rt = 'rt_appendslice') then
+  if Rt = 'rt_futurevalue' then
+    Result := 'Await'
+  else if (Rt = 'rt_append') or (Rt = 'rt_appendslice') then
     Result := 'Append'
   else if Rt = 'rt_cap' then
     Result := 'Cap'
@@ -1589,6 +1593,8 @@ begin
     Result := 'store'
   else if k = tykJson then
     Result := 'json'
+  else if k = tykFuture then
+    Result := 'future of ' + TypName(TypeOf(T).Elem)
   else if k = tykChan then
     Result := 'a channel'
   else if (k = tykProc) or (k = tykMethod) then
@@ -2586,7 +2592,7 @@ begin
     Exit;
   st := TypeOf(Id);
   case st.Kind of
-    tykString, tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore,
+    tykString, tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore,
     tykJson, tykInterface, tykMethod, tykProc,
     tykGeneric, tykParam:
       Result := True;
@@ -3564,12 +3570,12 @@ begin
   Result := LongInt(n);
 end;
 
-function TParser.InternChan(Elem: LongInt): LongInt;
+function TParser.InternChan(Elem: LongInt; Kind: TTypeKind): LongInt;
 var
   i, n: SizeInt;
 begin
   for i := 0 to High(FTypes) do
-    if (FTypes[i].Kind = tykChan) and (FTypes[i].Elem = Elem) then
+    if (FTypes[i].Kind = Kind) and (FTypes[i].Elem = Elem) then
     begin
       Result := LongInt(i);
       Exit;
@@ -3577,7 +3583,7 @@ begin
   n := Length(FTypes);
   SetLength(FTypes, n + 1);
   FTypes[n] := Default(TTypeDef);
-  FTypes[n].Kind := tykChan;
+  FTypes[n].Kind := Kind;
   FTypes[n].Size := 8;
   FTypes[n].Elem := Elem;
   Result := LongInt(n);
@@ -4797,6 +4803,11 @@ end;
 function TParser.ATyp(T: LongInt): string;
 begin
   Result := TypName(T);
+  { InternProc calls an anonymous procedure a routine. An imported
+    shape has no name (P619), even when it came from the core for
+    TaskGroup. Describe both alike in a for and keep local aliases. }
+  if Result = 'a routine value' then
+    Exit('a routine');
   if (Length(Result) > 2) and (((Result[1] = 'a') and (Result[2] = ' ')) or
     ((Result[1] = 'a') and (Result[2] = 'n') and (Result[3] = ' '))) then
     Exit;
@@ -4958,10 +4969,10 @@ begin
     elem := Self.SubstType(td.Elem, ParamId, ArgId);
     Result := InternPtr(elem);
   end
-  else if td.Kind = tykChan then
+  else if td.Kind in [tykChan, tykFuture] then
   begin
     elem := Self.SubstType(td.Elem, ParamId, ArgId);
-    Result := InternChan(elem);
+    Result := InternChan(elem, td.Kind);
   end
   else
     Result := Id;
@@ -5358,6 +5369,7 @@ end;
 function TParser.ValArg(Want: LongInt; E: PExpr): PExpr;
 var
   k, wantedKind: TTypeKind;
+  nlTask: LongInt;
   nl, cv: PExpr;
 begin
   Result := StrArg(Want, E);
@@ -5371,6 +5383,19 @@ begin
     Result := cv;
     Exit;
   end;
+  { A future owns a cell with the exact result type. Even two
+    word-sized results may have different pointer maps. }
+  if (Want > TyNone) and (E^.Kind <> ekNil) and
+    ((TypeOf(Want).Kind = tykFuture) or (TypeOf(E^.Typ).Kind = tykFuture)) and
+    not (TypeOf(Want).Kind in [tykParam, tykGeneric]) and
+    not (TypeOf(E^.Typ).Kind in [tykParam, tykGeneric]) and not SameTyp(Want, E^.Typ) then
+    Refuse(ToolFormat('%1 does not go into %2', [TypName(E^.Typ), TypName(Want)]), PosOf(E));
+  if (Want > TyNone) and (TypeOf(Want).Kind = tykProc) and
+    NamedType('TPasTaskBody', nlTask) and (Want = nlTask) and
+    (E^.Kind <> ekNil) and (TypeOf(E^.Typ).Kind = tykProc) and
+    ((Length(TypeOf(E^.Typ).Meths) <> 1) or TypeOf(E^.Typ).Meths[0].IsFunc or
+     (TypeOf(E^.Typ).Meths[0].NParams <> 0)) then
+    Refuse(ToolText('TaskGroup.Run takes a parameterless procedure'), PosOf(E));
   { json (P203): only a json or nil goes into one, and a json only where
     a json goes: text becomes a json through JsonParse, a json's value
     comes out through j.AsString, j.AsInteger and the other members }
@@ -7611,7 +7636,7 @@ procedure TParser.NoteFromPointer(const Src: TTypeDef; R: PExpr);
 begin
   if R = nil then
     Exit;
-  if not (Src.Kind in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
+  if not (Src.Kind in [tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
     Exit;
   R^.Flags := R^.Flags or 256;
   if (Src.Kind = tykClass) or ((Src.Kind = tykPointer) and TypHasPtr(Src.Elem, 0)) then
@@ -9083,6 +9108,13 @@ begin
     end
     else
       t := InternProc(isFn, pret, ptyps, prefs);
+  end
+  else if (k = tkIdent) and SameId(FTok.Lexeme, 'future') and not TypeAhead(id) then
+  begin
+    FTok := FLex.Next;
+    Eat(tkOf);
+    elem := Self.ParseType;
+    t := InternChan(elem, tykFuture);
   end
   else if k = tkChan then
   begin
@@ -14859,7 +14891,7 @@ begin
             Refuse(ToolText('AtomicCas takes 3 arguments'), MethAt(nline, ncol));
           CheckAtomicTarget(args[0], 'AtomicCas');
           if FProbeStores and (TypeOf(TypeOf(args[0]^.Typ).Elem).Kind in
-            [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
+            [tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
             Result := NewCall('p_f.7_pasheap8_pasgccas', args, TyBoolean)
           else
             Result := NewCall('rt_cas', args, TyBoolean);
@@ -15178,6 +15210,23 @@ begin
                   end;
                 end;
               end;
+            end;
+            { As for Eof, a method or a user routine called Await wins. }
+            if (Result = nil) and SameId(name, 'Await') and not FindProc(name, pe) then
+            begin
+              args := ParseArgList;
+              if (Length(args) <> 1) or (TypeOf(args[0]^.Typ).Kind <> tykFuture) then
+                Refuse(ToolText('Await takes one future'), MethAt(nline, ncol));
+              etyp := TypeOf(args[0]^.Typ).Elem;
+              { Preserve the handle's type for the GC. The core sees one
+                pointer. The outer call makes the result a value, never a
+                writable alias of a result shared by several waiters. }
+              if not FindProc('PasFutureRead', pe) then Refuse(ToolText('future needs pasroutines'));
+              e := NewCall(pe.Sym, args, InternPtr(etyp));
+              args := nil;
+              SetLength(args, 1);
+              args[0] := NewDeref(e, etyp);
+              Result := NewCall('rt_futurevalue', args, etyp);
             end;
             { Eof(Input) and Eof() when no routine has the name (P665) }
             if (Result = nil) and SameId(name, 'Eof') and not FindProc(name, pe) then
@@ -16591,7 +16640,7 @@ var
   st, nst, prefix: PStmt;
   n, first, i: SizeInt;
   ch, v, place, addr, index: PExpr;
-  directWord, fixed: Boolean;
+  directWord, fixed, timed: Boolean;
   dl, dc, elem, target, pt: LongInt;
 
   { A record or fixed array rooted at a variable has its storage for
@@ -16623,6 +16672,7 @@ var
 begin
   prefix := nil;
   first := 0;
+  timed := False;
   st := NewStmt(skSelect);
   st^.Sels := nil;
   Eat(tkSelect);
@@ -16720,13 +16770,27 @@ begin
           RecvInto(st^.Sels[n], place, -1);
       end;
     end
+    else if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'timeout') then
+    begin
+      if timed then Refuse(ToolText('only one timeout in a select'));
+      timed := True;
+      FTok := FLex.Next;
+      Eat(tkLParen);
+      v := ValArg(TyInteger, BitOperand('timeout', ParseExpr));
+      Eat(tkRParen);
+      Eat(tkColon);
+      st^.Sels[n].Kind := selTimeout;
+      st^.Sels[n].Chan := CoreCall('PasSelectTime', v, nil);
+      st^.Sels[n].Body := Self.ParseStmt;
+    end
     else
-      Fail(ToolText('send, recv or else expected in a select'));
+      Fail(ToolText('send, recv, timeout or else expected in a select'));
     if FTok.Kind = tkSemi then
       FTok := FLex.Next;
   end;
   if FTok.Kind = tkElse then
   begin
+    if timed then Refuse(ToolText('select takes either timeout or else'));
     FTok := FLex.Next;
     n := Length(st^.Sels);
     SetLength(st^.Sels, n + 1);
@@ -17557,6 +17621,8 @@ begin
     Result := SameTyp(ta.Elem, tb.Elem)
   else if (ta.Kind = tykArray) and (ta.Name = '') and (tb.Name = '') then
     Result := (ta.Lo = tb.Lo) and (ta.Hi = tb.Hi) and SameTyp(ta.Elem, tb.Elem)
+  else if ta.Kind = tykFuture then
+    Result := SameTyp(ta.Elem, tb.Elem)
   else if ta.Kind = tykMap then
     { a map type a unit's .pi brought in is another id (1.0.140) }
     Result := SameTyp(ta.Elem, tb.Elem) and SameTyp(ta.Elem2, tb.Elem2)
@@ -17582,7 +17648,7 @@ begin
   if (td.Kind = tykString) or (td.Kind = tykClass) or (td.Kind = tykMap) or
     (td.Kind = tykTree) or (td.Kind = tykHeap) or (td.Kind = tykStore) or
     (td.Kind = tykJson) or
-    (td.Kind = tykChan) or (td.Kind = tykInterface) or (td.Kind = tykProc) or
+    (td.Kind = tykFuture) or (td.Kind = tykChan) or (td.Kind = tykInterface) or (td.Kind = tykProc) or
     (td.Kind = tykMethod) or (td.Kind = tykPointer) or IsDynTyp(T) then
     Exit;
   if td.Kind = tykRecord then
@@ -19166,7 +19232,7 @@ begin
     (Result^.Dest^.Kind = ekCall) and ((Result^.Dest^.Name = 'rt_mapget') or
       (Result^.Dest^.Name = 'rt_treeget')) and
     ((TypeOf(Result^.Dest^.Typ).Kind in [tykPointer, tykClass, tykString,
-      tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson, tykProc, tykMethod, tykInterface]) or IsDynTyp(Result^.Dest^.Typ)) then
+      tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson, tykProc, tykMethod, tykInterface]) or IsDynTyp(Result^.Dest^.Typ)) then
     Result^.Dest := MapPutPlace(Result^.Dest);
   { An integer store through a pointer is one machine store, unless the
     compiler sees a managed pointer in it or the unit keeps managed
@@ -19186,7 +19252,7 @@ begin
     (Result <> nil) and (Result^.Kind = skAssign) and (Result^.Dest <> nil) and
     (Result^.Dest^.Kind = ekVar) and
     ((TypeOf(Result^.Dest^.Typ).Kind in [tykPointer, tykClass, tykString,
-      tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) or IsDynTyp(Result^.Dest^.Typ)) and
+      tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) or IsDynTyp(Result^.Dest^.Typ)) and
     ProbeGlobal(Result^.Dest^.Name);
   { The store of a managed pointer the collector must hear of. The
     statement stays the assignment it is and names the routine of
@@ -19205,7 +19271,7 @@ begin
     ((FProbeStores) and (Result^.Dest^.Kind = ekCall) and
       ((Result^.Dest^.Name = 'rt_mapput') or (Result^.Dest^.Name = 'rt_treeput')))) and
     ((TypeOf(Result^.Dest^.Typ).Kind in [tykPointer, tykClass, tykString,
-      tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) or
+      tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) or
     IsDynTyp(Result^.Dest^.Typ)) then
   begin
     saved := Result;
@@ -19375,7 +19441,14 @@ begin
     else
     begin
       CheckWrite(E, wkAssign, ':=', ALine, ACol);
-      if IsValueView(E) then
+      if FTok.Kind = tkPas then
+      begin
+        if TypeOf(E^.Typ).Kind <> tykFuture then
+          Refuse(ToolText('a pas result needs a future'));
+        FTok := FLex.Next;
+        st := ParsePas(MapPutPlace(E));
+      end
+      else if IsValueView(E) then
         st := ViewStore(E, ParseExpr)
       else
       begin
@@ -20572,7 +20645,7 @@ begin
   end;
   if (k = tykPointer) or (k = tykClass) or (k = tykProc) or (k = tykMap) or
     (k = tykTree) or (k = tykHeap) or (k = tykStore) or (k = tykJson) or
-    (k = tykChan) or (k = tykInterface) or (k = tykMethod) then
+    (k = tykFuture) or (k = tykChan) or (k = tykInterface) or (k = tykMethod) then
   begin
     if FTok.Kind <> tkNil then
       Refuse(ToolText('a typed constant of this type is nil'), ' at ' + at);
@@ -22800,6 +22873,13 @@ begin
       pname := 'PasRWBeginRead'
     else if SameId(MName, 'EndRead') then
       pname := 'PasRWEndRead';
+  end
+  else if NamedType('TaskGroup', id) and (Base^.Typ = id) then
+  begin
+    if SameId(MName, 'Run') then
+      pname := 'PasTaskRun'
+    else if SameId(MName, 'Wait') then
+      pname := 'PasTaskWait';
   end
   else if NamedType('TPasWaitGroup', id) and (Base^.Typ = id) then
   begin
@@ -26415,7 +26495,7 @@ begin
     MarkBackground(S^.Stmts[High(S^.Stmts)]);
 end;
 
-function TParser.ParsePas: PStmt;
+function TParser.ParsePas(Dest: PExpr): PStmt;
 var
   name: string;
   pe: TProcEnt;
@@ -26429,6 +26509,8 @@ var
   refs: array of Boolean;
   fargs: TExprArray;
 begin
+  if (Dest <> nil) and (FTok.Kind <> tkIdent) then
+    Refuse(ToolText('a future needs a function call'));
   if (FTok.Kind = tkProcedure) or (FTok.Kind = tkFunction) then
   begin
     e := ParseAnon;
@@ -26442,6 +26524,13 @@ begin
     Refuse(ToolText('pas takes a call: pas F(a, b), pas f, pas obj.M(a) or pas procedure begin ... end'), BuiltinAt);
   name := FTok.Lexeme;
   e := ParsePrimary;
+  if Dest <> nil then
+  begin
+    if not (e^.Kind in [ekCall, ekMethod]) or (e^.Typ = TyNone) then
+      Refuse(ToolText('a future needs a function call'));
+    if not SameTyp(e^.Typ, TypeOf(Dest^.Typ).Elem) then
+      Refuse(ToolText('the function result must match the future'));
+  end;
   NoConstArr(e^.Args, 'pas');
   typs := nil;
   refs := nil;
@@ -26481,7 +26570,7 @@ begin
       if IsFatTyp(t) or IsBlobTyp(t) then
         fast := False;
     end;
-    if fast then
+    if fast and (Dest = nil) then
     begin
       Result := NewStmt(skPas);
       Result^.Name := pe.Sym;
@@ -26490,7 +26579,7 @@ begin
     end;
     call^.Name := pe.Sym;
     call^.Args := e^.Args;
-    Result := PasThunk(call, typs);
+    Result := PasThunk(call, typs, e, Dest);
     Exit;
   end;
   { a routine or method value, or obj.M, written with no ( takes no
@@ -26511,7 +26600,7 @@ begin
   begin
     call^.E := e;
     call^.E2 := NewInt(-2);
-    Result := PasThunk(call, typs);
+    Result := PasThunk(call, typs, e, Dest);
     Exit;
   end;
   if (e^.Kind <> ekMethod) and (e^.Kind <> ekMethPtr) then
@@ -26560,14 +26649,14 @@ begin
   for i := 0 to High(refs) do
     if refs[i] then
       Refuse(ToolFormat('pas passes values: parameter %1 is a var parameter', [IntToStr(i + 1)]), BuiltinAt);
-  Result := PasThunk(call, typs);
+  Result := PasThunk(call, typs, e, Dest);
 end;
 
 { The closure of a pas (1.0.135): Call's routine value or object (its E)
   and each argument (of the type in Typs) go into a heap cell of its
   own, worked out now; a closure pins the cells and makes the call
   through them; pas runs it. }
-function TParser.PasThunk(Call: PStmt; const Typs: array of LongInt): PStmt;
+function TParser.PasThunk(Call: PStmt; const Typs: array of LongInt; Value, Dest: PExpr): PStmt;
 var
   blk, st, body: PStmt;
   pr: TProc;
@@ -26575,6 +26664,7 @@ var
   i, n: SizeInt;
   t, pt: LongInt;
   cell: string;
+  args: TExprArray;
   noTyps: array of LongInt;
   noRefs: array of Boolean;
 begin
@@ -26609,6 +26699,24 @@ begin
     AppendStmt(blk, TrackStore(st));
     Call^.Args[i] := NewDeref(NewVar(cell, pt), t);
     AppendStr(cells, cell);
+  end;
+  if Dest <> nil then
+  begin
+    { New on the actual return type supplies the same pointer map as
+      an ordinary heap result. Every launch pins a different cell. }
+    t := Value^.Typ;
+    pt := InternPtr(t);
+    cell := HiddenNamed('pas.result', pt);
+    st := NewStmt(skNew);
+    st^.Dest := NewVar(cell, pt);
+    AppendStmt(blk, TrackStore(st));
+    AppendStr(cells, cell);
+    Value^.Args := Call^.Args;
+    if Value^.Kind = ekMethod then Value^.L := Call^.E;
+    Call := NewStmt(skAssign);
+    Call^.Dest := NewDeref(NewVar(cell, pt), t);
+    Call^.E := Value;
+    Call := TrackStore(Call);
   end;
   { the closure: its cells pinned, one call }
   pr := Default(TProc);
@@ -26645,6 +26753,16 @@ begin
   st := NewStmt(skPas);
   st^.E := NewProcPtr(pr.Sym, InternProc(False, TyNone, noTyps, noRefs));
   st^.E^.Flags := 2;
+  if Dest <> nil then
+  begin
+    SetLength(args, 2);
+    args[0] := NewVar(cell, pt);
+    args[1] := st^.E;
+    st := NewStmt(skAssign);
+    st^.Dest := Dest;
+    st^.E := CoreProc('PasFutureStart', args, Dest^.Typ);
+    st := TrackStore(st);
+  end;
   AppendStmt(blk, st);
   Result := blk;
 end;

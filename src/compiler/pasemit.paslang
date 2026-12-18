@@ -710,6 +710,7 @@ type
     procedure CpuNote(const Sym: string; ASet: Int64; ATune: LongInt);
     procedure BsrQ(const Src, Dst: string);
     procedure ArmGStatusCas(const RetryLabel, MissLabel: string);
+    procedure ArmSelectClaim(Winner: LongInt; const RetryLabel, MissLabel: string);
     procedure EmitParkTransfer(const ValueReg: string);
     procedure EmitParkReceive;
     procedure EmitResizePointer;
@@ -2806,6 +2807,28 @@ begin
     Line('  b.ne ' + MissLabel);
     Line('  stlxr w4, w2, [x9]');
     Line('  cbnz w4, ' + RetryLabel);
+  end;
+end;
+
+{ Select control in x10. A channel claims 1, the timer 2. Like Go
+  runtime/chan.go waitq.dequeue and atomic_arm64.s Cas64. x11 and x12
+  scratch. The caller clears the exclusive monitor on a miss. }
+procedure TEmitter.ArmSelectClaim(Winner: LongInt; const RetryLabel, MissLabel: string);
+begin
+  Imm('x12', Winner);
+  if HasFeat(CpuFeatBit('atomics', True)) then
+  begin
+    Line('  mov x11, xzr');
+    Line('  casal x11, x12, [x10]');
+    Line('  cbnz x11, ' + MissLabel);
+  end
+  else
+  begin
+    Line(RetryLabel + ':');
+    Line('  ldaxr x11, [x10]');
+    Line('  cbnz x11, ' + MissLabel);
+    Line('  stlxr w11, x12, [x10]');
+    Line('  cbnz w11, ' + RetryLabel);
   end;
 end;
 
@@ -6815,7 +6838,7 @@ begin
   if Depth > 32 then
     Exit;
   case TKind(Id) of
-    tykString, tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap,
+    tykString, tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap,
     tykStore, tykJson, tykInterface:
       SetGcBit(W, W0);
     tykMethod, tykProc:
@@ -9981,7 +10004,7 @@ begin
     Result := 'p_f.7_pasheap19_gcprobestringassign'
   else if IsDyn(S^.Dest^.Typ) then
     Result := 'p_f.7_pasheap18_gcprobesliceassign'
-  else if k in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
+  else if k in [tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
     Result := 'p_f.7_pasheap13_gcprobeassign';
 end;
 
@@ -10036,7 +10059,7 @@ begin
     if glob then
       call := 'p_f.7_pasheap18_gcprobeglobalslice';
   end
-  else if TKind(T) in [tykPointer, tykClass, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
+  else if TKind(T) in [tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson] then
   begin
     call := 'rt_gcstorep';
     if glob then
@@ -32055,6 +32078,8 @@ else if (E^.Name = 'rt_high') and LenPlace(E^.Args[0]) then
           else
             Line('  mov x0, xzr');
         end
+        else if E^.Name = 'rt_futurevalue' then
+          EmitExpr(E^.Args[0])
         else if E^.Name = 'rt_cavailable' then
         begin
           ExternalSlotArm(E^.Txt, 'ldr', 'x0');
@@ -33092,6 +33117,8 @@ else if (E^.Name = 'rt_high') and LenPlace(E^.Args[0]) then
           else
             Line('  xorq %rax, %rax');
         end
+        else if E^.Name = 'rt_futurevalue' then
+          EmitExpr(E^.Args[0])
         else if E^.Name = 'rt_cavailable' then
         begin
           Line('  xorl %eax, %eax');
@@ -34284,7 +34311,14 @@ begin
             Imm('x9', Ord(S^.Sels[i].Kind));
             AddImmArm('x16', 'sp', i * 32);
             Line('  str x9, [x16]');
-            if S^.Sels[i].Kind = selDefault then
+            if S^.Sels[i].Kind = selTimeout then
+            begin
+              EmitExpr(S^.Sels[i].Chan);
+              AddImmArm('x16', 'sp', i * 32);
+              Line('  str xzr, [x16, #8]');
+              Line('  str x0, [x16, #16]');
+            end
+            else if S^.Sels[i].Kind = selDefault then
             begin
               Line('  str xzr, [x16, #8]');
               Line('  str xzr, [x16, #16]');
@@ -35084,7 +35118,13 @@ begin
         begin
           Line('  movq $' + IntToStr(Ord(S^.Sels[i].Kind)) + ', ' +
             IntToStr(i * 32) + '(%rsp)');
-          if S^.Sels[i].Kind = selDefault then
+          if S^.Sels[i].Kind = selTimeout then
+          begin
+            EmitExpr(S^.Sels[i].Chan);
+            Line('  movq $0, ' + IntToStr(i * 32 + 8) + '(%rsp)');
+            Line('  movq %rax, ' + IntToStr(i * 32 + 16) + '(%rsp)');
+          end
+          else if S^.Sels[i].Kind = selDefault then
           begin
             Line('  movq $0, ' + IntToStr(i * 32 + 8) + '(%rsp)');
             Line('  movq $0, ' + IntToStr(i * 32 + 16) + '(%rsp)');
@@ -50708,6 +50748,22 @@ begin
   Line('  ja .rt_unl');
   Line('  cmpq $32, %rbx');
   Line('  jae .rt_more');
+  { G+264 is zero for Sleep or an aligned G with a poll generation
+    in the high bits. Bit zero tags a select control on a parked
+    stack. Claim it BEFORE rt_tdel clears G+216. After that point
+    a channel winner can return from rt_tgone and reuse the stack.
+    Only a winning timer queues the G. No stack pointer leaves the
+    heap lock in the wake batch (Go runtime/time.go timer.stop). }
+  Line('  movq 264(%r15), %rcx');
+  Line('  testb $1, %cl');
+  Line('  jz .rt_take');
+  Line('  subq $1, %rcx');
+  Line('  xorl %eax, %eax');
+  Line('  movl $2, %edx');
+  Line('  lock cmpxchgq %rdx, (%rcx)');
+  Line('  jne .rt_lost');
+  Line('  movq $0, 264(%r15)');
+  Line('.rt_take:');
   Line('  movq %r15, %rdi');
   Line('  movq %r13, %rsi');
   Line('  call rt_tdel');
@@ -50717,6 +50773,11 @@ begin
   Line('  movq 264(%r15), %rax');
   Line('  movq %rax, 8(%rsp,%rcx)');
   Line('  incq %rbx');
+  Line('  jmp .rt_n');
+  Line('.rt_lost:');
+  Line('  movq %r15, %rdi');
+  Line('  movq %r13, %rsi');
+  Line('  call rt_tdel');
   Line('  jmp .rt_n');
   Line('.rt_more:');
   Line('  movq $1, 512(%rsp)');
@@ -53189,6 +53250,9 @@ begin
   Line('  movl $20, %ecx');
   Line('  jmp .flt_plain');
   Line('');
+  { Only select needs the two try operations. Let --gc-sections
+    discard all three together when no reachable code selects. }
+  Line('.pushsection .text.rt_select,"ax",@progbits');
   Line('rt_trysend:');
   Line('  pushq %rbx');
   Line('  pushq %r12');
@@ -53297,8 +53361,8 @@ begin
   Line('  popq %rbx');
   Line('  ret');
   Line('');
-  { rdi: arms, 32 bytes each (0 kind: 0 send, 1 recv, 2 default; 8 chan;
-    16 value or dest). rsi: count, at most 16. rax: the arm that fired.
+  { rdi: arms, 32 bytes each (0 kind: 0 send, 1 recv, 2 default,
+    3 timeout; 8 chan; 16 value, dest or absolute deadline). rsi: count, at most 16. rax: the arm that fired.
     Phase 1 tries every arm with the try operations. Phase 2 takes a
     default arm. Otherwise the channel arms are ordered by address, every
     channel is locked, each arm is polled again under the locks (a value
@@ -53346,6 +53410,10 @@ begin
   Line('  incq %r15');
   Line('  jmp .sx_try');
   Line('.sx_deflt:');
+  { Word 24 of the first arm holds the timeout arm, if any. This
+    word is unused even in the scratch frame of an empty select.
+    As for else, try every channel before a nonpositive timeout. }
+  Line('  movq $0, 24(%rbx)');
   Line('  xorq %r15, %r15');
   Line('.sx_df:');
   Line('  cmpq %r12, %r15');
@@ -53355,6 +53423,13 @@ begin
   Line('  addq %rbx, %rax');
   Line('  cmpq $2, (%rax)');
   Line('  je .sx_hit');
+  Line('  cmpq $3, (%rax)');
+  Line('  jne .sx_dfnext');
+  Line('  cmpq $0, 16(%rax)');
+  Line('  je .sx_hit');
+  Line('  movq %rax, 24(%rbx)');
+  Line('  jmp .sx_order');
+  Line('.sx_dfnext:');
   Line('  incq %r15');
   Line('  jmp .sx_df');
   Line('.sx_hit:');
@@ -53403,7 +53478,9 @@ begin
   Line('  jmp .sx_o1');
   Line('.sx_od:');
   Line('  testq %r15, %r15');
-  Line('  jz .sx_forever');
+  Line('  jnz .sx_again');
+  Line('  cmpq $0, 24(%rbx)');
+  Line('  je .sx_forever');
   Line('.sx_again:');
   Line('  call .sx_lockall');
   Line('  xorq %r12, %r12');
@@ -53527,8 +53604,24 @@ begin
   Line('  incq %r12');
   Line('  jmp .sx_e1');
   Line('.sx_park:');
+  Line('  movq 24(%rbx), %rax');
+  Line('  testq %rax, %rax');
+  Line('  jz .sx_armed');
+  Line('  movq 16(%rax), %rax');
+  Line('  movq %rax, 208(%r14)');
+  Line('  leaq 1(%r13), %rax');
+  Line('  movq %rax, 264(%r14)');
+  Line('  movq 32(%r14), %rax');
+  Line('  movq 8(%rax), %rsi');
+  Line('  call rt_tadd');
+  Line('.sx_armed:');
   Line('  call .sx_unlockall');
   Line('  call rt_parkmarked');
+  Line('  cmpq $0, 24(%rbx)');
+  Line('  je .sx_clean');
+  Line('  call rt_tgone');
+  Line('  movq $0, 264(%r14)');
+  Line('.sx_clean:');
   Line('  call .sx_lockall');
   Line('  xorq %r12, %r12');
   Line('.sx_r1:');
@@ -53555,6 +53648,13 @@ begin
   Line('  call .sx_unlockall');
   Line('  cmpq $0, (%r13)');
   Line('  je .sx_again');
+  Line('  cmpq $2, (%r13)');
+  Line('  jne .sx_channel');
+  Line('  movq 24(%rbx), %rax');
+  Line('  subq %rbx, %rax');
+  Line('  shrq $5, %rax');
+  Line('  jmp .sx_ret');
+  Line('.sx_channel:');
   Line('  movq 8(%r13), %rsi');
   Line('  movq 32(%rsi), %rax');
   Line('  movq %rax, %rcx');
@@ -53630,6 +53730,7 @@ begin
   Line('  jmp .sx_u1');
   Line('.sx_u2:');
   Line('  ret');
+  Line('.popsection');
   Line('');
 end;
 
@@ -70165,6 +70266,14 @@ begin
   Line('  b.hi .art_unl');
   Line('  cmp x19, #32');
   Line('  b.hs .art_more');
+  { Same lifetime as on amd64. Finish touching the control before
+    removing the timer. A losing timer never goes in the wake batch. }
+  Line('  ldr x10, [x24, #264]');
+  Line('  tbz x10, #0, .art_take');
+  Line('  sub x10, x10, #1');
+  ArmSelectClaim(2, '.art_claim', '.art_lost');
+  Line('  str xzr, [x24, #264]');
+  Line('.art_take:');
   Line('  mov x0, x24');
   Line('  mov x1, x23');
   Line('  bl rt_tdel');
@@ -70174,6 +70283,12 @@ begin
   Line('  ldr x10, [x24, #264]');
   Line('  str x10, [x9, #8]');
   Line('  add x19, x19, #1');
+  Line('  b .art_n');
+  Line('.art_lost:');
+  Line('  clrex');
+  Line('  mov x0, x24');
+  Line('  mov x1, x23');
+  Line('  bl rt_tdel');
   Line('  b .art_n');
   Line('.art_more:');
   Line('  mov x22, #1');
@@ -75164,12 +75279,7 @@ begin
   Line('  str xzr, [x9]');
   Line('  ldr x10, [x9, #24]');
   Line('  cbz x10, .aqt_ok');
-  Line('.aqt_cas:');
-  Line('  ldaxr x11, [x10]');
-  Line('  cbnz x11, .aqt_lost');
-  Line('  mov x12, #1');
-  Line('  stxr w11, x12, [x10]');
-  Line('  cbnz w11, .aqt_cas');
+  ArmSelectClaim(1, '.aqt_cas', '.aqt_lost');
   Line('  str x9, [x10, #8]');
   Line('  b .aqt_ok');
   Line('.aqt_lost:');
@@ -75393,6 +75503,9 @@ begin
   Line('  mov x2, #' + IntToStr(Length(MsgCloseClosed)));
   Line('  mov x13, #20');
   Line('  b .aflt_plain');
+  { Only select needs the two try operations. Let --gc-sections
+    discard all three together when no reachable code selects. }
+  Line('.pushsection .text.rt_select,"ax",%progbits');
   Line('rt_trysend:');
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
@@ -75492,8 +75605,8 @@ begin
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
-  { x0 arms (32 bytes each: kind, chan, value or dest), x1 count, at most
-    16. Same phases as amd64. Frame: 0 control block, 16 ordered arm
+  { x0 arms (32 bytes each: kind, chan, value, dest or deadline),
+    x1 count, at most 16. Same phases as amd64. Frame: 0 control block, 16 ordered arm
     indexes, 144 waiters. x19 arms, x20 loop index, x22 frame, x23 the
     number of channel arms, x24 the current arm entry. }
   Line('rt_select:');
@@ -75528,6 +75641,7 @@ begin
   Line('  add x23, x23, #1');
   Line('  b .asx_try');
   Line('.asx_deflt:');
+  Line('  str xzr, [x19, #24]');
   Line('  mov x23, xzr');
   Line('.asx_df:');
   Line('  cmp x23, x20');
@@ -75537,6 +75651,13 @@ begin
   Line('  ldr x10, [x9]');
   Line('  cmp x10, #2');
   Line('  b.eq .asx_hit');
+  Line('  cmp x10, #3');
+  Line('  b.ne .asx_dfnext');
+  Line('  ldr x10, [x9, #16]');
+  Line('  cbz x10, .asx_hit');
+  Line('  str x9, [x19, #24]');
+  Line('  b .asx_order');
+  Line('.asx_dfnext:');
   Line('  add x23, x23, #1');
   Line('  b .asx_df');
   Line('.asx_hit:');
@@ -75583,7 +75704,9 @@ begin
   Line('  add x24, x24, #1');
   Line('  b .asx_o1');
   Line('.asx_od:');
-  Line('  cbz x23, .asx_forever');
+  Line('  cbnz x23, .asx_again');
+  Line('  ldr x9, [x19, #24]');
+  Line('  cbz x9, .asx_forever');
   Line('.asx_again:');
   Line('  bl .asx_lockall');
   Line('  mov x20, xzr');
@@ -75688,8 +75811,23 @@ begin
   Line('  add x20, x20, #1');
   Line('  b .asx_e1');
   Line('.asx_park:');
+  Line('  ldr x9, [x19, #24]');
+  Line('  cbz x9, .asx_armed');
+  Line('  ldr x9, [x9, #16]');
+  Line('  str x9, [x28, #208]');
+  Line('  add x9, x22, #1');
+  Line('  str x9, [x28, #264]');
+  Line('  ldr x9, [x28, #32]');
+  Line('  ldr x1, [x9, #8]');
+  Line('  bl rt_tadd');
+  Line('.asx_armed:');
   Line('  bl .asx_unlockall');
   Line('  bl rt_parkmarked');
+  Line('  ldr x9, [x19, #24]');
+  Line('  cbz x9, .asx_clean');
+  Line('  bl rt_tgone');
+  Line('  str xzr, [x28, #264]');
+  Line('.asx_clean:');
   Line('  bl .asx_lockall');
   Line('  mov x20, xzr');
   Line('.asx_r1:');
@@ -75717,6 +75855,13 @@ begin
   Line('  bl .asx_unlockall');
   Line('  ldr x9, [x22]');
   Line('  cbz x9, .asx_again');
+  Line('  cmp x9, #2');
+  Line('  b.ne .asx_channel');
+  Line('  ldr x0, [x19, #24]');
+  Line('  sub x0, x0, x19');
+  Line('  lsr x0, x0, #5');
+  Line('  b .asx_ret');
+  Line('.asx_channel:');
   Line('  ldr x1, [x22, #8]');
   Line('  ldr x0, [x1, #32]');
   Line('  lsl x9, x0, #5');
@@ -75790,6 +75935,7 @@ begin
   Line('  b .asx_u1');
   Line('.asx_u2:');
   Line('  ret');
+  Line('.popsection');
   { x0 fd, x1 events. Mark the G waiting before epoll_ctl.
     arm64 epoll_event is 16 bytes, data at 8. Save x30: park resumes with br. }
   { The poller's token, as on amd64 (1.0.57): the record in the low 48

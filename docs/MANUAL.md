@@ -5955,6 +5955,78 @@ is the only sign of a closed
 channel a receiver gets, so a stream that ends by a `Close` must not
 carry the zero value as data: `pipeline` below sends job numbers from 1.
 
+### Waiting for results and failures
+
+A `future of T` names the outcome of one function call. Declare the
+handle with the function's exact result type. A `pas` assignment starts
+the call and returns the handle. `Await` parks the calling routine until
+the function finishes. It returns the value or raises the exception
+from the function. For example, this program prints 42 twice.
+
+```pascal
+program answers;
+function Twice(N: Integer): Integer;
+begin
+  Result := N * 2;
+end;
+var h: future of Integer;
+begin
+  h := pas Twice(21);
+  WriteLn(Await(h));
+  WriteLn(Await(h));
+end.
+```
+
+As with an ordinary `pas`, the caller evaluates the arguments once
+before launching the routine. Use value parameters. A copied handle
+refers to the same call. Multiple readers can wait concurrently.
+Each successful wait returns the stored value with normal Pascal
+copy semantics. A record is copied and a pointer still refers to
+the same object. The result remains reachable through the handle.
+Replacing or dropping a handle leaves the launched work running.
+An unassigned handle is `nil` and waiting on it raises `Exception`.
+A routine or method already named `Await` keeps its meaning.
+
+Use `TaskGroup` to start several procedures and check their completion
+together. For example, this program prints `read failed` even though
+the worker raises before returning.
+
+```pascal
+program reads;
+var jobs: TaskGroup;
+procedure ReadChunk;
+begin
+  raise Exception.Create('read failed');
+end;
+begin
+  jobs.Run(@ReadChunk);
+  jobs.Run(procedure begin Sleep(1); end);
+  try
+    jobs.Wait;
+  except
+    on e: Exception do WriteLn(e.Message);
+  end;
+end.
+```
+
+One owner submits a batch with `Run` and finishes submitting before
+any `Wait`. Each argument must be a parameterless procedure. A closure
+can capture inputs. A nil procedure raises immediately. The group
+counts each task before launch and records completion after the
+task's cleanup, even on a raise. An empty group returns immediately.
+The first worker to record a failure wins. The others keep running
+and `Wait` joins them all before raising that failure. Repeated waits
+report the same outcome. Use a fresh zero-initialized group for the
+next batch. Leave the group's internal state to its methods.
+
+A future, a group and a parallel loop preserve the winning exception
+object, including its dynamic type and message. Treat it as shared
+and read-only. The collector keeps it alive with the outcome. A bare
+raise without an object is propagated as a bare raise. A parallel
+loop can stop claiming new work after a failure. A group runs every
+submitted task. An ordinary `waitgroup` (§13) still requires a matching
+`Done` for each count, typically in a `finally` block.
+
 ### Parallel loops
 
 Use `parallel for` when independent iterations share a result array.
@@ -6170,11 +6242,12 @@ consumer answered 42
 closed channel gives 0
 ```
 
-A `select` arm is `Recv(c, x): statement` or `Send(c, v): statement`;
-the statement may be a `begin ... end` block. With an `else` the select
-never parks: it runs the first ready arm or the `else`. Without one it
-parks with a waiter on every channel at once and wakes for the first
-one that pairs, whichever arm it is; exactly one arm fires. Two
+A `select` arm can receive with `Recv(c, x): statement`, send with
+`Send(c, v): statement` or set a deadline with `timeout(ms): statement`.
+The statement may be a `begin ... end` block. With an `else` the select
+runs the first ready channel arm or the `else` immediately. Without
+one it may park until a channel pairs or the timeout expires.
+Exactly one arm fires. Two
 routines may select on the same channels from opposite sides and still
 meet. A select has at most 16 arms. A blocking select with a single
 send arm is the way to hand a value to a routine that may not be
@@ -6186,27 +6259,30 @@ closed sets each to `nil` when its close arrives and ends when both are
 
 ### A timeout, and two arms ready at once
 
-There is no timer arm: a timeout is a routine that sleeps and then
-sends on a channel of its own, and a `select` with that channel in one
-arm and the answer in another takes whichever comes first.
-`examples/timeout.paslang`:
+A select can have one `timeout(ms)` arm in place of `else`. It counts
+towards the 16 arms. The runtime evaluates the integer milliseconds
+once in source order and uses the monotonic clock. The maximum delay
+is 2^40 milliseconds. Larger values use that limit. A nonpositive
+delay checks all channels once and takes the timeout if none is ready.
+A timeout can stand alone or alongside nil channels.
+
+Ready channels have priority on the initial scan. Once the caller
+parks, the first channel or timer to claim the wait wins. The runtime
+removes the other waiters and cancels any outstanding timer before
+entering the chosen statement. No helper routine is created. The
+deadline limits this wait only. A producer can still try to send
+later, so provide room for its result or arrange cancellation.
+
+The following program is `examples/timeout.paslang`.
 
 ```pascal
-{ select with a timer: the arm that is ready first runs. Nobody sends
-  on never, so the alarm arm wins; the server answers when asked, so a
-  plain Recv then parks until its answer comes. When two arms are ready
-  at once, the first one written runs. }
+{ The first select times out. The server answers the next request.
+  When two channels are ready, the first written arm runs. }
 program timeout;
 
 var
-  never, ask, reply, alarm, a, b: chan of Integer;
+  never, ask, reply, a, b: chan of Integer;
   x: Integer;
-
-procedure Timer(Ms: Integer);
-begin
-  Sleep(Ms);                       { parks; the thread serves other routines }
-  Send(alarm, Ms);
-end;
 
 procedure Server;
 var
@@ -6220,12 +6296,10 @@ begin
   never := MakeChan();
   ask := MakeChan();
   reply := MakeChan();
-  alarm := MakeChan();
   pas Server;
-  pas Timer(20);
-  select                           { parks with a waiter on both channels }
+  select
     Recv(never, x): WriteLn('answer ', x);
-    Recv(alarm, x): WriteLn('no answer in ', x, ' ms');
+    timeout(20): WriteLn('no answer in 20 ms');
   end;
   Send(ask, 21);                   { the server wakes and answers }
   x := Recv(reply);
@@ -6258,24 +6332,13 @@ b first, took 2
 left in a: 1
 ```
 
-The runtime tries the arms of a `select` in the order they are written
-and runs the first one that is ready, so with `a` and `b` both holding
-a value the arm written first fires every time; Go draws one of the
-ready arms at random instead. A loop that must not starve its second
-arm puts the rarer channel first, or drains the busier one with a
-non-blocking select of its own. When no arm is ready and there is no
-`else`, the runtime locks every channel of the select in a fixed
-order, looks at each arm again under the locks, so a value that
-arrived in between is not lost, queues one waiter on each channel and
-parks; the first channel to pair claims the select with one compare
-and swap, the other waiters are taken off their channels when the
-routine wakes, and the arm that paired runs. A receive arm on a closed
-channel is ready at once, with the zero value. The timer of the
-example sends on a channel nobody else reads: a second `Timer` started
-after the answer came would park at its `Send` for ever, and the
-program's end would then wait for it (above) and stop with the deadlock
-message. A timer whose select may not be there to receive sends on a
-channel with a buffer, `MakeChan(1)`, and ends whatever happened.
+The runtime tries the channels in source order. When both `a` and `b`
+already hold a value, the arm written first wins. A loop can give a
+rare event priority by checking its channel first. Before parking,
+the runtime locks the channels in a fixed order and checks again
+under the locks. This prevents a lost wakeup if a value arrived
+between checks. A receive on a closed, drained channel returns the
+zero value immediately.
 
 ### A worker pool
 

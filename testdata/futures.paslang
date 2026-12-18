@@ -1,0 +1,271 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program futures;
+uses futureunit;
+type
+  TFailure = class(Exception);
+  TFuture = future of Integer;
+var
+  finished, waiting, observed, count, alarms: Integer;
+  first, second: TFailure;
+  release: chan of Integer;
+  shared: TFuture;
+
+procedure Clock;
+begin
+  repeat Sleep(200); until False;
+end;
+
+procedure FailRead;
+begin
+  try
+    raise first;
+  finally
+    AtomicAdd(@finished, 1);
+  end;
+end;
+
+procedure Compete;
+begin
+  AtomicAdd(@waiting, 1);
+  while AtomicLoad(waiting) <> 12 do Yield;
+  try
+    raise second;
+  finally
+    AtomicAdd(@finished, 1);
+  end;
+end;
+
+procedure CheckGroup;
+var g, race, clean: TaskGroup;
+    i, n: Integer;
+begin
+  g.Wait;
+  try
+    g.Run(nil);
+    Halt(36);
+  except
+    on e: Exception do if e.Message <> 'nil task' then Halt(37);
+  end;
+  g.Run(@FailRead);
+  g.Run(procedure begin Sleep(1); GcCollect; AtomicAdd(@finished, 1); end);
+  for i := 1 to 2 do
+    try
+      g.Wait;
+      Halt(1);
+    except
+      on e: TFailure do
+      begin
+        if (e <> first) or (finished <> 2) or (e.Message <> 'read failed') then Halt(2);
+        if i = 1 then WriteLn(e.Message);
+      end;
+    end;
+  for i := 1 to 12 do race.Run(@Compete);
+  try
+    race.Wait;
+    Halt(3);
+  except
+    on e: TFailure do
+      if (e <> second) or (finished <> 14) then Halt(4);
+  end;
+  clean.Run(procedure begin n := 17; end);
+  clean.Wait;
+  if n <> 17 then Halt(5);
+  clean := Default(TaskGroup);
+  clean.Run(procedure begin raise; end);
+  n := 0;
+  try clean.Wait; except n := 1; end;
+  if n <> 1 then Halt(38);
+  try
+    parallel for k := 1 to 4 workers 4 spin 0 do
+      if k = 1 then FailRead;
+    Halt(6);
+  except
+    on e: TFailure do if (e <> first) or (finished <> 15) then Halt(7);
+  end;
+end;
+
+function Next: Integer;
+begin
+  Inc(count);
+  Result := count;
+end;
+
+function Deep(N, Value: Integer): Integer;
+var pad: array[0..127] of Integer;
+begin
+  pad[N] := Value;
+  if N > 0 then Result := Deep(N-1, Value)
+  else
+  begin
+    Yield;
+    Result := Value;
+  end;
+  if pad[N] <> Value then Halt(8);
+end;
+
+function Broken: Integer;
+begin
+  FailRead;
+  Result := -1;
+end;
+
+function Blocked: Integer;
+begin
+  Result := Recv(release);
+end;
+
+procedure Observe;
+begin
+  AtomicAdd(@observed, 1);
+  if Await(shared) <> 29 then Halt(9);
+end;
+
+function FromFrame(X: Integer): future of string;
+  function FormatResult(S: string): string;
+  begin
+    Yield;
+    Result := S + Chr(65 + X);
+  end;
+begin
+  Result := pas FormatResult('frame ');
+end;
+
+procedure CheckFutures;
+var
+  i: Integer;
+  h, other: TFuture;
+  saved: array[0..31] of future of Integer;
+  frameText: future of string;
+  p: future of TPacket;
+  a: TPacket;
+  g: TaskGroup;
+begin
+  try
+    WriteLn(Await(h));
+    Halt(10);
+  except
+    on e: Exception do if e.Message <> 'nil future' then Halt(11);
+  end;
+  for i := 0 to 31 do
+    saved[i] := pas Deep(32, Next());
+  if count <> 32 then Halt(12);
+  GcCollect;
+  for i := 31 downto 0 do
+    if Await(saved[i]) <> i+1 then Halt(13);
+  h := pas Broken;
+  other := h;
+  h := pas Deep(1, 38);
+  if Await(h) <> 38 then Halt(14);
+  for i := 1 to 2 do
+    try
+      WriteLn(Await(other));
+      Halt(15);
+    except
+      on e: TFailure do if e <> first then Halt(16);
+    end;
+  frameText := FromFrame(4);
+  GcCollect;
+  if Await(frameText) <> 'frame E' then Halt(39);
+  p := Request(3);
+  GcCollect;
+  a := Await(p);
+  if (a.Text <> 'answer D') or (a.Values[63] <> 3) then Halt(17);
+  a.Text := 'changed';
+  GcCollect;
+  a := ReadPacket(p);
+  if a.Text <> 'answer D' then Halt(18);
+  release := MakeChan();
+  shared := pas Blocked;
+  for i := 1 to 8 do g.Run(@Observe);
+  while AtomicLoad(observed) <> 8 do Yield;
+  GcCollect;
+  Send(release, 29);
+  g.Wait;
+  if Await(shared) <> 29 then Halt(19);
+end;
+
+function OnceOnly: Integer;
+begin
+  Inc(alarms);
+  Result := -1;
+end;
+
+procedure Deliver(C: chan of Integer; I: Integer);
+begin
+  if (I mod 4) = 0 then Sleep(1) else Yield;
+  Send(C, I);
+end;
+
+procedure TimerBatch;
+var silent: chan of Integer; start, value: Integer;
+begin
+  silent := MakeChan();
+  start := Nanotime;
+  select
+    timeout(1): if Nanotime - start < 1000000 then Halt(40);
+    Recv(silent, value): Halt(41);
+  end;
+  { No queued receiver or timer may survive into the next wait. }
+  select Send(silent, 5): Halt(42); else ; end;
+  Sleep(1);
+end;
+
+procedure CheckTimers;
+var c, silent: chan of Integer;
+    i, v, t: Integer;
+    jobs: TaskGroup;
+begin
+  c := MakeChan(1);
+  Send(c, 9);
+  select
+    timeout(OnceOnly): Halt(20);
+    Recv(c, v): if v <> 9 then Halt(21);
+  end;
+  if alarms <> 1 then Halt(22);
+  select
+    Send(silent, 1): Halt(23);
+    timeout(0): Inc(alarms);
+  end;
+  t := Nanotime;
+  select timeout(2): Inc(alarms); end;
+  if (Nanotime - t < 2000000) or (alarms <> 3) then Halt(24);
+  select Recv(silent, v): Halt(25); timeout(1): Inc(alarms); end;
+  for i := 1 to 160 do
+  begin
+    pas Deliver(c, i);
+    select
+      Recv(c, v): if v <> i then Halt(26);
+      timeout(1): if Recv(c) <> i then Halt(27);
+      Recv(silent, v): Halt(28);
+    end;
+    if (i mod 20) = 0 then GcCollect;
+  end;
+  c := MakeChan();
+  select Send(c, 7): Halt(29); timeout(1): Inc(alarms); end;
+  select Recv(c, v): Halt(30); else Inc(alarms); end;
+  for i := 1 to 96 do
+  begin
+    pas Deliver(c, i);
+    select
+      Recv(c, v): if v <> i then Halt(31);
+      timeout(600000): Halt(32);
+    end;
+  end;
+  Close(c);
+  select Recv(c, v): if v <> 0 then Halt(33); timeout(100): Halt(34); end;
+  if alarms <> 6 then Halt(35);
+  for i := 1 to 96 do jobs.Run(@TimerBatch);
+  GcCollect;
+  jobs.Wait;
+end;
+
+begin
+  first := TFailure.Create('read failed');
+  second := TFailure.Create('other');
+  pas background Clock;
+  CheckGroup;
+  CheckFutures;
+  CheckTimers;
+  WriteLn('ok');
+end.

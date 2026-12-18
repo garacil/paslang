@@ -49,7 +49,9 @@ and column.
 
 - **Routines and channels.** `pas f(x)` starts a routine; channels,
   `select`, `mutex`, `rwmutex`, `waitgroup`, `cond` and `once` are part
-  of the language, with `lock ... do` and `once ... do`.
+  of the language, with `lock ... do` and `once ... do`. A `future of T`
+  holds a function result for `Await`. `TaskGroup.Wait` joins procedures
+  and reports their first failure. A `select` may include `timeout(ms)`.
 - **Collections.** Maps (`map[K] of V`), ordered trees (`tree[K] of V`,
   `tree of K`, with rank and ranges), heaps (`heap of T`) and `store`, a
   key-value store on disk.
