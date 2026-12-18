@@ -53,7 +53,24 @@ const
   OExcl   = 128;
   OTrunc  = 512;
   ONonblock = 2048;
+  ODirect = 16384;  { OsOpen and OsOpenAt translate flags for arm64 }
   ODirectory = 65536;
+
+  { Linux UAPI asm-generic/mman-common.h and linux/fadvise.h. }
+  MAdvNormal = 0;
+  MAdvRandom = 1;
+  MAdvSequential = 2;
+  MAdvWillNeed = 3;
+  MAdvDontNeed = 4;
+  MAdvHugePage = 14;
+  MAdvNoHugePage = 15;
+  MAdvPopulateWrite = 23;
+  FAdvNormal = 0;
+  FAdvRandom = 1;
+  FAdvSequential = 2;
+  FAdvWillNeed = 3;
+  FAdvDontNeed = 4;
+  FAdvNoReuse = 5;
   { O_CLOEXEC, 02000000 on amd64 and on arm64 (asm-generic/fcntl.h,
     open(2)): the descriptor closes when the process execs a program,
     so a child another routine starts does not inherit it. Go opens
@@ -74,6 +91,22 @@ function OsOpenAt(DirFd, Path, Flags, Mode: Int64): Int64;
 function OsClose(Fd: Int64): Int64;
 function OsRead(Fd, Buf, N: Int64): Int64;
 function OsWrite(Fd, Buf, N: Int64): Int64;
+{ An owned descriptor stays open and the writable buffer stays live
+  through the call. A short read is a result. Errors use negative errno. }
+function FileReadAt(Fd: Integer; P: Pointer; Count, Offset: Integer): Integer;
+function FileAdvise(Fd, Offset, Bytes, Advice: Integer): Integer;
+
+{ Aligned heap storage belongs to the collector. Only mappings from
+  MemMap, TryMemMap or OsMapRegion are released with MemUnmap.
+  Join all users, including a pas MemPrefault, before unmapping. }
+function GetMemAligned(Bytes, Align: Integer; Scan: Integer = 0): Pointer;
+function MemMap(Bytes: Integer; Huge: Boolean = False): Pointer;
+function TryMemMap(Bytes: Integer; out P: Pointer; Huge: Boolean = False): Integer;
+function MemUnmap(P: Pointer; Bytes: Integer): Integer;
+function MemAdvise(P: Pointer; Bytes, Advice: Integer): Integer;
+function MemPrefault(P: Pointer; Bytes: Integer): Integer;
+function OsMapRegion(Fd, Bytes, Protection, Flags: Integer; out P: Pointer): Integer;
+
 function OsMkdir(Path, Mode: Int64): Int64;
 function OsAccess(Path, Mode: Int64): Int64;
 function OsFork: Int64;
@@ -110,6 +143,8 @@ uses pasheap;
 
 type PInitialEnv = ^PChar;
 var
+  RegionLock: mutex;
+  RegionSizes: map[Integer] of Integer;
   EnvironmentOnce: once;
   EnvironmentNames: map[string] of Integer;  { name to entry number, built at the first lookup }
   EnvironmentEntries: Integer;               { the entries counted, plus one; 0 before }
@@ -285,9 +320,9 @@ var
   r: Int64;
 begin
   r := F and ((16384 or 65536 or 131072 or 32768) xor (-1));
-  if (F and 65536) <> 0 then
+  if (F and ODirectory) <> 0 then
     r := r or 16384;
-  if (F and 16384) <> 0 then
+  if (F and ODirect) <> 0 then
     r := r or 65536;
   if (F and 131072) <> 0 then
     r := r or 32768;
@@ -337,6 +372,134 @@ begin
     Result := Sys3(64, Fd, Buf, N)
   else
     Result := Sys3(SysWrite, Fd, Buf, N);
+end;
+
+{ Go internal/poll/fd_unix.go FD.Pread does not take a cursor lock
+  and retries EINTR. Keep the 1 GiB limit of SysUtils.TryFileReadAt.
+  A blocked syscall can give its P to another runnable routine. }
+function FileReadAt(Fd: Integer; P: Pointer; Count, Offset: Integer): Integer;
+var nr: Integer;
+begin
+  if (Offset < 0) or (Count < 0) or ((Count <> 0) and (P = nil)) then Exit(-22);
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  if Count = 0 then Exit(0);
+  if Count > 1073741824 then Count := 1073741824;
+  if Amd64 = 1 then nr := 17 else nr := 67;
+  repeat
+    Result := PasGcReadAt(nr, Fd, P, Count, Offset);
+  until Result <> -4;
+end;
+
+function FileAdvise(Fd, Offset, Bytes, Advice: Integer): Integer;
+var nr: Integer;
+begin
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  if (Offset < 0) or (Bytes < 0) or (Advice < FAdvNormal) or (Advice > FAdvNoReuse) then Exit(-22);
+  if Amd64 = 1 then nr := 221 else nr := 223;
+  Result := Syscall(nr, Fd, Offset, Bytes, Advice);
+end;
+
+function GetMemAligned(Bytes, Align: Integer; Scan: Integer = 0): Pointer;
+var base: Pointer; mask: Integer;
+begin
+  if (Bytes <= 0) or (Align <= 0) then Exit(nil);
+  mask := Align - 1;
+  if ((Align and mask) <> 0) or (Bytes > PasHeapReserve - mask) then Exit(nil);
+  base := GetMem(Bytes + mask, Scan);
+  { MarkIn recognizes interior pointers. The rounded address still
+    belongs to this allocation, including for a one-byte result. }
+  Result := Pointer((Integer(base) + mask) and (mask xor (-1)));
+end;
+
+{ As in Go syscall/syscall_unix.go mmapper, require the original
+  address and length. No lock is held during mmap or munmap. }
+procedure RememberRegion(Address, Bytes: Integer);
+begin
+  RegionLock.Lock;
+  if RegionSizes = nil then New(RegionSizes);
+  RegionSizes[Address] := Bytes;
+  RegionLock.Unlock;
+end;
+
+function OsMapRegion(Fd, Bytes, Protection, Flags: Integer; out P: Pointer): Integer;
+var nr, address: Integer;
+begin
+  P := nil;
+  if (Bytes <= 0) or (Protection < 0) or (Protection > 3) then Exit(-22);
+  { MAP_SHARED at offset zero or MAP_PRIVATE | MAP_ANONYMOUS. }
+  if Flags = 1 then
+  begin
+    if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  end
+  else if (Flags <> 34) or (Fd <> -1) then Exit(-22);
+  if Amd64 = 1 then nr := 9 else nr := 222;
+  address := Syscall(nr, 0, Bytes, Protection, Flags, Fd, 0);
+  if address < 0 then Exit(address);
+  RememberRegion(address, Bytes);
+  P := Pointer(address);
+  Result := 0;
+end;
+
+function MemUnmap(P: Pointer; Bytes: Integer): Integer;
+var nr, original: Integer; valid: Boolean;
+begin
+  if (P = nil) or (Bytes <= 0) then Exit(-22);
+  RegionLock.Lock;
+  valid := TryGet(RegionSizes, Integer(P), original) and (original = Bytes);
+  if valid then Delete(RegionSizes, Integer(P));
+  RegionLock.Unlock;
+  if not valid then Exit(-22);
+  if Amd64 = 1 then nr := 11 else nr := 215;
+  Result := Syscall(nr, P, Bytes);
+  if Result <> 0 then RememberRegion(Integer(P), Bytes);
+end;
+
+function MemAdvise(P: Pointer; Bytes, Advice: Integer): Integer;
+var nr: Integer;
+begin
+  if (P = nil) or (Bytes <= 0) or (Advice < 0) or (Advice > 2147483647) then Exit(-22);
+  if Amd64 = 1 then nr := 28 else nr := 233;
+  Result := Syscall(nr, P, Bytes, Advice);
+end;
+
+{ A future of Integer can own this call while the caller works.
+  Linux madvise(2) permits partial population on error. No implicit
+  MADV_HUGEPAGE, touching loop or silent fallback. }
+function MemPrefault(P: Pointer; Bytes: Integer): Integer;
+const Step = 16777216;
+begin
+  { Like Go runtime/malloc.go memclrNoHeapPointersChunked, leave
+    opportunities for progress on a large range. One long madvise
+    can hold up the mmap of a new scheduler thread's stack. The
+    16 MiB step keeps each subsequent address page aligned. }
+  if (P = nil) or (Bytes <= 0) or (Integer(P) < 0) then Exit(-22);
+  if Bytes > High(Integer) - Integer(P) then Exit(-22);
+  while Bytes > Step do
+  begin
+    Result := MemAdvise(P, Step, MAdvPopulateWrite);
+    if Result <> 0 then Exit;
+    P := Pointer(Integer(P) + Step);
+    Dec(Bytes, Step);
+  end;
+  Result := MemAdvise(P, Bytes, MAdvPopulateWrite);
+end;
+
+function TryMemMap(Bytes: Integer; out P: Pointer; Huge: Boolean = False): Integer;
+var released: Integer;
+begin
+  Result := OsMapRegion(-1, Bytes, 3, 34, P);
+  if (Result <> 0) or not Huge then Exit;
+  Result := MemAdvise(P, Bytes, MAdvHugePage);
+  if Result <> 0 then
+  begin
+    released := MemUnmap(P, Bytes);
+    if released = 0 then P := nil else Result := released;
+  end;
+end;
+
+function MemMap(Bytes: Integer; Huge: Boolean = False): Pointer;
+begin
+  TryMemMap(Bytes, Result, Huge);
 end;
 
 function OsMkdir(Path, Mode: Int64): Int64;

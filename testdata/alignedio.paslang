@@ -1,0 +1,208 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program alignedio;
+uses paslinux, sysutils;
+type
+  PSlot = ^PByte;
+var
+  fd, parts, finished, ready, tick: Integer;
+  jobs: TaskGroup;
+  fail: Boolean;
+
+procedure Buffers;
+var p: Pointer; slot: PSlot; i: Integer;
+begin
+  if (GetMemAligned(1, 0) <> nil) or (GetMemAligned(1, 3) <> nil) or
+    (GetMemAligned(0, 1) <> nil) or (GetMemAligned(High(Integer), 2) <> nil) or
+    (GetMemAligned(High(Integer), 1) <> nil) then Halt(1);
+  p := GetMemAligned(8192, 65536);
+  if (p = nil) or ((Integer(p) and 65535) <> 0) then Halt(2);
+  if MemUnmap(p, 8192) <> -22 then Halt(3);
+  slot := PSlot(GetMemAligned(8, 4096, 1));
+  slot^ := PByte(GetMemAligned(1, 1));
+  slot^^ := 71;
+  PByte(p)[8191] := 113;
+  GcCollect;
+  if (slot^^ <> 71) or (PByte(p)[8191] <> 113) then Halt(4);
+  { Exercise the collector's staged path too. A short transfer must
+    leave the next byte intact in both kinds of destination. }
+  p := GetMemAligned(8192, 4096, 1);
+  PByte(p)[19] := 113;
+  if (FileReadAt(fd, p, 4096, 8192) <> 19) or (PByte(p)[19] <> 113)
+    or (FileReadAt(fd, p, 1, 0) <> 1) or (PByte(p)^ <> 17) then Halt(38);
+  p := GetMemAligned(8192, 4096);
+  if FileSeek(fd, 37, 0) <> 37 then Halt(5);
+  if FileReadAt(fd, p, 4096, 4091) <> 4096 then Halt(6);
+  for i := 0 to 4095 do
+    if PByte(p)[i] <> (((4091+i)*29+17) and 255) then Halt(7);
+  PByte(p)[19] := 88;
+  if (FileReadAt(fd, p, 8192, 8192) <> 19) or (PByte(p)[19] <> 88) then Halt(8);
+  if (FileReadAt(fd, p, 1, 8211) <> 0) or (FileReadAt(fd, p, 1, 4294967296) <> 0)
+    or (FileReadAt(fd, nil, 0, 0) <> 0) then Halt(9);
+  if (FileReadAt(fd, p, 1, -1) <> -22) or (FileReadAt(fd, nil, 1, 0) <> -22)
+    or (FileReadAt(fd, p, -1, 0) <> -22) or (FileReadAt(-1, p, 1, 0) <> -9)
+    or (FileReadAt(fd+4294967296, p, 0, 0) <> -9) then Halt(10);
+  if (FileAdvise(fd, 1, 0, FAdvSequential) <> 0) or
+    (FileAdvise(fd, 0, 4096, FAdvRandom) <> 0) or (FileAdvise(-1, 0, 0, 0) <> -9)
+    or (FileAdvise(fd, -1, 0, 0) <> -22) or (FileAdvise(fd, 0, 0, 99) <> -22) then Halt(11);
+  if FileSeek(fd, 0, 1) <> 37 then Halt(12);
+end;
+
+procedure Direct;
+var d, flags, mask: Integer; e: TSysError; p: Pointer;
+begin
+  if not TryOpenFileAt(CurrentDirectoryHandle, ParamStr(1), ORdonly or ODirect, 0, d, e) then
+  begin
+    { Some file systems reject O_DIRECT. }
+    if (e.Code <> 22) and (e.Code <> 95) then Halt(13);
+    WriteLn('direct unavailable');
+    Exit;
+  end;
+  if Amd64 = 1 then
+  begin
+    flags := Syscall(72, d, 3);
+    mask := 16384;
+  end
+  else
+  begin
+    flags := Syscall(25, d, 3);
+    mask := 65536;
+  end;
+  if (flags < 0) or ((flags and mask) = 0) then Halt(14);
+  p := GetMemAligned(4096, 4096);
+  if (FileReadAt(d, p, 4096, 4096) <> 4096) or (PByte(p)^ <> 17) then Halt(15);
+  FileClose(d);
+  WriteLn('direct ok');
+end;
+
+procedure Mapping;
+var p: Pointer; nr, raw, rc: Integer; h: future of Integer;
+begin
+  if (TryMemMap(0, p) <> -22) or (p <> nil) or (MemMap(-1) <> nil) then Halt(16);
+  p := MemMap(131072);
+  if (p = nil) or (PByte(p)^ <> 0) or (PByte(p)[131071] <> 0) then Halt(17);
+  if MemUnmap(p, 1) <> -22 then Halt(18);
+  if (MemAdvise(nil, 1, MAdvNormal) <> -22) or (MemPrefault(p, 0) <> -22)
+    or (MemAdvise(p, 1, 4294967296) <> -22) then Halt(19);
+  PByte(p)^ := 41;
+  if Amd64 = 1 then nr := 28 else nr := 233;
+  raw := Syscall(nr, p, 65536, 23);
+  if (raw <> 0) and (raw <> -22) and (raw <> -38) then Halt(20);
+  if MemPrefault(p, 65536) <> raw then Halt(21);
+  h := pas MemPrefault(Pointer(Integer(p)+65536), 65536);
+  GcCollect;
+  if (Await(h) <> raw) or (Await(h) <> raw) or (PByte(p)^ <> 41) then Halt(22);
+  WriteLn('prefault ', raw);
+  if (MemAdvise(p, 65536, MAdvDontNeed) <> 0) or (PByte(p)^ <> 0) then Halt(23);
+  if (MemUnmap(p, 131072) <> 0) or (MemUnmap(p, 131072) <> -22) then Halt(24);
+  rc := TryMemMap(65537, p, True);
+  if rc = 0 then
+  begin
+    if (p = nil) or (MemUnmap(p, 65537) <> 0) then Halt(25);
+  end
+  else if (p <> nil) or (rc <> -22) then Halt(26);
+end;
+
+{ A protected second chunk forces a real error after the first one.
+  Check the precise extent and the stop on failure in the syscall log. }
+procedure Ranges;
+const Step = 16777216;
+var p: Pointer; nr: Integer; h: future of Integer;
+begin
+  p := MemMap(2*Step+123);
+  if p = nil then Halt(39);
+  if MemPrefault(p, High(Integer)) <> -22 then Halt(40);
+  if MemPrefault(p, 2*Step+123) <> 0 then Halt(41);
+  if Amd64 = 1 then nr := 10 else nr := 226;
+  if Syscall(nr, Pointer(Integer(p)+Step), Step, 1) <> 0 then Halt(42);
+  h := pas MemPrefault(p, 2*Step+123);
+  if Await(h) <> -22 then Halt(43);
+  if MemUnmap(p, 2*Step+123) <> 0 then Halt(44);
+end;
+
+procedure Finish;
+begin
+  Sleep(1);
+  AtomicAdd(@finished, 1);
+  if fail then raise Exception.Create('row failed');
+end;
+
+procedure ReadPart;
+var p: Pointer;
+begin
+  p := MemMap(4096);
+  if p = nil then Halt(27);
+  try
+    if (FileReadAt(fd, p, 4096, 1) <> 4096) or (PByte(p)^ <> 46) then Halt(28);
+  finally
+    if MemUnmap(p, 4096) <> 0 then Halt(29);
+  end;
+  if AtomicAdd(@parts, 1) = 16 then jobs.Run(@Finish);
+end;
+
+procedure ReadRoot;
+var i: Integer;
+begin
+  Sleep(2);
+  for i := 1 to 16 do jobs.Run(@ReadPart);
+  GcCollect;
+end;
+
+procedure Pipeline;
+var caught: Boolean;
+begin
+  jobs := Default(TaskGroup);
+  parts := 0;
+  finished := 0;
+  caught := False;
+  jobs.Run(@ReadRoot);
+  try
+    jobs.Wait;
+  except
+    on e: Exception do caught := e.Message = 'row failed';
+  end;
+  if (caught <> fail) or (parts <> 16) or (finished <> 1) then Halt(30);
+  if FileSeek(fd, 0, 1) <> 37 then Halt(31);
+end;
+
+{ The runner holds a system call in the kernel with strace. }
+procedure Other;
+begin
+  AtomicStore(ready, 1);
+  Sleep(40);
+  AtomicStore(tick, 1);
+end;
+
+procedure Blocked;
+var p: Pointer;
+begin
+  p := MemMap(65536);
+  if p = nil then Halt(32);
+  pas Other;
+  while AtomicLoad(ready) = 0 do Yield;
+  if ParamStr(2) = 'read' then
+  begin
+    if FileReadAt(fd, p, 4096, 0) <> 4096 then Halt(33);
+  end
+  else if MemPrefault(p, 65536) <> 0 then Halt(34);
+  if AtomicLoad(tick) <> 1 then Halt(35);
+  if MemUnmap(p, 65536) <> 0 then Halt(36);
+end;
+
+begin
+  fd := FileOpen(ParamStr(1), fmOpenRead);
+  if fd < 0 then Halt(37);
+  if ParamStr(2) = 'ranges' then Ranges
+  else if ParamCount > 1 then Blocked
+  else
+  begin
+    Buffers;
+    Direct;
+    Mapping;
+    Pipeline;
+    fail := True;
+    Pipeline;
+  end;
+  FileClose(fd);
+  WriteLn('ok');
+end.

@@ -6009,11 +6009,18 @@ begin
 end.
 ```
 
-One owner submits a batch with `Run` and finishes submitting before
-any `Wait`. Each argument must be a parameterless procedure. A closure
-can capture inputs. A nil procedure raises immediately. The group
-counts each task before launch and records completion after the
-task's cleanup, even on a raise. An empty group returns immediately.
+One owner submits the root tasks with `Run` before anyone calls `Wait`.
+A task in that group can call `Run` on the same group before it returns,
+even while the owner waits. For example, a disk reader can start row
+tasks and the last row task can start the next stage. Each parent
+remains counted through cleanup, including on a raise. The group counts
+each child before launching it, so `Wait` joins all descendants. Never
+wait on your own group or submit from outside the group once waiting
+begins. Keep the group in place until the join completes.
+
+Each argument must be a parameterless procedure. A closure can capture
+inputs. A nil procedure raises immediately. An empty group returns
+immediately.
 The first worker to record a failure wins. The others keep running
 and `Wait` joins them all before raising that failure. Repeated waits
 report the same outcome. Use a fresh zero-initialized group for the
@@ -15643,6 +15650,83 @@ coordinate them explicitly. `FileFlush` and `FileTruncate` operate on the
 handle. `TryFileClose` reports close errors explicitly. The compatibility
 forms set G-local last error, including zero on success; the `Try` forms
 leave it unchanged.
+
+**Aligned and positional IO.** Use `paslinux` for operations on a raw
+pointer. `FileReadAt(fd, p, count, offset)` reads at a byte offset without
+moving the cursor. It returns the number of bytes read, zero at EOF or
+a negative Linux error number. It retries EINTR and reads at most 1 GiB
+per call. Advance both pointer and offset by the actual count on a short
+read. Negative lengths and offsets or a nil buffer with a nonzero count
+give `-22`. Invalid descriptor numbers give `-9`. A zero count needs no
+buffer and issues no system call. Keep the descriptor open and give the
+reader exclusive use of at least `count` writable bytes. Separate reads
+can share an open descriptor and use disjoint destinations. For a checked
+slice use `TryFileReadAt` above.
+
+`GetMemAligned(bytes, align[, scan])` allocates on the collected heap.
+Both sizes must be positive and the alignment must be a power of two.
+Invalid arguments and size overflow return nil. The aligned pointer keeps
+the allocation alive. The default `scan = 0` is for data without managed
+pointers. A nonzero value enables scanning as with `GetMem(bytes)`.
+Use an unscanned buffer for direct IO. A read into storage that may hold
+managed pointers can require an intermediate copy for the collector.
+
+Pass `ORdonly or ODirect` to `TryOpenFileAt` or `OsOpen`. These interfaces
+translate the flag for the target CPU. The file system determines the
+alignment of the buffer, transfer size and offset. A misaligned request
+can fail or fall back to buffered IO. Check the file system requirements
+before using a value such as 4096. Finish direct IO to private memory
+before a fork. `FileAdvise(fd, offset, bytes, advice)` gives Linux an access
+hint. Zero bytes means through EOF. Choose `FAdvNormal`, `FAdvRandom`,
+`FAdvSequential`, `FAdvWillNeed`, `FAdvDontNeed` or `FAdvNoReuse`.
+It returns zero or a negative error number.
+
+**Mapped buffers.** `MemMap(bytes[, huge])` returns a private, anonymous,
+zero-filled writable mapping or nil. Use `TryMemMap(bytes, p[, huge])` for
+a status code. The byte count must be positive. Passing `True` explicitly
+requests `MAdvHugePage`. Linux can still choose ordinary pages. On failure
+the library releases the mapping. If release itself fails, `TryMemMap`
+returns that error and leaves the mapping in `p` for the caller to release.
+The default leaves the kernel page policy alone.
+
+`MemAdvise(p, bytes, advice)` takes a page-aligned address in a live
+mapping and a positive length. Linux rounds the end up to a page. Stay
+within the mapping and coordinate access to every affected page. Choices
+include `MAdvNormal`, `MAdvRandom`, `MAdvSequential`, `MAdvWillNeed`,
+`MAdvHugePage`, `MAdvNoHugePage` and `MAdvPopulateWrite`. `MAdvDontNeed`
+discards data in a private anonymous range. Never apply these operations
+to collected storage.
+
+`MemPrefault(p, bytes)` asks Linux to populate the range for writing
+with `MADV_POPULATE_WRITE`. It preserves existing data and makes no
+huge-page request. Requests are at most 16 MiB each so that a large
+population lets other threads map memory between calls. The first
+error stops the sequence. Call directly for eager preparation or start a future
+to overlap it with unrelated work. For a live mapping and a variable
+`ready: future of Integer`, the owner can write
+
+```pascal
+ready := pas MemPrefault(p, bytes);
+try
+  PrepareIndex;
+finally
+  status := Await(ready);
+end;
+```
+
+Zero means every page has been writable at least once. Pages remain
+evictable. A negative result can leave some pages populated. Linux or
+an emulator without the operation can return `-22` or `-38`. The library
+returns the error without a fallback. The owner can still use the
+mapping with ordinary demand paging. The same scheduler handoff as for
+disk reads lets other routines run when population blocks.
+
+Join every user, including background preparation, before releasing a
+mapping with `MemUnmap(p, bytes)`. Supply the original address and exact
+length once. The collector neither scans nor releases this memory. Drop
+all aliases after release, since Linux can reuse the address. Use
+`ShmClose` for a shared view. Mapping, advice and release status codes
+are zero on success or a negative Linux error number.
 
 **Whole contents with a budget.** `TryReadFileAt(base, path, maxBytes,
 out bytes, out error)` owns/closes its opened handle.

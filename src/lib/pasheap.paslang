@@ -47,6 +47,7 @@ const
   PasDefaultGcPercent = 100;
   PasDefaultGcMinHeapBytes = 4194304;
   PasDefaultGcWorkers = 16;
+  PasHeapReserve = 68719476736;
 
 type
   TGcStats = record
@@ -72,6 +73,7 @@ function GcProbeCoordinatorFd: Integer;
 function GcProbeMinorsBeforeMajor: Integer;
 procedure GcProbeStore(Destination, Value: Pointer);
 function PasGcRead(Nr, Fd: Integer; Dest: Pointer; Bytes: Integer): Integer;
+function PasGcReadAt(Nr, Fd: Integer; Dest: Pointer; Bytes, FileOffset: Integer): Integer;
 procedure PasGcInteger(Value: Integer; Dest: Pointer; Width: Integer);
 procedure PasGcFill(Dest: Pointer; Bytes, Value: Integer);
 procedure GcProbeClear(Dest: Pointer; Bytes: Integer);
@@ -179,7 +181,7 @@ const
     A base that is taken moves on by HintStep. }
   HeapHint = 274877906944;
   HintStep = 68719476736;
-  HeapReserve = 68719476736;
+  HeapReserve = PasHeapReserve;
   TableReserve = 67108864;
   { MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE }
   MapNoReplace = 1048610;
@@ -8081,12 +8083,39 @@ end;
   collector. On return copy only the bytes the kernel actually supplied.
   Objects outside the managed heap retain the ordinary syscall contract. }
 function PasGcRead(Nr, Fd: Integer; Dest: Pointer; Bytes: Integer): Integer;
-var h0, span, base, size, mapped, g: Integer;
+begin
+  Result := PasGcReadAt(Nr, Fd, Dest, Bytes, 0);
+end;
+
+{ Only a destination that can publish a managed edge needs a temporary
+  buffer. Keeping it here saves a 256-byte clear on direct reads. }
+function StagedRead(Nr, Fd: Integer; Dest: Pointer; Bytes, FileOffset: Integer): Integer;
+var mapped: Integer;
     staging: Pointer;
-    needsBarrier: Boolean;
     local: array[0..255] of Byte;
 begin
-  if not GenEnabled or (Bytes <= 0) then Exit(Syscall(Nr, Fd, Dest, Bytes));
+  mapped := 0;
+  if Bytes <= SizeOf(local) then staging := @local[0]
+  else
+  begin
+    if Bytes > 2147479552 then Bytes := 2147479552;
+    mapped := SysMmap(0, Bytes, 3, 34);
+    if MapFailed(mapped) then Exit(mapped);
+    staging := Pointer(mapped);
+  end;
+  Result := Syscall(Nr, Fd, staging, Bytes, FileOffset);
+  if Result > 0 then ProbeMove(staging, Dest, Result, True);
+  if mapped <> 0 then SysMunmap(mapped, Bytes);
+end;
+
+{ Linux read ignores argument four. pread64 uses it on both targets.
+  Preserve the typed buffer through the scheduler and the same write
+  barrier on return. A no-scan aligned buffer goes straight to Linux. }
+function PasGcReadAt(Nr, Fd: Integer; Dest: Pointer; Bytes, FileOffset: Integer): Integer;
+var h0, span, base, size, g: Integer;
+    needsBarrier: Boolean;
+begin
+  if not GenEnabled or (Bytes <= 0) then Exit(Syscall(Nr, Fd, Dest, Bytes, FileOffset));
   h0 := GcHeapState;
   needsBarrier := False;
   { Dest is read as a number after each call, never kept as one across
@@ -8094,7 +8123,10 @@ begin
     RememberOldAddress). }
   if (Integer(Dest) >= RdW(h0 + HBase)) and (Integer(Dest) < AtomicLoad(PInt(h0 + HCursor)^)) then
   begin
-    span := SpanOf(h0, Integer(Dest));
+    { The range was checked above. As in Go runtime/mheap.go spanOf
+      and runtime/mbitmap.go, consult the page table and noscan bit
+      before looking for the object. }
+    span := RdW(PageSlot(h0, Integer(Dest)));
     if (span <> 0) and ((RdW(span + SClass) and 1) = 0) then
     begin
       base := ObjOf(h0, Integer(Dest), size);
@@ -8109,19 +8141,8 @@ begin
       needsBarrier := Bytes <= RdW(g + GStackHi) - Integer(Dest)
     else needsBarrier := IsRegisteredGlobal(h0, Integer(Dest));
   end;
-  if not needsBarrier then Exit(Syscall(Nr, Fd, Dest, Bytes));
-  mapped := 0;
-  if Bytes <= SizeOf(local) then staging := @local[0]
-  else
-  begin
-    if Bytes > 2147479552 then Bytes := 2147479552;
-    mapped := SysMmap(0, Bytes, 3, 34);
-    if MapFailed(mapped) then Exit(mapped);
-    staging := Pointer(mapped);
-  end;
-  Result := Syscall(Nr, Fd, staging, Bytes);
-  if Result > 0 then ProbeMove(staging, Dest, Result, True);
-  if mapped <> 0 then SysMunmap(mapped, Bytes);
+  if needsBarrier then Exit(StagedRead(Nr, Fd, Dest, Bytes, FileOffset));
+  Result := Syscall(Nr, Fd, Dest, Bytes, FileOffset);
 end;
 
 function PasMemBase(H: Pointer; Addr: Integer): Integer;
