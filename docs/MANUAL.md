@@ -574,6 +574,49 @@ app.paslang`. A package compiled without `-install` stops with `package
 requires -install dir`, and a listed unit without its source with
 `missing package unit ...`.
 
+### Embedding a file in a string
+
+Use `{$includetext 'path'}` where a string literal can appear in an
+expression. For example, a unit can expose a template with
+
+```pascal
+const
+  Template: string = {$includetext 'templates/welcome.txt'};
+```
+
+The compiler reads the file while compiling the unit. The program can
+use `Template` after the file is removed. An untyped declaration such as
+`const Greeting = {$includetext 'hello.txt'};` also works. The normal
+rules for string constants apply, including adjacent literals and
+`#nn` bytes. A public untyped constant carries its value in the unit
+interface. A client of a compiled unit needs the usual `.pi` and `.o`
+files.
+
+Give one nonempty relative file name in single quotes. Double a quote
+in a name. Backslashes are literal. A closing brace ends the directive.
+The path cannot contain a line break or zero byte. It starts in the
+directory of the Pascal source as supplied to the compiler, including
+for each unit in a package. A unit in `sources/` can thus read
+`'../build/kernel.ptx'`. The compiler follows normal filesystem rules
+for symlinks and `..`. It does not search `-Fu` directories. Only use
+trusted sources. An inactive conditional branch opens no file.
+
+The value contains every byte in order. The compiler preserves UTF-8,
+other encodings, a byte order mark, zero bytes, CRLF and any final
+newline. Empty files give an empty string. There is no decoding,
+trimming, source expansion or extra byte in the value. Converting a
+string for a C API is a separate operation. A missing, unreadable,
+nonregular or oversized file gives a compile error at the directive.
+The limit is 16 MiB per file. Keep inputs stable during compilation.
+
+Build the file before compiling the source that names it. For example,
+add `build/kernel.ptx` as a prerequisite of the unit object in Make.
+With `-build-inputs`, the SHA-256 list for that compilation includes
+the bytes actually read. Check the list before reusing a compiled
+unit. A content change invalidates the list even when the file size
+and modification time are unchanged. Rebuild the unit and relink.
+Recompile clients when the exported interface changes.
+
 ### Conditional compilation
 
 `{$ifdef NAME}`, `{$ifndef NAME}`, `{$else}` and `{$endif}` keep or drop
@@ -13028,7 +13071,12 @@ a directory that cannot be read). A whole file is read into its string
 where it stays, at the size the system gives for it and one byte more,
 so a regular file takes one read and a second that finds the end, as
 Go's `os.ReadFile` does; a pipe or a file of `/proc`, which give no
-size, start at 512 bytes and double. Every descriptor `paslib` opens,
+size, start at 512 bytes and double. For a regular file with a known
+size, `ReadRegularFile(path, maxBytes, out data)` checks the open
+descriptor and reads that many bytes at most. A negative budget,
+a nonregular file, data beyond the budget or a change in size during
+the read fails. It returns zero on success or a negative Linux error
+number with empty data on failure. Every descriptor `paslib` opens,
 and the pipe of `RunCapture`, closes on exec, as Go's do: a program
 `Run` starts from another routine at the same moment does not inherit
 it, and one meant for a child gets there by `dup2` to the number the
@@ -17922,7 +17970,7 @@ sha256sum --check --strict app.sha256
 ```
 
 The checksum list names the compiler and tools used by the invocation,
-the Pascal source and interfaces it read, the objects passed to the
+the Pascal source, included text files and interfaces it read, the objects passed to the
 linker and the assembler's tracked `.include` and `.incbin` files. For a
 dynamic link it includes the startup object, scripts and libraries
 reported by GNU ld. Keep

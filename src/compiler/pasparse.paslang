@@ -28,7 +28,8 @@ var
   WarnCaseShadow: Boolean;    { -warn-case-shadow: declaration spelling in enclosing scopes (P647) }
 
 function ParseSource(const Src: string; const UPath: array of string;
-  Arm: Boolean; CpuSet: Int64; CpuTune: LongInt; CaptureInputs: Boolean = False): TProgram;
+  Arm: Boolean; CpuSet: Int64; CpuTune: LongInt; CaptureInputs: Boolean = False;
+  const SourcePath: string = ''): TProgram;
 
 implementation
 
@@ -279,6 +280,7 @@ type
     FUnitChecks: array of TUnitCheck;
     FUnitCheckN: SizeInt;
     FLinkObjs: TStrArray;
+    FSourcePath: string;
     FCaptureInputs: Boolean;
     FBuildInputs: TBuildInputs;
     FUsesNames: TStrArray;
@@ -407,6 +409,8 @@ type
     procedure ParseUses;
     procedure ImportTypes(const Iface: TUnitIface);
     function MapImport(Id: LongInt): LongInt;
+    function IncludeText: string;
+    procedure RecordInput(const Path, Data: string);
     function ReadUnitInput(const Path: string; out Data: string): Boolean;
     function UnitSum(const AName: string): string;
     procedure LoadUnit(const AName: string; LinkOnly: Boolean);
@@ -12702,6 +12706,47 @@ begin
   Result := CoreProc(entry, Args, TyInteger);
 end;
 
+{ Resolve from the declaring file as Rust's include_bytes! does.
+  Paslang strings hold bytes, including zero. The ordinary literal
+  machinery handles folding, interface export and read-only storage. }
+function TParser.IncludeText: string;
+const MaxText = 16777216;
+var
+  arg, path: string;
+  i, rc: Integer;
+begin
+  arg := FTok.Lexeme;
+  if (Length(arg) < 3) or (arg[1] <> '''') or (arg[Length(arg)] <> '''') then
+    Refuse(ToolText('includetext expects one quoted relative file name'));
+  i := 2;
+  path := '';
+  while i < Length(arg) do
+  begin
+    if arg[i] = '''' then
+    begin
+      Inc(i);
+      if (i >= Length(arg)) or (arg[i] <> '''') then
+        Refuse(ToolText('includetext expects one quoted relative file name'));
+    end;
+    if (arg[i] = #10) or (arg[i] = #13) or (arg[i] = #0) then
+      Refuse(ToolText('includetext expects one quoted relative file name'));
+    path := path + arg[i];
+    Inc(i);
+  end;
+  if (path = '') or (path[1] = '/') or (FSourcePath = '') then
+    Refuse(ToolText('includetext expects one quoted relative file name'));
+  { Keep the slash, including for a source at the filesystem root. }
+  i := Length(FSourcePath);
+  while (i > 0) and (FSourcePath[i] <> '/') do Dec(i);
+  path := Copy(FSourcePath, 1, i) + path;
+  rc := ReadRegularFile(path, MaxText, Result);
+  if rc = -27 then
+    Refuse(ToolFormat('includetext file exceeds %1 bytes: %2', [IntToStr(MaxText), path]));
+  if rc <> 0 then
+    Refuse(ToolFormat('cannot read includetext file %1 (error %2)', [path, IntToStr(-rc)]));
+  RecordInput(path, Result);
+end;
+
 function TParser.ParsePrimary0: PExpr;
 var
   name, mname, buf: string;
@@ -12750,14 +12795,19 @@ begin
         Result^.Txt := FTok.Lexeme;
         FTok := FLex.Next;
       end;
-    tkString, tkChar:
+    tkString, tkChar, tkIncludeText:
       begin
         buf := '';
         nstr := 0;
         nchr := 0;
-        while (FTok.Kind = tkString) or (FTok.Kind = tkChar) do
+        while FTok.Kind in [tkString, tkChar, tkIncludeText] do
         begin
-          if FTok.Kind = tkString then
+          if FTok.Kind = tkIncludeText then
+          begin
+            if buf = '' then buf := IncludeText else buf := buf + IncludeText;
+            Inc(nstr);
+          end
+          else if FTok.Kind = tkString then
           begin
             buf := buf + FTok.Lexeme;
             Inc(nstr);
@@ -19513,7 +19563,7 @@ begin
   end;
   { A parenthesized place follows the same rules as a named one.
     Diagnose literal destinations at the literal, too. }
-  if FTok.Kind in [tkLParen, tkInt, tkReal, tkString, tkChar, tkTrue, tkFalse,
+  if FTok.Kind in [tkLParen, tkInt, tkReal, tkString, tkChar, tkIncludeText, tkTrue, tkFalse,
     tkNil, tkLBrack, tkInteger, tkBoolean, tkStringKw, tkRecv, tkMakeChan] then
   begin
     e := ParsePrimary;
@@ -20594,7 +20644,7 @@ begin
     if td.Hi < td.Lo then
       Refuse(ToolText('a typed constant cannot be a dynamic array'), ' at ' + at);
     cnt := LongInt(td.Hi - td.Lo + 1);
-    if (td.Elem = TyChar) and ((FTok.Kind = tkString) or (FTok.Kind = tkChar)) then
+    if (td.Elem = TyChar) and (FTok.Kind in [tkString, tkChar, tkIncludeText]) then
     begin
       ParseConstValue(v, vt, txt);
       if vt = TyChar then
@@ -21141,17 +21191,21 @@ begin
     Result := Id;
 end;
 
-{ Hash the interface bytes that the parser actually read. Go's build
+{ Hash the interface or resource bytes that the parser actually read. Go's build
   action hashes likewise identify the selected inputs (cmd/go/internal/
   work/buildid.go). Ordinary compiles do not hash files for reporting. }
 function TParser.ReadUnitInput(const Path: string; out Data: string): Boolean;
+begin
+  Result := ReadFile(Path, Data);
+  if Result then RecordInput(Path, Data);
+end;
+
+procedure TParser.RecordInput(const Path, Data: string);
 var
   i: SizeInt;
   digest: string;
 begin
-  Result := ReadFile(Path, Data);
-  if not Result or not FCaptureInputs then
-    Exit;
+  if not FCaptureInputs then Exit;
   digest := PasHex(PasSha256Base(Data));
   for i := 0 to High(FBuildInputs) do
     if FBuildInputs[i].Path = Path then
@@ -30493,7 +30547,8 @@ begin
 end;
 
 function ParseSource(const Src: string; const UPath: array of string;
-  Arm: Boolean; CpuSet: Int64; CpuTune: LongInt; CaptureInputs: Boolean): TProgram;
+  Arm: Boolean; CpuSet: Int64; CpuTune: LongInt; CaptureInputs: Boolean;
+  const SourcePath: string): TProgram;
 var
   lex: TLexer;
   p: TParser;
@@ -30514,6 +30569,7 @@ begin
   p := TParser.Create(lex, UPath, Arm);
   p.CpuSet := CpuSet;
   p.FCaptureInputs := CaptureInputs;
+  p.FSourcePath := SourcePath;
   try
     if p.FTok.Kind = tkSafe then
     begin
