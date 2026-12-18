@@ -63,6 +63,10 @@ def precedence():
     bad = command(debugger, '--Keep%1', status=2, **spanish)[1]
     assert bad.startswith('pasdbg: opción desconocida --Keep%1\nUso: pasdbg'.encode())
     assert command(compiler, '-o', status=1, **spanish)[1] == b'paslangc: falta el argumento de -o\n'
+    bad = command(compiler, '-checkptrs', status=1, **spanish)[1]
+    assert bad == 'paslangc: opción desconocida -checkptrs\n'.encode()
+    bad = command(compiler, 'a%2.paslang', 'b.paslang', status=1, **spanish)[1]
+    assert bad == b'paslangc: se esperaba un solo archivo fuente, se recibieron a%2.paslang y b.paslang\n'
     topic = command(compiler, '--help', 'Unexpected%2', status=1, **spanish)[1]
     assert b'tema de ayuda desconocido' in topic and b'Unexpected%2' in topic and b'--help index' in topic
     for section in ('flags', 'types', 'lang', 'runtime', 'lib', 'limits', 'examples'):

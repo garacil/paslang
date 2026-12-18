@@ -33,7 +33,7 @@ def run(label, args, code=0, expected=None, env=base, compiler_call=True, readon
     start = time.monotonic()
     r = subprocess.run(command,cwd=work,env=env,capture_output=True,timeout=180 if qemu else 60)
     if readonly:
-        assert set(work.iterdir()) == before, label + ': help changed the working directory'
+        assert set(work.iterdir()) == before, label + ': command changed the working directory'
     (work/(label+'.stdout')).write_bytes(r.stdout)
     (work/(label+'.stderr')).write_bytes(r.stderr)
     state['commands'].append({'label':label,'argv':command,'exit':r.returncode,
@@ -103,6 +103,35 @@ try:
 
     hello = work/'source.paslang'
     hello.write_text("program hello; begin WriteLn('hello'); end.\n")
+    other = work/'other.paslang'
+    other.write_text("program other; begin WriteLn('other'); end.\n")
+
+    # A rejected command must neither create files nor replace an existing build.
+    def reject(label, args, message):
+        bad = run(label, args, code=1, expected=b'')
+        assert bad.stderr == f'paslangc: {message}\n'.encode(), (label, bad.stderr)
+
+    for flag in ('-o', '-Fu', '-Fl', '-trimpath', '-install', '-cpu', '-tune', '-inline', '-target'):
+        reject('missing'+flag, [hello.name, flag], 'missing argument for ' + flag)
+    reject('empty-source', ['', hello.name], 'no source file; use paslangc -h')
+    unsupported = (['-zzz'], ['-O3'], ['-cpuu'], ['-checkptrs'], ['-d', 'HISPEED'],
+                   ['--Keep%1'], ['-typo.paslang'])
+    output = work/'protected'/'app'
+    for i, args in enumerate(unsupported):
+        reject(f'before-{i}', [*args, '-o', output, hello.name], 'unknown option ' + args[0])
+    output.parent.mkdir()
+    output.write_bytes(b'previous build')
+    for i, args in enumerate(unsupported):
+        reject(f'after-{i}', [hello.name, '-o', output, *args], 'unknown option ' + args[0])
+    for i, (a, b) in enumerate(((hello, other), (other, hello), (hello, hello))):
+        reject(f'extra-{i}', [a.name, '-checkptr', '-o', output, b.name],
+               f'expected one source file, got {a.name} and {b.name}')
+    assert list(output.parent.iterdir()) == [output] and output.read_bytes() == b'previous build'
+
+    (work/'-hello.paslang').write_bytes(hello.read_bytes())
+    run('mixed-options', ['-target', target, './-hello.paslang', '-checkptr', '-o', '-app'],
+        expected=b'', readonly=False)
+    run('run-mixed', [*qemu, work/'-app'], expected=b'hello\n', compiler_call=False)
     run('compile-example',['-o','app','source.paslang'],expected=b'',readonly=False)
     run('run-example',[*qemu,work/'app'],expected=b'hello\n',compiler_call=False)
     run('compile-default',['source.paslang'],expected=b'',readonly=False)

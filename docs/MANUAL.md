@@ -17858,8 +17858,18 @@ run time.
 ## 22. Command reference
 
 ```
-paslangc [options] file.paslang
+paslangc [options] file.paslang [options]
 ```
+
+Each compilation takes exactly one `.paslang` source. Options can go
+before or after it. An option that takes a value consumes the next
+argument even if it starts with a dash. For example,
+`paslangc ./-demo.paslang -checkptr -o app` compiles a source whose
+name begins with a dash. Use the `./` prefix for such names.
+
+An unknown option or a second source makes the compiler print the
+offending option or both paths on standard error and exit with status 1.
+It leaves existing outputs intact and creates no files.
 
 | Option | Meaning |
 |--------|---------|
