@@ -301,6 +301,19 @@ type
     Ptr, Acc: TSym;
   end;
 
+  THeadUpdate = record
+    Acc: TSym;
+    Amount: Int64;
+    Scaled, SetFlag: Boolean;
+  end;
+
+  TStringWalk = record
+    Indexed, CheckFlag: Boolean;
+    Item, Source, Flag, Ctr, Limit: TSym;
+    Key: Int64;
+    Matched, Other: THeadUpdate;
+  end;
+
   TAffineTable = record
     Multiplier, Mask: Int64;
     Factor, Offset: array[0..15] of Int64;
@@ -724,7 +737,7 @@ type
     procedure EmitGcTypes;
     function NormName(const N: string): string;
     procedure CollectNamesE(E: PExpr; var L: TStrArray);
-    procedure CollectNames(S: PStmt; var L: TStrArray);
+    procedure CollectNames(S: PStmt; var L: TStrArray; Skip: PStmt = nil);
     function FirstWrites(const L: TStmtArray; A, Z: SizeInt): TStrArray;
     function LocalBytes(const Pr: TProc; I: SizeInt): LongInt;
     procedure ZeroLocals(const Pr: TProc; Loc0: LongInt);
@@ -1053,6 +1066,8 @@ type
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
     procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
     function PointerRun(S: PStmt; const Ctr: TSym; out Walk: TPointerRun): Boolean;
+    function StringWalk(S: PStmt; out W: TStringWalk): Boolean;
+    procedure EmitStringWalk(const W: TStringWalk);
     procedure EmitFor(S: PStmt);
     procedure ForEnter(S: PStmt; const Skip: string);
     procedure JumpCC(const CC, L: string);
@@ -7133,11 +7148,11 @@ begin
     CollectNamesE(E^.Args[i], L);
 end;
 
-procedure TEmitter.CollectNames(S: PStmt; var L: TStrArray);
+procedure TEmitter.CollectNames(S: PStmt; var L: TStrArray; Skip: PStmt);
 var
   i: SizeInt;
 begin
-  if S = nil then
+  if (S = nil) or (S = Skip) then
     Exit;
   if (S^.Kind = skCall) and (S^.Name = 'rt_dumplocs') then
     FSawDump := True;
@@ -7148,20 +7163,20 @@ begin
   CollectNamesE(S^.Dest, L);
   for i := 0 to High(S^.Args) do
     CollectNamesE(S^.Args[i], L);
-  CollectNames(S^.ThenSt, L);
-  CollectNames(S^.ElseSt, L);
-  CollectNames(S^.Body, L);
+  CollectNames(S^.ThenSt, L, Skip);
+  CollectNames(S^.ElseSt, L, Skip);
+  CollectNames(S^.Body, L, Skip);
   for i := 0 to High(S^.Stmts) do
-    CollectNames(S^.Stmts[i], L);
+    CollectNames(S^.Stmts[i], L, Skip);
   for i := 0 to High(S^.Arms) do
-    CollectNames(S^.Arms[i].Body, L);
+    CollectNames(S^.Arms[i].Body, L, Skip);
   for i := 0 to High(S^.Sels) do
   begin
     CollectNamesE(S^.Sels[i].Chan, L);
     CollectNamesE(S^.Sels[i].ValX, L);
     if S^.Sels[i].Dest <> '' then
       AddName(L, NormName(S^.Sels[i].Dest));
-    CollectNames(S^.Sels[i].Body, L);
+    CollectNames(S^.Sels[i].Body, L, Skip);
   end;
 end;
 
@@ -15477,6 +15492,336 @@ begin
   Result := True;
 end;
 
+{ A read-only walk over string descriptors. Go's walk/range.go advances
+  by the element width and ssa/prove.go gives a length a lower bound of
+  zero. On the nonempty edge byte one is in range. Rust's slice iterator
+  (library/core/src/slice/iter/macros.rs) becomes groups and a tail on
+  amd64. Keep the updates in source order, including across groups.
+
+  Only private register updates are allowed. The empty edge can clear
+  a Boolean or skip the update. Either edge of a first-byte test can
+  add a constant or a scaled Boolean to a word and keep or set the flag. }
+function TEmitter.StringWalk(S: PStmt; out W: TStringWalk): Boolean;
+var
+  first, last, branch, resetSt: PStmt;
+  e, ref, item, source, guard: PExpr;
+  names: TStrArray;
+  dump: Boolean;
+
+  function Local(E: PExpr; T: LongInt; out V: TSym): Boolean;
+  begin
+    Result := (E <> nil) and (E^.Kind = ekVar) and (E^.Typ = T) and
+      TryFindSym(E^.Name, V) and (V.Typ = T) and OwnLocal(V);
+  end;
+
+  function ReadsItem(X: PExpr): Boolean;
+  begin
+    Result := (X <> nil) and (X^.Typ = TyString);
+    if not Result then Exit;
+    if W.Indexed then
+      Result := (X^.Kind = ekVar) and SameSym(X^.Name, W.Item.Name)
+    else
+      Result := (X^.Kind = ekDeref) and (X^.L^.Kind = ekVar) and
+        SameSym(X^.L^.Name, W.Item.Name);
+  end;
+
+  function SetsFlag(St: PStmt; K: Int64): Boolean;
+  begin
+    Result := (W.Flag.Reg <> '') and (St <> nil) and (St^.Kind = skAssign) and
+      (St^.Track = '') and (St^.Dest <> nil) and (St^.Dest^.Kind = ekVar) and
+      SameSym(St^.Dest^.Name, W.Flag.Name) and (St^.E <> nil) and
+      (St^.E^.Kind = ekInt) and (St^.E^.Num = K);
+  end;
+
+  function IsFlag(X: PExpr): Boolean;
+  begin
+    Result := (X <> nil) and (X^.Kind = ekVar) and (X^.Typ = TyBoolean) and
+      SameSym(X^.Name, W.Flag.Name);
+  end;
+
+  function Update(St: PStmt; out U: THeadUpdate): Boolean;
+  var
+    value, factor, flagExpr: PExpr;
+    conditional: Boolean;
+  begin
+    Result := False;
+    U := Default(THeadUpdate);
+    if St = nil then Exit(True);
+    conditional := St^.Kind = skIf;
+    if conditional then
+    begin
+      { If b holds 0 or 1, "if b then Inc(x,k) else b := True" is
+        equivalent to adding k*Ord(b) then setting b. }
+      if not IsFlag(St^.E) or not SetsFlag(St^.ElseSt, 1) then Exit;
+      W.CheckFlag := True;
+      U.SetFlag := True;
+      St := St^.ThenSt;
+    end
+    else if (St^.Kind = skBlock) and (Length(St^.Stmts) = 2) then
+    begin
+      if not SetsFlag(St^.Stmts[1], 1) then Exit;
+      U.SetFlag := True;
+      St := St^.Stmts[0];
+    end
+    else if SetsFlag(St, 1) then
+    begin
+      U.SetFlag := True;
+      Exit(True);
+    end;
+    if (St = nil) or (St^.Track <> '') or not SelTarget(St, U.Acc, value) or
+      (U.Acc.Reg = '') or (U.Acc.Typ <> TyInteger) or not OwnLocal(U.Acc) or
+      SamePlace(U.Acc, W.Ctr) or SamePlace(U.Acc, W.Limit) or
+      (value^.Kind <> ekBin) or (value^.Bin <> boAdd) or (value^.Typ <> TyInteger) or
+      (value^.L^.Kind <> ekVar) or not SameSym(value^.L^.Name, U.Acc.Name) then Exit;
+    factor := value^.R;
+    U.Scaled := conditional;
+    if not conditional and (factor^.Kind = ekBin) and (factor^.Bin = boMul) and
+      (factor^.Typ = TyInteger) then
+    begin
+      flagExpr := factor^.R;
+      factor := factor^.L;
+      if (flagExpr^.Kind = ekUn) and (flagExpr^.Un = uoConv) and
+        (flagExpr^.Typ = TyInteger) then flagExpr := flagExpr^.L;
+      if not IsFlag(flagExpr) then Exit;
+      U.Scaled := True;
+    end;
+    if factor^.Kind <> ekInt then Exit;
+    U.Amount := factor^.Num;
+    if U.Scaled then
+      Result := (U.Amount = 1) or (U.Amount = 2) or (U.Amount = 4) or (U.Amount = 8)
+    else
+      Result := (U.Amount >= 0) and (U.Amount <= 4095);
+  end;
+
+begin
+  Result := False;
+  if not FPromoOn or not FAsyncOK or FCheckPtr or FDebug or FFlat or S^.Down or
+    (Length(FTryRec) <> 0) or (Length(FVPromo) <> 0) or (S^.Body = nil) or
+    (S^.Body^.Kind <> skBlock) or (Length(S^.Body^.Stmts) <> 2) or
+    (S^.E^.Kind <> ekInt) or (S^.E^.Num <> 0) or (S^.E2^.Kind <> ekVar) then Exit;
+  first := S^.Body^.Stmts[0];
+  last := S^.Body^.Stmts[1];
+  if (first = nil) or (last = nil) then Exit;
+  W.CheckFlag := False;
+  W.Flag := Default(TSym);
+  W.Indexed := first^.Kind = skAssign;
+  if W.Indexed then
+  begin
+    if (FSelBody = nil) or (first^.Track <> '') or not Local(first^.Dest, TyString, W.Item) or
+      (FHasRes and (W.Item.Off = FResOff)) then Exit;
+    item := first^.E;
+    if (item = nil) or (item^.Kind <> ekIndex) or (item^.Typ <> TyString) or
+      (item^.R^.Kind <> ekVar) or not SameSym(item^.R^.Name, S^.Name) then Exit;
+    source := item^.L;
+    { HoistLimit put High of this same slice immediately before the loop.
+      Neither its length nor the counter can change in the body. }
+    if (source^.Kind <> ekVar) or not IsDyn(source^.Typ) or
+      (FTypes[source^.Typ].Elem <> TyString) or
+      not TryFindSym(source^.Name, W.Source) or (W.Source.Typ <> source^.Typ) or
+      W.Source.Global or W.Source.Boxed or (W.Source.Up <> 0) or
+      not SameSym(S^.E2^.Name, FLastAsgName) or (FLastAsgE = nil) or
+      (FLastAsgE^.Kind <> ekCall) or (FLastAsgE^.Name <> 'rt_high') or
+      (Length(FLastAsgE^.Args) <> 1) or not SameExpr(FLastAsgE^.Args[0], source) then Exit;
+    branch := last;
+  end
+  else
+  begin
+    if (last^.Kind <> skInc) or (last^.Track <> '') or (last^.E = nil) or
+      (last^.E^.Kind <> ekInt) or (last^.E^.Num <> 16) or (last^.Dest = nil) or
+      not Local(last^.Dest, last^.Dest^.Typ, W.Item) or (TKind(W.Item.Typ) <> tykPointer) or
+      (FTypes[W.Item.Typ].Elem <> TyString) or (W.Item.Reg = '') then Exit;
+    branch := first;
+  end;
+  if branch^.Kind <> skIf then Exit;
+  guard := branch^.E;
+  if (guard^.Kind <> ekBin) or (guard^.Typ <> TyBoolean) then Exit;
+  if (guard^.Bin = boAnd) and (branch^.ElseSt = nil) then
+  begin
+    e := guard^.R;
+    guard := guard^.L;
+    if (guard^.Kind <> ekBin) or not (guard^.Bin in [boNe, boGt]) then Exit;
+  end
+  else
+  begin
+    if (guard^.Bin <> boEq) or (branch^.ElseSt = nil) then Exit;
+    resetSt := branch^.ThenSt;
+    if (resetSt = nil) or not Local(resetSt^.Dest, TyBoolean, W.Flag) or
+      not SetsFlag(resetSt, 0) then Exit;
+    branch := branch^.ElseSt;
+    if branch^.Kind <> skIf then Exit;
+    e := branch^.E;
+  end;
+  if (guard^.R^.Kind <> ekInt) or (guard^.R^.Num <> 0) or
+    (guard^.L^.Kind <> ekCall) or (guard^.L^.Name <> 'rt_length') or
+    (Length(guard^.L^.Args) <> 1) or not ReadsItem(guard^.L^.Args[0]) then Exit;
+  if (e^.Kind <> ekBin) or (e^.Bin <> boEq) or not ConstOf(e^.R, W.Key) or
+    (W.Key < 0) or (W.Key > 255) then Exit;
+  ref := e^.L;
+  if (ref^.Kind <> ekIndex) or (ref^.Typ <> TyChar) or not ReadsItem(ref^.L) or
+    (ref^.R^.Kind <> ekInt) or (ref^.R^.Num <> 1) then Exit;
+  if not TryFindSym(S^.Name, W.Ctr) or (W.Ctr.Typ <> TyInteger) or
+    (W.Ctr.Reg = '') or not OwnLocal(W.Ctr) or not Local(S^.E2, TyInteger, W.Limit) or
+    not Update(branch^.ThenSt, W.Matched) or
+    not Update(branch^.ElseSt, W.Other) then Exit;
+  if W.Indexed then
+  begin
+    { A temporary seen anywhere else needs its last value, including
+      its sharing mark. Keep that entire loop on the ordinary path. }
+    dump := FSawDump;
+    FSawDump := False;
+    CollectNames(FSelBody, names, S);
+    Result := not FSawDump and not InNames(names, NormName(W.Item.Name));
+    FSawDump := dump;
+  end
+  else Result := True;
+end;
+
+{ FAsyncOK permits a loop without calls or cooperative polls. The scratch
+  registers below are never lent by EmitRegion. Clear the next flag before
+  testing the length so an empty string needs just one taken branch.
+  Intel SDM Vol. 2 CMP, Jcc, LEA. Arm DDI 0487 C6.2 LDP, CBZ, LDRB, ADD. }
+procedure TEmitter.EmitStringWalk(const W: TStringWalk);
+var
+  top, done, skip, flag, ptr, n, limit: string;
+  width, k: LongInt;
+
+  procedure Apply(const U: THeadUpdate);
+  var
+    a: string;
+    shift: LongInt;
+  begin
+    a := U.Acc.Reg;
+    if a <> '' then
+    begin
+      if not U.Scaled then
+        InPlaceImm(U.Acc, boAdd, U.Amount)
+      else if FArm then
+      begin
+        shift := 0;
+        while (1 shl shift) < U.Amount do Inc(shift);
+        Line('  add ' + a + ', ' + a + ', x3, lsl #' + IntToStr(shift));
+      end
+      else
+        Line('  leaq (%' + a + ',%rsi,' + IntToStr(U.Amount) + '), %' + a);
+    end;
+    if flag = '' then Exit;
+    if U.SetFlag then
+      LoadImmR(flag, 1)
+    else if FArm then
+      Line('  mov ' + flag + ', x3')
+    else
+      Line('  movq %rsi, %' + flag);
+  end;
+
+  procedure One(Off: LongInt);
+  var
+    other, next: string;
+  begin
+    other := Lab;
+    next := Lab;
+    if FArm then
+    begin
+      if flag <> '' then
+      begin
+        Line('  mov x3, ' + flag);
+        Line('  mov ' + flag + ', xzr');
+      end;
+      Line('  ldp x0, x4, [x2, #' + IntToStr(Off) + ']');
+      Line('  cbz x4, ' + next);
+      Line('  ldrb w0, [x0]');
+      Line('  cmp w0, #' + IntToStr(W.Key));
+    end
+    else
+    begin
+      if flag <> '' then
+      begin
+        Line('  movq %' + flag + ', %rsi');
+        Line('  xorl %' + X86Sub(flag, 4) + ', %' + X86Sub(flag, 4));
+      end;
+      Line('  cmpq $0, ' + IntToStr(Off + 8) + '(%rdx)');
+      JumpCC('eq', next);
+      Line('  movq ' + IntToStr(Off) + '(%rdx), %rax');
+      Line('  cmpb $' + IntToStr(W.Key) + ', (%rax)');
+    end;
+    if flag = '' then JumpCC('ne', next)
+    else JumpCC('ne', other);
+    Apply(W.Matched);
+    if flag <> '' then
+    begin
+      JumpCC('', next);
+      Line(other + ':');
+      Apply(W.Other);
+    end;
+    Line(next + ':');
+  end;
+
+begin
+  flag := W.Flag.Reg;
+  done := Lab;
+  top := Lab;
+  limit := W.Limit.Reg;
+  if limit = '' then
+  begin
+    if FArm then limit := 'x1' else limit := 'rcx';
+    LoadPlain(W.Limit, limit);
+  end;
+  if FArm then Line('  cmp ' + limit + ', #0')
+  else Line('  testq %' + limit + ', %' + limit);
+  JumpCC('lt', done);
+  { A zero-trip loop leaves the counter alone. This body cannot
+    observe the counter, so install its final value before the walk. }
+  StorePlainFrom(W.Ctr, limit);
+  if FArm then
+  begin
+    ptr := 'x2';
+    Line('  add x1, ' + limit + ', #1');
+  end
+  else
+  begin
+    ptr := 'rdx';
+    Line('  leaq 1(%' + limit + '), %rcx');
+  end;
+  if W.Indexed then
+  begin
+    LoadPlain(W.Source, ptr);
+    if W.Source.ByRef then
+      if FArm then Line('  ldr x2, [x2]')
+      else Line('  movq (%rdx), %rdx');
+  end
+  else LoadPlain(W.Item, ptr);
+
+  { Remaining count is unsigned. Every load belongs to a complete group.
+    Test each smaller power of two once, including a one-element tail. }
+  width := 8;
+  while width > 0 do
+  begin
+    n := IntToStr(width);
+    skip := Lab;
+    if FArm then Line('  cmp x1, #' + n)
+    else Line('  cmpq $' + n + ', %rcx');
+    JumpCC('lo', skip);
+    if width = 8 then Line(top + ':');
+    for k := 0 to width - 1 do One(16 * k);
+    if FArm then
+    begin
+      Line('  add x2, x2, #' + IntToStr(width * 16));
+      if width > 1 then Line('  sub x1, x1, #' + n);
+      if width = 8 then Line('  cmp x1, #' + n);
+    end
+    else
+    begin
+      Line('  addq $' + IntToStr(width * 16) + ', %rdx');
+      if width > 1 then Line('  subq $' + n + ', %rcx');
+      if width = 8 then Line('  cmpq $' + n + ', %rcx');
+    end;
+    if width = 8 then JumpCC('hs', top);
+    Line(skip + ':');
+    width := width div 2;
+  end;
+  if not W.Indexed then StorePlainFrom(W.Item, ptr);
+  Line(done + ':');
+end;
+
 { for S: the counter is compared with the limit before it steps, so it
   stops on the limit and never passes it: a loop up to High(Integer)
   ends, and the counter holds the limit after a loop that ran to its
@@ -15498,7 +15843,27 @@ var
   proofs: array of TProof;
   fille: PExpr;
   nf, k: SizeInt;
+  strings: TStringWalk;
+  slow, finish: string;
 begin
+  finish := '';
+  if StringWalk(S, strings) then
+  begin
+    if strings.CheckFlag then
+    begin
+      { Inc on a Boolean can leave a word other than zero or one.
+        Test once, before the loop. All writes in the walk are canonical. }
+      slow := Lab;
+      finish := Lab;
+      if FArm then Line('  cmp ' + strings.Flag.Reg + ', #1')
+      else Line('  cmpq $1, %' + strings.Flag.Reg);
+      JumpCC('hi', slow);
+    end;
+    EmitStringWalk(strings);
+    if not strings.CheckFlag then Exit;
+    JumpCC('', finish);
+    Line(slow + ':');
+  end;
   oldfill := FStrFill;
   oldctr := FStrFillCtr;
   if StrFillLoop(S, fillx, fille) then
@@ -15697,6 +16062,7 @@ begin
   SetLength(FCtrFacts, nf);
   FStrFill := oldfill;
   FStrFillCtr := oldctr;
+  if finish <> '' then Line(finish + ':');
 end;
 
 { The start in rax (x0) against the limit, stored when the loop runs: a

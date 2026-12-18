@@ -146,6 +146,23 @@ Words with no kernel yet (the Pascal body serves every processor):
 MD5 (no instruction exists), SHA-3 (arm64 FEAT_SHA3 could serve it),
 Adler-32, FNV-1a, MurmurHash3, SipHash, the B+ tree and the heap. `Pos` searches as Go's `strings.Index` does, `IndexByte` and `MemEq` above and Rabin-Karp when the first byte keeps matching in vain; Go's brute-force `IndexString` for needles under 64 bytes is not taken, the search stays linear without it.
 
+## Guarded first-byte tests in string arrays
+
+[`StringWalk` and `EmitStringWalk`](../src/compiler/pasemit.paslang)
+recognize forward loops that check the length before comparing the first
+byte with a constant. A local string loaded by index must be private to
+the loop. A typed cursor must advance by one string. A matching walk can
+increment a counter or update a Boolean and a counter in registers.
+Debug and pointer-checked builds retain the original loop.
+
+Both base targets group eight descriptors and consume the remaining
+four, two and one as needed. amd64 compares the byte in memory. arm64
+loads the descriptor with LDP and branches on zero length before LDRB.
+The [test](../scripts/check_stringwalk.py) checks both targets against
+a scalar calculation and covers observable string copies and captures.
+The [benchmark](../scripts/bench/driver/README.md) includes both forms
+alongside Rust and Go.
+
 ## Hashing bytes in place
 
 The pointer forms of `Crc32c`, `XxHash3` and `XxHash64` check a byte
