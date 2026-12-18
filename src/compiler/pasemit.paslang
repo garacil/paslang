@@ -1482,6 +1482,7 @@ type
     procedure EmitJournalRuntime;
     procedure EmitCopyForwardX86(const Op, LoopLabel: string);
     procedure EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; Backward: Boolean = False);
+    procedure EmitMediumCopyX86;
     procedure EmitMemcpyX86;
     procedure EmitStreamArm;
     procedure EmitRuntime;
@@ -10502,7 +10503,7 @@ var
   a, b: PExpr;
   src, dst, idx, count: TSym;
   scale: Int64;
-  index: string;
+  index, many, done: string;
 begin
   Result := False;
   if FCheckPtr or (S^.Args[0]^.Kind <> ekAddr) or (S^.Args[1]^.Kind <> ekAddr) then
@@ -10525,12 +10526,29 @@ begin
     Exit;
   index := idx.Reg;
   if (index = 'rsi') or (index = 'rdi') or (index = 'rcx') or (index = 'rax') then Exit;
-  LoadWordVar(src, 'rsi');
-  LoadWordVar(dst, 'rdi');
+  DirectArg(S^.Args[2], 'rcx', True);
   if index = '' then
   begin
     index := 'rax';
     LoadWordVar(idx, index);
+  end;
+  LoadWordVar(src, 'rsi');
+  LoadWordVar(dst, 'rdi');
+  { When the shared byte index came from memory, use it directly in
+    both operands for a single byte. No address arithmetic or call.
+    As in Go runtime/memmove_amd64.s move_1or2, load before storing. }
+  done := '';
+  if (scale = 1) and (index = 'rax') and (S^.Name = 'rt_move') and
+    (S^.Args[2]^.Kind = ekVar) then
+  begin
+    many := Lab;
+    done := Lab;
+    Line('  cmpq $1, %rcx');
+    Line('  jne ' + many);
+    Line('  movzbl (%rsi,%rax), %ecx');
+    Line('  movb %cl, (%rdi,%rax)');
+    Line('  jmp ' + done);
+    Line(many + ':');
   end;
   if scale = 1 then
   begin
@@ -10542,8 +10560,8 @@ begin
     Line('  leaq (%rsi,%' + index + ',' + IntToStr(scale) + '), %rsi');
     Line('  leaq (%rdi,%' + index + ',' + IntToStr(scale) + '), %rdi');
   end;
-  DirectArg(S^.Args[2], 'rcx', True);
   EmitMoveCall(S);
+  if done <> '' then Line(done + ':');
   Result := True;
 end;
 
@@ -54314,6 +54332,63 @@ begin
   end;
 end;
 
+{ Disjoint AVX copies of 33..257 bytes. Go runtime/memmove_amd64.s
+  move_129through256 and glibc memcpy cover both ends without a loop.
+  Disjoint ranges let us reuse one saved vector. Reading the first
+  byte alone permits store forwarding after a byte write (AMD 56665,
+  section 2.12). The first vector starts at byte 1, the last at n-32.
+
+  Bias both bases back by d = dst mod 32. The first interior store
+  starts at 32-d, in 1..32. Emit a word at offset k only if n+d > k+32.
+  This keeps every access inside the ranges. The last vector covers
+  the remaining bytes, even at the largest adjusted count of 288. }
+procedure TEmitter.EmitMediumCopyX86;
+var
+  limit: LongInt;
+  off: string;
+begin
+  Line('.mcp_medium:');
+  Line('  subq $32, %rsp');
+  Line('  vmovdqu %ymm15, (%rsp)');
+  Line('  movzbl (%rsi), %eax');
+  Line('  movb %al, (%rdi)');
+  Line('  vmovdqu 1(%rsi), %ymm15');
+  Line('  vmovdqu %ymm15, 1(%rdi)');
+  Line('  vmovdqu -32(%rsi,%rcx), %ymm15');
+  Line('  vmovdqu %ymm15, -32(%rdi,%rcx)');
+  Line('  movl %edi, %eax');
+  Line('  andl $31, %eax');
+  Line('  subq %rax, %rsi');
+  Line('  andq $-32, %rdi');
+  Line('  addl %eax, %ecx');
+  { Split the eight entry points into two groups of four. }
+  Line('  cmpl $160, %ecx');
+  Line('  ja .mcp_upper');
+  for limit := 2 to 8 do
+    if limit = 5 then
+    begin
+      Line('  jmp .mcp_u160');
+      Line('.mcp_upper:');
+    end
+    else
+    begin
+      off := IntToStr(limit * 32);
+      Line('  cmpl $' + off + ', %ecx');
+      Line('  jbe .mcp_u' + off);
+    end;
+  for limit := 9 downto 3 do
+  begin
+    if limit < 9 then Line('.mcp_u' + IntToStr(limit * 32) + ':');
+    off := IntToStr((limit - 2) * 32);
+    Line('  vmovdqu ' + off + '(%rsi), %ymm15');
+    Line('  vmovdqa %ymm15, ' + off + '(%rdi)');
+  end;
+  Line('.mcp_u64:');
+  Line('  vmovdqu (%rsp), %ymm15');
+  Line('  addq $32, %rsp');
+  Line('  ret');
+end;
+
 procedure TEmitter.EmitMemcpyX86;
 var
   wordBytes, pair, limit: LongInt;
@@ -54398,8 +54473,20 @@ begin
   Line('  negq %rax');
   Line('  cmpq %rcx, %rax');
   Line('  jb .mcp_words');
-  Line('  cmpq $128, %rcx');
-  Line('  ja .mcp_long');
+  if wordBytes = 32 then
+  begin
+    Line('  cmpl $257, %ecx');
+    Line('  ja .mcp_long');
+    Line('  cmpl $32, %ecx');
+    Line('  jbe .mcp_sse');
+    EmitMediumCopyX86;
+    Line('.mcp_sse:');
+  end
+  else
+  begin
+    Line('  cmpq $128, %rcx');
+    Line('  ja .mcp_long');
+  end;
   Line('  subq $16, %rsp');
   Line('  movdqu %xmm15, (%rsp)');
   Line('  call .mcp_short');
@@ -54439,11 +54526,13 @@ begin
   end;
   Line('  ret');
   Line('.mcp_long:');
-  { The count fits in ECX after the 256 KiB poll bound. At 160 bytes
-    even the largest AVX alignment adjustment leaves a full step. }
-  if wordBytes = 32 then Line('  cmpl $160, %ecx')
-  else Line('  cmpl $2048, %ecx');
-  Line('  jb .mcp_words');
+  { The poll bound puts the count in ECX. AVX arrives with at least
+    258 bytes, enough for a full step after any alignment adjustment. }
+  if wordBytes = 16 then
+  begin
+    Line('  cmpl $2048, %ecx');
+    Line('  jb .mcp_words');
+  end;
   Line('  subq $' + IntToStr(2 * wordBytes) + ', %rsp');
   Line('  ' + wordMove + ' ' + lo + ', (%rsp)');
   Line('  ' + wordMove + ' ' + hi + ', ' + IntToStr(wordBytes) + '(%rsp)');

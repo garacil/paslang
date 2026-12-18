@@ -282,3 +282,42 @@ the destination by 64 bytes.
 | 1024 | 1 | 41.533 | 12.992 | 18.185 | 18.618 |
 | 65536 | 1 | 1344.809 | 1240.745 | 1265.904 | 1298.497 |
 | 65536 | 16 | 1745.418 | 1521.035 | 1430.367 | 1395.313 |
+
+## P856 short copies on 18 December 2026
+
+Use the same build commands and CPU settings as for P848 above. Add
+`--short` to both invocations of `compare.py`. This selects 12 lengths
+and eight source and destination offset pairs with one pair of buffers
+18 pages apart. The four programs run 1,048,576 passes per sample, with
+one warmup and eight measured rounds. Reverse the order in the second
+series. Each cell below gives the two medians in ns per pass.
+
+Ryzen 9 5950X, Linux 7.3.7 AMD64, CPU 10, x86-64-v3. The previous
+compiler was P860. Rust used 1.100.1 and Go used 1.27.5.
+
+| Bytes | Src / dst | Before | P856 | Rust | Go |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0 / 0 | 2.139 / 2.140 | 2.141 / 2.146 | 3.905 / 3.901 | 4.279 / 4.299 |
+| 33 | 0 / 0 | 10.769 / 10.779 | 4.768 / 4.760 | 11.034 / 11.014 | 11.048 / 11.018 |
+| 127 | 0 / 0 | 10.971 / 10.863 | 4.367 / 4.730 | 10.999 / 11.022 | 11.150 / 11.130 |
+| 128 | 0 / 0 | 10.895 / 10.882 | 4.285 / 4.272 | 11.022 / 11.019 | 11.026 / 11.008 |
+| 129 | 0 / 0 | 10.927 / 10.906 | 4.764 / 4.759 | 12.238 / 12.184 | 12.336 / 12.313 |
+| 255 | 0 / 0 | 10.994 / 10.999 | 5.438 / 5.443 | 12.986 / 12.972 | 12.024 / 12.037 |
+| 256 | 0 / 0 | 11.199 / 11.164 | 5.450 / 5.449 | 10.812 / 10.803 | 11.130 / 11.113 |
+| 256 | 1 / 1 | 10.608 / 10.631 | 5.548 / 5.564 | 12.933 / 12.884 | 13.854 / 13.863 |
+| 257 | 0 / 0 | 11.189 / 11.183 | 5.563 / 5.573 | 11.119 / 11.095 | 12.486 / 12.405 |
+
+In both series the third quartile for P856 was below the first quartile
+of both references for all 96 layouts. The first byte changes immediately
+before the copy. Reading that byte separately lets the processor forward
+the preceding store. The AVX path for 33–257 disjoint bytes copies the
+ends with unaligned words and the interior with aligned stores. It saves
+one full vector. The overlap checks still precede this path.
+
+The one-byte row uses an index already in a register. In the separate
+two-allocation control with a mode switch and the index in memory, the
+compiler can copy one byte inline. With aligned buffers, 2,097,152 passes
+and 12 measured rounds the medians went from 3.853 / 3.851 to
+3.616 / 3.618 ns, against 3.881 / 3.875 for Rust and 3.729 / 3.719 for
+Go. Quartiles overlapped in some of these controls. The measurements
+cover these loops on this machine. ARM64 under QEMU checked the results.

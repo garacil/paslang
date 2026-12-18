@@ -49,6 +49,16 @@ def main():
                     raise SystemExit('repeated or spilled shared Move index')
                 if index == 'j' and 'v_j(%rip)' not in before:
                     raise SystemExit('lost independent Move index')
+            # A call in a sibling arm keeps the index in memory. Only
+            # identical byte indices can share the one-byte fast path.
+            for index in ('i', 'j'):
+                compile_case(f'case n of 1: Move(src[i], dst[{index}], n); 2: WriteLn(n); end')
+                user = exe.with_suffix('.s').read_text().split('pas_main:', 1)[1]
+                before = user.split('call rt_memcpy', 1)[0]
+                byte = ('movzbl (%rsi,%rax), %ecx' in before and
+                        'movb %cl, (%rdi,%rax)' in before)
+                if byte != (index == 'i') or (byte and 'cmpq $1, %rcx' not in before):
+                    raise SystemExit('unexpected indexed byte copy selection')
         for code, error in [
             ('MoveNT(a,b,0.5)', 'integer byte count'),
             ('MoveNT(a,b,33)', 'pointer outside its object'),
@@ -104,6 +114,19 @@ def main():
                 reverse = '.mcp_rev:' in copy
                 if reverse != (cpu == 'v3'):
                     raise SystemExit(f'{cpu}: unexpected reverse AVX copy selection')
+                medium = '.mcp_medium:' in copy
+                if medium != reverse:
+                    raise SystemExit(f'{cpu}: expected medium AVX moves only with AVX')
+                if medium:
+                    guards, middle = copy.split('.mcp_medium:', 1)
+                    middle = middle.split('.mcp_sse:', 1)[0]
+                    if (guards.count('jb .mcp_words') != 2 or 'call ' in middle or
+                            'vmovdqu %ymm15, (%rsp)' not in middle or
+                            'vmovdqu (%rsp), %ymm15' not in middle or
+                            'vmovdqu 1(%rsi), %ymm15' not in middle or
+                            'vmovdqu -32(%rsi,%rcx), %ymm15' not in middle or
+                            middle.count('vmovdqa %ymm15,') != 7):
+                        raise SystemExit('expected a disjoint copy with one saved vector and bounded ends')
                 if reverse:
                     bulk = copy.split('.mcp_long:', 1)[1]
                     if copy.split('.mcp_long:', 1)[0].count('jb .mcp_words') != 2:

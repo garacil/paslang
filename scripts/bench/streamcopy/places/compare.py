@@ -30,14 +30,23 @@ def layouts():
             yield n, x, y, n // 4096 + 2, 1
 
 
+def short_layouts():
+    for n in (1, 33, 64, 127, 128, 129, 159, 160, 161, 255, 256, 257):
+        for x, y in ((0, 0), (1, 0), (0, 1), (1, 1), (15, 31), (31, 15),
+                     (0, 64), (64, 0)):
+            yield n, x, y, 18, 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executables', type=Path, nargs='+')
     parser.add_argument('--reverse', action='store_true',
                         help='reverse the cases and executable order for the second run')
+    parser.add_argument('--short', action='store_true',
+                        help='compare dynamic byte counts around the short copy boundaries')
     args = parser.parse_args()
     programs = [p.resolve(strict=True) for p in args.executables]
-    cases = list(layouts())
+    cases = list(short_layouts() if args.short else layouts())
     if args.reverse:
         cases.reverse()
         programs.reverse()
