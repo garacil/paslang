@@ -197,6 +197,15 @@ boundary. The ELF target chooses the ABI at compile time. Run
 `make -j$(nproc) check-external` for the C oracle, scalar boundaries,
 thread stacks, GC, shared library calls and the static control.
 
+For optional imports, `TEmitter.ExternalImports` emits one ELF initializer
+per declaring module. It groups lookups by library and stores the addresses
+before main. The Pascal entry checks its slot before the stack switch.
+The adapter calls through that slot with an indirect call on AMD64 and
+`blr` on ARM64. Both reuse the same argument and result mapping as required
+calls. The external test also runs the blocking C oracle with optional
+imports, hides the library at link and run time, and checks the ELF
+dependencies, missing symbols and catches across stack growth.
+
 The shared monitor keeps its scan count and delay when the sole
 foreground routine returns from C or a syscall with its P attached.
 A successful P handoff still restarts the fast scans. Both targets

@@ -81,6 +81,41 @@ def check(compiler, units, qemu, arch, directory):
         for workers in (1, 4):
             got = execute(image, workers, 'hello')
             assert got == 'C scalars\nC workers 12\nC finalization\n', got
+        # The same ABI stress, now with only the test library optional.
+        source = directory / 'optionalstress.paslang'
+        source.write_text(Path('testdata/external.paslang').read_text().replace(
+            "external 'libfixture.so';", "external 'libfixture.so' optional;"))
+        stress = build(source, 'optionalstress')
+        verify_elf(stress, 'libm.so.6', 'libc.so.6')
+        assert '[libfixture.so]' not in run(['readelf', '-Wd', stress])
+        for procs in (1, 4):
+            assert execute(stress, procs, 'hello') == 'C scalars\nC workers 12\nC finalization\n'
+
+        # Compile and link without the shared object. The same executable
+        # must cope with a missing library, an absent member and a hit.
+        hidden = fixture.with_suffix('.hidden')
+        fixture.rename(hidden)
+        try:
+            build('testdata/optionalunit.paslang', 'optionalunit', '-c')
+            optional = build('testdata/optionalexternal.paslang', 'optionalexternal')
+            verify_elf(optional, 'libc.so.6')
+            dyn = run(['readelf', '-Wd', optional])
+            assert 'libfixture.so' not in dyn and 'libMissingPaslang.so' not in dyn
+            absent = 'unavailable external libMissingPaslang.so strlen\n'
+            for procs in (1, 4):
+                assert execute(optional, procs) == 'cpu\n' + absent
+            only = directory / 'only.paslang'
+            only.write_text('program only; uses optionalunit; begin '
+                            'if ExternalAvailable(Wide) then WriteLn(Wide(7)) end.\n')
+            client = build(only, 'only')
+            verify_elf(client, 'libc.so.6')
+            assert execute(client, 1) == ''
+        finally:
+            hidden.rename(fixture)
+        assert execute(client, 1) == '7\nC finalization\n'
+        for procs in (1, 4):
+            assert execute(optional, procs) == '42\n' + absent + 'C finalization\n'
+        print(f'ok optional imports {arch} {cpu} CPU fallback, unit, GC, errors and blocking calls')
         query = build('scripts/bench/external/query.paslang', 'query')
         verify_elf(query, 'libsqlite3.so.0', 'libc.so.6')
         got = execute(query, 1, 'one')
@@ -92,7 +127,25 @@ def check(compiler, units, qemu, arch, directory):
             assert re.fullmatch(rf'{count} [0-9]+\n', got), got
         print(f'ok external {arch} {cpu} libc libm libsqlite3 and 12 blocking calls')
 
+    for declaration in (
+        "procedure f; begin end;",
+        "function f: Int32; cdecl; external 'libc.so.6' name 'getpid';",
+        "var f: Pointer;",
+    ):
+        bad = directory / 'querybad.paslang'
+        bad.write_text('program bad; ' + declaration + ' begin WriteLn(ExternalAvailable(f)) end.\n')
+        assert 'needs an optional external routine' in build(bad, 'bad', fail=True)
+
+    bad = directory / 'overloaded.paslang'
+    bad.write_text("program bad;\n"
+                   "function F(i: Integer): Integer; cdecl; overload; external 'fixture' optional;\n"
+                   "function F(i,j: Integer): Integer; cdecl; overload; external 'fixture' optional;\n"
+                   "begin WriteLn(ExternalAvailable(F)) end.\n")
+    assert 'needs an unambiguous routine name' in build(bad, 'bad', fail=True)
+
     for declaration, diagnostic in (
+        ("procedure f; cdecl; external '-bad' optional;", 'invalid external library'),
+        ("procedure f; cdecl; external 'c' name 'bad@symbol' optional;", 'invalid external function'),
         ("procedure f; external 'c';", 'declare cdecl'),
         ("procedure f(p: string); cdecl; external 'c';", 'C scalar'),
         ("type T = record x: Integer end; function f: T; cdecl; external 'c';", 'C scalar'),

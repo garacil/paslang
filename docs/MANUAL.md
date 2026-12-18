@@ -2589,7 +2589,7 @@ opens a database, prepares a query and releases both handles.
 A declaration may stand in a program or in either section of a unit.
 The compiler collects library names through compiled units, including
 private dependencies. With any such declaration, install the target
-glibc development files and shared objects for linking. Repeat
+glibc development files and the required shared objects for linking. Repeat
 `-Fl <directory>` to add linker search directories. The dynamic loader
 uses its own runtime search path. A private installation can use
 `LD_LIBRARY_PATH` when running the executable. Check the dependencies
@@ -2638,10 +2638,61 @@ reliably recover the same thread's `errno`. At normal termination libc
 runs the library finalizers. `Halt` still exits immediately.
 
 These declarations support fixed signatures. Variadic calls, callbacks
-into Pascal, passing arbitrary records by value and runtime symbol lookup
-are outside this interface. A Pascal procedural value for the wrapper
+into Pascal, passing arbitrary records by value and looking up arbitrary
+names at run time are outside this interface. A Pascal procedural value for the wrapper
 still follows the Pascal calling convention. A bare `cdecl` on an
 ordinary Pascal body does not export a C entry point.
+
+### Optional C routines
+
+End an external declaration with `optional` when the program can work
+without a library or one of its entry points. For a driver, declare
+each routine used only on the accelerated path this way. For example,
+the following code can run on a machine without a CUDA driver.
+
+```pascal
+function InitDriver(flags: UInt32): Int32; cdecl;
+  external 'libcuda.so.1' name 'cuInit' optional;
+```
+
+Check the declaration before calling it. A successful lookup means the
+address is available. The driver can still report an error when called.
+
+```pascal
+if ExternalAvailable(InitDriver) then
+begin
+  if InitDriver(0) = 0 then UseGPU else UseCPU;
+end
+else
+  UseCPU;
+```
+
+`ExternalAvailable` takes the unambiguous Pascal name of one optional
+routine, including a qualified name such as `driver.InitDriver`. It never
+calls the routine. Check all the entry points a path needs. A Pascal
+routine variable can hold the wrapper even when its C entry point is
+absent, so `Assigned` on that variable cannot test availability. Calling
+a missing entry raises `Exception` with the library and symbol names
+before entering C. A normal `try … except` can catch it without SysUtils.
+
+Use the actual runtime name, including any version suffix. A short
+name such as `'compute'` asks for `libcompute.so`, which must be a
+loadable object. Linker scripts are unsuitable. The target needs glibc
+with `dlopen` and `dlsym` in libc. An optional-only library need not be
+present at link time or at startup. A required declaration for the
+same library still makes it a startup dependency. With `pasbind`, add
+`optional` before the final semicolon of each selected declaration in
+the generated unit.
+
+Before Pascal unit initialization the loader attempts each library
+once per declaring module, with immediate binding and local visibility.
+The normal loader search path applies. `-Fl` only affects the link.
+A missing library or a null lookup gives `False`. Another library's
+global symbol cannot stand in for a missing library. As with other
+loaded libraries, constructors can run even on a path that never calls
+the routine. Use trusted libraries. The handles stay open for the
+process lifetime. All pasroutines see the same result, including after
+migration. There is no retry or explicit unload.
 
 ### Generating a binding with pasbind
 
@@ -17481,7 +17532,7 @@ The predefined names include
 
 - the slice words `Append` and `Cap`;
 - the ordinal, string, slice, map and memory words `Ord Chr Succ Pred Low
-  High Odd SizeOf Length Copy Delete Clear TryGet Default Assigned
+  High Odd SizeOf Length Copy Delete Clear TryGet Default Assigned ExternalAvailable
   SetLength Inc Dec GetMem FreeMem Move FillChar CompareByte IndexByte
   View MemBase MemSize MemEnd`, and Pascal's string words `Pos Insert Concat UpCase LowerCase
   StringOfChar Str Val` (1.1.10), `JsonOf` (§12, 1.1.131),

@@ -467,6 +467,7 @@ type
     function CoreOnceStmt(E: PExpr; Body: PStmt): PStmt;
     function FindPi(const AName: string): string;
     procedure AddCLib(const Lib: string);
+    function ExternalAvailableExpr: PExpr;
     procedure ExternalProc(var Pr: TProc);
     function ParseProcHead: TProc;
     procedure ParseProcBody(var Pr: TProc; SingleStmt: Boolean = False);
@@ -1523,6 +1524,8 @@ begin
     Result := 'Copy'
   else if Rt = 'rt_length' then
     Result := 'Length'
+  else if Rt = 'rt_cavailable' then
+    Result := 'ExternalAvailable'
   else if Rt = 'rt_default' then
     Result := 'Default'
   else
@@ -7904,7 +7907,7 @@ begin
   AddReserved('sha3_512 hmacmd5 hmacsha1 hmacsha224 hmacsha256 hmacsha384');
   AddReserved('hmacsha512 crc32 crc32c adler32 fnv1a32 fnv1a64 murmur3 siphash');
   AddReserved('pbkdf2hmacsha1 pbkdf2hmacsha256');
-  AddReserved('tryget default assigned setlength inc dec getmem freemem move jsonof jsondecode');
+  AddReserved('tryget default assigned externalavailable setlength inc dec getmem freemem move jsonof jsondecode');
   AddReserved('tryjsondecode');
   AddReserved('fillchar view membase memsize memend');
   { the calculation set }
@@ -13567,6 +13570,8 @@ begin
           else
             Result := AppendCall(args[0], args, 1);
         end
+        else if SameId(name, 'ExternalAvailable') and (FTok.Kind = tkLParen) then
+          Result := ExternalAvailableExpr
         else if SameId(name, 'Assigned') and (FTok.Kind = tkLParen) and
           (not FindProc(name, pe)) then
         begin
@@ -21338,6 +21343,7 @@ begin
     pr.Name := iface.Procs[i].Name;
     pr.Sym := iface.Procs[i].Sym;
     pr.ReferenceTags := iface.Procs[i].ReferenceTags;
+    pr.OptionalLib := iface.Procs[i].OptionalLib;
     pr.IsFunc := iface.Procs[i].IsFunc;
     pr.IsExt := True;
     pr.InIface := False;
@@ -23108,6 +23114,49 @@ begin
   AppendStr(FProg.CLibs, Lib);
 end;
 
+{ Read a declaration, without invoking a parameterless function or
+  converting the wrapper to a Pascal procedural value. }
+function TParser.ExternalAvailableExpr: PExpr;
+var
+  nm: string;
+  pe: TProcEnt;
+  i: SizeInt;
+begin
+  Eat(tkLParen);
+  if FTok.Kind <> tkIdent then Refuse(ToolText('ExternalAvailable needs an optional external routine'));
+  nm := FTok.Lexeme;
+  FTok := FLex.Next;
+  if (FTok.Kind = tkDot) and IsUsedUnit(nm) and not IsVarName(nm) then
+  begin
+    FTok := FLex.Next;
+    if FTok.Kind <> tkIdent then Fail(ToolFormat('a name of unit %1', [nm]));
+    nm := ToLower(nm) + '.' + FTok.Lexeme;
+    FTok := FLex.Next;
+  end;
+  Eat(tkRParen);
+  if (not FindProc(nm, pe)) or ((Length(FWith) > 0) and (WithIdx(nm) >= 0)) then
+    Refuse(ToolText('ExternalAvailable needs an optional external routine'));
+  { Without arguments there is no overload resolution. As in ResolveProc
+    an overload also keeps the next scope visible. }
+  i := NameGet(FProcHead, nm);
+  while i >= 0 do
+  begin
+    if (FProcs[i].Sym <> pe.Sym) and not HiddenBy(nm, FProcs[i].Nest, False) and
+      (pe.IsOver or (ProcRank(FProcs[i]) = ProcRank(pe))) then
+      Refuse(ToolText('ExternalAvailable needs an unambiguous routine name'));
+    i := FProcs[i].Prev;
+  end;
+  for i := High(FProg.Procs) downto 0 do
+    if (FProg.Procs[i].Sym = pe.Sym) and (FProg.Procs[i].OptionalLib <> '') then
+    begin
+      Result := NewCall('rt_cavailable', nil, TyBoolean);
+      Result^.Txt := pe.Sym;
+      Exit;
+    end;
+  Refuse(ToolText('ExternalAvailable needs an optional external routine'));
+  Result := nil;
+end;
+
 procedure TParser.ExternalProc(var Pr: TProc);
 var i: SizeInt; lib: string;
 
@@ -23133,7 +23182,6 @@ begin
   if Pr.IsFunc then CheckType(Pr.RetTyp, False);
   FTok := FLex.Next;
   lib := Literal;
-  AddCLib(lib);
   Pr.CSymbol := Pr.Name;
   if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'name') then
   begin
@@ -23141,6 +23189,18 @@ begin
     Pr.CSymbol := Literal;
   end;
   if not CNameOK(Pr.CSymbol, False) then Refuse(ToolText('invalid external function name'));
+  if (FTok.Kind = tkIdent) and SameId(FTok.Lexeme, 'optional') then
+  begin
+    FTok := FLex.Next;
+    if not CNameOK(lib, True) then Refuse(ToolText('invalid external library name'));
+    if Pos('.so', lib) = 0 then lib := 'lib' + lib + '.so';
+    Pr.OptionalLib := lib;
+    { Use the same dynamic startup in a program or through a private
+      unit dependency. Only glibc supplies the loader API. }
+    AddCLib('libc.so.6');
+  end
+  else
+    AddCLib(lib);
   Eat(tkSemi);
   { An opaque, non-inlinable body for flow analysis and the async PC table.
     The emitter writes the call in an ordinary checked Pascal frame. }
@@ -27043,6 +27103,7 @@ begin
     FProg.Procs[pidx].Params := pr.Params;
     FProg.Procs[pidx].IsFwd := False;
     FProg.Procs[pidx].CSymbol := pr.CSymbol;
+    FProg.Procs[pidx].OptionalLib := pr.OptionalLib;
     if pr.InPlace then
       FProg.Procs[pidx].InPlace := True;
     ApplyParams(pr.Name, pr.Params);

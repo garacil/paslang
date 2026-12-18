@@ -1457,6 +1457,8 @@ type
     procedure RangeCmp(X: PExpr; Lo, Hi: Int64);
     procedure EmitProc(const Pr: TProc);
     procedure EmitProcAt(const Pr: TProc);
+    procedure ExternalSlotArm(const Sym, Op, Reg: string);
+    procedure ExternalImports(const Prog: TProgram);
     procedure ExternalCall(const Pr: TProc);
     procedure ExternalAdapter(const Pr: TProc);
     function MainFrameVars(const Prog: TProgram): LongInt;
@@ -32053,6 +32055,12 @@ else if (E^.Name = 'rt_high') and LenPlace(E^.Args[0]) then
           else
             Line('  mov x0, xzr');
         end
+        else if E^.Name = 'rt_cavailable' then
+        begin
+          ExternalSlotArm(E^.Txt, 'ldr', 'x0');
+          Line('  cmp x0, #0');
+          Line('  cset w0, ne');
+        end
         else if E^.Name = 'rt_default' then
         begin
           { a block's zero is a slot of zeros, its address the value (P456) }
@@ -33083,6 +33091,12 @@ else if (E^.Name = 'rt_high') and LenPlace(E^.Args[0]) then
             Line('  movq $' + IntToStr(FTypes[E^.Args[0]^.Typ].Lo) + ', %rax')
           else
             Line('  xorq %rax, %rax');
+        end
+        else if E^.Name = 'rt_cavailable' then
+        begin
+          Line('  xorl %eax, %eax');
+          Line('  cmpq $0, pc.' + E^.Txt + '(%rip)');
+          Line('  setne %al');
         end
         else if E^.Name = 'rt_default' then
         begin
@@ -46947,8 +46961,134 @@ begin
   end;
 end;
 
-procedure TEmitter.ExternalCall(const Pr: TProc);
+{ Each slot below has eight-byte alignment. Fold the low twelve bits
+  into the load or store as Go cmd/link/internal/arm64/asm.go does for
+  R_ARM64_LDST64. The ordinary AdrpPass skips opaque C wrappers. }
+procedure TEmitter.ExternalSlotArm(const Sym, Op, Reg: string);
 begin
+  Line('  adrp x16, pc.' + Sym);
+  Line('  ' + Op + ' ' + Reg + ', [x16, :lo12:pc.' + Sym + ']');
+end;
+
+{ An ELF constructor runs on the initial C stack before main, unit
+  initialization and creation of workers. A slot never changes after
+  that. Like Go plugin/plugin_dlopen.go use a named handle for lookup,
+  here with RTLD_NOW | RTLD_LOCAL (glibc bits/dlfcn.h on both targets).
+  As in Rust std/sys/pal/unix/weak/dlsym.rs cache a miss too. An open
+  handle stays live through the last call, including finalization. }
+procedure TEmitter.ExternalImports(const Prog: TProgram);
+var
+  libs: TStrArray;
+  i, j, k: SizeInt;
+  lib, sym, skip, tag: string;
+begin
+  libs := nil;
+  for i := 0 to High(Prog.Procs) do
+    if not Prog.Procs[i].IsExt and (Prog.Procs[i].OptionalLib <> '') then
+    begin
+      lib := Prog.Procs[i].OptionalLib;
+      k := 0;
+      while (k < Length(libs)) and (libs[k] <> lib) do Inc(k);
+      if k = Length(libs) then
+      begin
+        SetLength(libs, k + 1);
+        libs[k] := lib;
+      end;
+    end;
+  if Length(libs) = 0 then Exit;
+  Line('.pushsection .init_array,"aw"');
+  Line('.balign 8');
+  Line('  .quad .Lcinit');
+  Line('.popsection');
+  Line('.pushsection .text.pasimports,"ax"');
+  Line('.Lcinit:');
+  if FArm then Line('  stp x19, x30, [sp, #-16]!')
+  else Line('  pushq %rbx');
+  for j := 0 to High(libs) do
+  begin
+    tag := '.Lclib' + IntToStr(j);
+    skip := tag + '_done';
+    Line('.pushsection .rodata.pasimports,"a"');
+    Line(tag + ': .asciz "' + libs[j] + '"');
+    Line('.popsection');
+    if FArm then
+    begin
+      LeaS(tag, 'x0');
+      Line('  mov w1, #2');
+      Line('  bl dlopen');
+      Line('  cbz x0, ' + skip);
+      Line('  mov x19, x0');
+    end
+    else
+    begin
+      Line('  leaq ' + tag + '(%rip), %rdi');
+      Line('  movl $2, %esi');
+      Line('  call *dlopen@GOTPCREL(%rip)');
+      Line('  testq %rax, %rax');
+      Line('  jz ' + skip);
+      Line('  movq %rax, %rbx');
+    end;
+    for i := 0 to High(Prog.Procs) do
+      if not Prog.Procs[i].IsExt and (Prog.Procs[i].OptionalLib = libs[j]) then
+      begin
+        sym := Prog.Procs[i].Sym;
+        Line('.pushsection .rodata.pasimports,"a"');
+        Line('.Lcname.' + sym + ': .asciz "' + Prog.Procs[i].CSymbol + '"');
+        Line('.popsection');
+        Line('.pushsection .bss.pasimports,"aw"');
+        Line('.balign 8');
+        Line('.globl pc.' + sym);
+        Line('.hidden pc.' + sym);
+        Line('pc.' + sym + ': .zero 8');
+        Line('.popsection');
+        if FArm then
+        begin
+          Line('  mov x0, x19');
+          LeaS('.Lcname.' + sym, 'x1');
+          Line('  bl dlsym');
+          ExternalSlotArm(sym, 'str', 'x0');
+        end
+        else
+        begin
+          Line('  movq %rbx, %rdi');
+          Line('  leaq .Lcname.' + sym + '(%rip), %rsi');
+          Line('  call *dlsym@GOTPCREL(%rip)');
+          Line('  movq %rax, pc.' + sym + '(%rip)');
+        end;
+      end;
+    Line(skip + ':');
+  end;
+  if FArm then Line('  ldp x19, x30, [sp], #16')
+  else Line('  popq %rbx');
+  Line('  ret');
+  Line('.popsection');
+end;
+
+procedure TEmitter.ExternalCall(const Pr: TProc);
+var
+  msg: string;
+begin
+  { Raise on the Pascal stack, before entering a syscall. Use the
+    ordinary string argument and stack map, also without SysUtils. }
+  if Pr.OptionalLib <> '' then
+  begin
+    msg := InternStrFat('unavailable external ' + Pr.OptionalLib + ' ' + Pr.CSymbol);
+    if FArm then
+    begin
+      ExternalSlotArm(Pr.Sym, 'ldr', 'x9');
+      ColdBegin('  cbz x9,');
+      LeaS(msg, 'x0');
+      Line('  bl p_f.9_pasobject16_pasmissingimport');
+    end
+    else
+    begin
+      Line('  cmpq $0, pc.' + Pr.Sym + '(%rip)');
+      ColdBegin('  je');
+      Line('  leaq ' + msg + '(%rip), %rdi');
+      Line('  call p_f.9_pasobject16_pasmissingimport');
+    end;
+    ColdEnd;
+  end;
   { The standard Pascal prologue has homed all register arguments. The
     stack check can move the frame before this point. From rt_ccall to
     rt_cdone the collector sees the same saved frame as in rt_syscall. }
@@ -47106,7 +47246,12 @@ begin
     wrapper's private, pointer-free Result slot before exitsyscall. }
   if FArm then
   begin
-    Line('  bl ' + Pr.CSymbol);
+    if Pr.OptionalLib = '' then Line('  bl ' + Pr.CSymbol)
+    else
+    begin
+      ExternalSlotArm(Pr.Sym, 'ldr', 'x9');
+      Line('  blr x9');
+    end;
     case resultKind of
       csFloat: Line('  fmov x0, d0');
       csQuad, csLong: StFP('q0', FResOff);
@@ -47122,7 +47267,8 @@ begin
   else
   begin
     if HasFeat(CpuFeatBit('avx', False)) then Line('  vzeroupper');
-    Line('  call *' + Pr.CSymbol + '@GOTPCREL(%rip)');
+    if Pr.OptionalLib = '' then Line('  call *' + Pr.CSymbol + '@GOTPCREL(%rip)')
+    else Line('  call *pc.' + Pr.Sym + '(%rip)');
     mem := IntToStr(FResOff) + '(%rbp)';
     case resultKind of
       csFloat: Line('  movq %xmm0, %rax');
@@ -60782,6 +60928,7 @@ begin
   else
     Line('/* generated by paslangc — linux amd64 */');
   Line('.text');
+  ExternalImports(Prog);
   Line('.Ltext0:');
   if FSrc <> '' then
   begin
