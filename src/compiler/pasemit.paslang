@@ -891,10 +891,14 @@ type
     procedure VecHomeA(E: PExpr);
     function VecPIdx(E: PExpr): LongInt;
     function VecPReg(E: PExpr; Half, Mode: LongInt): string;
+    function VecScalarMem(E: PExpr): string;
+    function VecFmaLaneA(E, Dest: PExpr): Boolean;
     function VecIdxX(E: PExpr; out H1: string): string;
     function VecIdxA(E: PExpr): Boolean;
     function VecOut(E: PExpr; R, Half, Mode: LongInt): string;
     function VecConst(Lane: LongInt; V: Int64): string;
+    procedure VecSumPairsX(const LowerHalf, Dest: string; Wide: Boolean);
+    function VecSumChainX(E: PExpr): Boolean;
     procedure VecReduceX(const Op: string; Sz: LongInt; Vex: Boolean);
     function VBase(E: PExpr; B: LongInt): LongInt;
     procedure VNeedE(E: PExpr; var Need: LongInt);
@@ -7360,6 +7364,14 @@ begin
        ((not Pr.Boxing) and (Length(Pr.Shared) = 0) and (Pr.Body <> nil) and
         (((not children) and WritesFirst(Pr.Body, Pr.Locals[i].Name, SplitAlias(Pr.Locals[i].Name))) or
         (children and FirstNested(Pr, Pr.Locals[i].Name, '')))));
+    { Like Go ssacompile/deadstore.go, drop a clear only for a complete
+      overwrite. A view, an alias or a path reading the old lanes needs it. }
+    if ((Pr.Locals[i].Typ = TyV128) or (Pr.Locals[i].Typ = TyV256)) and
+      (not FDebug) and (not children) and (not Pr.Boxing) and (Length(Pr.Shared) = 0) and
+      (not LocAddrTaken(ToLower(Pr.Locals[i].Name))) and
+      InNames(w, ToLower(Pr.Locals[i].Name)) and
+      WritesFirst(Pr.Body, Pr.Locals[i].Name, SplitAlias(Pr.Locals[i].Name)) then
+      skip := True;
     { a record of no pointer word written field by field (P367) }
     if (not skip) and (not FDebug) and (not children) and (not Pr.Boxing) and (Length(Pr.Shared) = 0) and
       (not LocAddrTaken(ToLower(Pr.Locals[i].Name))) and
@@ -23507,6 +23519,11 @@ var
   sgl, isCmp: Boolean;
   f: string;
 begin
+  if (FVecCopy = 1) and (E^.Bin = boAdd) and VecSumChainX(E) then
+  begin
+    Line('  vmovd %xmm0, %eax');
+    Exit;
+  end;
   isCmp := (E^.Bin = boEq) or (E^.Bin = boNe) or (E^.Bin = boLt) or
     (E^.Bin = boLe) or (E^.Bin = boGt) or (E^.Bin = boGe);
   { Single (P101): an operation typed Single, or a comparison with a
@@ -26536,12 +26553,13 @@ begin
     Result := VecX(I);
 end;
 
-{ A word that reduces a vector to an Integer (1.0.126). }
+{ A scalar result travels as bits in the integer result register. }
 function TEmitter.VecRed(E: PExpr): Boolean;
 begin
-  Result := (E <> nil) and (E^.Kind = ekCall) and (E^.Typ = TyInteger) and
-    ((E^.Name = 'rt_vmovemask8') or (E^.Name = 'rt_vsumu8') or (E^.Name = 'rt_vsums32') or
-    (E^.Name = 'rt_vsum64'));
+  Result := (E <> nil) and (E^.Kind = ekCall) and
+    (((E^.Typ = TySingle) and (E^.Name = 'rt_vsumf32')) or
+     ((E^.Typ = TyInteger) and ((E^.Name = 'rt_vmovemask8') or (E^.Name = 'rt_vsumu8') or
+      (E^.Name = 'rt_vsums32') or (E^.Name = 'rt_vsum64'))));
 end;
 
 function TEmitter.VecHasWord(E: PExpr): Boolean;
@@ -26696,6 +26714,82 @@ begin
     Result := '%xmm' + IntToStr(FVPromo[i].R1)
   else
     Result := '%xmm' + IntToStr(FVPromo[i].R0);
+end;
+
+{ A splat of a scalar read through a typed pointer in a register.
+  The addressing mode reads just the scalar. Keep checked steps and
+  conversions on the ordinary path. }
+function TEmitter.VecScalarMem(E: PExpr): string;
+var
+  base, idx: string;
+  size: LongInt;
+begin
+  Result := '';
+  if (not FVecDirect) or FCheckPtr or (E = nil) or
+    ((E^.Kind <> ekIndex) and (E^.Kind <> ekDeref)) or
+    (TKind(E^.L^.Typ) <> tykPointer) or (FTypes[E^.L^.Typ].Elem <> E^.Typ) then Exit;
+  base := WordReg(E^.L);
+  if base = '' then Exit;
+  size := TSize(E^.Typ);
+  if (size <> 4) and (size <> 8) then Exit;
+  if E^.Kind = ekDeref then
+  begin
+    if FArm then Result := '[' + base + ']'
+    else Result := '(%' + base + ')';
+  end
+  else if E^.R^.Kind = ekInt then
+  begin
+    if FArm then
+    begin
+      if (E^.R^.Num >= 0) and (E^.R^.Num < 4096) then
+        Result := '[' + base + ', #' + IntToStr(E^.R^.Num * size) + ']';
+    end
+    else if Fits32(E^.R^.Num) and Fits32(E^.R^.Num * size) then
+      Result := IntToStr(E^.R^.Num * size) + '(%' + base + ')';
+  end
+  else if not FArm then
+  begin
+    idx := WordReg(E^.R);
+    if idx <> '' then
+      Result := '(%' + base + ',%' + idx + ',' + IntToStr(size) + ')';
+  end;
+end;
+
+{ A register accumulator and vector times a scalar. Arm ARM C7.2.141
+  accepts a lane source, so both halves can share one scalar load. }
+function TEmitter.VecFmaLaneA(E, Dest: PExpr): Boolean;
+var
+  mem, scalar, lane, arr, a, d: string;
+  h: LongInt;
+begin
+  Result := False;
+  if (Dest = nil) or not FVecDirect or not VecOp(E) or
+    ((E^.Name <> 'rt_vfmaf32') and (E^.Name <> 'rt_vfmaf64')) or
+    (VecPIdx(Dest) < 0) or (VecPIdx(E^.Args[2]) <> VecPIdx(Dest)) or
+    (VecPIdx(E^.Args[0]) < 0) or not VecOp(E^.Args[1]) then Exit;
+  if (E^.Name = 'rt_vfmaf32') and (E^.Args[1]^.Name = 'rt_vsplatf32') then
+  begin
+    scalar := 's16';
+    lane := 'v16.s[0]';
+    arr := '.4s';
+  end
+  else if (E^.Name = 'rt_vfmaf64') and (E^.Args[1]^.Name = 'rt_vsplatf64') then
+  begin
+    scalar := 'd16';
+    lane := 'v16.d[0]';
+    arr := '.2d';
+  end
+  else Exit;
+  mem := VecScalarMem(E^.Args[1]^.Args[0]);
+  if mem = '' then Exit;
+  Line('  ldr ' + scalar + ', ' + mem);
+  for h := 0 to TSize(E^.Typ) div 16 - 1 do
+  begin
+    a := VecPReg(E^.Args[0], h, 0);
+    d := VecPReg(Dest, h, 0);
+    Line('  fmla ' + d + arr + ', ' + a + arr + ', ' + lane);
+  end;
+  Result := True;
 end;
 
 { p[i] for p a pointer variable to vectors and i a variable or a constant
@@ -26899,7 +26993,8 @@ begin
   if Copy(op, 1, 5) = 'splat' then
   begin
     o := VecOut(E, R, Half, Mode);
-    if (E^.Args[0]^.Kind = ekInt) and (E^.Args[0]^.Num = 0) then
+    if ((E^.Args[0]^.Kind = ekInt) or (E^.Args[0]^.Kind = ekReal)) and
+      (E^.Args[0]^.Num = 0) then
     begin
       if Vex then
         Line('  vpxor ' + o + ', ' + o + ', ' + o)
@@ -26914,6 +27009,18 @@ begin
       else
         Line('  movdqa ' + VecConst(lane, E^.Args[0]^.Num) + '(%rip), ' + o);
       Exit;
+    end;
+    { Intel SDM VBROADCASTSS/SD takes memory directly. A VEX.128
+      broadcast of a Double would need a different instruction. }
+    if Vex and ((op = 'splatf32') or ((op = 'splatf64') and (Mode = 1))) then
+    begin
+      h := VecScalarMem(E^.Args[0]);
+      if h <> '' then
+      begin
+        if lane = 32 then Line('  vbroadcastss ' + h + ', ' + o)
+        else Line('  vbroadcastsd ' + h + ', ' + o);
+        Exit;
+      end;
     end;
     VecIntX(E^.Args[0], 'rcx');
     { the xmm register under o }
@@ -27171,6 +27278,57 @@ begin
     end;
     Exit;
   end;
+  if (op = 'fmaf32') or (op = 'fmaf64') then
+  begin
+    { Go simd/archsimd/ops_amd64.go MulAdd and Intel SDM VFMADD.
+      FMA (bit 9) and AVX2 (bit 13) are independent target features.
+      Read all three operands before overwriting a promoted destination. }
+    a := VecPReg(E^.Args[0], Half, Mode);
+    if a = '' then
+    begin
+      VecTreeX(E^.Args[0], R, Half, Mode);
+      a := VecR(R, Mode);
+    end;
+    b := VecPReg(E^.Args[1], Half, Mode);
+    if b = '' then
+    begin
+      VecTreeX(E^.Args[1], R + 1, Half, Mode);
+      b := VecR(R + 1, Mode);
+    end;
+    h := VecPReg(E^.Args[2], Half, Mode);
+    if h = '' then
+    begin
+      VecTreeX(E^.Args[2], R + 2, Half, Mode);
+      h := VecR(R + 2, Mode);
+    end;
+    if lane = 32 then ins := 'ps' else ins := 'pd';
+    if HasFeat(9) then
+    begin
+      o := VecOut(E, R, Half, Mode);
+      if (o = a) and (o <> h) then
+        Line('  vfmadd213' + ins + ' ' + h + ', ' + b + ', ' + o)
+      else if (o = b) and (o <> h) then
+        Line('  vfmadd213' + ins + ' ' + h + ', ' + a + ', ' + o)
+      else
+      begin
+        if o <> h then Line('  vmovdqa ' + h + ', ' + o);
+        Line('  vfmadd231' + ins + ' ' + b + ', ' + a + ', ' + o);
+      end;
+    end
+    else if Vex then
+    begin
+      Line('  vmul' + ins + ' ' + b + ', ' + a + ', ' + VecR(R, Mode));
+      Line('  vadd' + ins + ' ' + h + ', ' + VecR(R, Mode) + ', ' + VecOut(E, R, Half, Mode));
+    end
+    else
+    begin
+      o := VecX(R);
+      if o <> a then Line('  movdqa ' + a + ', ' + o);
+      Line('  mul' + ins + ' ' + b + ', ' + o);
+      Line('  add' + ins + ' ' + h + ', ' + o);
+    end;
+    Exit;
+  end;
   { two operands: one instruction where the machine has it, a promoted
     variable read in its own register }
   if Vex then
@@ -27307,7 +27465,7 @@ end;
   its own register (1.0.128). }
 procedure TEmitter.VecTreeA(E: PExpr; R, Half: LongInt);
 var
-  op, ins, arr, sh, a, b, d, rr: string;
+  op, ins, arr, sh, a, b, d, rr, acc: string;
   lane: LongInt;
   c: Int64;
 begin
@@ -27350,7 +27508,8 @@ begin
     d := VecOut(E, R, Half, 0);
   if Copy(op, 1, 5) = 'splat' then
   begin
-    if (E^.Args[0]^.Kind = ekInt) and (E^.Args[0]^.Num = 0) then
+    if ((E^.Args[0]^.Kind = ekInt) or (E^.Args[0]^.Kind = ekReal)) and
+      (E^.Args[0]^.Num = 0) then
     begin
       Line('  movi ' + d + '.2d, #0');
       Exit;
@@ -27450,6 +27609,26 @@ begin
     VecTreeA(E^.Args[1], R + 1, Half);
     b := 'v' + IntToStr(R + 17);
   end;
+  if (op = 'fmaf32') or (op = 'fmaf64') then
+  begin
+    { Arm ARM C7.2.142. FMLA always overwrites the addend. If the
+      destination holds a multiplicand, work in the third scratch
+      register until both inputs have been read. }
+    acc := VecPReg(E^.Args[2], Half, 0);
+    if acc = '' then
+    begin
+      VecTreeA(E^.Args[2], R + 2, Half);
+      acc := 'v' + IntToStr(R + 18);
+    end;
+    if (acc <> d) and ((a = d) or (b = d)) then
+      sh := 'v' + IntToStr(R + 18)
+    else
+      sh := d;
+    if acc <> sh then Line('  mov ' + sh + '.16b, ' + acc + '.16b');
+    Line('  fmla ' + sh + '.' + arr + ', ' + a + '.' + arr + ', ' + b + '.' + arr);
+    if sh <> d then Line('  mov ' + d + '.16b, ' + sh + '.16b');
+    Exit;
+  end;
   if op = 'andnot' then
     Line('  bic ' + d + '.16b, ' + a + '.16b, ' + b + '.16b')
   else if op = 'shuffle8' then
@@ -27509,6 +27688,54 @@ begin
       Result := True;
 end;
 
+{ LowerHalf holds lanes 0..3. For an eight-lane sum the upper half has
+  already been extracted into xmm3. Match the NEON pairwise order. }
+procedure TEmitter.VecSumPairsX(const LowerHalf, Dest: string; Wide: Boolean);
+var
+  r: string;
+begin
+  r := LowerHalf;
+  if Wide then
+  begin
+    Line('  vaddps %xmm3, ' + r + ', %xmm2');
+    r := '%xmm2';
+  end;
+  Line('  vmovshdup ' + r + ', %xmm3');
+  Line('  vaddps %xmm3, ' + r + ', %xmm2');
+  Line('  vpshufd $170, %xmm2, %xmm3');
+  Line('  vaddss %xmm3, %xmm2, ' + Dest);
+end;
+
+{ A left-to-right sum of register reductions. Keep the partial Single
+  in xmm0 without crossing into legacy SSE with live YMM registers.
+  Validate each right leaf before recursing so failure emits nothing. }
+function TEmitter.VecSumChainX(E: PExpr): Boolean;
+var
+  leaf: PExpr;
+  r, dest: string;
+  wide: Boolean;
+begin
+  Result := False;
+  if (E = nil) or (E^.Typ <> TySingle) then Exit;
+  leaf := E;
+  if (E^.Kind = ekBin) and (E^.Bin = boAdd) then leaf := E^.R;
+  if not VecRed(leaf) or (leaf^.Name <> 'rt_vsumf32') then Exit;
+  r := VecPReg(leaf^.Args[0], 0, 3);
+  if r = '' then Exit;
+  dest := '%xmm0';
+  if leaf <> E then
+  begin
+    if not VecSumChainX(E^.L) then Exit;
+    dest := '%xmm2';
+  end;
+  wide := leaf^.Args[0]^.Typ = TyV256;
+  if wide then
+    Line('  vextracti128 $1, ' + VecPReg(leaf^.Args[0], 0, 1) + ', %xmm3');
+  VecSumPairsX(r, dest, wide);
+  if leaf <> E then Line('  vaddss %xmm2, %xmm0, %xmm0');
+  Result := True;
+end;
+
 { A reduction of the tree in xmm2 (and xmm3) into rax, in SSE2 or VEX. }
 procedure TEmitter.VecReduceX(const Op: string; Sz: LongInt; Vex: Boolean);
 var
@@ -27519,6 +27746,21 @@ begin
     v := 'v'
   else
     v := '';
+  if Op = 'sumf32' then
+  begin
+    if Vex then
+      VecSumPairsX('%xmm2', '%xmm2', Sz = 32)
+    else
+    begin
+      if Sz = 32 then Line('  addps %xmm3, %xmm2');
+      Line('  pshufd $177, %xmm2, %xmm3');
+      Line('  addps %xmm3, %xmm2');
+      Line('  pshufd $170, %xmm2, %xmm3');
+      Line('  addss %xmm3, %xmm2');
+    end;
+    Line('  ' + v + 'movd %xmm2, %eax');
+    Exit;
+  end;
   Line('  xorl %eax, %eax');
   if Op = 'sumu8' then
   begin
@@ -27573,7 +27815,7 @@ end;
   half) or ymm2: into a promoted variable's register, stored at Dest (in
   place for a variable, else at the address the first phase pushed or
   that is computed now) or at the scratch slot Off, or reduced into rax
-  for VMoveMask8, VSumU8, VSumS32 and VSum64. Inside AVX2's copy of a
+  for VMoveMask8 and the sums. Inside AVX2's copy of a
   region nothing zeroes the upper halves: promoted V256s live there. }
 procedure TEmitter.VecSinkX(E, Dest: PExpr; Off, Sz, Mode: LongInt);
 var
@@ -27694,6 +27936,14 @@ begin
     Exit;
   end;
   op := Copy(E^.Name, 5, Length(E^.Name) - 4);
+  if op = 'sumf32' then
+  begin
+    if Sz = 32 then Line('  fadd v16.4s, v16.4s, v17.4s');
+    Line('  faddp v16.4s, v16.4s, v16.4s');
+    Line('  faddp s16, v16.2s');
+    Line('  fmov w0, s16');
+    Exit;
+  end;
   Line('  mov x0, #0');
   for h := 0 to Sz div 16 - 1 do
   begin
@@ -27741,7 +27991,7 @@ end;
 
 { E worked out and stored at Dest (a place), or in a scratch slot whose
   address is the value (rax, x0) when Dest is nil; or, for a word that
-  gives an Integer, reduced into rax or x0. A statement whose operands
+  gives a scalar, reduced into rax or x0. A statement whose operands
   call nothing has no first phase (1.0.128): each operand is computed
   where it is loaded. amd64 tries AVX2 for a V256, then SSSE3 for a tree
   that shuffles, then SSE2; in a region's copy for AVX2 or SSE2 it takes
@@ -27792,10 +28042,13 @@ begin
   FVecRootDone := False;
   if FArm then
   begin
-    VecTreeA(vroot, 0, 0);
-    if sz = 32 then
-      VecTreeA(vroot, 1, 1);
-    VecSinkA(E, Dest, off, sz);
+    if not VecFmaLaneA(vroot, Dest) then
+    begin
+      VecTreeA(vroot, 0, 0);
+      if sz = 32 then
+        VecTreeA(vroot, 1, 1);
+      VecSinkA(E, Dest, off, sz);
+    end;
     if n > 0 then
       Line('  add sp, sp, #' + IntToStr(16 * n));
     if (Dest = nil) and VecOp(E) then
@@ -27914,7 +28167,7 @@ begin
     else
       t := E^.Args[0];
     m := VBase(t, 0) + 4;
-    if FTypes[t^.Typ].Size = 32 then
+    if (FTypes[t^.Typ].Size = 32) and (FArm or not HasFeat(13)) then
       Inc(m);
     if m > Need then
       Need := m;
@@ -28116,6 +28369,9 @@ begin
         FVCand[j] := t;
       end;
   avail := 8;
+  { A shallow tree ends at v23. Keep v30/v31 free for runtime copies.
+    A deeper tree keeps the original eight-register budget. }
+  if FArm and (need <= 7) then avail := 14;
   if (not FArm) and (13 - need < avail) then
     avail := 13 - need;
   used := 0;
@@ -28127,7 +28383,8 @@ begin
   begin
     if FVCand[i].Bad or (FVCand[i].Refs < 2) then
       Continue;
-    if FVCand[i].Typ = TyV256 then
+    { Only a split V256 needs two physical registers. }
+    if (FVCand[i].Typ = TyV256) and (FArm or not HasFeat(13)) then
       cost := 2
     else
       cost := 1;
@@ -28136,6 +28393,11 @@ begin
     t := FVCand[i];
     if FArm then
     begin
+      if nx + cost > 16 then
+      begin
+        if nx < 24 then nx := 24;
+        if nx + cost > 30 then Continue;
+      end;
       t.R0 := nx;
       if cost = 2 then
         t.R1 := nx + 1

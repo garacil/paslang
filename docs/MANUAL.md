@@ -2330,18 +2330,48 @@ p[i] := VMaxU8(p[i], w);                      { 16 bytes at a time }
 | `VZipLo8`…`VZipLo64`, `VZipHi8`…`VZipHi64` | all | the low (high) lanes of a and b one after the other: a0 b0 a1 b1…; with `VSplat8(0)` as b, bytes widened to words |
 | `VPackU16`, `VPackS16`, `VPackS32` | 16, 32 | a's lanes then b's, each held to the half-width lane: Word to Byte unsigned, to Int8, Int32 to Int16 |
 | `VAddF32` `VSubF32` `VMulF32` `VDivF32`, the same for `F64` | Single, Double | IEEE arithmetic, rounded to nearest |
+| `VFmaF32(a, b, c)`, `VFmaF64(a, b, c)` | Single, Double | a times b plus c in each lane. The target determines the rounding as described below. |
 | `VMinF32` `VMaxF32` (and `F64`) | Single, Double | a < b ? a : b and a > b ? a : b: b when either is a NaN, as x86 has it, on both machines |
 | `VCmpEqF32` `VCmpLtF32` `VCmpLeF32` (and `F64`) | Single, Double | a mask; false where a NaN is |
 | `VSqrtF32`, `VSqrtF64`, `VCvtS32F32` | Single, Double | the square root; Int32 lanes to Single |
 | `VSplatF32(x)`, `VSplatF64(x)` | Single, Double | x in every lane |
 | `VMoveMask8(v)` | 8 | an `Integer`: bit i the top bit of byte i (16 bits, 32 for a V256) |
 | `VSumU8(v)`, `VSumS32(v)`, `VSum64(v)` | 8, 32, 64 | an `Integer`: the sum of the lanes, unsigned bytes, signed Int32 (exact), 64 bits (wrapping) |
+| `VSumF32(v)` | Single | one `Single` from four or eight lanes, in the order below |
 
-The two operands of a word are vectors of one width; a V256 is two
-halves of 128 bits to every word, as AVX2's instructions are:
-`VShuffle8`, the zips and the packs work in each half. A new NaN's
-sign and bits are the machine's (amd64 makes a negative one); the rest
-is the same on both. A comparison's mask goes on into `VSelect`, `VAnd`,
+All vector operands of a word have the same width. `VShuffle8`, the zips
+and the packs work within each 128-bit half. The sign and payload of a
+NaN depend on the machine.
+
+`VFmaF32` and `VFmaF64` round once on arm64 (including `-cpu base`) and
+on amd64 targets with FMA3, including `-cpu zen1` and `-cpu v3`. On amd64
+without FMA, including `-cpu base` or `-cpu avx2` alone, the compiler
+emits a multiply followed by an add. This rounds twice, first the
+product and then the sum, in the lane type. The product can overflow
+before cancellation. The choice is made at compile time. Scalar `Fma`
+always rounds once, even on the base processor.
+
+For `VSumF32`, number lanes from zero in memory order. For a V128,
+let `p[i] = v[i]`. For a V256, first form `p[i] = v[i] + v[i+4]`
+for i from 0 to 3. The result is `(p[0] + p[1]) + (p[2] + p[3])`.
+Each addition rounds to Single. For example, the eight lanes
+`[1e20, 1, 2, 3, -1e20, 4, 5, 6]` give 21. A left-to-right sum or
+adding the totals of two independent halves can give a different result.
+
+For a row of eight outputs, keep the accumulator in a V256. Here
+`x` points to V256 values and `w` to Single weights.
+
+```
+acc := VSplatF32(0);
+for k := 0 to n - 1 do
+  acc := VFmaF32(x[k], VSplatF32(w[k]), acc);
+s := VSumF32(acc);
+```
+
+Omit the last line to keep all eight outputs. The example in
+`scripts/bench/vfma/tile.paslang` reuses each input for six rows.
+
+A comparison's mask goes on into `VSelect`, `VAnd`,
 a view or `VMoveMask8`:
 
 ```
@@ -6191,6 +6221,20 @@ runs independently of `spin`. A 1500 µs budget gives no guarantee about
 handoff time. If the read is inside the loop, the blocked body keeps its
 slot until it resumes. With `chunk`, other workers can claim unstarted
 chunks in the meantime.
+
+In a server, each request can run its own `parallel for ... workers 2`
+inside a pasroutine. Give each request its own output and scratch
+buffers. Two teams can both have a worker numbered zero. The caller
+runs slot zero and at most one helper joins it. The limit applies to
+one loop. Bound active requests separately if needed. Start with
+`spin 0` under contention and measure latency. A competing team uses
+ordinary short-lived pasroutines without spinning.
+
+A Pascal loop using vector words alone remains eligible for signal
+preemption under the conditions in §19. The runtime saves the vector
+registers. The 64 KiB limit in §19 bounds work in specific uninterrupted
+assembly kernels. It imposes no size limit on a Pascal loop or its
+input array. An inline `asm` block runs to completion.
 
 Negative options and an interval too large to represent in nanoseconds
 raise an exception. With one worker the caller runs the complete range.
