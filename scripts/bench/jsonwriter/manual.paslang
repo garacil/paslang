@@ -1,0 +1,220 @@
+// Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+program manual;
+uses paslib;
+var
+  keys, vals: array of string;
+  nested: Boolean;
+  rounds, r, i, start, elapsed, hash: Integer;
+  s: string;
+
+{ The error path computes the same JSON Pointer as the library. }
+procedure BadValue(Index: Integer);
+var
+  path, key: string;
+  j: Integer;
+begin
+  if nested then
+    if Index < 6 then path := '/source' else path := '/target';
+  path := path + '/';
+  key := keys[Index];
+  for j := 1 to Length(key) do
+    case key[j] of
+      '~': path := path + '~0';
+      '/': path := path + '~1';
+    else
+      path := path + key[j];
+    end;
+  raise EJsonError.Create(jeEncoding, -1, 0, 0, path, path, 'invalid I-JSON string');
+end;
+
+function Specials(V: Integer): Integer; inline;
+begin
+  Result := V or (V - $2020202020202020) or
+    ((V xor $2222222222222222) - $0101010101010101) or
+    ((V xor $5C5C5C5C5C5C5C5C) - $0101010101010101);
+end;
+
+{ Scan eight bytes at a time, then handle the tail and escapes.
+  Record whether writing the string requires more than one copy. }
+function Measure(const X: string; Index: Integer): Integer;
+var
+  p: PByte;
+  n, k, v, c: Integer;
+  nonascii: Boolean;
+begin
+  p := PByte(Pointer(X));
+  n := Length(X);
+  Result := n;
+  if (n >= 8) and (n <= 16) then
+  begin
+    v := Specials(PInt64(p)^) or Specials(PInt64(@p[n-8])^);
+    if (v and Int64($8080808080808080)) = 0 then Exit;
+  end
+  else if (n >= 4) and (n < 8) then
+  begin
+    v := Integer(PUInt32(p)^) or (Integer(PUInt32(@p[n-4])^) shl 32);
+    if (Specials(v) and Int64($8080808080808080)) = 0 then Exit;
+  end;
+  k := 0;
+  nonascii := False;
+  while k < n do
+  begin
+    if n - k >= 8 then
+    begin
+      v := PInt64(@p[k])^;
+      if (Specials(v) and Int64($8080808080808080)) = 0 then
+      begin
+        k := k + 8;
+        Continue;
+      end;
+    end;
+    c := p[k];
+    if c >= 128 then nonascii := True
+    else if (c = 34) or (c = 92) or (c = 8) or (c = 9) or (c = 10) or (c = 12) or (c = 13) then
+      Inc(Result)
+    else if c < 32 then
+      Result := Result + 5;
+    Inc(k);
+  end;
+  if nonascii and (PasUtf8Valid(p, n, True) >= 0) then
+  begin
+    if Index >= 0 then BadValue(Index);
+    raise EJsonError.Create(jeEncoding, -1, 0, 0, '', '', 'invalid I-JSON name');
+  end;
+end;
+
+procedure Put(var D: PByte; const X: string; Size: Integer);
+const hexDigits = '0123456789abcdef';
+var
+  k, c: Integer;
+begin
+  D^ := 34;
+  Inc(D);
+  if Size = Length(X) then
+  begin
+    if Size > 0 then Move(X[1], D^, Size);
+    D := @D[Size];
+  end
+  else
+    for k := 1 to Length(X) do
+    begin
+      c := Ord(X[k]);
+      if (c < 32) or (c = 34) or (c = 92) then
+      begin
+        D^ := 92;
+        Inc(D);
+        case c of
+          8: c := 98;
+          9: c := 116;
+          10: c := 110;
+          12: c := 102;
+          13: c := 114;
+          34, 92: ;
+        else
+          D[0] := 117;
+          D[1] := 48;
+          D[2] := 48;
+          D[3] := Byte(Ord(hexDigits[1 + c div 16]));
+          D := @D[4];
+          c := Ord(hexDigits[1 + c mod 16]);
+        end;
+      end;
+      D^ := Byte(c);
+      Inc(D);
+    end;
+  D^ := 34;
+  Inc(D);
+end;
+
+procedure Encode(shift: Integer);
+var
+  n, i, j, first, len, bit, seen: Integer;
+  kl, vl: array[0..11] of Integer;
+  p: PByte;
+begin
+  { Braces, LF, 11 commas and 12 sets of quotes and colons. }
+  n := 3 + 11 + 12 * 5;
+  if nested then n := n + 22;
+  first := 0;
+  seen := 0;
+  for i := 0 to 11 do
+  begin
+    if nested and (i = 6) then
+    begin
+      first := 6;
+      seen := 0;
+    end;
+    len := Length(keys[i]);
+    if len = 0 then bit := 1
+    else bit := Int64(1) shl ((len*9 + Ord(keys[i][len div 2 + 1]) + Ord(keys[i][len])) and 63);
+    if (seen and bit) <> 0 then
+      for j := first to i - 1 do
+        if (Length(keys[j]) = len) and
+          ((len = 0) or (CompareByte(keys[i][1], keys[j][1], len) = 0)) then
+          raise EJsonError.Create(jeDuplicate, -1, 0, 0, '', '', 'duplicate name ' + keys[i]);
+    seen := seen or bit;
+    kl[i] := Measure(keys[i], -1);
+    vl[i] := Measure(vals[shift + i], i);
+    n := n + kl[i] + vl[i];
+  end;
+  SetLength(s, n);
+  p := PByte(Pointer(s));
+  p^ := 123;
+  Inc(p);
+  for i := 0 to 11 do
+  begin
+    if nested and (i = 6) then
+    begin
+      p^ := 125;
+      Inc(p);
+    end;
+    if i > 0 then
+    begin
+      p^ := 44;
+      Inc(p);
+    end;
+    if nested and ((i = 0) or (i = 6)) then
+    begin
+      if i = 0 then Put(p, 'source', 6) else Put(p, 'target', 6);
+      p[0] := 58;
+      p[1] := 123;
+      p := @p[2];
+    end;
+    Put(p, keys[i], kl[i]);
+    p^ := 58;
+    Inc(p);
+    Put(p, vals[i + shift], vl[i]);
+  end;
+  if nested then
+  begin
+    p^ := 125;
+    Inc(p);
+  end;
+  p[0] := 125;
+  p[1] := 10;
+end;
+
+begin
+  if ParamCount <> 26 then Halt(2);
+  Val(ParamStr(1), rounds, i);
+  if i <> 0 then Halt(2);
+  nested := ParamStr(2) = 'nested';
+  SetLength(keys, 12);
+  SetLength(vals, 24);
+  for i := 0 to 11 do
+  begin
+    keys[i] := ParamStr(3 + 2*i);
+    vals[i] := ParamStr(4 + 2*i);
+    vals[i + 12] := vals[i];
+  end;
+  start := Nanotime;
+  for r := 0 to rounds-1 do
+  begin
+    Encode(r mod 12);
+    hash := hash + Length(s) + Ord(s[1+(r and 255)]);
+    if rounds <= 12 then Write(s);
+  end;
+  elapsed := Nanotime-start;
+  WriteLn(hash,' ',elapsed);
+end.

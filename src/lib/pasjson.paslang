@@ -220,7 +220,7 @@ type
     Count: Integer;     { the members or elements written }
     Obj: Boolean;
     NameP: Pointer;     { the last member's name as it was written, "name": }
-    NameN: Integer;
+    NameN: Integer;     { length, or -(offset + 1) in a memory writer }
   end;
   PJsonOutLevel = ^TJsonOutLevel;
   TJsonOut = record
@@ -337,7 +337,7 @@ type
     NN: Integer;
     Names: array of string;
     Tab: array of Integer;
-    Lit: string;        { a writer's: the last name as written, "name": }
+    LitCap: Integer;    { a stream writer's scratch space at NameP }
     NMark: Integer;     { a reader's: where its names begin in FNRef (P211) }
     Seen: Int64;        { a reader's: a bit of each of its names (P211) }
   end;
@@ -458,7 +458,7 @@ type
     FFd: Integer;
     FSink: TJsonSink;
     FOut: TJsonOut;
-    FTmp: TJsonOut;           { a value written for Canonical }
+    FTmp: PJsonOut;           { allocated only for a typed Canonical value }
     FOpts: TJsonOptions;
     FSeq, FBuffered: Boolean;
     FMs: Integer;
@@ -468,14 +468,13 @@ type
     FLv: array of TJsonLevel;
     FMarkN, FMarkDepth, FMarkCount: Integer;
     FMarkNamed: Boolean;
-    FWRef: array of Int64;    { the open objects' names Token wrote: address and length (P211) }
+    FWRef: array of Int64;    { unescaped names in the output, byte offset and length }
     FWRefTop: Integer;
-    FWBase: PByte;            { the text's address the pairs were made at }
-    FPlain: Boolean;          { memory, no Indent, EscapeHtml, Canonical or Seq: Token's own way (P211) }
-    procedure WRebase;
+    FPlain: Boolean;          { memory, no Indent, EscapeHtml, Canonical or Seq }
     procedure Replain;
     procedure SetSeq(V: Boolean);
     procedure SlowWNames(D: Integer);
+    procedure SlowName(const S: string);
     procedure Enter;
     procedure Leave;
     procedure SetOptions(const O: TJsonOptions);
@@ -494,6 +493,7 @@ type
     procedure EndObject;
     procedure EndArray;
     procedure Name(const S: string);
+    procedure Members(const Keys, Values: array of string);
     procedure Add(const S: string); overload;
     procedure Add(V: Integer); overload;
     procedure Add(V: Double); overload;
@@ -504,6 +504,7 @@ type
     { the reader's last token written as it was read (P211) }
     procedure Token(R: TJsonReader);
     procedure Flush;
+    procedure TakeText(var Dest: string);
     function Text: string;
     function Depth: Integer;
     function Offset: Integer;
@@ -6918,7 +6919,7 @@ begin
   W.MaxDepth := Opts.MaxDepth;
   if W.MaxDepth <= 0 then
     W.MaxDepth := JsonDepthMax;
-  SetLength(W.Lv, 16);
+  SetLength(W.Lv, 6);
 end;
 
 { The text written; in RFC 8785's form a second pass, a parse and the
@@ -6988,12 +6989,16 @@ begin
     n := W.Lv[d].NameN;
     if n < 0 then
     begin
-      { a name a writer's Token wrote (P211): its "name": in the text,
-        a writer of memory's, which keeps it }
+      { A memory writer keeps the literal in its buffer. An escaped
+        quote is part of the name. The colon follows the closing quote. }
       p := @PByte(Pointer(W.S))[-n - 1];
       n := 1;
       while p[n] <> 34 do
+      begin
+        if p[n] = 92 then
+          n := n + 1;
         n := n + 1;
+      end;
       n := n + 2;
     end;
     lit := '';
@@ -7608,12 +7613,13 @@ end;
 
 { A member's name the program gives as it runs, a map's key: quoted
   with its escapes, a name that is not UTF-8 refused as a string is. }
-procedure PasJsonOutNameStr(var W: TJsonOut; const S: string);
+function OutNameAt(var W: TJsonOut; const S: string): Integer;
 begin
   if W.Lv[W.Depth].Count > 0 then
     OutB(W, 44);
   if W.Indent <> '' then
     OutLine(W, W.Depth);
+  Result := W.N;
   OutStr(W, PByte(Pointer(S)), Length(S));
   OutB(W, 58);
   if W.Indent <> '' then
@@ -7622,6 +7628,11 @@ begin
   W.Lv[W.Depth].NameP := nil;
   W.Lv[W.Depth].NameN := 0;
   W.ValAt := W.N;
+end;
+
+procedure PasJsonOutNameStr(var W: TJsonOut; const S: string);
+begin
+  OutNameAt(W, S);
 end;
 
 { A map's integer key, as Go writes one: its decimal digits as the name. }
@@ -13741,7 +13752,7 @@ end;
 constructor TJsonWriter.Create;
 begin
   FOpts := JsonDefaults;
-  PasJsonOutInit(FOut, FOpts, 192);
+  PasJsonOutInit(FOut, FOpts, 384);
   Replain;
 end;
 
@@ -13964,7 +13975,7 @@ begin
 end;
 
 { A writer of memory's text so far, taken out: the writer starts again. }
-function TJsonWriter.Text: string;
+procedure TJsonWriter.TakeText(var Dest: string);
 begin
   Enter;
   try
@@ -13972,12 +13983,21 @@ begin
       WFail('Text is a writer of memory''s');
     if FOut.Depth > 0 then
       WFail('Text with an object or an array open');
-    Result := BytesStr(Pointer(FOut.S), FOut.N);
+    { SetLength detaches a shared string before any byte is changed. }
+    SetLength(Dest, FOut.N);
+    if FOut.N <> 0 then
+      Move(PByte(Pointer(FOut.S))^, PByte(Pointer(Dest))^, FOut.N);
     FBase := FBase + FOut.N;
     FOut.N := 0;
   finally
     Leave;
   end;
+end;
+
+function TJsonWriter.Text: string;
+begin
+  Result := '';
+  TakeText(Result);
 end;
 
 function TJsonWriter.Depth: Integer;
@@ -13991,10 +14011,58 @@ begin
   Result := FBase + FOut.N;
 end;
 
+{ A memory writer can commit a bracket directly once the depth and
+  parent are known to be legal. Token uses these same two paths. }
 procedure TJsonWriter.OpenLevel(Obj: Boolean);
 var
-  d: Integer;
+  d, at: Integer;
+  ol: PJsonOutLevel;
+  lw: PJsonLevel;
+  base: PByte;
 begin
+  d := FOut.Depth;
+  if FPlain and (FBusy = 0) and (d < FOut.MaxDepth) and
+      (d + 1 < Length(FLv)) and (d + 1 < Length(FOut.Lv)) and
+      (FOut.N + 2 <= Length(FOut.S)) and
+      ((d = 0) or FNamed or not FOut.Lv[d].Obj) then
+  begin
+    Enter;
+    base := PByte(Pointer(FOut.S));
+    at := FOut.N;
+    if d > 0 then
+    begin
+      if FNamed then
+        FNamed := False
+      else
+      begin
+        ol := @FOut.Lv[d];
+        if ol^.Count > 0 then
+        begin
+          base[at] := 44;
+          at := at + 1;
+        end;
+        ol^.Count := ol^.Count + 1;
+      end;
+    end;
+    if Obj then
+      base[at] := 123
+    else
+      base[at] := 91;
+    FOut.N := at + 1;
+    d := d + 1;
+    FOut.Depth := d;
+    ol := @FOut.Lv[d];
+    ol^.Count := 0;
+    ol^.Obj := Obj;
+    ol^.NameN := 0;
+    lw := @FLv[d];
+    lw^.Obj := Obj;
+    lw^.NN := 0;
+    lw^.NMark := FWRefTop;
+    lw^.Seen := 0;
+    Leave;
+    Exit;
+  end;
   Enter;
   try
     Mark;
@@ -14007,9 +14075,10 @@ begin
     end;
     d := FOut.Depth;
     if d >= Length(FLv) then
-      SetLength(FLv, d * 2 + 8);
+      SetLength(FLv, d * 2 + 2);
     FLv[d].Obj := Obj;
     FLv[d].NN := 0;
+    FLv[d].LitCap := 0;
     FLv[d].Tab := nil;
     FLv[d].NMark := FWRefTop;
     FLv[d].Seen := 0;
@@ -14019,7 +14088,39 @@ begin
 end;
 
 procedure TJsonWriter.CloseLevel(Obj: Boolean);
+var
+  d, at: Integer;
+  lw: PJsonLevel;
+  base: PByte;
 begin
+  d := FOut.Depth;
+  if FPlain and (FBusy = 0) and (d > 0) and (FOut.Lv[d].Obj = Obj)
+      and not FNamed and (FOut.N + 2 <= Length(FOut.S)) then
+  begin
+    Enter;
+    lw := @FLv[d];
+    if lw^.NN <> 0 then
+    begin
+      lw^.Names := nil;
+      lw^.Tab := nil;
+    end;
+    FWRefTop := lw^.NMark;
+    base := PByte(Pointer(FOut.S));
+    at := FOut.N;
+    if Obj then
+      base[at] := 125
+    else
+      base[at] := 93;
+    FOut.Depth := d - 1;
+    if d = 1 then
+    begin
+      base[at + 1] := 10;
+      at := at + 1;
+    end;
+    FOut.N := at + 1;
+    Leave;
+    Exit;
+  end;
   Enter;
   try
     if FOut.Depth = 0 then
@@ -14036,6 +14137,7 @@ begin
     FLv[FOut.Depth].Names := nil;
     FLv[FOut.Depth].Tab := nil;
     FWRefTop := FLv[FOut.Depth].NMark;
+    FOut.Lv[FOut.Depth].NameP := nil;
     PasJsonOutClose(FOut);
     ValueEnd;
   finally
@@ -14063,9 +14165,140 @@ begin
   CloseLevel(False);
 end;
 
+{ Copy into unused buffer space. Only the caller commits these bytes.
+  EscEndP's subtraction test, as in Go internal/runtime/maps/group.go
+  ctrlGroupMatchH2. Here a high bit in the input itself also requires
+  the general encoder, so all four tests can share the final mask.
+  A borrow can flag a neighbour only after a byte that already failed. }
+function QuoteBits(X: Int64): Int64; inline;
+begin
+  Result := X or (X - $2020202020202020) or
+    ((X xor $2222222222222222) - $0101010101010101) or
+    ((X xor $5C5C5C5C5C5C5C5C) - $0101010101010101);
+end;
+
+{ The first and last words can overlap. Both are entirely inside the
+  string, even when it ends at a page boundary. }
+function CopySimple(P, D: PByte; N: Integer): Boolean; inline;
+var
+  a, b, i: Int64;
+begin
+  if N > 8 then
+  begin
+    a := PInt64(P)^;
+    b := PInt64(@P[N - 8])^;
+    PInt64(D)^ := a;
+    PInt64(@D[N - 8])^ := b;
+    Result := ((QuoteBits(a) or QuoteBits(b)) and Int64($8080808080808080)) = 0;
+  end
+  else if N >= 4 then
+  begin
+    a := PUInt32(P)^;
+    b := PUInt32(@P[N - 4])^;
+    PUInt32(D)^ := UInt32(a);
+    PUInt32(@D[N - 4])^ := UInt32(b);
+    Result := (QuoteBits(a or (b shl 32)) and Int64($8080808080808080)) = 0;
+  end
+  else
+  begin
+    Result := True;
+    for i := 0 to N - 1 do
+    begin
+      a := P[i];
+      if (a < 32) or (a >= 128) or (a = 34) or (a = 92) then
+        Result := False;
+      D[i] := Byte(a);
+    end;
+  end;
+end;
+
+{ Like jsontext.encoderState.WriteToken, remember where the name was
+  written. Name and Token use the same namespace. The bit is only a
+  filter. Always check equal candidates against the bytes in the buffer. }
+function WriterBit(P: PByte; N: Integer): Int64; inline;
+begin
+  if N = 0 then
+    Result := 1
+  else
+    Result := Int64(1) shl ((9 * N + P[N shr 1] + P[N - 1]) and 63);
+end;
+
+function WriterSeen(Base: PByte; R: PInt64; Count: Integer; P: PByte; N: Integer): Boolean;
+begin
+  Result := True;
+  while Count > 0 do
+  begin
+    if (R[1] = N) and ((N = 0) or (CompareByte(Base[R[0]], P^, N) = 0)) then
+      Exit;
+    R := R + 2;
+    Count := Count - 1;
+  end;
+  Result := False;
+end;
+
 procedure TJsonWriter.Name(const S: string);
 var
+  d, n, at, top, bit: Integer;
+  p, base, source: PByte;
+  ol: PJsonOutLevel;
+  lw: PJsonLevel;
+  pair: PInt64;
+begin
+  d := FOut.Depth;
+  n := Length(S);
+  at := FOut.N;
+  if FPlain and (FBusy = 0) and (d > 0) and not FNamed and (n <= 16) and
+      (at + n + 4 <= Length(FOut.S)) then
+  begin
+    ol := @FOut.Lv[d];
+    lw := @FLv[d];
+    top := FWRefTop;
+    if ol^.Obj and (lw^.NN = 0) and (top - lw^.NMark < JsonLinear) then
+    begin
+      Enter;
+      base := PByte(Pointer(FOut.S));
+      source := PByte(Pointer(S));
+      if ol^.Count > 0 then
+      begin
+        base[at] := 44;
+        at := at + 1;
+      end;
+      p := @base[at + 1];
+      if CopySimple(source, p, n) then
+      begin
+        base[at] := 34;
+        p[n] := 34;
+        p[n + 1] := 58;
+        bit := WriterBit(source, n);
+        if ((lw^.Seen and bit) = 0) or not WriterSeen(base, @FWRef[2 * lw^.NMark],
+            top - lw^.NMark, source, n) then
+        begin
+          if 2 * top + 2 > Length(FWRef) then
+            SetLength(FWRef, 2 * Length(FWRef) + 64);
+          pair := @FWRef[2 * top];
+          pair[0] := at + 1;
+          pair[1] := n;
+          FWRefTop := top + 1;
+          lw^.Seen := lw^.Seen or bit;
+          FOut.N := at + n + 3;
+          ol^.Count := ol^.Count + 1;
+          ol^.NameN := -(at + 1);
+          FOut.ValAt := FOut.N;
+          FNamed := True;
+          Leave;
+          Exit;
+        end;
+      end;
+      Leave;
+    end;
+  end;
+  SlowName(S);
+end;
+
+procedure TJsonWriter.SlowName(const S: string);
+var
   d, k, m: Integer;
+  saved: PByte;
 begin
   Enter;
   try
@@ -14082,25 +14315,35 @@ begin
     if not NameInto(FLv[d], S) then
       raise EJsonError.Create(jeDuplicate, FBase + FOut.N, 0, 0, '', '',
         'duplicate object member name ' + GoQuoteStr(S));
-    k := FOut.N;
-    PasJsonOutNameStr(FOut, S);
-    { the name as written, "name":, kept for the pointer of an error in
-      its value, as an encoder's literal is }
-    while PByte(Pointer(FOut.S))[k] <> 34 do
-      k := k + 1;
-    m := FOut.ValAt;
-    while PByte(Pointer(FOut.S))[m - 1] <> 58 do
-      m := m - 1;
-    FLv[d].Lit := BytesStr(@PByte(Pointer(FOut.S))[k], m - k);
-    FOut.Lv[d].NameP := Pointer(FLv[d].Lit);
-    FOut.Lv[d].NameN := m - k;
+    saved := PByte(FOut.Lv[d].NameP);
+    k := OutNameAt(FOut, S);
+    if FKind = 0 then
+      FOut.Lv[d].NameN := -(k + 1)
+    else
+    begin
+      { A sink or descriptor can drain the buffer before an error. }
+      m := FOut.ValAt;
+      if Length(FOut.Indent) <> 0 then
+        m := m - 1;
+      { NameP owns the copy. Reuse it for successive names at this
+        depth until the object closes. OutNameAt cleared the old slot. }
+      if (saved = nil) or (m - k > FLv[d].LitCap) then
+      begin
+        saved := PByte(Pointer(BytesStr(@PByte(Pointer(FOut.S))[k], m - k)));
+        FLv[d].LitCap := m - k;
+      end
+      else
+        Move(PByte(Pointer(FOut.S))[k], saved^, m - k);
+      FOut.Lv[d].NameP := saved;
+      FOut.Lv[d].NameN := m - k;
+    end;
     FNamed := True;
   finally
     Leave;
   end;
 end;
 
-{ A scalar of Kind: 0 a string, 1 an integer, 2 a Double, 3 a Boolean,
+{ A scalar of Kind: 1 an integer, 2 a Double, 3 a Boolean,
   4 null, 5 a number's text, 6 a json; the value written or nothing. }
 procedure TJsonWriter.Scalar(Kind: Integer; const S: string; I: Integer; D: Double; J: json);
 var
@@ -14114,7 +14357,6 @@ begin
     try
       ValueStart;
       case Kind of
-        0: PasJsonOutStr(FOut, S);
         1: PasJsonOutInt(FOut, I, False);
         2: PasJsonOutF64(FOut, D, False);
         3: PasJsonOutBool(FOut, I <> 0);
@@ -14133,34 +14375,377 @@ begin
   end;
 end;
 
-procedure TJsonWriter.Add(const S: string);
-begin
-  Scalar(0, S, 0, 0, nil);
-end;
-
-{ The pairs of the names Token wrote made at the text's address again,
-  the text having moved as it grew. }
-procedure TJsonWriter.WRebase;
+{ A short value containing quotes or backslashes still fits in twice
+  its original size. Abandon the scratch bytes on any other exception. }
+function CopyQuoted(P, D: PByte; N: Integer): Integer;
 var
-  j: Integer;
-  dl: Int64;
+  k, i, c: Integer;
 begin
-  dl := Int64(PByte(Pointer(FOut.S))) - Int64(FWBase);
-  for j := 0 to FWRefTop - 1 do
-    FWRef[2 * j] := FWRef[2 * j] + dl;
-  FWBase := PByte(Pointer(FOut.S));
+  k := 0;
+  Result := -1;
+  for i := 0 to N - 1 do
+  begin
+    c := P[i];
+    if (c < 32) or (c >= 128) then
+      Exit;
+    if (c = 34) or (c = 92) then
+    begin
+      D[k] := 92;
+      k := k + 1;
+    end;
+    D[k] := Byte(c);
+    k := k + 1;
+  end;
+  Result := k;
 end;
 
-{ The names Token wrote in level D put among its names the slow way,
-  for a name written the slow way to be checked against them. }
+{ Write up to 64 pairs to scratch space. P points just beyond the
+  opening quote, Pair to the next (offset, length) slot. On success
+  advance both to the next pair, leaving a speculative trailing comma.
+  Stop before the first short or long field, escape, Unicode or possible
+  duplicate. Never add a bit for an unfinished pair.
+
+  Like Go internal/bytealg/indexbyte_amd64.s and indexbyte_arm64.s,
+  compare whole vectors and reduce the mask. Signed bytes below 32
+  include non-ASCII. The two loads can overlap but neither crosses a
+  string boundary. Repeat the low half after two four-byte loads.
+  The bit index must agree with WriterBit. Intel SDM vol. 2, PCMPEQB,
+  PCMPGTB, PMOVMSKB and BTS. ARM ARM C7, CMEQ, CMGT and UMAXV. }
+procedure MemberRun(Ks, Vs: Pointer; Base: PByte; var P: PByte; var Pair: PInt64;
+  var Seen, Left: Integer);
+begin
+{$ifdef CPU_AVX2}
+  asm amd64
+    vzeroupper
+  end;
+{$endif}
+  asm amd64 (ks: in rdi; vs: in rsi; left: inout rcx; p: inout rdx; pair: inout r9; base: in r10; seen: inout r11)
+    movl $0x20202020, %eax
+    movd %eax, %xmm8
+    pshufd $0, %xmm8, %xmm8
+    movl $0x22222222, %eax
+    movd %eax, %xmm9
+    pshufd $0, %xmm9, %xmm9
+    movl $0x5c5c5c5c, %eax
+    movd %eax, %xmm10
+    pshufd $0, %xmm10, %xmm10
+    .p2align 4
+    1:
+    movq 8(%rdi), %r12
+    movq 8(%rsi), %r13
+    movq (%rdi), %r15
+    movq (%rsi), %rbx
+    leaq -4(%r12), %rax
+    cmpq $12, %rax
+    ja 9f
+    leaq -4(%r13), %rax
+    cmpq $12, %rax
+    ja 9f
+    leaq 3(%rdx,%r12), %r8
+    cmpq $8, %r12
+    ja 2f
+    movd (%r15), %xmm0
+    movd -4(%r15,%r12), %xmm1
+    movd %xmm0, (%rdx)
+    movd %xmm1, -4(%rdx,%r12)
+    punpckldq %xmm1, %xmm0
+    punpcklqdq %xmm0, %xmm0
+    jmp 3f
+    2:
+    movq (%r15), %xmm0
+    movhps -8(%r15,%r12), %xmm0
+    movq %xmm0, (%rdx)
+    movhps %xmm0, -8(%rdx,%r12)
+    3:
+    movdqa %xmm8, %xmm1
+    pcmpgtb %xmm0, %xmm1
+    movdqa %xmm0, %xmm2
+    pcmpeqb %xmm9, %xmm2
+    pcmpeqb %xmm10, %xmm0
+    por %xmm2, %xmm1
+    por %xmm1, %xmm0
+    movdqa %xmm0, %xmm3
+    cmpq $8, %r13
+    ja 2f
+    movd (%rbx), %xmm0
+    movd -4(%rbx,%r13), %xmm1
+    movd %xmm0, (%r8)
+    movd %xmm1, -4(%r8,%r13)
+    punpckldq %xmm1, %xmm0
+    punpcklqdq %xmm0, %xmm0
+    jmp 3f
+    2:
+    movq (%rbx), %xmm0
+    movhps -8(%rbx,%r13), %xmm0
+    movq %xmm0, (%r8)
+    movhps %xmm0, -8(%r8,%r13)
+    3:
+    movdqa %xmm8, %xmm1
+    pcmpgtb %xmm0, %xmm1
+    movdqa %xmm0, %xmm2
+    pcmpeqb %xmm9, %xmm2
+    pcmpeqb %xmm10, %xmm0
+    por %xmm2, %xmm1
+    por %xmm1, %xmm0
+    por %xmm3, %xmm0
+    pmovmskb %xmm0, %eax
+    testl %eax, %eax
+    jnz 9f
+    movq %r12, %rax
+    shrq $1, %rax
+    movzbl (%r15,%rax), %eax
+    movzbl -1(%r15,%r12), %ebx
+    addl %ebx, %eax
+    leaq (%rax,%r12,8), %rax
+    addq %r12, %rax
+    btsq %rax, %r11
+    jc 9f
+    movq %rdx, %rax
+    subq %r10, %rax
+    movq %rax, (%r9)
+    movq %r12, 8(%r9)
+    movb $34, -1(%rdx)
+    movw $0x3a22, -3(%r8)
+    movb $34, -1(%r8)
+    movw $0x2c22, (%r8,%r13)
+    leaq 3(%r8,%r13), %rdx
+    addq $16, %rdi
+    addq $16, %rsi
+    addq $16, %r9
+    decq %rcx
+    jnz 1b
+    9:
+  end;
+  asm arm64 (ks: in x0; vs: in x1; left: inout x2; p: inout x3; pair: inout x4; base: in x5; seen: inout x6)
+    movi v16.16b, #32
+    movi v17.16b, #34
+    movi v18.16b, #92
+    mov w19, #0x3a22
+    mov w20, #0x2c22
+    mov x21, #1
+    .p2align 4
+    1:
+    ldp x7, x8, [x0], #16
+    ldp x9, x10, [x1], #16
+    sub x11, x8, #4
+    cmp x11, #12
+    b.hi 9f
+    sub x12, x10, #4
+    cmp x12, #12
+    b.hi 9f
+    add x13, x3, x8
+    add x13, x13, #3
+    cmp x8, #8
+    b.hi 2f
+    ldr w14, [x7]
+    ldr w15, [x7, x11]
+    str w14, [x3]
+    str w15, [x3, x11]
+    orr x14, x14, x15, lsl #32
+    dup v0.2d, x14
+    b 3f
+    2:
+    sub x11, x8, #8
+    ldr x14, [x7]
+    ldr x15, [x7, x11]
+    str x14, [x3]
+    str x15, [x3, x11]
+    dup v0.2d, x14
+    ins v0.d[1], x15
+    3:
+    cmgt v1.16b, v16.16b, v0.16b
+    cmeq v2.16b, v0.16b, v17.16b
+    cmeq v0.16b, v0.16b, v18.16b
+    orr v1.16b, v1.16b, v2.16b
+    orr v3.16b, v1.16b, v0.16b
+    cmp x10, #8
+    b.hi 2f
+    ldr w14, [x9]
+    ldr w15, [x9, x12]
+    str w14, [x13]
+    str w15, [x13, x12]
+    orr x14, x14, x15, lsl #32
+    dup v0.2d, x14
+    b 3f
+    2:
+    sub x12, x10, #8
+    ldr x14, [x9]
+    ldr x15, [x9, x12]
+    str x14, [x13]
+    str x15, [x13, x12]
+    dup v0.2d, x14
+    ins v0.d[1], x15
+    3:
+    cmgt v1.16b, v16.16b, v0.16b
+    cmeq v2.16b, v0.16b, v17.16b
+    cmeq v0.16b, v0.16b, v18.16b
+    orr v1.16b, v1.16b, v2.16b
+    orr v0.16b, v1.16b, v0.16b
+    orr v0.16b, v0.16b, v3.16b
+    umaxv b0, v0.16b
+    umov w11, v0.b[0]
+    cbnz w11, 9f
+    lsr x11, x8, #1
+    sub x12, x8, #1
+    ldrb w11, [x7, x11]
+    ldrb w12, [x7, x12]
+    add x11, x11, x12
+    add x11, x11, x8, lsl #3
+    add x11, x11, x8
+    lslv x11, x21, x11
+    tst x6, x11
+    b.ne 9f
+    orr x6, x6, x11
+    sub x11, x3, x5
+    stp x11, x8, [x4], #16
+    sturb w19, [x3, #-1]
+    sturh w19, [x13, #-3]
+    sturb w19, [x13, #-1]
+    strh w20, [x13, x10]
+    add x3, x13, x10
+    add x3, x3, #3
+    subs x2, x2, #1
+    b.ne 1b
+    9:
+  end;
+end;
+
+{ Equivalent to successive Name and Add calls. Commit only complete
+  pairs here. Replay the first exceptional pair through those calls,
+  so a rejected value leaves its name in place for a retry. }
+procedure TJsonWriter.Members(const Keys, Values: array of string);
+var
+  i, d, at, top, seen, first: Integer;
+  base, p: PByte;
+  lw: PJsonLevel;
+  ol: PJsonOutLevel;
+  pair: PInt64;
+  count, left: Integer;
+begin
+  if Length(Keys) <> Length(Values) then
+    WFail('different numbers of names and values');
+  i := 0;
+  d := FOut.Depth;
+  if FPlain and (FBusy = 0) and (d > 0) and not FNamed and (Length(Keys) > 0) then
+  begin
+    ol := @FOut.Lv[d];
+    lw := @FLv[d];
+    first := lw^.NMark;
+    top := FWRefTop;
+    if ol^.Obj and (lw^.NN = 0) and (Length(Keys) <= JsonLinear - (top - first)) then
+    begin
+      if 2 * (top + Length(Keys)) > Length(FWRef) then
+        SetLength(FWRef, (2 * (top + Length(Keys)) + 63) and -64);
+      count := Length(Keys);
+      { A comma, four quotes, a colon and two payloads of at most
+        sixteen bytes. Leave room for a speculative final comma. }
+      if FOut.N + 38 * count + 3 > Length(FOut.S) then
+        OutRoom(FOut, 38 * count + 3);
+      while i < Length(Keys) do
+      begin
+        Enter;
+        base := PByte(Pointer(FOut.S));
+        pair := @FWRef[2 * top];
+        seen := lw^.Seen;
+        at := FOut.N;
+        if top > first then
+        begin
+          base[at] := 44;
+          at := at + 1;
+        end;
+        p := @base[at + 1];
+        left := count;
+        MemberRun(@Keys[i], @Values[i], base, p, pair, seen, left);
+        count := count - left;
+        if count > 0 then
+        begin
+          FWRefTop := top + count;
+          lw^.Seen := seen;
+          ol^.Count := ol^.Count + count;
+          ol^.NameN := -pair[-2];
+          FOut.ValAt := pair[-2] + pair[-1] + 2;
+          FOut.N := Int64(p) - Int64(base) - 2;
+          i := i + count;
+        end;
+        Leave;
+        if left = 0 then
+          Exit;
+        Name(Keys[i]);
+        Add(Values[i]);
+        i := i + 1;
+        if lw^.NN <> 0 then
+          Break;
+        top := FWRefTop;
+        count := Length(Keys) - i;
+        if FOut.N + 38 * count + 3 > Length(FOut.S) then
+          Break;
+      end;
+    end;
+  end;
+  while i < Length(Keys) do
+  begin
+    Name(Keys[i]);
+    Add(Values[i]);
+    i := i + 1;
+  end;
+end;
+
+procedure TJsonWriter.Add(const S: string);
+var
+  n, at: Integer;
+  p: PByte;
+begin
+  n := Length(S);
+  at := FOut.N;
+  if FNamed and FPlain and (FBusy = 0) and (n <= 16) and
+      (at + n + 2 <= Length(FOut.S)) then
+  begin
+    Enter;
+    p := @PByte(Pointer(FOut.S))[at];
+    if not CopySimple(PByte(Pointer(S)), @p[1], n) then
+    begin
+      if at + n * 2 + 2 <= Length(FOut.S) then
+        n := CopyQuoted(PByte(Pointer(S)), @p[1], n)
+      else
+        n := -1;
+    end;
+    if n >= 0 then
+    begin
+      p[0] := 34;
+      p[n + 1] := 34;
+      FOut.N := at + n + 2;
+      FNamed := False;
+      Leave;
+      Exit;
+    end;
+    Leave;
+  end;
+  { Keep the string writer independent of the number parser, floating
+    point formatting and the full document encoder. }
+  Enter;
+  try
+    Mark;
+    try
+      ValueStart;
+      PasJsonOutStr(FOut, S);
+    except
+      Undo;
+      raise;
+    end;
+    ValueEnd;
+  finally
+    Leave;
+  end;
+end;
+
+{ Promote this object's names only when the general writer needs them.
+  The offsets stay valid when the buffer grows between calls. }
 procedure TJsonWriter.SlowWNames(D: Integer);
 var
   j: Integer;
 begin
-  if FWBase <> PByte(Pointer(FOut.S)) then
-    WRebase;
   for j := FLv[D].NMark to FWRefTop - 1 do
-    NameInto(FLv[D], BytesStr(PByte(FWRef[2 * j]), FWRef[2 * j + 1]));
+    NameInto(FLv[D], BytesStr(@PByte(Pointer(FOut.S))[FWRef[2 * j]], FWRef[2 * j + 1]));
   FWRefTop := FLv[D].NMark;
 end;
 
@@ -14170,7 +14755,7 @@ end;
   a text reader read in place with no escape goes out as its bytes, the
   reader having checked its grammar and its UTF-8, a name checked
   against its object's names in the text written by a word of bits and
-  in place (NameSeen), as the reader checks its own; anything else (a
+  in place (WriterSeen), as the reader checks its own; anything else (a
   token read the slow way, a string with escapes, a writer of a
   descriptor or a sink, Indent, EscapeHtml, Canonical, Seq, a twin)
   through Name or Add, which check it and say what is wrong. A level's
@@ -14185,88 +14770,6 @@ var
   lw: PJsonLevel;
   pw: PInt64;
 begin
-  d := FOut.Depth;
-  if (R.FLastTk >= jtkBeginObject) and FPlain and (FBusy = 0) then
-  begin
-    { a bracket of a writer of memory, as OpenLevel and CloseLevel write
-      it, the guard and the mark aside: what they would refuse they do
-      the slow way and say so }
-    if (R.FLastTk = jtkBeginObject) or (R.FLastTk = jtkBeginArray) then
-    begin
-      if (d + 1 < FOut.MaxDepth) and ((d = 0) or (not FOut.Lv[d].Obj) or FNamed) then
-      begin
-        k := 0;
-        if d > 0 then
-        begin
-          ol := @FOut.Lv[d];
-          if ol^.Obj then
-            FNamed := False
-          else
-          begin
-            if ol^.Count > 0 then
-              k := 1;
-            ol^.Count := ol^.Count + 1;
-          end;
-        end;
-        if FOut.N + 2 > Length(FOut.S) then
-          OutRoom(FOut, 2);
-        base := PByte(Pointer(FOut.S));
-        at := FOut.N;
-        if k = 1 then
-        begin
-          base[at] := 44;
-          at := at + 1;
-        end;
-        if R.FLastTk = jtkBeginObject then
-          base[at] := 123
-        else
-          base[at] := 91;
-        FOut.N := at + 1;
-        d := d + 1;
-        FOut.Depth := d;
-        if d >= Length(FOut.Lv) then
-          SetLength(FOut.Lv, Length(FOut.Lv) * 2);
-        ol := @FOut.Lv[d];
-        ol^.Count := 0;
-        ol^.Obj := R.FLastTk = jtkBeginObject;
-        ol^.NameP := nil;
-        ol^.NameN := 0;
-        if d >= Length(FLv) then
-          SetLength(FLv, d * 2 + 8);
-        lw := @FLv[d];
-        lw^.Obj := ol^.Obj;
-        lw^.NN := 0;
-        lw^.Tab := nil;
-        lw^.NMark := FWRefTop;
-        lw^.Seen := 0;
-        Exit;
-      end;
-    end
-    else if (d > 0) and (FOut.Lv[d].Obj = (R.FLastTk = jtkEndObject)) and not FNamed then
-    begin
-      lw := @FLv[d];
-      lw^.Names := nil;
-      lw^.Tab := nil;
-      FWRefTop := lw^.NMark;
-      if FOut.N + 2 > Length(FOut.S) then
-        OutRoom(FOut, 2);
-      base := PByte(Pointer(FOut.S));
-      at := FOut.N;
-      if R.FLastTk = jtkEndObject then
-        base[at] := 125
-      else
-        base[at] := 93;
-      at := at + 1;
-      FOut.Depth := d - 1;
-      if d = 1 then
-      begin
-        base[at] := 10;
-        at := at + 1;
-      end;
-      FOut.N := at;
-      Exit;
-    end;
-  end;
   { a scalar skips the case: brackets and the end alone are in it }
   if (R.FLastTk >= jtkBeginObject) or (R.FLastTk = jtkEnd) then
     case R.FLastTk of
@@ -14335,12 +14838,10 @@ begin
   len := R.FTB - R.FTA;
   if nm then
   begin
-    { a name: against the object's names Token wrote, by a bit of the
+    { a name: against the names in the buffer, by a bit of the
       level's word, then in place; a twin the slow way, which says so }
-    if FWBase <> PByte(Pointer(FOut.S)) then
-      WRebase;
-    w := Int64(1) shl ((9 * (len - 2) + p[1 + ((len - 2) shr 1)]) and 63);
-    if ((lw^.Seen and w) <> 0) and NameSeen(PInt64(@FWRef[2 * lw^.NMark]),
+    w := WriterBit(@p[1], len - 2);
+    if ((lw^.Seen and w) <> 0) and WriterSeen(PByte(Pointer(FOut.S)), @FWRef[2 * lw^.NMark],
       FWRefTop - lw^.NMark, @p[1], len - 2) then
     begin
       Name(R.AsString);
@@ -14352,8 +14853,6 @@ begin
     if FOut.N + k + len + 1 > Length(FOut.S) then
       OutRoom(FOut, k + len + 1);
     base := PByte(Pointer(FOut.S));
-    if FWBase <> base then
-      WRebase;
     at := FOut.N;
     if k = 1 then
     begin
@@ -14365,7 +14864,7 @@ begin
     if 2 * FWRefTop + 2 > Length(FWRef) then
       SetLength(FWRef, 2 * Length(FWRef) + 64);
     pw := @FWRef[2 * FWRefTop];
-    pw[0] := Int64(@base[at + 1]);
+    pw[0] := at + 1;
     pw[1] := len - 2;
     FWRefTop := FWRefTop + 1;
     lw^.Seen := lw^.Seen or w;
@@ -14463,8 +14962,9 @@ begin
   end;
   if W.FOpts.Canonical then
   begin
-    PasJsonOutInit(W.FTmp, W.FOpts, 256);
-    Result := @W.FTmp;
+    New(W.FTmp);
+    PasJsonOutInit(W.FTmp^, W.FOpts, 256);
+    Result := W.FTmp;
   end
   else
     Result := @W.FOut;
@@ -14478,11 +14978,11 @@ begin
     if W.FOpts.Canonical then
     begin
       try
-        t := PasJsonOutText(W.FTmp, W.FOpts);
-        W.FTmp := Default(TJsonOut);
+        t := PasJsonOutText(W.FTmp^, W.FOpts);
+        W.FTmp := nil;
         PasJsonOutRaw(W.FOut, t);
       except
-        W.FTmp := Default(TJsonOut);
+        W.FTmp := nil;
         W.Undo;
         raise;
       end;
@@ -14495,7 +14995,7 @@ end;
 
 procedure PasJsonWriteUndo(W: TJsonWriter);
 begin
-  W.FTmp := Default(TJsonOut);
+  W.FTmp := nil;
   W.Undo;
   W.Leave;
 end;

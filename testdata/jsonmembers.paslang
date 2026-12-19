@@ -1,0 +1,289 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+
+{ P638. A sequence writer takes the general path. Drop its record
+  separator to compare it byte for byte with the memory writer. }
+program jsonmembers;
+
+uses pasheap;
+
+procedure Check(Ok: Boolean; N: Integer);
+begin
+  if not Ok then
+  begin
+    WriteLn('failed ', N);
+    Halt(1);
+  end;
+end;
+
+function RepeatByte(C: Char; N: Integer): string;
+var i: Integer;
+begin
+  SetLength(Result, N);
+  for i := 1 to N do Result[i] := C;
+end;
+
+procedure Compare;
+var
+  a, b: TJsonWriter;
+  keys, vals: array of string;
+  saved, text, expect, x: string;
+  i, j, k, n: Integer;
+begin
+  a := JsonWriter;
+  b := JsonWriter;
+  b.Seq := True;
+  SetLength(keys, 5);
+  SetLength(vals, 5);
+  keys[0] := 'name';
+  keys[1] := 'same';
+  keys[2] := 'identifier';
+  keys[3] := 'slot';
+  keys[4] := 'last';
+  vals[0] := 'left';
+  vals[1] := 'right';
+  vals[2] := '0123456789abcdef';
+  vals[3] := 'x';
+  vals[4] := 'last';
+  for n := 0 to 20 do
+    for j := 0 to 20 do
+    begin
+      keys[2] := RepeatByte('k', n);
+      vals[2] := RepeatByte('v', j);
+      a.BeginObject;
+      a.Members(keys, vals);
+      a.EndObject;
+      saved := text;
+      a.TakeText(text);
+      if (n <> 0) or (j <> 0) then Check(saved = expect, 1);
+      b.BeginObject;
+      for i := 0 to 4 do
+      begin
+        b.Name(keys[i]);
+        b.Add(vals[i]);
+      end;
+      b.EndObject;
+      expect := Copy(b.Text, 2, Length(text) + 1);
+      Check(text = expect, 2);
+    end;
+
+  { Both halves of each overlapping load, including the last byte.
+    Every ASCII character and a valid multibyte string. }
+  for n := 4 to 16 do
+    for j := 1 to n do
+      for k := 0 to 128 do
+      begin
+        x := RepeatByte('x', n);
+        if k = 128 then x := 'café' else x[j] := Chr(k);
+        keys[2] := x;
+        vals[2] := x;
+        a.BeginObject;
+        a.Members(keys, vals);
+        a.EndObject;
+        a.TakeText(text);
+        b.BeginObject;
+        b.Members(keys, vals);
+        b.EndObject;
+        Check(b.Text = #30 + text, 3);
+      end;
+  a.TakeText(text);
+  Check(text = '', 4);
+end;
+
+procedure Errors;
+var
+  w: TJsonWriter;
+  r: TJsonReader;
+  keep, text: string;
+  offset, i: Integer;
+  keys, vals: array of string;
+  opts: TJsonOptions;
+begin
+  w := JsonWriter;
+  w.BeginObject;
+  w.Members(['name', 'same'], ['left', 'right']);
+  offset := w.Offset;
+  try
+    w.Members(['other'], []);
+    Halt(10);
+  except
+    on e: EJsonError do Check(e.Kind = jeSyntax, 11);
+  end;
+  Check(w.Offset = offset, 12);
+  try
+    w.Name('name');
+    Halt(13);
+  except
+    on e: EJsonError do Check((e.Kind = jeDuplicate) and (e.Offset = offset), 14);
+  end;
+  w.Name('parent/~');
+  w.BeginArray;
+  w.BeginObject;
+  try
+    w.Members(['fine', 'a"/~\z'], ['good', 'bad' + #255]);
+    Halt(15);
+  except
+    on e: EJsonError do Check((e.Kind = jeEncoding) and
+      (e.Path = '/parent~1~0/0/a"~1~0\z'), 16);
+  end;
+  w.Add('retry');
+  w.EndObject;
+  w.EndArray;
+  keep := 'unchanged';
+  try
+    w.TakeText(keep);
+    Halt(17);
+  except
+    on e: EJsonError do Check((e.Kind = jeSyntax) and (keep = 'unchanged'), 18);
+  end;
+  w.EndObject;
+  Check(w.Text = '{"name":"left","same":"right","parent/~":[{"fine":"good","a\"/~\\z":"retry"}]}'#10, 19);
+
+  { Growth at an inner level cannot invalidate a parent's name.
+    Mix the three entry points on both sides of a duplicate. }
+  r := JsonReader('"fromReader"');
+  Check(r.Next = jtkString, 20);
+  w.BeginObject;
+  w.Token(r);
+  w.Add(RepeatByte('a', 8192));
+  try
+    w.Members(['fromReader'], ['again']);
+    Halt(21);
+  except
+    on e: EJsonError do Check(e.Kind = jeDuplicate, 22);
+  end;
+  w.EndObject;
+  text := w.Text;
+  w.BeginObject;
+  w.Members(['fromReader'], ['text']);
+  try
+    w.Token(r);
+    Halt(23);
+  except
+    on e: EJsonError do Check(e.Kind = jeDuplicate, 24);
+  end;
+  w.EndObject;
+  w.TakeText(text);
+  Check(text = '{"fromReader":"text"}'#10, 25);
+  w.BeginObject;
+  w.Name('outer');
+  w.BeginObject;
+  SetLength(keys, 65);
+  SetLength(vals, 65);
+  for i := 0 to 64 do
+  begin
+    keys[i] := 'key' + Chr(48 + i div 10) + Chr(48 + i mod 10);
+    vals[i] := 'test';
+  end;
+  w.Members(keys[0..63], vals[0..63]);
+  w.Members(keys[64..64], vals[64..64]);
+  try
+    w.Name(keys[0]);
+    Halt(26);
+  except
+    on e: EJsonError do Check(e.Kind = jeDuplicate, 27);
+  end;
+  w.EndObject;
+  w.EndObject;
+  text := w.Text;
+  w.BeginObject;
+  try
+    w.Members(['first', 'second', 'first', 'fourth'], ['aaaa', 'bbbb', 'cccc', 'dddd']);
+    Halt(35);
+  except
+    on e: EJsonError do Check(e.Kind = jeDuplicate, 36);
+  end;
+  w.Members(['third'], ['eeee']);
+  w.EndObject;
+  w.TakeText(text);
+  keep := text;
+  w.BeginObject;
+  w.Members(['first', 'second', 'third'], ['1111', '2222', '3333']);
+  w.EndObject;
+  w.TakeText(text);
+  Check(keep = '{"first":"aaaa","second":"bbbb","third":"eeee"}'#10, 37);
+  Check(text = '{"first":"1111","second":"2222","third":"3333"}'#10, 38);
+  opts := JsonDefaults;
+  opts.MaxDepth := 1;
+  w.Options := opts;
+  w.BeginObject;
+  w.Name('key');
+  try
+    w.BeginArray;
+    Halt(28);
+  except
+    on e: EJsonError do Check((e.Kind = jeDepth) and (e.Path = '/key'), 29);
+  end;
+  w.Add('ok');
+  w.EndObject;
+  Check(w.Text = '{"key":"ok"}'#10, 30);
+end;
+
+var
+  wg: waitgroup;
+  sent: string;
+
+function Sink(const S: string): Boolean;
+begin
+  sent := sent + S;
+  Result := True;
+end;
+
+procedure Worker;
+var
+  w: TJsonWriter;
+  s: string;
+  i: Integer;
+begin
+  w := JsonWriter;
+  for i := 1 to 200 do
+  begin
+    w.BeginObject;
+    w.Members(['alpha', 'beta'], ['first', 'second']);
+    w.EndObject;
+    w.TakeText(s);
+    Check(s = '{"alpha":"first","beta":"second"}'#10, 31);
+  end;
+  wg.Done;
+end;
+
+var
+  i: Integer;
+  w: TJsonWriter;
+begin
+  Compare;
+  Errors;
+  w := JsonWriter(@Sink);
+  w.BeginObject;
+  w.Name('first long literal');
+  w.Add('before');
+  w.Name('path/~');
+  w.Flush;
+  GcCollect;
+  try
+    w.Add(#255 + 'bad');
+    Halt(32);
+  except
+    on e: EJsonError do Check((e.Kind = jeEncoding) and (e.Path = '/path~1~0'), 33);
+  end;
+  w.Add('ok');
+  w.EndObject;
+  Check(sent = '{"first long literal":"before","path/~":"ok"}'#10, 34);
+  w.BeginObject;
+  w.Name('again');
+  w.Flush;
+  GcCollect;
+  try
+    w.Add('bad' + #255);
+    Halt(39);
+  except
+    on e: EJsonError do Check(e.Path = '/again', 40);
+  end;
+  w.Add('valid');
+  w.EndObject;
+  wg.Add(4);
+  for i := 1 to 4 do pas Worker;
+  GcCollect;
+  wg.Wait;
+  WriteLn('ok jsonmembers');
+end.

@@ -7809,7 +7809,34 @@ JsonWrite(w, rec);            { the value and a line feed, out at once }
 | `JsonWrite(w, x)` | `x`, a `json` or a value of any type with a JSON form, written by its type's encoder straight into the writer's buffer: at the top level a value and a line feed, in a sequence (`w.Seq`) RS before it; inside an array the next element, inside an object the value of the name just written |
 | `w.Token(r)` | the token `r` read last, written as it was read, as Go's `Encoder.WriteToken` writes a `Decoder`'s token (1.1.280): `while r.Next <> jtkEnd do w.Token(r)` writes a text again a token at a time; a token `r` read in place goes out as its bytes, and a name twice in an object raises `jeDuplicate` |
 | `w.BeginObject`, `w.Name`, `w.Add`, `w.AddNull`, `w.AddNumber`, `w.EndArray`… | a value a token at a time, as `TJsonBuilder`'s words; a name twice in an object, a value with no name, a container closed by the other kind raise `EJsonError` and leave the writer as it was |
+| `w.Members(keys, values)` | write pairs from two arrays of strings in order, as successive calls to `w.Name(keys[i])` and `w.Add(values[i])` |
+| `w.TakeText(s)` | take the same bytes as `w.Text` into a string variable, reusing its storage when possible |
 | `w.Buffered`, `w.Flush`, `w.Ms`, `w.Options` | the bytes out at `Flush` or when the buffer is three quarters full, instead of after each value; a deadline for each write; the indent, `EscapeHtml` and `Canonical` of what comes next |
+
+A memory writer can produce many independent messages. Create it once,
+then repeat the following steps for each message.
+
+```pascal
+w.BeginObject;
+w.Members(['caller', 'callee'], [caller, callee]);
+w.Name('duration');
+w.Add(seconds);
+w.EndObject;
+w.TakeText(message);
+```
+
+`Members` requires equal lengths. A mismatch raises `jeSyntax` before
+writing anything. Two empty arrays do nothing. The writer checks each
+name against the whole current object, including names written through
+`Name` and `Token`. On error it keeps every successful token. After
+a duplicate name you can give another name. After an invalid string
+value the name still stands, so use `Add` to supply a corrected value.
+The same UTF-8 and I-JSON checks apply as for individual calls.
+
+`TakeText` requires a memory writer with all containers closed. It
+includes the final line feed and empties the buffer. A copy of the
+previous message keeps its bytes even if the new message has the same
+length. A failed call leaves the destination unchanged.
 
 A read that waits parks its routine and leaves the thread to the others,
 as any read of paslang's does; a reader of a regular file reads it
