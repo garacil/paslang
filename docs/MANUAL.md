@@ -5504,16 +5504,26 @@ paslang: uncaught raise in the main routine: EDeep, raised at line 33 of unit Ca
   called at line 49
 ```
 
-They are the calls still on the stack when the program ends. With no
-`try` on the way that is every call down to the raise. Where `finally`
-parts, or a handler that let the object by, have run, the frames below
-the outermost of them are gone, and the calls are those of its routine
-upward: in a program with no `try` of its own, the program's call into
-the library that raised and the calls above it. Sixteen are said at
-most, then `  ...`; the runtime's own code is passed by, and so is a
-routine put in line, which has no call. Nothing is kept when an object
-is raised, so a raise that is taken costs what it did
-(`testdata/units/callun`, and `callbad` for a frame that is none).
+The traceback lists calls still on the stack. A handler or a
+`finally` block may already have unwound some frames. The runtime
+skips its own frames and shows at most sixteen calls, then `  ...`.
+An inlined routine has no separate frame. A procedure that forwards
+global addresses can also return through the original caller's frame.
+
+For example, if the only statement in a parameterless procedure
+`Submit` is `Consume(@Buffer)` and `Buffer` is global, the compiler
+can jump straight to `Consume` after the stack check. If `Consume`
+raises, the traceback shows the raise and the call to `Submit`.
+The transfer inside `Submit` has no return address. This works across
+units. The addresses must fit in argument registers. A local buffer,
+a nested procedure or a pending `finally` keeps the ordinary call.
+Use `-debug` to retain each call site. The compiler also disables
+this optimization with `-checkptr`. Setting `-inline 0` alone still
+allows tail calls.
+
+The runtime collects the traceback only when reporting an uncaught
+exception. See `testdata/units/callun`, `callbad` and
+`testdata/statictail.paslang`.
 
 A failure of the runtime (an index out of range, a division by zero and
 the others of §19) is raised the same way when SysUtils is in the program
