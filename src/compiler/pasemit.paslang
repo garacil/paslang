@@ -1486,6 +1486,8 @@ type
     procedure EmitCopyForwardX86(const Op, LoopLabel: string);
     procedure EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; Backward: Boolean = False);
     procedure EmitMediumCopyX86;
+    procedure EmitRotStepX86(Width, Count: LongInt; const Index, StoreOp: string);
+    procedure EmitRotWordsX86;
     procedure EmitMemcpyX86;
     procedure EmitStreamArm;
     procedure EmitRuntime;
@@ -54541,6 +54543,134 @@ begin
   Line('  ret');
 end;
 
+procedure TEmitter.EmitRotStepX86(Width, Count: LongInt; const Index, StoreOp: string);
+var
+  i: LongInt;
+  load, reg, src, dst: string;
+begin
+  if Width = 32 then
+  begin
+    load := 'vmovdqu ';
+    reg := '%ymm';
+  end
+  else
+  begin
+    load := 'movdqu ';
+    reg := '%xmm';
+  end;
+  src := '(%rsi' + Index + '), ';
+  dst := '(%rdi' + Index + ')';
+  for i := 0 to Count - 1 do
+  begin
+    Line('  ' + load + IntToStr(i * Width) + src + reg + '2');
+    Line('  ' + load + IntToStr(i * Width + 8) + src + reg + '3');
+    if Width = 32 then
+    begin
+      Line('  vpsrlq %xmm0, %ymm2, %ymm2');
+      Line('  vpsllq %xmm1, %ymm3, %ymm3');
+      Line('  vpor %ymm3, %ymm2, %ymm2');
+    end
+    else
+    begin
+      Line('  psrlq %xmm0, %xmm2');
+      Line('  psllq %xmm1, %xmm3');
+      Line('  por %xmm3, %xmm2');
+    end;
+    Line('  ' + StoreOp + ' ' + reg + '2, ' + IntToStr(i * Width) + dst);
+  end;
+end;
+
+{ P862. PasRotMem supplies disjoint output and input, a shift in 0..7
+  and 1..8192 words with one extra readable word. Like rshVU in Go
+  math/big/arith_amd64.s, each result takes bits from two adjacent
+  words. Load both windows directly so even the last lane gets its
+  neighbour. Packed shifts by 64 give zero when the bit offset is zero.
+  Choose the width here because the installed pasheap unit is built
+  for the base processor. The leaf uses only caller-saved registers. }
+procedure TEmitter.EmitRotWordsX86;
+var
+  width: LongInt;
+  op, words: string;
+begin
+  if HasFeat(CpuFeatBit('avx2', False)) then
+  begin
+    width := 32;
+    op := 'v';
+  end
+  else
+  begin
+    width := 16;
+    op := '';
+  end;
+  words := IntToStr(4 * width div 8);
+  Line('.pushsection .text.rt_rotwords,"ax"');
+  Line('.globl rt_rotwords');
+  Line('rt_rotwords:');
+  Line('  movl %edx, %ecx');
+  Line('  cmpq $' + words + ', %r10');
+  Line('  jb .rot_scalar');
+  Line('  movl $64, %eax');
+  Line('  subl %ecx, %eax');
+  Line('  ' + op + 'movd %ecx, %xmm0');
+  Line('  ' + op + 'movd %eax, %xmm1');
+  { Keep short values in cache. For a large result (r8), stream the
+    aligned middle of each long run as in Go runtime/memmove_amd64.s.
+    rdx indexes the first full line, r10 the last possible 128 bytes.
+    A byte offset works because every output byte has the same shift.
+    After SFENCE the regular head and tail can overlap those lines.
+    Finish all stores before PasRotMem can switch workers. }
+  Line('  cmpq $2097152, %r8');
+  Line('  jb .rot_vec');
+  Line('  cmpq $512, %r10');
+  Line('  jb .rot_vec');
+  Line('  leaq -128(,%r10,8), %r10');
+  Line('  movl %edi, %edx');
+  Line('  negl %edx');
+  Line('  andl $63, %edx');
+  Line('  .p2align 5');
+  Line('.rot_stream:');
+  Line('  leaq 1024(%rdx), %rax');
+  Line('  cmpq %rax, %r10');
+  Line('  jb .rot_store');
+  Line('  prefetcht0 (%rsi,%rax)');
+  Line('  prefetcht0 64(%rsi,%rax)');
+  Line('.rot_store:');
+  EmitRotStepX86(width, 128 div width, ',%rdx', op + 'movntdq');
+  Line('  addq $128, %rdx');
+  Line('  cmpq %rdx, %r10');
+  Line('  jae .rot_stream');
+  Line('  sfence');
+  EmitRotStepX86(width, 64 div width, '', op + 'movdqu');
+  Line('  addq %r10, %rsi');
+  Line('  addq %r10, %rdi');
+  Line('  movl $16, %r10d');
+  Line('  .p2align 5');
+  Line('.rot_vec:');
+  EmitRotStepX86(width, 4, '', op + 'movdqu');
+  Line('  addq $' + IntToStr(4 * width) + ', %rsi');
+  Line('  addq $' + IntToStr(4 * width) + ', %rdi');
+  Line('  subq $' + words + ', %r10');
+  Line('  cmpq $' + words + ', %r10');
+  Line('  jae .rot_vec');
+  if width = 32 then
+    Line('  vzeroupper');
+  Line('  testq %r10, %r10');
+  Line('  jz .rot_done');
+  Line('  .p2align 4');
+  Line('.rot_scalar:');
+  Line('  movq (%rsi), %rax');
+  Line('  movq 8(%rsi), %r11');
+  Line('  shrdq %cl, %r11, %rax');
+  Line('  movq %rax, (%rdi)');
+  Line('  addq $8, %rsi');
+  Line('  addq $8, %rdi');
+  Line('  decq %r10');
+  Line('  jnz .rot_scalar');
+  Line('.rot_done:');
+  Line('  ret');
+  Line('.popsection');
+end;
+
 procedure TEmitter.EmitMemcpyX86;
 var
   wordBytes, pair, limit: LongInt;
@@ -57944,6 +58074,7 @@ begin
   Line('  leave');
   Line('  ret');
   Line('');
+  EmitRotWordsX86;
   EmitMemcpyX86;
   { rt_fillbig (P271): FillChar and a zero value past 256 KiB, rdi the
     bytes, rcx how many, al the byte; rep stosb a piece of 256 KiB at a

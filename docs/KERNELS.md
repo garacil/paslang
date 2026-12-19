@@ -169,6 +169,31 @@ generated code, frame descriptors, zeroed bytes and live vector lanes.
 [The comparison programs](../scripts/bench/noinit/README.md) exercise
 a borrowed address and a full overwrite.
 
+## Rotations and shifts of memory
+
+[`PasRotMem`](../src/lib/pasheap.paslang) finds the runs of complete
+words on both sides of a wrap or funnel. The output is disjoint from
+the inputs. Each run has at most 8,192 words and one more readable
+source word. A pair of loads eight bytes apart gives every lane its
+own neighbour. The two shifts combine the low and high bits without
+a serial carry chain. A left shift by 64 contributes zero.
+
+On amd64 the program emitter selects the width of `rt_rotwords` in
+[`EmitRotWordsX86`](../src/compiler/pasemit.paslang). The base loop
+uses SSE2 and the AVX2 loop (`-cpu v3` or `-cpu avx2`) processes four
+32-byte vectors per step. Results of at least 2 MiB use streaming
+stores for full cache lines in runs of at least 4 KiB. An SFENCE
+orders these stores before the ordinary edge stores and the next
+scheduler check. On arm64 both profiles use NEON USHL on signed
+counts and write 32 bytes per step. The portable bootstrap loop and
+the boundary reads in `RotGet` give the Pascal definitions.
+
+[`check_rotbounds.py`](../scripts/check_rotbounds.py) checks every
+output byte and Carry against the Python integer model with read-only
+inputs and guard pages. [The benchmark](../scripts/bench/rotation/README.md)
+measures two rotations on one CPU. The separate `kernslice` test
+requires three ticker wakes while both calls are active.
+
 ## Guarded first-byte tests in string arrays
 
 [`StringWalk` and `EmitStringWalk`](../src/compiler/pasemit.paslang)

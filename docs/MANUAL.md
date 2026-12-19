@@ -1647,10 +1647,14 @@ too, its address worked out once (`rclq $1` on `a[i]`). A loop that uses
 Carry keeps it in a register, as it keeps a variable, loaded when the
 loop starts and stored when it ends: a 256-bit number shifted a word at
 a time through Carry is `btl $0, %r10d`, `rclq $1, -32(%rbp,%r9,8)` and
-`setc %r10b` a word. A bigger value goes to the runtime (pasheap's
-`PasRotMem`) into a block of its own, which an assignment then copies:
-inside the value each 8 bytes of the result are two loads and a `shrdq`
-(an `ldp` and three shifts on arm64), its ends a word at a time.
+`setc %r10b` a word. For larger values, `PasRotMem` writes into a separate
+result block.
+The runtime combines adjacent words in parallel with SSE2 or AVX2
+on amd64 and NEON on arm64. It handles partial words, wraparound
+and the extra Carry bit at the boundaries. After at most 64 KiB of
+output it checks whether another routine needs to run. On amd64,
+large results can use streaming stores. The routine orders those
+stores before it can move to another worker.
 
 Measured on amd64 (ticks of the cycle counter): a CRC-8 about 100 a
 byte, bound by the `if Carry` branch the processor mispredicts; a

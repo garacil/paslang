@@ -8599,7 +8599,7 @@ end;
 function PasRotMem(Dst, Src, Src2, Bytes, KindC, N: Integer): Integer;
 var
   kind, c, nb, k, m, w, i, v, u, oa, ob, ring, fill: Integer;
-  a, b, qa, ra, qb, rb, q, lo, hi, nw, pd, pa: Integer;
+  a, b, qa, ra, qb, rb, q, lo, hi, loB, hiB, nw, pd, pa, shift: Integer;
 begin
   kind := KindC and 255;
   c := (KindC shr 8) and 1;
@@ -8723,26 +8723,35 @@ begin
     that stay the same from word to word; at its ends, RotGet. }
   RotSplit(oa, qa, ra);
   RotSplit(ob, qb, rb);
-  { The run of words whose read of a lies inside the value, 16 bytes of
-    it: one loop of the machine's own (1.0.130), two loads and a shrdq
-    on amd64, an ldp and three shifts on arm64. Nothing else can reach
-    such a word: b's offset is a's plus or minus the width (plus it and
-    1 through Carry), so b's read is then wholly past the end or wholly
-    below the start, its bits 0; the ring's bit is below a's first bit,
-    so its word reads a from below 0; and a word the sign's copies reach
-    reads a past the end. }
-  lo := 0;
-  if -qa > lo then
-    lo := -qa;
+  { A complete word and its neighbour must both be readable. The
+    two input intervals are disjoint in output bit coordinates, with
+    a one-bit gap through Carry. Neither the ring nor the sign fill
+    can reach a complete interior word. A right rotation can put
+    almost all of the input in the second interval. }
+  lo := -qa;
   hi := Bytes - 16 - qa;
   if Bytes - 8 < hi then
     hi := Bytes - 8;
+  loB := -qb;
+  hiB := Bytes - 16 - qb;
+  if Bytes - 8 < hiB then
+    hiB := Bytes - 8;
   w := 0;
   while w < Bytes do
   begin
     nw := 0;
     if (w >= lo) and (w <= hi) then
+    begin
       nw := (hi - w) div 8 + 1;
+      pa := a + w + qa;
+      shift := ra;
+    end
+    else if (b <> 0) and (w >= loB) and (w <= hiB) then
+    begin
+      nw := (hiB - w) div 8 + 1;
+      pa := b + w + qb;
+      shift := rb;
+    end;
     { at most 8192 words, 64 KiB, a run (P270): an asm block is not
       preempted, and this loop's head is where the routine can be
       stopped; the next pass goes on from where the run ended }
@@ -8751,25 +8760,41 @@ begin
     if nw > 0 then
     begin
       pd := Dst + w;
-      pa := a + w + qa;
-      asm amd64 (pd: in rdi; pa: in rsi; ra: in rdx; nw: in r10)
-        movl %edx, %ecx
+{$if PASLANG_FULLVERSION >= 1003190}
+      { As in Go math/big/arith_arm64.s rshVU, the carry comes from
+        the following word. USHL takes signed counts, so the pair
+        -shift and 64-shift also handles a zero shift. }
+      asm amd64 (pd: in rdi; pa: in rsi; shift: in rdx; nw: in r10; Bytes: in r8)
+        call rt_rotwords
+      end;
+      asm arm64 (pd: in x0; pa: in x1; shift: in x2; nw: in x3)
+        cmp x3, #4
+        b.lo 2f
+        neg x4, x2
+        dup v0.2d, x4
+        add x4, x4, #64
+        dup v1.2d, x4
+        add x5, x1, #8
       .p2align 5
       1:
-        movq (%rsi), %rax
-        movq 8(%rsi), %r11
-        shrdq %cl, %r11, %rax
-        movq %rax, (%rdi)
-        addq $8, %rsi
-        addq $8, %rdi
-        decq %r10
-        jnz 1b
-      end;
-      asm arm64 (pd: in x0; pa: in x1; ra: in x2; nw: in x3)
+        ldp q2, q3, [x1], #32
+        ldp q4, q5, [x5], #32
+        ushl v2.2d, v2.2d, v0.2d
+        ushl v3.2d, v3.2d, v0.2d
+        ushl v4.2d, v4.2d, v1.2d
+        ushl v5.2d, v5.2d, v1.2d
+        orr v2.16b, v2.16b, v4.16b
+        orr v3.16b, v3.16b, v5.16b
+        stp q2, q3, [x0], #32
+        sub x3, x3, #4
+        cmp x3, #4
+        b.hs 1b
+        cbz x3, 4f
+      2:
         mov x6, #63
         sub x7, x6, x2
       .p2align 5
-      1:
+      3:
         ldp x9, x10, [x1], #8
         lsr x9, x9, x2
         lsl x10, x10, #1
@@ -8777,8 +8802,19 @@ begin
         orr x9, x9, x10
         str x9, [x0], #8
         subs x3, x3, #1
-        b.ne 1b
+        b.ne 3b
+      4:
       end;
+{$else}
+      { Portable reference for a bootstrap compiler without rt_rotwords. }
+      for k := 0 to nw - 1 do
+      begin
+        v := PInt(pa + k * 8)^;
+        if shift <> 0 then
+          v := (v shr shift) or (PInt(pa + k * 8 + 8)^ shl (64 - shift));
+        PInt(pd + k * 8)^ := v;
+      end;
+{$endif}
       w := w + nw * 8;
       Continue;
     end;

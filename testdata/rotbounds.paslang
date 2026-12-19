@@ -1,0 +1,88 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program rotbounds;
+
+uses paslib, pasheap;
+
+const
+  Guard = 65536;
+  Capacity = 34 * Guard;
+
+var
+  MapNr, Protect, Unmap: Integer;
+  A, B, D: PByte;
+  Data: string;
+  Cases, Posn, N, Offset, Src, Dest, Got: Integer;
+  Header: array[0..4] of Integer;
+
+{ As in hashrange and Go syscall/zsysnum_linux_*.go, put an inaccessible
+  page on either side. Turn both inputs read-only before the first call. }
+function Buffer(Seed: Integer): PByte;
+var
+  base, i: Integer;
+begin
+  base := Syscall(MapNr, 0, Capacity + 2 * Guard, 0, 34, -1, 0);
+  if base < 0 then Halt(1);
+  Inc(base, Guard);
+  if Syscall(Protect, base, Capacity, 3) <> 0 then Halt(2);
+  Result := PByte(Pointer(base));
+  if Seed >= 0 then
+  begin
+    for i := 0 to Capacity - 1 do
+      Result[i] := Byte(i * 73 + (i shr 7) + Seed);
+    if Syscall(Protect, base, Capacity, 1) <> 0 then Halt(3);
+  end;
+end;
+
+procedure ReleaseBuffer(P: PByte);
+begin
+  if Syscall(Unmap, Integer(P) - Guard, Capacity + 2 * Guard) <> 0 then Halt(4);
+end;
+
+begin
+  if Amd64 = 1 then
+  begin
+    MapNr := 9; Protect := 10; Unmap := 11;
+  end
+  else
+  begin
+    MapNr := 222; Protect := 226; Unmap := 215;
+  end;
+  if not ReadFile(ParamStr(1), Data) then Halt(5);
+  A := Buffer(29);
+  B := Buffer(168);
+  D := Buffer(-1);
+  Posn := 1;
+  while Posn <= Length(Data) do
+  begin
+    if Length(Data) - Posn + 1 < SizeOf(Header) then Halt(6);
+    Move(Data[Posn], Header, SizeOf(Header));
+    Inc(Posn, SizeOf(Header));
+    N := Header[0];
+    if (N < 1) or (N > Capacity) or (Length(Data) - Posn + 1 < N) then Halt(7);
+    Offset := Capacity - N;
+    Src := 0;
+    Dest := 0;
+    if (Header[1] and 1) <> 0 then Src := Offset;
+    if (Header[1] and 2) <> 0 then Dest := Offset;
+    if Dest > 0 then D[Dest - 1] := 204;
+    if Dest < Offset then D[Dest + N] := 204;
+    FillChar(D[Dest], N, 204);
+    Got := PasRotMem(Integer(D) + Dest, Integer(A) + Src, Integer(B) + Src,
+                     N, Header[2], Header[3]);
+    if (Got <> Header[4]) or (CompareByte(D[Dest], Data[Posn], N) <> 0) then
+    begin
+      WriteLn('mismatch at case ', Cases, ' length ', N, ' kind ', Header[2],
+              ' count ', Header[3], ' edges ', Header[1]);
+      Halt(8);
+    end;
+    if (Dest > 0) and (D[Dest - 1] <> 204) then Halt(9);
+    if (Dest < Offset) and (D[Dest + N] <> 204) then Halt(10);
+    Inc(Posn, N);
+    Inc(Cases);
+  end;
+  ReleaseBuffer(A);
+  ReleaseBuffer(B);
+  ReleaseBuffer(D);
+  WriteLn(Cases);
+end.
