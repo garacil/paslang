@@ -160,28 +160,98 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-On December 16–18, 2026, paslang had the lowest median for serial array
-processing and four-worker string copies in the cases below. Go had the shortest
-wait for all 16 workers to start. Rust finished the dispatch with the least overhead
-and led both file read tests. The direct read medians for paslang and
-Rust differed by 0.25% and their interquartile ranges overlapped.
+On the Ryzen 9 5950X, Paslang wrote 200,000 flat JSON objects in
+**53.65 ms**, using **38% less time than Rust** and **80% less than Go**.
+With two nested groups the reductions were 13% and 73%. The Paslang
+process peaked at 504 KiB in both tests. The hand-written two-pass
+Paslang encoder used 464 KiB and took 136.66 and 147.28 ms.
 
-| Workload and unit | paslang | Go | Rust |
+Paslang also recorded the lowest median in all **96 short-copy layouts**
+in each of two runs. For an aligned 256-byte copy, the median fell from
+11.199 to 5.450 ns per pass. The loop writes the first source byte and
+reads the destination on every pass.
+
+#### Workloads where Paslang recorded the lowest median
+
+These December 18–19, 2026 measurements used Linux amd64, Go 1.27.5 and
+Rust 1.100.1. Each row identifies the compiler milestone measured.
+Times and peak resident memory come from separate runs. Where there were
+two launch orders the table gives the first. **Bold** marks the lowest
+median in each row. Small leads may fall within run-to-run variation.
+
+| Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| 65,536 arrays of 64 integers, private global pointer (P840), ms | 3.428 | 14.710 | 4.952 |
-| 512 retained strings of 65,539 bytes, 4 workers, host THP (P844), ms | 4.062 | 9.462 | 6.264 |
-| Same strings, transparent huge pages disabled (P844), ms | 5.819 | 10.633 | 6.189 |
-| 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | 90.324 |
-| Last of 16 workers to start (P810), µs | 0.920 | 0.630 | 1.120 |
-| Dispatch overhead through return (P810), µs | 1.332 | 61.283 | 1.272 |
-| Optional C call, compare 16 bytes (P823a), ns/call | 9.348 | 70.913 | 3.013 |
-| Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | 773.729 |
-| Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | 15.407 |
-| Checksum of 125 KiB of embedded text, 256 passes (P827), ms | 38.997 | 39.229 | 38.879 |
+| Flat JSON, native (P638), ms | **53.650** | 265.422 | 86.177 |
+| Nested JSON, native (P638), ms | **74.239** | 278.911 | 84.986 |
+| Flat JSON, native (P638), KiB | **504** | 2184 | 2452 |
+| Nested JSON, native (P638), KiB | **504** | 2192 | 2436 |
+| Mixed arguments, index (P860), ms | **11.538** | 22.372 | 13.571 |
+| Grouped arguments, index (P860), ms | **15.879** | 25.594 | 17.937 |
+| Odd arguments, index (P860), ms | **10.816** | 20.081 | 13.901 |
+| 1 byte (P856), ns/pass | **2.141** | 4.279 | 3.905 |
+| 128 bytes (P856), ns/pass | **4.285** | 11.026 | 11.022 |
+| 256 bytes (P856), ns/pass | **5.450** | 11.130 | 10.812 |
+| Zeroed local (P861), ns/call | **306.666** | 342.491 | 314.107 |
+| Scratch address (P861), ns/call | **3.274** | 342.692 | 13.030 |
+| Full overwrite (P861), ns/call | **618.483** | 998.137 | 632.158 |
+| Two 64 MiB rotations (P862), ms | **15.838** | 22.002 | 16.290 |
+| Two 192 MiB rotations (P862), ms | **43.148** | 65.287 | 49.373 |
+| 4 × 16 FMA, depth 2,304 (P864), ms | **46.181** | 101.647 | 46.593 |
 
-These are native Linux amd64 measurements on a 16-core Ryzen 9 5950X
-with Go 1.27.5 and Rust 1.100.1. Each row uses the paslang build for the
-named milestone. Lower is faster. Where a test ran in multiple series, the table shows
+The [JSON writers](scripts/bench/jsonwriter/README.md) rotate twelve string values and reject
+duplicate names, malformed UTF-8 and Unicode noncharacters. Each median
+covers 40 rounds. The argument tests scan an in-memory array one million
+times. The local arrays hold 32 KiB. Passing an address without reading
+the array and overwriting the whole array measure different work.
+
+The [4 × 16 vector loop](scripts/bench/convblock/README.md) performs 2,415,919,104 fused
+multiply-adds per run. Its lead over Rust at depth 2,304 is under 1%.
+At depth 576, Rust led with 46.230 ms against 47.641 for Paslang and
+102.775 for Go. In a separate test, forwarding a global address took
+1.801 ns in Paslang and 1.784 ns in Rust. The order reversed in the
+second series.
+
+#### Other workloads on the same processor
+
+The array tests process 65,536 arrays. All eight retained-string
+cases keep 512 copies alive until the workers finish. P812 uses
+a Paslang future, a Go goroutine and a fresh Rust OS thread for
+each task. A Rust thread pool would measure a different operation.
+
+The following measurements span December 16–18. Paslang led in the
+array and retained-string cases. Go started all 16 workers soonest.
+Rust finished the dispatch with the least overhead and led both read
+tests. The direct read medians for Paslang and Rust differed by 0.25%
+and their interquartile ranges overlapped.
+
+| Workload and unit | Paslang | Go | Rust |
+| --- | ---: | ---: | ---: |
+| Four integers per array, fill phase (P843), ms | **0.161** | 0.325 | 0.168 |
+| 64 integers per array, fill phase (P840), ms | **0.9504** | 5.6514 | 2.3936 |
+| 64 integers per array, shift and XOR phase (P840), ms | **0.6217** | 2.3959 | 0.8967 |
+| 64 integers per array, local pointer (P840), ms | **4.5939** | 10.7413 | 5.0883 |
+| 64 integers per array, private global pointer (P840), ms | **3.4276** | 14.7103 | 4.9522 |
+| 1 GiB through two 128 MiB buffers (P842), ms | **53.764** | 53.974 | 57.483 |
+| 1,024 bytes, one buffer pair (P848), ns/pass | **12.972** | 18.545 | 18.139 |
+| 64 KiB, one buffer pair (P848), ns/pass | **1241.736** | 1293.568 | 1265.132 |
+| 512 retained strings of 65,539 bytes, 4 workers, host THP (P844), ms | **4.062** | 9.462 | 6.264 |
+| Same strings, transparent huge pages disabled (P844), ms | **5.819** | 10.633 | 6.189 |
+| 65,539 bytes, 1 worker, THP host (P844), ms | **5.208** | 6.079 | 19.431 |
+| 65,539 bytes, 1 worker, THP off (P844), ms | **17.919** | 20.997 | 18.659 |
+| 65,535 bytes, 4 workers, THP host (P844), ms | **4.018** | 8.710 | 6.225 |
+| 65,535 bytes, 4 workers, THP off (P844), ms | **5.743** | 9.983 | 6.190 |
+| 65,535 bytes, 1 worker, THP host (P844), ms | **5.194** | 5.820 | 19.330 |
+| 65,535 bytes, 1 worker, THP off (P844), ms | **17.815** | 19.982 | 18.708 |
+| Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
+| 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | **90.324** |
+| Last of 16 workers to start (P810), µs | 0.920 | **0.630** | 1.120 |
+| Dispatch overhead through return (P810), µs | 1.332 | 61.283 | **1.272** |
+| Optional C call, compare 16 bytes (P823a), ns/call | 9.348 | 70.913 | **3.013** |
+| Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | **773.729** |
+| Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | **15.407** |
+| Checksum of 125 KiB of embedded text, 256 passes (P827), ms | 38.997 | 39.229 | **38.879** |
+
+Lower is faster. Where a test ran in multiple series, the table shows
 the first. The array and string tests include process startup and
 exit. The dispatch used 100 µs bodies, a 200 µs pause and a 1,500 µs
 spin budget. Dispatch overhead subtracts the duration of one body.
@@ -190,7 +260,7 @@ THP stands for transparent huge pages.
 The [embedded text test](scripts/bench/includetext/README.md) measured
 a checksum over 32,768,000 bytes. It excluded compilation and file I/O.
 Paslang took 0.30% more time than Rust and 0.59% less than Go.
-[More results, measurement methods, source revisions and CSV data](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X)
+[More results, measurement methods, source revisions, quartiles and CSV data](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X)
 
 ### Ryzen 7 4800H results
 
