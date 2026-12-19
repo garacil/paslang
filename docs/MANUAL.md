@@ -2371,6 +2371,21 @@ s := VSumF32(acc);
 Omit the last line to keep all eight outputs. The example in
 `scripts/bench/vfma/tile.paslang` reuses each input for six rows.
 
+For several rows, keep each partial sum in a local vector. Assign
+`VSplatF32(w[k])` to a local once and reuse it across columns. Write the
+results through typed pointers after the loop. The compiler can keep
+the sums in registers even when their final destination is indirect.
+Taking the address of an accumulator can prevent this optimization.
+
+The example in `scripts/bench/convblock/tile.paslang` computes four
+rows of sixteen outputs. For the other layout, `testdata/convwide.paslang`
+broadcasts three inputs across thirty-two output channels. With
+`-cpu zen1`, the latter loop uses twelve YMM accumulators, three
+broadcasts and one weight vector. Inspect the generated `.s` file to
+check the register assignment for a particular loop. Changing the
+layout must preserve the order of the additions if exact reproducibility
+is required.
+
 A comparison's mask goes on into `VSelect`, `VAnd`,
 a view or `VMoveMask8`:
 

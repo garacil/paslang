@@ -907,11 +907,15 @@ type
     procedure VScanTree(E: PExpr; Weight: LongInt);
     procedure VScanE(E: PExpr; Weight: LongInt);
     procedure VScanS(S: PStmt; Weight: LongInt);
+    function VecSmallExpr(E: PExpr): Boolean;
+    function VecSmallStmt(S: PStmt): Boolean;
+    function VecFullVar(E: PExpr): Boolean;
+    function VecFullStmt(S: PStmt): Boolean;
     procedure VecChoose(const L: TStmtArray; A, Z: SizeInt);
     procedure VecMove(I: SizeInt; Load: Boolean);
     procedure VecLoadAll;
-    procedure VecStoreAll(Spill: Boolean);
-    procedure VecRegionBody(const L: TStmtArray; A, Z: SizeInt);
+    procedure VecStoreAll(Spill, ToEnd: Boolean);
+    procedure VecRegionBody(const L: TStmtArray; A, Z: SizeInt; ToEnd: Boolean);
     function VecHasShuf(E: PExpr): Boolean;
     procedure VecSinkX(E, Dest: PExpr; Off, Sz, Mode: LongInt);
     procedure VecSinkA(E, Dest: PExpr; Off, Sz: LongInt);
@@ -26951,7 +26955,11 @@ var
   Vex: Boolean;
 begin
   Vex := (Mode = 1) or (Mode = 3);
-  if R + 4 > 13 - FVecTop then
+  { In a compact AVX2 region only loads, broadcasts and FMA use
+    temporaries. R names xmm/ymm(R+2). See VecSmallStmt. }
+  if ((FVecTop <= 8) and (R + 4 > 13 - FVecTop)) or
+    ((FVecTop > 8) and (FVecTop <= 11) and (R + 2 >= 16 - FVecTop)) or
+    ((FVecTop > 11) and ((R <> 0) or (FVecDestE = nil))) then
     Refuse(ToolText('a vector expression this deep needs more vector registers than there are: split it into two statements'));
   if not VecOp(E) then
   begin
@@ -27868,7 +27876,9 @@ begin
     end;
     if Mode = 1 then
     begin
-      Line('  vmovdqu %ymm2, ' + h0);
+      op := VecPReg(E, 0, Mode);
+      if op = '' then op := '%ymm2';
+      Line('  vmovdqu ' + op + ', ' + h0);
       if FVecCopy <> 1 then
         Line('  vzeroupper');
     end
@@ -28063,7 +28073,10 @@ begin
   begin
     if sz = 32 then
     begin
-      VecTreeX(vroot, 0, 0, 1);
+      { Like Rust's storeu, store a live vector straight from its
+        register. Reductions and register destinations need the tree. }
+      if (VecPIdx(E) < 0) or (FVecDestE <> nil) then
+        VecTreeX(vroot, 0, 0, 1);
       VecSinkX(E, Dest, off, sz, 1);
     end
     else
@@ -28127,15 +28140,11 @@ end;
   keeps its most used V128 and V256 variables in vector registers, as it
   keeps integers in rbx or x19: loaded before it, stored after, spilled
   and reloaded around rt_morestack in a loop's slow path. A variable is
-  a candidate when every use in the region is an operand of a vector
-  word or the variable a vector statement assigns, and its address is
-  never taken. amd64 gives xmm15 down (at most 8 registers, fewer when a
-  statement's tree needs them: the budget is 13 less the deepest tree),
-  arm64 v8 to v15, which no tree uses. A V256 on arm64 or in SSE2 takes
-  two registers; on amd64 a region that keeps a V256 is emitted twice,
-  once for AVX2 with the V256 in a ymm register and every vector
-  instruction VEX-encoded, once for SSE2 with it in two xmm registers,
-  one bt of rt_cpufeat choosing at its entry. }
+  a candidate when each use is a vector operand or a vector copy,
+  including a store through a pointer, and its address is never taken.
+  amd64 assigns down from xmm15, leaving room for the deepest expression.
+  arm64 assigns v8..v15 and, for shallow trees, v24..v29. A V256 takes
+  two registers on arm64 or SSE2 and one on AVX2. }
 function TEmitter.VBase(E: PExpr; B: LongInt): LongInt;
 var
   i: SizeInt;
@@ -28297,9 +28306,14 @@ begin
     VAdd(S^.Dest^.Name, True, w, False);
     VScanTree(S^.E, w);
   end
-  else if (S^.Kind = skAssign) and VecCopy(S) and (S^.Dest^.Kind = ekVar) then
+  else if (S^.Kind = skAssign) and VecCopy(S) then
   begin
-    VAdd(S^.Dest^.Name, True, w, False);
+    { The store in p^ := v also reads v through VecTreeX/VecTreeA.
+      Scan the address normally, as it may itself refer to a vector. }
+    if S^.Dest^.Kind = ekVar then
+      VAdd(S^.Dest^.Name, True, w, False)
+    else
+      VScanE(S^.Dest, w);
     if S^.E^.Kind = ekVar then
       VAdd(S^.E^.Name, False, w, False)
     else
@@ -28345,6 +28359,120 @@ begin
   FVecNeed := need;
 end;
 
+{ A small AVX2 tree of copies, splats and packed FMA only needs one
+  scratch register per operand. VBase <= 2 then limits it to ymm2..4,
+  even with all three inputs in memory. Scalar real arithmetic, general
+  vector trees, reductions, block copies and calls use other registers.
+  Reject the whole region in those cases. This lets two vectors of
+  input and one broadcast feed eight independent accumulators. }
+function TEmitter.VecSmallExpr(E: PExpr): Boolean;
+var
+  i: SizeInt;
+begin
+  Result := True;
+  if E = nil then Exit;
+  Result := False;
+  case E^.Kind of
+    ekVar, ekInt, ekNil, ekReal: Result := True;
+    ekBin, ekUn:
+      Result := (E^.L <> nil) and (TKind(E^.Typ) <> tykReal) and
+        (TKind(E^.L^.Typ) <> tykReal) and
+        ((E^.R = nil) or (TKind(E^.R^.Typ) <> tykReal)) and
+        VecSmallExpr(E^.L) and VecSmallExpr(E^.R);
+    ekIndex, ekField, ekDeref, ekAddr:
+      Result := VecSmallExpr(E^.L) and VecSmallExpr(E^.R);
+    ekCall:
+      begin
+        if (E^.Name <> 'rt_vfmaf32') and (E^.Name <> 'rt_vfmaf64') and
+          (E^.Name <> 'rt_vsplatf32') and (E^.Name <> 'rt_vsplatf64') and
+          (E^.Name <> 'rt_length') and (E^.Name <> 'rt_high') and
+          (E^.Name <> 'rt_low') then Exit;
+        for i := 0 to High(E^.Args) do
+          if not VecSmallExpr(E^.Args[i]) then Exit;
+        Result := True;
+      end;
+  end;
+end;
+
+function TEmitter.VecSmallStmt(S: PStmt): Boolean;
+var
+  i: SizeInt;
+begin
+  Result := True;
+  if S = nil then Exit;
+  Result := False;
+  case S^.Kind of
+    skBlock:
+      for i := 0 to High(S^.Stmts) do
+        if not VecSmallStmt(S^.Stmts[i]) then Exit;
+    skAssign:
+      if (S^.E = nil) or not (VecOp(S^.E) or VecCopy(S) or PromoScalar(S^.E^.Typ)) then Exit;
+    skFor, skWhile, skRepeat, skIf, skInc, skDec: ;
+  else
+    Exit;
+  end;
+  Result := VecSmallExpr(S^.Dest) and VecSmallExpr(S^.E) and
+    VecSmallExpr(S^.E2) and VecSmallStmt(S^.ThenSt) and
+    VecSmallStmt(S^.ElseSt) and VecSmallStmt(S^.Body);
+end;
+
+{ A flat multiply-add can use all sixteen registers, as in the
+  3-column, 32-channel loop of MLAS SconvKernelFma3.S. Check every
+  operand against the actual candidates. A by-reference parameter, an
+  alias, or even one unpromoted input would need a scratch register. }
+function TEmitter.VecFullVar(E: PExpr): Boolean;
+var
+  i: SizeInt;
+  s: TSym;
+begin
+  Result := False;
+  if (E = nil) or (E^.Kind <> ekVar) or (E^.Typ <> TyV256) or
+    not TryFindSym(E^.Name, s) or s.ByRef or (s.Up <> 0) then Exit;
+  for i := 0 to High(FVCand) do
+    if (FVCand[i].Place.Global = s.Global) and SamePlace(FVCand[i].Place, s) then
+    begin
+      Result := not FVCand[i].Bad and (FVCand[i].Refs >= 2);
+      Exit;
+    end;
+end;
+
+{ VecSmallStmt has already excluded scalar real calculations and
+  calls. Require a register destination for every load and FMA, a
+  register source for every store, and no nested vector operations. }
+function TEmitter.VecFullStmt(S: PStmt): Boolean;
+var
+  i: SizeInt;
+  e, arg: PExpr;
+begin
+  Result := True;
+  if S = nil then Exit;
+  Result := False;
+  e := S^.E;
+  if (S^.Kind = skAssign) and VecOp(e) then
+  begin
+    if not VecFullVar(S^.Dest) then Exit;
+    if (e^.Name = 'rt_vfmaf32') or (e^.Name = 'rt_vfmaf64') then
+    begin
+      for i := 0 to 2 do
+        if not VecFullVar(e^.Args[i]) then Exit;
+    end
+    else
+    begin
+      arg := e^.Args[0];
+      if not (((arg^.Kind = ekReal) or (arg^.Kind = ekInt)) and (arg^.Num = 0)) and
+        not (((arg^.Kind = ekIndex) or (arg^.Kind = ekDeref)) and
+          (TKind(arg^.L^.Typ) = tykPointer) and (TKind(arg^.Typ) = tykReal)) then Exit;
+    end;
+  end
+  else if (S^.Kind = skAssign) and VecCopy(S) then
+  begin
+    if not VecFullVar(S^.Dest) and not VecFullVar(e) then Exit;
+  end;
+  for i := 0 to High(S^.Stmts) do
+    if not VecFullStmt(S^.Stmts[i]) then Exit;
+  Result := VecFullStmt(S^.ThenSt) and VecFullStmt(S^.ElseSt) and VecFullStmt(S^.Body);
+end;
+
 procedure TEmitter.VecChoose(const L: TStmtArray; A, Z: SizeInt);
 var
   k, i, j: SizeInt;
@@ -28374,6 +28502,22 @@ begin
   if FArm and (need <= 7) then avail := 14;
   if (not FArm) and (13 - need < avail) then
     avail := 13 - need;
+  if not FArm and HasFeat(13) and (need <= 6) and (Length(FVCand) > avail) then
+  begin
+    k := A;
+    while (k <= Z) and VecSmallStmt(L[k]) do Inc(k);
+    if k > Z then
+    begin
+      avail := 11;
+      if HasFeat(9) and not FCheckPtr and (Length(FVCand) > 11) and
+        (Length(FVCand) <= 16) then
+      begin
+        k := A;
+        while (k <= Z) and VecFullStmt(L[k]) do Inc(k);
+        if k > Z then avail := 16;
+      end;
+    end;
+  end;
   used := 0;
   if FArm then
     nx := 8
@@ -28503,18 +28647,21 @@ end;
 { The written ones back home; before rt_morestack in AVX2's copy the
   upper halves go too (vzeroupper), so the routine that runs next pays
   no SSE-AVX transition. }
-procedure TEmitter.VecStoreAll(Spill: Boolean);
+procedure TEmitter.VecStoreAll(Spill, ToEnd: Boolean);
 var
   i: SizeInt;
 begin
   for i := 0 to High(FVPromo) do
-    if FVPromo[i].Written then
+    { The routine's final region need only store globals. VAdd
+      excludes Result, escaped locals and arguments passed by reference.
+      A slow path must always preserve all written registers. }
+    if FVPromo[i].Written and (Spill or not ToEnd or FVPromo[i].Place.Global) then
       VecMove(i, False);
   if Spill and (FVecCopy = 1) and (Length(FVPromo) > 0) then
     Line('  vzeroupper');
 end;
 
-procedure TEmitter.VecRegionBody(const L: TStmtArray; A, Z: SizeInt);
+procedure TEmitter.VecRegionBody(const L: TStmtArray; A, Z: SizeInt; ToEnd: Boolean);
 var
   k, i: SizeInt;
   wide: Boolean;
@@ -28537,7 +28684,7 @@ begin
     VecLoadAll;
     for k := A to Z do
       EmitStmt(L[k]);
-    VecStoreAll(False);
+    VecStoreAll(False, ToEnd);
     if FVecCopy = 1 then
       Line('  vzeroupper');
     FVecCopy := 0;
@@ -28547,7 +28694,7 @@ begin
     VecLoadAll;
     for k := A to Z do
       EmitStmt(L[k]);
-    VecStoreAll(False);
+    VecStoreAll(False, ToEnd);
   end;
 end;
 
@@ -37654,7 +37801,7 @@ begin
   for i := 0 to High(FPromo) do
     if FPromo[i].Written then
       StoreHome(FPromo[i].Place, FPromo[i].Reg);
-  VecStoreAll(True);
+  VecStoreAll(True, False);
 end;
 
 procedure TEmitter.PromoReload;
@@ -37690,7 +37837,7 @@ begin
   for i := 0 to High(FPromo) do
     if FPromo[i].Written then
       StoreHome(FPromo[i].Place, FPromo[i].Reg);
-  VecStoreAll(True);
+  VecStoreAll(True, False);
 end;
 
 { ---- the pad of a region inside a try (P568) ----
@@ -37751,7 +37898,7 @@ begin
   for i := 0 to High(FPromo) do
     if FPromo[i].Written then
       StoreHome(FPromo[i].Place, FPromo[i].Reg);
-  VecStoreAll(True);
+  VecStoreAll(True, False);
   if FArm then
     Line('  b rt_sigfault')
   else
@@ -39921,7 +40068,7 @@ begin
   FPromoOn := True;
   FStubs := '';
   FStubMaps := nil;
-  VecRegionBody(L, A, Z);
+  VecRegionBody(L, A, Z, toEnd);
   if FStubs <> '' then
   begin
     b2 := Lab;

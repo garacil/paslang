@@ -76,6 +76,62 @@ def compare(raw, blocks, fused):
         raise ValueError((offset, len(raw)))
 
 
+def tile_hash(depth, rounds, fused):
+    """The benchmark's 4 x 16 tile, accumulated one Single at a time."""
+    mac = libm.fmaf if fused else lambda x, w, a: add(single(x*w), a)
+    checksum = 0
+    for r in range(rounds):
+        v = [0.] * 64
+        for i in range(r & 15, (r & 15) + depth):
+            x = [single(((i*13 + j*47) % 251 - 125) / 127) for j in range(16)]
+            for c in range(4):
+                w = single(((i*31 + c*53) % 239 - 119) / 113)
+                for j, value in enumerate(x):
+                    k = c*16 + j
+                    v[k] = mac(value, w, v[k])
+        for bits in struct.unpack('<64I', struct.pack('<64f', *v)):
+            checksum = (31*checksum + bits) & 0x7fffffff
+    return checksum
+
+
+def check_tile(compiler, cpu, runner, folder, env, fused):
+    source = Path('scripts/bench/convblock/tile.paslang').resolve()
+    subprocess.run([*compiler, 'conv', '-cpu', cpu, source], cwd=folder, env=env,
+                   check=True, timeout=90)
+    if cpu == 'zen1':
+        asm = (folder/'build/conv.s').read_text()
+        body = asm.split('\np_f.0_6_kernel:\n', 1)[1].split('.cfi_endproc', 1)[0]
+        dest = re.findall(r'vfmadd231ps .*?, .*?, (%ymm[0-9]+)', body)
+        if len(set(dest)) != 8 or body.count('vbroadcastss ') != 4:
+            raise ValueError(('expected eight accumulators and four broadcasts', dest))
+        # Two input loads, then four pairs of FMAs. No stack slots or spills.
+        start = body.index('vbroadcastss ')
+        last = body.rindex('vfmadd231ps ')
+        if 'vmov' in body[start:last] or '(%rbp)' in body[start:last]:
+            raise ValueError('unexpected memory traffic in the tile')
+    for depth, rounds in [(1, 1), (7, 17), (576, 2)]:
+        out = subprocess.check_output([*runner, './conv', str(depth), str(rounds)],
+                                      cwd=folder, env=dict(env, PASLANG_MAXPROCS='1'), timeout=90)
+        got = int(out.split()[0])
+        expected = tile_hash(depth, rounds, fused)
+        if got != expected:
+            raise ValueError(('tile', cpu, depth, rounds, got, expected))
+
+    source = Path('testdata/convwide.paslang').resolve()
+    subprocess.run([*compiler, 'wide', '-cpu', cpu, source], cwd=folder, env=env,
+                   check=True, timeout=90)
+    if cpu == 'zen1':
+        asm = (folder/'build/wide.s').read_text()
+        body = asm.split('\np_f.0_4_wide:\n', 1)[1].split('.cfi_endproc', 1)[0]
+        dest = re.findall(r'vfmadd231ps .*?, .*?, (%ymm[0-9]+)', body)
+        inner = body[body.index('vbroadcastss '):body.rindex('vfmadd231ps ') + 40]
+        if (len(set(dest)) != 12 or inner.count('vbroadcastss ') != 3 or
+                inner.count('vmovdqu ') != 4 or '(%rbp)' in inner):
+            raise ValueError(('expected 12 live accumulators and four weight loads', dest))
+    subprocess.run([*runner, './wide'], cwd=folder, check=True, timeout=90,
+                   env=dict(env, PASLANG_MAXPROCS='1'))
+
+
 def check(compiler, units, target, qemu=None):
     arm = target == 'arm64'
     env = dict(os.environ, LC_ALL='C', PASLANG_GCVERIFY='1')
@@ -119,6 +175,7 @@ def check(compiler, units, target, qemu=None):
                     print('compile only vfma', target, cpu)
                     continue
             runner = [Path(qemu).resolve(), '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
+            check_tile(cmd[:-1], cpu, runner, folder, env, fused)
             for procs in ('1', '4'):
                 dest = folder/f'output-{cpu}-{procs}'
                 subprocess.run([*runner, './probe', 'input', dest], cwd=folder, check=True, timeout=90,
