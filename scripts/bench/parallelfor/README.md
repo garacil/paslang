@@ -50,3 +50,25 @@ With a 1,500 µs budget, pauses through 700 µs test the awake case.
 At 8 and 30 ms, waiting workers should have parked. A scheduler can
 interrupt a spin or run another task at any time. Check both the tail
 and the median. Measure idle CPU separately after the spin budget expires.
+
+## Repeating the warm team comparison (P859a)
+
+Use the same executables, bodies and spin budget in both orders. In
+the output directory created above, with the same environment, run
+
+```sh
+python3 -IB "$d/measure.py" forward --programs paslang rust go
+python3 -IB "$d/measure.py" reverse --programs go rust paslang
+```
+
+The Ryzen table uses the first series, 100 µs bodies and a 200 µs
+pause. Compare both `last_p50` and `net_p50` with the reverse series.
+Inspect `last_p99` and `net_p99` separately. The median gives little
+information about a worker that lost its processor for part of a call.
+
+The Paslang loop reuses the same bounds and a body without captures.
+Its team can keep the partition and the code address between calls.
+A closure with local state publishes its environment for each call and
+releases it at the join. A dynamic loop resets its chunk cursor even
+when the bounds repeat. The 8 and 30 ms pauses include waking workers
+that exhausted their spin budget.

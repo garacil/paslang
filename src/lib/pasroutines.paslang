@@ -777,6 +777,14 @@ end;
   sema.go, notifyListWait). Every change releases all the waiters. }
 
 type
+  { Read-only view of the routine value ABI (manual section 5).
+    Assign and clear the typed value itself through the GC barrier. }
+  PLoopEntry = ^TLoopEntry;
+  TLoopEntry = record
+    Code, Env: Pointer;
+  end;
+  { Isolate the partition from both the captured body and the gate.
+    Writing either must not evict unchanged bounds on all helpers. }
   PLoopTeam = ^TLoopTeam;
   TLoopTeam = record
     Epoch: Integer;
@@ -784,11 +792,13 @@ type
     Done: TPasWaitGroup;
     Pad2: array[0..6] of Integer;
     Body: TPasLoopBody;
+    Pad3: array[0..6] of Integer;
     First, Stride, Count, Chunk, Budget, Background: Integer;
     Slots, Width, Extra, Failed: Integer;
     Error: TObject;
+    Pad4: array[0..6] of Integer;
     Gate, Sleepers: Integer;
-    Pad3: array[0..6] of Integer;
+    Pad5: array[0..6] of Integer;
     Next: Integer;
   end;
 
@@ -1059,8 +1069,8 @@ procedure PasParallelFor(First, Last, Workers, Chunk, SpinUs, Stride: Integer;
   Body: TPasLoopBody);
 var
   t: PLoopTeam;
-  n, capacity, i, budget, started: Integer;
-  cached, failed: Boolean;
+  n, capacity, i, budget, started, background: Integer;
+  cached, failed, captured: Boolean;
   err: TObject;
 begin
   if ((Stride <> 1) and (Stride <> -1)) or (Workers < 0) or (Chunk < 0) or
@@ -1085,23 +1095,37 @@ begin
   cached := AtomicCas(@LoopOwned, 0, 1);
   try
     t := LoopAcquire(Workers, cached);
-    t^.First := First;
-    t^.Stride := Stride;
-    if (Chunk = 0) and (n <> Workers) then
-    begin
-      t^.Width := n div Workers;
-      t^.Extra := n - t^.Width * Workers;
-    end;
-    t^.Count := n;
-    t^.Chunk := Chunk;
-    t^.Next := 0;
-    t^.Failed := 0;
-    t^.Body := Body;
-    t^.Background := LoopBackground;
     budget := 0;
     if cached and (Workers <= LoopCpus) then budget := SpinUs * 1000;
-    t^.Budget := budget;
-    PasWaitGroupAdd(t^.Done, Workers - 1);
+    background := LoopBackground;
+    { Slots is fixed for the lifetime of the team. A fresh team has
+      Count zero. Recompute the partition only if its inputs change. }
+    if (t^.First <> First) or (t^.Stride <> Stride) or
+       (t^.Count <> n) or (t^.Chunk <> Chunk) or
+       (t^.Background <> background) or (t^.Budget <> budget) then
+    begin
+      t^.First := First;
+      t^.Stride := Stride;
+      t^.Count := n;
+      t^.Chunk := Chunk;
+      t^.Budget := budget;
+      t^.Background := background;
+      if (Chunk = 0) and (n <> Workers) then
+      begin
+        t^.Width := n div Workers;
+        t^.Extra := n - t^.Width * Workers;
+      end;
+    end;
+    if Chunk <> 0 then t^.Next := 0;
+    { Only code without an environment survives a join. Even the same
+      code can have a different capture on the next call. }
+    captured := PLoopEntry(@Body)^.Env <> nil;
+    if captured or (PLoopEntry(@t^.Body)^.Code <> PLoopEntry(@Body)^.Code) then
+      t^.Body := Body;
+    { This private group has one owner. All previous decrements have
+      finished and no new one can start before publication or launch.
+      A late wake still rechecks the count under the lock (P585). }
+    AtomicStore(t^.Done.Count, Workers - 1);
     if cached then
     begin
       if t^.Background = 0 then AtomicAdd(LoopLive, Workers - 1);
@@ -1119,12 +1143,18 @@ begin
       while (AtomicLoad(t^.Done.Count) <> 0) and CanSpin and
         (Nanotime - started < budget) do Pause;
     end;
-    PasWaitGroupWait(t^.Done);
+    { As in Go sync/waitgroup.go Wait, acquire the final decrement
+      without writing the shared count. Wait rechecks before parking. }
+    if AtomicLoad(t^.Done.Count) <> 0 then PasWaitGroupWait(t^.Done);
     if cached and (t^.Background = 0) then AtomicAdd(LoopLive, 1 - Workers);
     failed := AtomicLoad(t^.Failed) <> 0;
-    err := t^.Error;
-    t^.Body := nil;
-    t^.Error := nil;
+    if captured then t^.Body := nil;
+    if failed then
+    begin
+      err := t^.Error;
+      t^.Error := nil;
+      AtomicStore(t^.Failed, 0);
+    end;
   finally
     if cached then AtomicStore(LoopOwned, 0);
   end;
