@@ -326,7 +326,9 @@ wait group and atomic primitives as parallel loops. Run
    costs every call (P270 measured 1 to 13 per cent on the string
    pairs with the loop on the way of every call). `testdata/kernslice`
    shows another routine running inside a long call, and fails when one
-   call takes it all.
+   call takes it all. The [rotation comparison](../scripts/bench/rotation/README.md)
+   explains how to measure throughput separately and check the sensitivity
+   of the three-wake test on a single processor.
 5. Add the oracle's vectors to the test and run it with `-cpu native`,
    `-cpu base` and, on arm64, `-cpu max` under qemu, with lengths that
    cross the edges of the slices (`testdata/longslice`).

@@ -7,23 +7,21 @@
   two routines start together and each makes one long call
   (IndexByte, Pos, CompareByte, CompareText, the JSON escape finder,
   UpperCase, a rotation, SHA-1, SHA-256, SHA-512, CRC-32, CRC-32C), so
-  both calls stay in flight, while a third wakes every millisecond, makes a
-  little garbage for the collector and counts its wakes; the wakes that
-  fall while both calls run are counted (from the later start to the
-  earlier end). Every front gives its kernel at most 64 KiB a call, a
-  routine stops between two when sysmon asks (every 10 ms) or the
-  collector stops the world, and the third one runs: three wakes or more
-  fall while both run (six to thirty here, with the machine loaded or
-  not). With the whole length in one call, at most one at an edge did
-  (1.1.119), save where the front was already a loop of Pascal around a
-  bounded kernel: SHA-512 and CRC-32C on amd64. Five, the bound before
-  P284, sat inside what a loaded machine gives: CRC-32 counted fewer on
-  2026-10-15, and UpperCase of the base processor counted five; CRC-32,
-  SHA-1, SHA-256 and UpperCase read twice as much since. On amd64 the kernels read 256 MiB in some 15 ms,
+  both calls stay in flight, while a third sleeps for a millisecond
+  after each allocation. Count only wakes from the later start to the
+  earlier end. Sleep sets a deadline. With one P, a due timer still
+  needs a scheduling point. The monitor asks for preemption about
+  every 10 ms and can itself run late. Each kernel returns to a stack
+  check at least every 64 KiB. Require three overlapping wakes. With
+  one unbounded run at most one wake at an edge counted (1.1.119),
+  except for the already bounded SHA-512 and CRC-32C on amd64.
+  P284 increased the lengths for CRC-32, SHA-1, SHA-256 and
+  UpperCase after loaded runs. On amd64 the kernels can read
+  256 MiB in some 15 ms,
   so six processes that spin (this program run again with the word hog
   and its parent's number, each ending when that parent is gone) share
   the processor with the two calls and make each last some ten times as
-  long; under qemu the kernels are slow enough on 32 MiB. The first
+  long. Under qemu the input sizes alone supply the load. The first
   argument names the families: all, or str for the base processor,
   whose hashes and CRCs are Pascal. }
 program kernslice;
@@ -39,10 +37,12 @@ const
   { each family's length in MiB: on amd64 some 15 ms of one call alone
     here (SHA-512 runs on AVX2 and BMI2 since P551, twice as fast as its
     Pascal rounds, so twice the length), under qemu some 100 ms.
-    Rotate 64 MiB on both machines. On a Ryzen 9 5950X the 32 MiB
-    calls sometimes ended before three wakes overlapped them. }
+    On arm64 under qemu a pair of 64 MiB rotations overlapped for
+    just 44 ms with two wakes 15 ms apart (P852). Give the monitor
+    room for late dispatch within each single call. Repeating short
+    calls would introduce scheduling points outside the kernel. }
   MiBAmd: array[0..11] of Integer = (256, 256, 256, 256, 256, 64, 64, 64, 64, 16, 256, 128);
-  MiBArm: array[0..11] of Integer = (96, 96, 48, 48, 32, 48, 64, 8, 4, 4, 16, 32);
+  MiBArm: array[0..11] of Integer = (96, 96, 48, 48, 32, 48, 192, 8, 4, 4, 16, 32);
 
 var
   txt, cur: string;
@@ -121,6 +121,27 @@ begin
   wg.Done;
 end;
 
+{ Repeated $61 rotated left three bits gives $0b in every byte.
+  Check the wrap and all slice boundaries with one small reference. }
+function RotationOK(const S: string): Boolean;
+const
+  Block = 65536;
+var
+  expected: string;
+  i: Integer;
+begin
+  Result := False;
+  if (Length(S) <> n) or (n mod Block <> 0) then Exit;
+  expected := StringOfChar(#11, Block);
+  i := 1;
+  while i <= n do
+  begin
+    if CompareByte(S[i], expected[1], Block) <> 0 then Exit;
+    Inc(i, Block);
+  end;
+  Result := True;
+end;
+
 var
   f, h, both: Integer;
   strOnly, same: Boolean;
@@ -151,7 +172,9 @@ begin
       n := MiBAmd[f] shl 20
     else
       n := MiBArm[f] shl 20;
-    if n = Length(txt) then
+    if n > Length(txt) then
+      cur := StringOfChar('a', n)
+    else if n = Length(txt) then
       cur := txt
     else
       cur := Copy(txt, 1, n);
@@ -166,6 +189,8 @@ begin
     pas Work(1);
     wg.Wait;
     same := (res[0] = res[1]) and (outs[0] = outs[1]);
+    if f = 6 then
+      same := same and RotationOK(outs[0]);
     { the wakes from the later start to the earlier end }
     both := t1[0];
     if t1[1] < both then
