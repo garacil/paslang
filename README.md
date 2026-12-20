@@ -160,7 +160,7 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **37 of the 42 rows** below.
+Paslang recorded the lowest median in **38 of the 43 rows** below.
 The two tables cover selected workloads and include two memory measurements.
 Two rows measure the same embedded text checksum. Paslang finished the
 whole process first in both series. The loop alone was effectively tied
@@ -169,8 +169,13 @@ with Rust.
 Paslang made [4,096 owned copies of long strings](scripts/bench/readplace/copies/README.md)
 in **3.042 ms**, down from 7.317 ms. It took **12.5% less time than
 Rust** and **45% less than Go**. The compiler reused 64 private buffers
-while copying all 54,637,568 bytes. Go led the separate test where
-the program explicitly reuses buffers.
+while copying all 54,637,568 bytes.
+
+With [explicit buffer reuse](scripts/bench/readplace/copies/README.md),
+the same 4,096 copies took **2.054 ms** in Paslang, 2.851 ms in Go
+and 3.163 ms in Rust. Paslang used **28.0% less time than Go** and
+**35.1% less than Rust**. Grouping the private strings in memory
+cut median minor page faults from 724 to 90.
 
 In the [16-worker loop](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X#parallel-work),
 the last worker started after **0.600 µs**, compared with 0.660 µs in Go
@@ -232,7 +237,8 @@ second series.
 
 The array tests process 65,536 arrays. The eight P844 cases keep
 512 copies alive until the workers finish. P831 replaces 64 strings
-per batch and scores them before filling the next batch. P812 uses
+per batch and scores them before filling the next batch. P865 uses
+the same input with 64 buffers that the program reuses. P812 uses
 a Paslang future, a Go goroutine and a fresh Rust OS thread for
 each task. A Rust thread pool would measure a different operation.
 
@@ -260,6 +266,7 @@ interquartile ranges overlapped.
 | 65,535 bytes, 1 worker, THP host (P844), ms | **5.194** | 5.820 | 19.330 |
 | 65,535 bytes, 1 worker, THP off (P844), ms | **17.815** | 19.982 | 18.708 |
 | 4,096 owned copies of long strings, 64 live (P831), ms | **3.042** | 5.535 | 3.476 |
+| 4,096 long copies into 64 reusable buffers (P865), ms | **2.054** | 2.851 | 3.163 |
 | Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
 | 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | **90.324** |
 | Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
