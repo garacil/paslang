@@ -301,6 +301,27 @@ conservatively, word by word, and does not move what it finds that way.
    See the [reproduction and comparison](../scripts/bench/readplace/copies/README.md)
    and run `make -j$(nproc) check-exclusivecopy` to test both targets.
 
+   **Retaining a batch of copies (P835).** In two adjacent passes, a
+   producer can fill a row array with `Copy` and a consumer can move
+   the strings to a local array of retained results. The old contents
+   of a retained slot can return to the producer after the last row
+   read. A program-private pointer may identify the array, provided
+   every use of its holder only stores, clears or compares the address.
+   The array itself keeps its original address and heap placement.
+   Reading through the pointer or publishing a character disqualifies
+   the transfer from using a private mapping.
+
+   `ScopeBuffers` checks the retained length once before constructing
+   the templates. If it exceeds the number of row slots, ordinary
+   allocation handles the whole pass. Otherwise the templates and
+   fresh copies can share the region described above. Each payload has
+   its own ownership byte. `BatchCopy` uses ordinary `Copy` for clipped,
+   empty or single-character results and when the region has no room.
+   A later resize of the retained array cannot change the lifetime of
+   the region. The assignment barriers, same-length reuse check and
+   cleanup on exit or exception still apply.
+   See the [ring measurements](../scripts/bench/aggregateidentity/README.md#retaining-one-batch-of-strings).
+
 2. **Allocation.** `rt_alloc(size, type)`. The fast path stays in
    assembly and takes no lock: the P's `mcache` span for the class, the
    next free slot from a 64-bit window of the alloc bits (count trailing

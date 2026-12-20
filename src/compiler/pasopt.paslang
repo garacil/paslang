@@ -52,6 +52,8 @@ type
     FProcs: TProcArray;
     FProg: PProgram;
     FRowIdentities: array of TRowIdentity;
+    FClosedCopy: PStmt;     { a proven private transfer in this procedure }
+    FRetained: PExpr;       { its local array of retained results }
     FMax: LongInt;          { -inline: the largest body put in place, 0 none }
     FCur: LongInt;          { the routine being rewritten, -1 for the program's body }
     FN: LongInt;            { the count of bodies put in place: the hidden names carry it }
@@ -148,6 +150,7 @@ type
     function OwnContinue(S: PStmt; Loops: LongInt): Boolean;
     function LoopAt(S: PStmt): PStmt;
     function InlineS(S: PStmt): PStmt;
+    function CountedPass(S: PStmt; out Lo, Hi: Int64; Fill: Boolean = False): PStmt;
     function PrivateInteger(E: PExpr): Boolean;
     procedure RotateLoops(S: PStmt);
     function PrivateArray(E: PExpr; Fixed: Boolean; AllowReached: Boolean = False): Boolean;
@@ -3358,8 +3361,8 @@ end;
 
 { The for limit may be a parser temporary immediately initialized to a
   constant. Only matched ascending ranges within the static array take part. }
-function CountedPass(S: PStmt; out Lo, Hi: Int64): PStmt;
-var bound: PStmt; limit: PExpr;
+function TOpt.CountedPass(S: PStmt; out Lo, Hi: Int64; Fill: Boolean): PStmt;
+var bound: PStmt; limit: PExpr; t: LongInt;
 begin
   Result := nil;
   if S = nil then Exit;
@@ -3371,7 +3374,8 @@ begin
     S := S^.Stmts[1];
   end;
   if (S = nil) or (S^.Kind <> skFor) or S^.Down or (S^.E^.Kind <> ekInt) or
-    (S^.Body = nil) or (S^.Body^.Kind <> skBlock) then Exit;
+    (S^.Body = nil) or ((S^.Body^.Kind <> skBlock) and
+      not (Fill and (S^.Body^.Kind = skAssign))) then Exit;
   limit := S^.E2;
   if bound <> nil then
   begin
@@ -3380,9 +3384,19 @@ begin
       (limit^.Name <> bound^.Dest^.Name) then Exit;
     limit := bound^.E;
   end;
-  if (limit = nil) or (limit^.Kind <> ekInt) then Exit;
+  if limit = nil then Exit;
+  if limit^.Kind = ekInt then Hi := limit^.Num
+  else
+  begin
+    { High of a named fixed array has a constant bound. Preserve
+      the original evaluation of the for limit in the program. }
+    if not Fill or (limit^.Kind <> ekCall) or (limit^.Name <> 'rt_high') or
+      (Length(limit^.Args) <> 1) or (limit^.Args[0]^.Kind <> ekVar) then Exit;
+    t := limit^.Args[0]^.Typ;
+    if (TypKind(t) <> tykArray) or (FProg^.Types[t].Hi < FProg^.Types[t].Lo) then Exit;
+    Hi := FProg^.Types[t].Hi;
+  end;
   Lo := S^.E^.Num;
-  Hi := limit^.Num;
   Result := S;
 end;
 
@@ -3558,7 +3572,8 @@ begin
     Exit(ArrayObservation(E^.L, N, Counter) and ArrayObservation(E^.R, N, Counter));
   if E^.Kind = ekUn then Exit(ArrayObservation(E^.L, N, Counter));
   base := nil;
-  if (E^.Kind = ekCall) and (E^.Name = 'rt_length') and (Length(E^.Args) = 1) then
+  if (E^.Kind = ekCall) and ((E^.Name = 'rt_length') or (E^.Name = 'rt_high')) and
+    (Length(E^.Args) = 1) then
   begin
     base := E^.Args[0];
     if Named(base, N) then Exit(True);
@@ -3888,6 +3903,17 @@ begin
     transfer. More than one byte excludes interned single characters. }
   RewriteCopy(p.Produce, dest, src, 1, n);
 
+  { P835. ClosedArrays and FindDrain prove that only these two arrays
+    can hold the transferred owners. Exclude every publication of a
+    character, even one that only happens on an exceptional path. }
+  if (p.Choice = nil) and (Length(p.BeforeStore) = 0) and
+    (Length(p.AfterStore) = 0) and
+    ((Length(FProcs[FCur].Shared) = 0) or ((p.Identity.Slot <> nil) and
+      (Length(FProcs[FCur].Shared) = 1) and SameId(FProcs[FCur].Shared[0], p.Rows))) then
+  begin
+    FClosedCopy := p.Produce;
+    FRetained := p.Transfer^.Dest^.L;
+  end;
   Inc(FN);
   at := Hidden('owner.index', TyInteger);
   spill := Hidden('owner.displaced', TyString);
@@ -3964,7 +3990,7 @@ begin
     SameId(S^.Name, N) or (S^.Name = 'rt_dumplocs') or
     (NameUses(S^.Dest, N) + NameUses(S^.E2, N) <> 0) then Exit(False);
   if NameUses(S^.E, N) <> 0 then
-    if (S^.Kind <> skAssign) or not ArrayObservation(S^.E, N, '') then Exit(False);
+    if not (S^.Kind in [skAssign, skIf]) or not ArrayObservation(S^.E, N, '') then Exit(False);
   for i := 0 to High(S^.Args) do
     if NameUses(S^.Args[i], N) <> 0 then Exit(False);
   if not ReadOnlyRows(S^.ThenSt, N, Skip) or not ReadOnlyRows(S^.ElseSt, N, Skip) or
@@ -4158,6 +4184,14 @@ var i, j: SizeInt; selector: PExpr; ok: Boolean;
 begin
   Result := False;
   if S = nil then Exit;
+  { Only the exact branch made by RewriteCopy for this source can
+    use the transfer proof. Its else arm is the original assignment. }
+  if (S = FClosedCopy) and StringSlot(S^.ElseSt^.E^.Args[0], Templates, '') then
+  begin
+    P.Choice := S;
+    P.Produce := S^.ElseSt;
+    Exit(True);
+  end;
   if BatchPair(S, Templates, P) then Exit(True);
   if S^.Kind = skCase then
   begin
@@ -4189,28 +4223,33 @@ begin
 end;
 
 { P865. A temporary plan holds only integers, never untracked stack
-  pointers. Bound the scratch array to about 8 KiB. Evaluate the original arguments once in producer order.
+  pointers. Bound the scratch array to about 8 KiB. Evaluate the
+  original arguments once in producer order.
   The runtime can decline the mapping and use ordinary strings. As in
   ScopeCopies the mapping belongs to this activation, including unwind. }
 procedure TOpt.ScopeBuffers(Body: PStmt);
 var
   i, j, k, t, count, rows: LongInt;
   lo, hi: Int64;
-  pass, put, note, branch, fill, region, releaseSt, resize: PStmt;
+  pass, put, note, branch, fill, region, releaseSt, site: PStmt;
   p: TOwnerPass;
   templates, plan, call, active, addr: PExpr;
-  ok: Boolean;
+  ok, transfer: Boolean;
 begin
   if (Body = nil) or (Body^.Kind <> skBlock) or (FProcs[FCur].Nest <> 0) or
-    (Length(FProcs[FCur].Shared) <> 0) or (Length(FProcs[FCur].Pins) <> 0) then Exit;
+    (Length(FProcs[FCur].Pins) <> 0) then Exit;
   for i := 0 to High(Body^.Stmts) - 1 do
   begin
-    pass := CountedPass(Body^.Stmts[i], lo, hi);
+    pass := CountedPass(Body^.Stmts[i], lo, hi, True);
     if (pass = nil) or (lo <> 0) or (hi < 1) or (hi > 511) or
       not PrivateInteger(NewVar(pass^.Name, TyInteger)) then Continue;
     k := High(pass^.Body^.Stmts);
-    if k < 0 then Continue;
-    put := pass^.Body^.Stmts[k];
+    if pass^.Body^.Kind = skAssign then put := pass^.Body
+    else
+    begin
+      if k < 0 then Continue;
+      put := pass^.Body^.Stmts[k];
+    end;
     if (put = nil) or (put^.Kind <> skAssign) or (put^.Dest = nil) or
       (put^.Dest^.Kind <> ekIndex) or not PrivateArray(put^.Dest^.L, True) or
       not Named(put^.Dest^.R, pass^.Name) then Continue;
@@ -4235,17 +4274,21 @@ begin
         Break;
       end;
     if not ok then Continue;
+    transfer := p.Choice = FClosedCopy;
+    if not transfer and (Length(FProcs[FCur].Shared) <> 0) then Continue;
     addr := put^.Dest;
     { Exclude just the validated store. No read, even of a length,
       is valid inside the loop while materialization is deferred. }
     put^.Dest := nil;
     ok := not NamesS(pass^.Body, templates^.Name) and
-      ReadOnlyRows(Body, templates^.Name, p.Choice) and ReadOnlyRows(Body, p.Rows, p.Choice);
+      ReadOnlyRows(Body, templates^.Name, p.Choice) and
+      (transfer or ReadOnlyRows(Body, p.Rows, p.Choice));
     put^.Dest := addr;
     if not ok then Continue;
     count := hi + 1;
-    resize := p.Produce;
-    t := resize^.Args[0]^.L^.L^.Typ;
+    site := p.Produce;
+    if transfer then t := site^.Dest^.L^.Typ
+    else t := site^.Args[0]^.L^.L^.Typ;
     rows := FProg^.Types[t].Hi - FProg^.Types[t].Lo + 1;
     Inc(FN);
     t := Length(FProg^.Types);
@@ -4265,9 +4308,25 @@ begin
     releaseSt := NewStmt(skCall);
     releaseSt^.Name := ProcSym('pasheap', 'ReleaseCopies');
     releaseSt^.Args := [NewAddr(CloneE(plan)), NewInt(0)];
-    if p.Choice^.Kind = skCase then
+    active := nil;
+    if transfer then
     begin
+      { Size the working set once, before the first template. A larger
+        retained array benefits from the normal dense heap. Subsequent
+        changes of length must never change which plan owns the bytes. }
+      active := Hidden('batch.active', TyBoolean);
+      branch := NewStmt(skAssign);
+      branch^.Dest := CloneE(active);
+      branch^.E := NewBin(boLe, NewCall('rt_length', [CloneE(FRetained)], TyInteger), NewInt(rows));
+      region := NewStmt(skBlock);
+      AddStmt(region, branch);
+      AddStmt(region, Body^.Stmts[i]);
+      Body^.Stmts[i] := region;
+    end
+    else if p.Choice^.Kind = skCase then
       active := NewBin(boEq, CloneE(p.Choice^.E), NewInt(p.Tag));
+    if active <> nil then
+    begin
       branch := NewStmt(skIf);
       branch^.E := active;
       branch^.ThenSt := note;
@@ -4282,9 +4341,28 @@ begin
       branch^.ThenSt := releaseSt;
       releaseSt := branch;
     end;
-    pass^.Body^.Stmts[k] := note;
-    resize^.Name := ProcSym('pasheap', 'BatchResize');
-    resize^.Args := [NewAddr(CloneE(plan)), resize^.Args[0], resize^.Args[1]];
+    if pass^.Body^.Kind = skAssign then pass^.Body := note
+    else pass^.Body^.Stmts[k] := note;
+    if transfer then
+    begin
+      { Both paths retain the assignment and its GC barrier. Only a
+        miss in the same-length reuse test needs fresh storage. }
+      branch := NewStmt(skAssign);
+      branch^ := site^;
+      branch^.Dest := CloneE(site^.Dest);
+      call := site^.E;
+      branch^.E := NewCall(ProcSym('pasheap', 'BatchCopy'),
+        [NewAddr(CloneE(plan)), CloneE(call^.Args[0]), CloneE(call^.Args[2])], TyString);
+      p.Choice^.ElseSt := NewStmt(skIf);
+      p.Choice^.ElseSt^.E := CloneE(active);
+      p.Choice^.ElseSt^.ThenSt := branch;
+      p.Choice^.ElseSt^.ElseSt := site;
+    end
+    else
+    begin
+      site^.Name := ProcSym('pasheap', 'BatchResize');
+      site^.Args := [NewAddr(CloneE(plan)), site^.Args[0], site^.Args[1]];
+    end;
     region := NewStmt(skTry);
     region^.Line := put^.Line;
     region^.Name := 'finally';
@@ -4603,6 +4681,8 @@ begin
         if arrays >= 2 then
         begin
           FCur := LongInt(i);
+          FClosedCopy := nil;
+          FRetained := nil;
           RotateLoops(FProcs[i].Body);
           if not Prog.CheckPtr then ScopeBuffers(FProcs[i].Body);
         end;

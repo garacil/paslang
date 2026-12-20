@@ -210,6 +210,70 @@ end.
         if charge not in (0, 2097152):
             raise ValueError(f"{target}: unexpected mapping size {charge}")
 
+    # P835. The retained array can grow after the template pass. Keep
+    # its original storage decision through both normal and exceptional
+    # exits. Exercise clipping and the zero and one character paths too.
+    ring = """program ring;
+uses sysutils;
+procedure Work(fail: Boolean);
+var
+  texts: array[0..25] of string;
+  rows: array[0..7] of string;
+  kept: array of string;
+  i, k, j, n, sum: Integer;
+begin
+  SetLength(kept, 8);
+  for i := 0 to High(texts) do
+    texts[i] := StringOfChar(Chr(65 + i), 65539);
+  sum := 0;
+  j := 0;
+  for k := 0 to 2 do
+  begin
+    if k = 1 then SetLength(kept, 24);
+    for i := 0 to 7 do
+    begin
+      n := 65539;
+      if j < 3 then n := j - 1;
+      if j = 3 then n := 70000;
+      rows[i] := Copy(texts[j], 1, n);
+      Inc(j);
+    end;
+    for i := 0 to 7 do
+    begin
+      kept[k * 8 + i] := rows[i];
+      sum := sum + Length(rows[i]);
+    end;
+    GcCollect;
+  end;
+  if (sum <> 21 * 65539 + 1) or (Length(kept[0]) <> 0) or
+    (Length(kept[1]) <> 0) or (Length(kept[2]) <> 1) or
+    (kept[2][1] <> 'C') then Halt(61);
+  for i := 3 to 23 do
+    if (Length(kept[i]) <> 65539) or (Ord(kept[i][65539]) <> 65 + i) then Halt(62);
+  if fail then raise Exception.Create('ring');
+end;
+var before: Integer;
+begin
+  before := HeapStat(3);
+  try
+    Work(True);
+    Halt(63);
+  except
+    on e: Exception do if e.Message <> 'ring' then Halt(64);
+  end;
+  if HeapStat(3) <> before then Halt(65);
+  Work(False);
+  if (HeapStat(3) <> before) or (HeapCheck <> 0) then Halt(66);
+  WriteLn('ok');
+end.
+"""
+    if execute(batch_program("grow-ring", ring)) != ["ok"]:
+        raise ValueError(f"{target} failed to release retained copies")
+    batch_program("checked-ring", ring, False, checked=True)
+    keep_text = replace(ring, "procedure Work", "var saved: string;\nprocedure Work")
+    keep_text = replace(keep_text, "  sum := 0;", "  saved := texts[0];\n  sum := 0;")
+    batch_program("saved-template", keep_text, False)
+
     measured = program("measured", interval(fixture))
     pointers = [program(name, escaped(interval(fixture), after))
                 for name, after in (("before-store", False), ("after-store", True))]

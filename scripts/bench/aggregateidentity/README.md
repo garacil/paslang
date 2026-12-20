@@ -259,3 +259,61 @@ loop machinery. The longer controls took 0.957–0.958 ms for 64 words,
 1.132–1.134 ms for 67 words and 1.292–1.294 ms for 1,027 words (4,096
 rows for the last control). Their quartiles overlapped the preceding
 build. The arm64 runs under QEMU checked results only.
+
+## Retaining one batch of strings
+
+P835 measures the `strings/record` programs above and the
+[private control](../readplace/lifetime/). Both copy 54,637,568 bytes
+from 104 templates in 64 batches. The published case also saves,
+compares and clears a typed pointer to the row array. The final traversal
+prints `4096 1389511872` for `ring` and `4096 2069217152` for `all`.
+
+On December 20, 2026 the Ryzen 9 5950X ran Linux amd64 with boost off.
+Build both sets as above for x86-64-v3 with Go 1.27.5 and Rust 1.100.1
+(LLVM 23.1.7). Pin the parent and children to CPU 10. Set both runtime
+processor limits to one. Each series starts with two warm-ups per
+executable, then runs the 24 permutations of the four builds twice.
+The second series reverses the order. To run one sample, adapt the
+[native parent](../readplace/copies/launch.c) for one argument.
+It reports nanoseconds, minor faults, major faults and peak KiB.
+
+```sh
+out=build/aggregate-identity
+sed 's/argc != 5/argc != 3/' scripts/bench/readplace/copies/launch.c |
+    cc -x c -std=c17 -O2 -Wall -Wextra -Werror -o "$out/launch" -
+PASLANG_MAXPROCS=1 GOMAXPROCS=1 taskset -c 10 "$out/launch" "$out/paslang-record" ring
+```
+
+Times include process launch, initialization, copying, scoring and
+exit. Each cell gives the two medians in milliseconds.
+
+| Array and results retained | Before P835 | P835 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Published, last 64 | 3.608 / 3.649 | 2.612 / 2.614 | 5.506 / 5.443 | 3.693 / 3.690 |
+| Private, last 64 | 3.595 / 3.594 | 2.591 / 2.629 | 5.550 / 5.550 | 3.672 / 3.677 |
+| Published, all 4,096 | 13.566 / 13.451 | 13.620 / 13.511 | 9.802 / 9.802 | 30.690 / 30.249 |
+| Private, all 4,096 | 13.137 / 13.113 | 13.125 / 13.117 | 9.807 / 9.781 | 30.196 / 30.011 |
+
+Before P835 the middle halves of the published ring times overlapped
+Rust's. In the first series they now span 2.577–2.794 ms for Paslang,
+3.659–3.772 ms for Rust and 5.426–5.583 ms for Go. In a separate
+24-round run, the Paslang median fell from 906 to 313 minor faults
+and peak RSS from 3,608 to 3,464 KiB. With transparent huge pages
+disabled for the children, the ring took 3.483 ms in Paslang,
+3.742 ms in Rust and 9.324 ms in Go.
+
+The Go binary allocates and calls `runtime.memmove` for each clone.
+Rust's `String::clone` allocates and calls `memcpy`, then the consumer
+moves the descriptor and drops the displaced string. Paslang still
+rotates 128 buffers and keeps the write barriers. A debugger trace
+confirmed 4,096 payload copies in each binary. With P835 the templates
+and 65 destinations fit in one 2 MiB mapping on this machine.
+The other 63 destinations use the heap. No additional heap bytes
+were charged after batch two and no collection ran during the ring.
+
+When the retained array exceeds one batch, Paslang keeps the ordinary
+heap path. Go led both all-live controls. The middle halves of the
+two Paslang builds overlapped in each of these controls. ARM64 under
+QEMU checked correctness only. Run `make -j$(nproc) check-exclusivecopy`
+for both architectures, including stack relocation, collection,
+unwinding, aliases and a reader in another pasroutine.

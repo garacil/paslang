@@ -14,9 +14,7 @@ profiles = [('amd64', 'base'), ('amd64', 'native'), ('arm64', 'base'), ('arm64',
 # identity-only observer. The exact same paired passes exercise every path.
 cases = {'identity': '', 'reverse': 'REVERSE', 'interior': 'INTERIOR',
          'direct': 'DIRECTREAD', 'alias': 'ALIASREAD', 'overlay': 'FIELDOVERLAY', 'worker': 'READER'}
-size = 1024
 count = 8 * 24
-expected_sum = sum(size + 65 + i % 26 for i in range(count))
 
 for target, cpu in profiles:
     out = build / f'{target}-{cpu}'
@@ -24,25 +22,36 @@ for target, cpu in profiles:
     arm = target == 'arm64'
     units = arm_units if arm else native_units
     runner = [qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
-    for case, symbol in cases.items():
-        source = out / (case + '.paslang')
-        source.write_text(('{$define ' + symbol + '}\n' if symbol else '') + fixture)
-        executable = out / case
-        subprocess.run([compiler, '-target', target, '-cpu', cpu, '-checkptr', '-Fu', units,
-                        '-o', executable, source], cwd=out, check=True)
-        for hold in ('all', 'ring'):
-            for stack in ('still', 'move'):
-                env = dict(os.environ, PASLANG_MAXPROCS='2' if case == 'worker' else '1',
-                           PASLANG_GC='off', PASLANG_GCVERIFY='1', PASLANG_GCPOISON='1')
-                result = subprocess.check_output([*runner, executable, hold, stack], env=env,
-                                                 text=True, timeout=60).splitlines()
-                charged, checksum = map(int, result[0].split())
-                if checksum != expected_sum or result[1:] != ['published copy ok']:
-                    raise ValueError(f'{executable} {hold}/{stack}: {result}')
-                if stack == 'still':
-                    if hold == 'ring' and case in ('identity', 'reverse', 'interior'):
-                        if not 0 < charged < count * size // 4:
-                            raise ValueError(f'{executable}: ring charged {charged} bytes')
-                    elif hold == 'all' and charged < count * size:
-                        raise ValueError(f'{executable} {hold}: missing live copies ({charged} bytes)')
+    # P835. Force a dense template pass in the unchecked build. Only
+    # address comparisons can coexist with a scoped ring. A reference
+    # to the actual data must survive heap collection and stack growth.
+    for size, flags in ((1024, ['-checkptr']), (65539, [])):
+        expected_sum = sum(size + 65 + i % 26 for i in range(count))
+        for case, symbol in cases.items():
+            name = case if flags else 'dense-' + case
+            source = out / (name + '.paslang')
+            source.write_text(('{$define ' + symbol + '}\n' if symbol else '') +
+                              fixture.replace('Bytes = 1024;', f'Bytes = {size};'))
+            executable = out / name
+            subprocess.run([compiler, '-target', target, '-cpu', cpu, *flags, '-Fu', units,
+                            '-o', executable, source], cwd=out, check=True)
+            symbols = subprocess.check_output(['nm', executable], text=True)
+            scoped = not flags and case in ('identity', 'reverse')
+            if ('p_f.7_pasheap9_batchcopy' in symbols) != scoped:
+                raise ValueError(f'{executable} chose the wrong copy path')
+            for hold in ('all', 'ring'):
+                for stack in ('still', 'move'):
+                    env = dict(os.environ, PASLANG_MAXPROCS='2' if case == 'worker' else '1',
+                               PASLANG_GC='off', PASLANG_GCVERIFY='1', PASLANG_GCPOISON='1')
+                    result = subprocess.check_output([*runner, executable, hold, stack], env=env,
+                                                     text=True, timeout=60).splitlines()
+                    charged, checksum = map(int, result[0].split())
+                    if checksum != expected_sum or result[1:] != ['published copy ok']:
+                        raise ValueError(f'{executable} {hold}/{stack}: {result}')
+                    if stack == 'still':
+                        if hold == 'ring' and case in ('identity', 'reverse', 'interior'):
+                            if not 0 < charged < count * size // 4:
+                                raise ValueError(f'{executable}: ring charged {charged} bytes')
+                        elif hold == 'all' and charged < count * size:
+                            raise ValueError(f'{executable} {hold}: missing live copies ({charged} bytes)')
     print(f'ok published copy {target}/{cpu}', flush=True)
