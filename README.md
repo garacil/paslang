@@ -160,8 +160,12 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **35 of the 40 rows** below.
+Paslang recorded the lowest median in **36 of the 41 rows** below.
 The two tables cover selected workloads and include two memory measurements.
+Two rows measure the same embedded text checksum. Paslang finished the
+whole process first in both series. The loop alone was effectively tied
+with Rust.
+
 In the [16-worker loop](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X#parallel-work),
 the last worker started after **0.600 µs**, compared with 0.660 µs in Go
 and 1.180 µs in Rust. Median overhead through return fell from 1.102
@@ -255,7 +259,8 @@ interquartile ranges overlapped.
 | Optional C call, compare 16 bytes (P823a), ns/call | 9.348 | 70.913 | **3.013** |
 | Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | **773.729** |
 | Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | **15.407** |
-| Checksum of 125 KiB of embedded text, 256 passes (P827), ms | 38.997 | 39.229 | **38.879** |
+| Embedded text checksum, 125 KiB × 256, loop (P851), ms | 38.868 | 39.222 | **38.863** |
+| Embedded text checksum, 125 KiB × 256, whole process (P851), ms | **40.360** | 41.327 | 40.697 |
 
 Lower is faster. Where a test ran in multiple series, the table shows
 the first. The array and string tests include process startup and
@@ -263,9 +268,15 @@ exit. The dispatch used 100 µs bodies, a 200 µs pause and a 1,500 µs
 spin budget. Dispatch overhead subtracts the duration of one body.
 THP stands for transparent huge pages.
 
-The [embedded text test](scripts/bench/includetext/README.md) measured
-a checksum over 32,768,000 bytes. It excluded compilation and file I/O.
-Paslang took 0.30% more time than Rust and 0.59% less than Go.
+The [embedded text test](scripts/bench/includetext/README.md) reads
+32,768,000 bytes. Rust led the loop by 5.3 µs in the first series.
+Paslang led by 1.0 µs in the second. The middle halves overlap.
+
+The whole-process row includes the Python driver's cost of starting
+the program, collecting its output and waiting for exit. In the repeat
+Paslang took **40.372 ms**, Rust 40.668 ms and Go 41.295 ms. A program
+that runs only its main routine now avoids starting a monitor thread.
+
 [More results, measurement methods, source revisions, quartiles and CSV data](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X)
 
 ### Ryzen 7 4800H results
