@@ -175,7 +175,7 @@ type
     function CopyCount(E, Src: PExpr): Boolean;
     function StringRead(E: PExpr; const N: string): Boolean;
     function ExclusiveCopies(S: PStmt; const N: string; var Sites: TStmtArray): Boolean;
-    function ReadOnlyRows(S: PStmt; const N: string): Boolean;
+    function ReadOnlyRows(S: PStmt; const N: string; Skip: PStmt = nil): Boolean;
     procedure ScopeCopies(Body: PStmt);
     procedure ReuseCopies(Body: PStmt);
     function NameUses(E: PExpr; const N: string): LongInt;
@@ -3833,9 +3833,7 @@ var
   t, i: LongInt;
 begin
   a := CountedPass(Producer, lo, hi);
-  b := CountedPass(Consumer, lo2, hi2);
-  if (a = nil) or (b = nil) or (lo <> lo2) or (hi <> hi2) or (hi < lo) or
-    not CallerLocal(a^.Name) or not CallerLocal(b^.Name) then Exit;
+  if (a = nil) or (hi < lo) or not CallerLocal(a^.Name) then Exit;
   p := Default(TOwnerPass);
   if not FindProducer(a, p) then Exit;
   dest := p.Produce^.Dest;
@@ -3848,16 +3846,37 @@ begin
         p.Identity := FRowIdentities[i];
     if p.Identity.Slot = nil then Exit;
   end;
-  if (lo < FProg^.Types[t].Lo) or (hi > FProg^.Types[t].Hi) or not FindDrain(b, p) then Exit;
+  if (lo < FProg^.Types[t].Lo) or (hi > FProg^.Types[t].Hi) or
+    WritesName(a^.Body, a^.Name) or HasAsmS(FProcs[FCur].Body) or Dumps(FProcs[FCur].Body) then Exit;
+  src := p.Produce^.E^.Args[0];
+  n := p.Produce^.E^.Args[2];
+
+  { P831. Without a transfer, the previous owner can stay in its slot.
+    As in Rust alloc/string.rs clone_from, reuse only private storage.
+    FindProducer proves that the case selector is invariant. On a path
+    reaching Copy, no other arm can ever have filled or exposed a row.
+    Inspect the entire procedure outside this one write, including uses
+    before and after the loop. RewriteCopy still checks both lengths. }
+  edge := p.Choice;
+  if edge = nil then edge := p.Produce;
+  if (p.Identity.Slot = nil) and (Length(FProcs[FCur].Shared) = 0) and
+    (Length(FProcs[FCur].Pins) = 0) and ReadOnlyRows(FProcs[FCur].Body, p.Rows, edge) then
+  begin
+    RewriteCopy(p.Produce, dest, src, 1, n);
+    Inc(FN);
+    Exit;
+  end;
+
+  { Transferring an owner still requires a matching consumer pass. }
+  b := CountedPass(Consumer, lo2, hi2);
+  if (b = nil) or (lo <> lo2) or (hi <> hi2) or not CallerLocal(b^.Name) or
+    not FindDrain(b, p) then Exit;
   { In particular ReadLn and for-in can write a counter by name.
     Outside the admitted producer no sibling needs to name the counter. }
   for i := 0 to High(a^.Body^.Stmts) do
     if (a^.Body^.Stmts[i] <> p.Produce) and (a^.Body^.Stmts[i] <> p.Choice) and
       NamesS(a^.Body^.Stmts[i], a^.Name) then Exit;
-  src := p.Produce^.E^.Args[0];
-  n := p.Produce^.E^.Args[2];
-  if SameId(src^.L^.Name, p.Kept) or not ClosedArrays(FProcs[FCur].Body, p) or
-    WritesName(a^.Body, a^.Name) or HasAsmS(FProcs[FCur].Body) or Dumps(FProcs[FCur].Body) then Exit;
+  if SameId(src^.L^.Name, p.Kept) or not ClosedArrays(FProcs[FCur].Body, p) then Exit;
 
   { Before each production the slot holds a displaced owner, or the
     empty string. Its only observable copy was consumed by the earlier
@@ -3890,8 +3909,11 @@ begin
   if S = nil then Exit;
   if (S^.Kind in [skFor, skWhile]) and (S^.Body <> nil) and
     (S^.Body^.Kind = skBlock) then
-    for i := 1 to High(S^.Body^.Stmts) do
-      RotatePass(S^.Body^.Stmts[i - 1], S^.Body^.Stmts[i]);
+    for i := 0 to High(S^.Body^.Stmts) do
+      if i < High(S^.Body^.Stmts) then
+        RotatePass(S^.Body^.Stmts[i], S^.Body^.Stmts[i + 1])
+      else
+        RotatePass(S^.Body^.Stmts[i], nil);
   for i := 0 to High(S^.Stmts) do RotateLoops(S^.Stmts[i]);
   RotateLoops(S^.ThenSt);
   RotateLoops(S^.ElseSt);
@@ -3929,10 +3951,10 @@ end;
   scope. Reject writes, addresses, calls receiving the descriptor and
   statements with implicit destinations. A select has separate children
   and a receive may bind directly to a variable. }
-function TOpt.ReadOnlyRows(S: PStmt; const N: string): Boolean;
+function TOpt.ReadOnlyRows(S: PStmt; const N: string; Skip: PStmt): Boolean;
 var i: SizeInt;
 begin
-  if S = nil then Exit(True);
+  if (S = nil) or (S = Skip) then Exit(True);
   if (S^.Kind in [skAsm, skTry, skSelect, skWith, skForIn]) or
     SameId(S^.Name, N) or (S^.Name = 'rt_dumplocs') or
     (NameUses(S^.Dest, N) + NameUses(S^.E2, N) <> 0) then Exit(False);
@@ -3940,10 +3962,10 @@ begin
     if (S^.Kind <> skAssign) or not ArrayObservation(S^.E, N, '') then Exit(False);
   for i := 0 to High(S^.Args) do
     if NameUses(S^.Args[i], N) <> 0 then Exit(False);
-  if not ReadOnlyRows(S^.ThenSt, N) or not ReadOnlyRows(S^.ElseSt, N) or
-    not ReadOnlyRows(S^.Body, N) then Exit(False);
-  for i := 0 to High(S^.Stmts) do if not ReadOnlyRows(S^.Stmts[i], N) then Exit(False);
-  for i := 0 to High(S^.Arms) do if not ReadOnlyRows(S^.Arms[i].Body, N) then Exit(False);
+  if not ReadOnlyRows(S^.ThenSt, N, Skip) or not ReadOnlyRows(S^.ElseSt, N, Skip) or
+    not ReadOnlyRows(S^.Body, N, Skip) then Exit(False);
+  for i := 0 to High(S^.Stmts) do if not ReadOnlyRows(S^.Stmts[i], N, Skip) then Exit(False);
+  for i := 0 to High(S^.Arms) do if not ReadOnlyRows(S^.Arms[i].Body, N, Skip) then Exit(False);
   Result := True;
 end;
 

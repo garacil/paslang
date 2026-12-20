@@ -29,33 +29,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='directory containing launch, paslang, go and rust executables')
     parser.add_argument('--cpu', type=int, required=True, help='logical CPU for the comparison')
+    parser.add_argument('--previous', type=Path, help='include this earlier Paslang binary in each round')
+    parser.add_argument('--reverse', action='store_true', help='start with the opposite launch order')
     args = parser.parse_args()
     folder = args.directory.resolve()
     os.sched_setaffinity(0, {args.cpu})
     env = dict(os.environ, PASLANG_MAXPROCS='1', GOMAXPROCS='1')
-    combinations = list(itertools.product(LANGUAGES, MODES))
+    programs = {language: folder / language for language in LANGUAGES}
+    if args.previous:
+        programs['previous'] = args.previous.resolve()
+    combinations = list(itertools.product(programs, MODES))
+    if args.reverse:
+        combinations.reverse()
+    # With a baseline, cover each launch position twice in each direction.
+    rounds = 4 * len(combinations) if args.previous else 27
     with (folder / 'samples.csv').open('x') as raw, (folder / 'medians.csv').open('x') as summary:
         samples = csv.writer(raw)
         medians = csv.writer(summary)
         samples.writerow(('shape', 'batches', 'language', 'mode', 'round', 'position',
-                          'nanoseconds', 'minor_faults', 'major_faults', 'peak_kib'))
+                          'nanoseconds', 'minor_faults', 'major_faults', 'peak_kib', 'status', 'output'))
         medians.writerow(('shape', 'batches', 'language', 'mode', 'samples', 'q1_ms', 'median_ms',
                           'q3_ms', 'median_minor_faults', 'max_major_faults', 'median_peak_kib'))
         for shape, batches in itertools.product(('short', 'long'), (4, 64)):
             expected = checksum(batches, shape)
             observed = {key: [] for key in combinations}
-            for repeat in range(-2, 27):
+            for repeat in range(-2, rounds):
                 order = combinations if (repeat // len(combinations)) % 2 == 0 else combinations[::-1]
                 pos = repeat % len(order)
                 for index, (language, mode) in enumerate(order[pos:] + order[:pos]):
-                    command = [folder / 'launch', folder / language, mode, str(batches), shape]
+                    command = [folder / 'launch', programs[language], mode, str(batches), shape]
                     child = subprocess.run(command, env=env, capture_output=True, check=True, timeout=15)
                     if child.stdout != expected:
                         raise ValueError(f'{command} returned {child.stdout!r}, expected {expected!r}')
                     elapsed, minor, major, peak = map(int, child.stderr.split())
                     if repeat >= 0:
                         observed[language, mode].append((elapsed, minor, major, peak))
-                        samples.writerow((shape, batches, language, mode, repeat, index, elapsed, minor, major, peak))
+                        samples.writerow((shape, batches, language, mode, repeat, index, elapsed, minor, major, peak,
+                                          child.returncode, child.stdout.decode().strip()))
                 raw.flush()
             for language, mode in combinations:
                 times, minor, major, peaks = zip(*observed[language, mode])

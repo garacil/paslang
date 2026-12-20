@@ -16,16 +16,15 @@ def replace(source, old, new):
     return source.replace(old, new)
 
 
-def interval(source):
+def interval(source, width="Width", warm_batch=2):
     source = replace(source, "sum, score: Integer;", "sum, score, start, warm, cycles: Integer;")
     source = replace(source, "  sum := 0;", """  sum := 0;
   GcCollect;
   cycles := HeapStat(0);
   start := HeapStat(7);
   warm := start;""")
-    source = replace(source, "    for i := 0 to Width - 1 do\n    begin\n      n :=",
-                     "    if batch = 2 then warm := HeapStat(7);\n"
-                     "    for i := 0 to Width - 1 do\n    begin\n      n :=")
+    fill = f"    for i := 0 to {width} - 1 do\n    begin\n      n := Length(templates[current]);"
+    source = replace(source, fill, f"    if batch = {warm_batch} then warm := HeapStat(7);\n" + fill)
     return replace(source, "  Result := sum;", """  if HeapStat(0) <> cycles then Halt(20);
   WriteLn(HeapStat(7) - start, ' ', HeapStat(7) - warm);
   Result := sum;""")
@@ -64,6 +63,58 @@ def check_target(target, units, runner):
     if execute(local) != ["ok exclusivecopy"]:
         raise ValueError(f"{target}: local replacement")
 
+    # P831. Each slot is read by value, then refilled in the next batch.
+    # A shared template in another arm is safe only with a fixed selector.
+    copies = Path("scripts/bench/readplace/copies/copies.paslang").read_text()
+    direct = interval(copies, "BatchSize", 1)
+    # An unrelated statement between filling and scoring is harmless.
+    score_loop = "    for i := 0 to BatchSize - 1 do\n    begin\n      n := Length(rows[i]);"
+    separated = replace(direct, score_loop, "    if HeapStat(0) <> cycles then Halt(50);\n" + score_loop)
+    private = program("private", separated)
+    for shape, expected in (("long", "4096 1559740608"), ("short", "4096 1963939008")):
+        for mode in ("fresh", "alias", "reuse"):
+            stats, result = execute(private, mode, "64", shape)
+            charged, warm = map(int, stats.split())
+            if result != expected or warm or (mode == "fresh" and not 0 < charged < 1_000_000):
+                raise ValueError(f"{target} {mode}/{shape}: {stats}, {result}")
+
+    # A shorter count, a clipped count and single-byte results must all
+    # retain Copy semantics, also for a loop without a case statement.
+    begin = copies.index("      case Mode of")
+    end = copies.index("      Inc(current);", begin)
+    varying = copies[:begin] + """      case batch of
+        0, 1: n := 1;
+        2: Inc(n);
+        3: Dec(n);
+      end;
+      rows[i] := Copy(templates[current], 1, n);
+""" + copies[end:]
+    expected = 0
+    sizes = [4095, 4096, 8191, 8192, 16387, 65539, 17, 197]
+    for i in range(256):
+        length = 1 if i < 128 else sizes[i % 8] - int(i >= 192)
+        expected = (expected * 31 + length * 257 + (65 + i % 26) * 25) & 0x7fffffff
+    if execute(program("varying", varying), "fresh", "4", "long") != [f"256 {expected}"]:
+        raise ValueError(f"{target}: variable count or clipped copy")
+
+    switched = replace(direct, "    if batch = 1", "    Mode := batch mod 2;\n    if batch = 1")
+    stats, result = execute(program("switch", switched), "fresh", "64", "long")
+    if result != "4096 1559740608" or int(stats.split()[1]) < 20_000_000:
+        raise ValueError(f"{target}: alias followed by Copy reused a shared slot")
+
+    # An interior character's address must still point into the old copy.
+    # Even a writable pointer cannot change the template or a later row.
+    keep = replace(copies, "function Run", "var old: ^Char;\nfunction Run")
+    keep = replace(keep, "      Inc(current);",
+                   "      if (batch = 0) and (i = 0) then old := @rows[i][2];\n      Inc(current);")
+    keep = replace(keep, "  Result := sum;", """  GcCollect;
+  if old^ <> 'A' then Halt(51);
+  old^ := '!';
+  if (templates[0][2] <> 'A') or (rows[0][2] <> 'C') then Halt(52);
+  Result := sum;""")
+    if execute(program("keep-byte", keep), "fresh", "64", "long") != ["4096 1559740608"]:
+        raise ValueError(f"{target}: published character overwritten")
+
     measured = program("measured", interval(fixture))
     pointers = [program(name, escaped(interval(fixture), after))
                 for name, after in (("before-store", False), ("after-store", True))]
@@ -90,7 +141,6 @@ def check_target(target, units, runner):
         raise ValueError(f"{target}: a row read after the outer loop")
     # Multiple rows may displace the same retained slot within one pass.
     collision = replace(fixture, "else SetLength(retained, Width);", "else SetLength(retained, Width div 2);")
-    sizes = [4095, 4096, 8191, 8192, 16387, 65539, 17, 197]
     values = [(sizes[i % 8], 65 + i % 26) for i in range(4096)]
     total = 0
     for length, byte in values:

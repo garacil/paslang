@@ -102,3 +102,53 @@ For 4,096 fresh long strings, the program copied 54,637,568 payload bytes with b
 The collector now clears only the occupied stack-page index entries when it records up to 256 slots. Above that limit it clears the full index. In the 256-row fresh control, time stopped for the single collection fell from 2.737 to 0.781 ms. At 4,096 rows each version collected 13 times. Total stopped time fell from 7.892 to 4.495 ms and the measured loop from 32.114 to 24.593 ms. The reused-buffer loop took 1.614 ms and completed without a collection.
 
 A separate lifetime control made 4,096 independent copies, saved them in a ring of 64 or kept them all alive, and checked the retained strings again. With the ring, P779 took 26.792 ms and peaked at 16,264 KiB, Go took 21.106 ms and Rust took 5.328 ms. Keeping every result alive brought the medians to 43.297, 43.007 and 37.375 ms respectively. Rust releases an individual displaced owner. Paslang's collector reclaims unreachable storage during collection. Reusing an old buffer on assignment requires proof that no alias or pointer can still observe its contents.
+
+## P831 · Replacing private strings in a fixed array
+
+A service can copy a batch of strings into a local array, read the
+lengths and bytes, and then fill the same slots again. Previously each
+`Copy` allocated storage. The compiler now reuses a slot if no reference
+to the earlier string can survive, its length matches the requested
+count, the source has enough bytes and the count exceeds one. A changing
+case selector, a saved character address or a retained string prevents
+this optimization. The first fill and length changes still use `Copy`.
+
+These are whole-process medians in milliseconds on a Ryzen 9 5950X,
+Linux amd64, December 20, 2026. All four builds targeted x86-64-v3.
+The two values in each cell use opposite initial launch orders. Go
+was 1.27.5 and Rust was 1.100.1.
+
+| Owned copies | Previous Paslang | P831 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 256 short | 0.420 / 0.422 | 0.412 / 0.411 | 1.015 / 1.017 | 0.728 / 0.728 |
+| 4,096 short | 0.642 / 0.641 | 0.452 / 0.455 | 1.139 / 1.114 | 0.790 / 0.798 |
+| 256 long | 3.283 / 3.305 | 1.716 / 1.739 | 1.784 / 1.791 | 1.969 / 1.975 |
+| 4,096 long | 7.317 / 7.374 | 3.042 / 3.051 | 5.535 / 5.523 | 3.476 / 3.490 |
+
+For 4,096 long copies the middle halves were 3.024–3.124 and
+3.025–3.090 ms for Paslang, against 3.456–3.513 and 3.454–3.529 ms
+for Rust. Paslang's median peak fell from 16,186 to 2,580 KiB in the
+first series. In the separate `reuse` control with explicit buffers,
+Go led at 2.874 / 2.877 ms against 3.137 / 3.170 ms for Paslang.
+
+A debugger run counted all 54,637,568 bytes copied in both Paslang
+executables. The new one allocated 64 destination buffers and reused
+them 4,032 times. The old one requested 4,096 allocations. Go calls
+`mallocgc` and `memmove`. Rust allocates, copies and drops the displaced
+owner. On both amd64 and arm64 the optimized Paslang code checks the
+lengths and uses the existing move path, including the copy-on-write
+check. Run `make -j$(nproc) check-exclusivecopy` at the repository root
+to check allocation after the first batch and preservation of old bytes.
+
+For the comparison above, build the previous `paslang` executable
+from revision `a71347c4` with its matching SDK. With the new programs
+in a fresh directory as above, set `previous` to the earlier executable.
+Each command runs two warm-ups and 48 measured rounds per combination.
+Each of the twelve combinations occupies each launch position four times.
+
+```sh
+repeat=$(mktemp -d)
+cp "$out"/{launch,paslang,go,rust} "$repeat/"
+python3 measure.py "$out" --cpu 10 --previous "$previous"
+python3 measure.py "$repeat" --cpu 10 --previous "$previous" --reverse
+```
