@@ -783,12 +783,19 @@ type
   TLoopEntry = record
     Code, Env: Pointer;
   end;
+  { Split the readers of the generation across two cache lines. Each
+    helper watches just one word. Both carry the same release, including
+    the stop token. See Go internal/cpu.CacheLinePad and the P859b
+    comparison in scripts/bench/parallelfor. }
+  TLoopSignal = record
+    Value: Integer;
+    Pad: array[0..6] of Integer;
+  end;
   { Isolate the partition from both the captured body and the gate.
     Writing either must not evict unchanged bounds on all helpers. }
   PLoopTeam = ^TLoopTeam;
   TLoopTeam = record
-    Epoch: Integer;
-    Pad1: array[0..6] of Integer;
+    Epoch: array[0..1] of TLoopSignal;
     Done: TPasWaitGroup;
     Pad2: array[0..6] of Integer;
     Body: TPasLoopBody;
@@ -973,13 +980,18 @@ end;
 procedure LoopWorker(T: PLoopTeam; Slot: Integer);
 var
   seen, budget: Integer;
+  marker: PInt64;
 begin
   seen := 0;
+  marker := @T^.Epoch[Slot and 1].Value;
   repeat
-    if AtomicLoad(T^.Epoch) = seen then
+    { Check after every wake. A fast helper can finish the new call and
+      park again before its publisher has detached the sleepers. That
+      wake is for the generation we just completed. }
+    while AtomicLoad(marker^) = seen do
     begin
       SpinLock(@T^.Gate);
-      if AtomicLoad(T^.Epoch) = seen then
+      if AtomicLoad(marker^) = seen then
       begin
         QWait(@T^.Sleepers);
         ParkUnlock(@T^.Gate);
@@ -987,7 +999,7 @@ begin
       else
         SpinUnlock(@T^.Gate);
     end;
-    seen := AtomicLoad(T^.Epoch);
+    seen := AtomicLoad(marker^);
     if seen < 0 then Exit;
     budget := T^.Budget;
     SetLoopBackground(T^.Background);
@@ -996,7 +1008,7 @@ begin
     PasWaitGroupDone(T^.Done);
     { No access to this dispatch after Done. The caller can already be
       preparing another one. Only the generation and gate live on. }
-    LoopSpin(T^.Epoch, seen, budget);
+    LoopSpin(marker^, seen, budget);
   until False;
 end;
 
@@ -1016,12 +1028,16 @@ procedure LoopPublish(T: PLoopTeam; Token: Integer);
 var
   head, g, queued: Integer;
 begin
-  { Detach under the lock and ready outside it, as notifyListNotifyAll
-    does in Go. No member needs to reacquire the lock after waking. }
+  { Let active helpers start before taking the queue lock. A helper
+    that checks the old generation under Gate must enqueue before we
+    can detach the list. One that takes Gate after our unlock observes
+    the new generation. As in Go runtime/sema.go notifyListNotifyAll,
+    ready the detached list outside the lock. }
+  AtomicStore(T^.Epoch[0].Value, Token);
+  AtomicStore(T^.Epoch[1].Value, Token);
   SpinLock(@T^.Gate);
   head := T^.Sleepers;
   T^.Sleepers := 0;
-  AtomicStore(T^.Epoch, Token);
   SpinUnlock(@T^.Gate);
   if head = 0 then Exit;
   queued := 0;
@@ -1122,15 +1138,17 @@ begin
     captured := PLoopEntry(@Body)^.Env <> nil;
     if captured or (PLoopEntry(@t^.Body)^.Code <> PLoopEntry(@Body)^.Code) then
       t^.Body := Body;
+    { Count the helpers before the release stores to Done and Epoch.
+      No locked update between those stores on the path to the body. }
+    if cached and (t^.Background = 0) then AtomicAdd(LoopLive, Workers - 1);
     { This private group has one owner. All previous decrements have
       finished and no new one can start before publication or launch.
       A late wake still rechecks the count under the lock (P585). }
     AtomicStore(t^.Done.Count, Workers - 1);
     if cached then
     begin
-      if t^.Background = 0 then AtomicAdd(LoopLive, Workers - 1);
       { Every member acknowledged the previous epoch before the join. }
-      if AtomicLoad(t^.Epoch) = 1 then LoopPublish(t, 2)
+      if AtomicLoad(t^.Epoch[0].Value) = 1 then LoopPublish(t, 2)
       else LoopPublish(t, 1);
     end
     else

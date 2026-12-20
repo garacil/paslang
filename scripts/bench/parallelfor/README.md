@@ -72,3 +72,20 @@ A closure with local state publishes its environment for each call and
 releases it at the join. A dynamic loop resets its chunk cursor even
 when the bounds repeat. The 8 and 30 ms pauses include waking workers
 that exhausted their spin budget.
+
+## Publishing to active workers (P859b)
+
+The same two series above measure the time until every worker has
+entered the body. The caller counts the live helpers, sets the join
+count and publishes the generation to two words 64 bytes apart. Each
+helper watches one word according to its slot. Workers that park use
+one queue and recheck the generation after each wake. A helper can
+finish a short body and park again before the caller wakes the queue.
+
+On the Ryzen 9 5950X, compare one, two, four and eight generation
+words with the same spin budget. Two gave the lowest median last
+entry in the 100 µs body, 200 µs pause test. The layout matters too.
+The count of live routines used to share a cache line with the number
+of processors read by spinning helpers. The compiler now reserves
+128 bytes for the live count in the runtime's zero-filled section.
+The benchmark programs and sampling procedure are unchanged.

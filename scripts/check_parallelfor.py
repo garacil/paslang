@@ -48,6 +48,15 @@ def check(compiler, native, arm, qemu):
             subprocess.run([*cmd[:-1], plain, 'testdata/hello.paslang'], check=True, env=env)
             for binary, required in [(image, True), (plain, False)]:
                 symbols = subprocess.check_output(['nm', binary], text=True, env=env)
+                # Check the final addresses, including the linker's section
+                # placement. Spinners read nproc while their caller updates nlive.
+                addresses = {fields[2]: int(fields[0], 16)
+                             for fields in map(str.split, symbols.splitlines())
+                             if len(fields) == 3 and fields[1] == 'B'}
+                live = addresses['rt_nlive']
+                if live % 128 or any(addresses[name] // 128 == live // 128
+                                     for name in ('rt_nproc', 'rt_maing', 'rt_goidseq')):
+                    raise RuntimeError(f'{binary}: rt_nlive shares scheduler storage')
                 for name in ('rt_teamwake', 'p_f.11_pasroutines14_pasparallelfor'):
                     if (f' {name}\n' in symbols) != required:
                         raise RuntimeError(f'{binary}: unexpected reachability of {name}')
