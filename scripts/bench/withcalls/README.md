@@ -44,3 +44,27 @@ parentheses is identical on each target. Rust unrolled the recurrence
 four times on amd64 and its median was about 0.4% lower in each series
 with disjoint quartiles. The parser change leaves this difference intact.
 Emulated arm64 checks verify the answers only.
+
+## After deferring the system monitor (P851)
+
+On 20 December 2026 the same CPU and protocol gave these medians in
+milliseconds. The driver shuffled four copies of the six permutations
+with Python's `random.Random` and seeds 8511 and 8512.
+
+| Program | First series | Second series |
+| --- | ---: | ---: |
+| Paslang before | 28.552 | 28.560 |
+| Paslang after | 28.448 | 28.439 |
+| Go | 28.779 | 28.775 |
+| Rust | 28.450 | 28.441 |
+
+Paslang's median was 2.4 µs lower than Rust's in the first series and
+2.2 µs lower in the second. The quartiles overlap in both series.
+An extra thread used to wake up and check the only running routine.
+A separate trace of the original executable recorded 13 sleeps and
+one preemption signal. The new one needed neither. Unrolling the
+amd64 loop by two, four or eight in isolation left the dependent
+shifts on the critical path. On arm64, each shift and XOR now shares
+a single `eor` instruction, as in the Go and Rust builds. Both input
+sizes gave the same answers under QEMU. The [embedded text
+test](../includetext/README.md) also reports complete process times.

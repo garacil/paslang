@@ -1071,6 +1071,8 @@ type
     procedure EmitArrayReduction(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Down: Boolean; const Body, Test: string);
     procedure ReduceNeon(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size: LongInt; Down: Boolean);
     procedure ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down: Boolean);
+    function ByteFold(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Factor: Int64): Boolean;
+    procedure EmitByteFold(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Factor: Int64; const Body, Test: string);
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
     procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
     function PointerRun(S: PStmt; const Ctr: TSym; out Walk: TPointerRun): Boolean;
@@ -1511,6 +1513,7 @@ type
     procedure EmitMapGetStrX86;
     procedure EmitXxh3Arm;
     procedure EmitMapGetStrArm;
+    procedure EmitMStack;
     procedure EmitScheduler;
     procedure BranchPollReady(Ready: Boolean; const Target: string);
     procedure EmitPasEntry(const Entry, Start, Glob: string);
@@ -15421,6 +15424,123 @@ begin
   else Line('  movq %xmm0, %rax');
 end;
 
+{ P851. An ordered fold over unsigned bytes. Use the same index proof
+  as ArrayReduction and the ordinary checked body on a failed proof.
+  The counter and accumulator must both be private machine words. }
+function TEmitter.ByteFold(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Factor: Int64): Boolean;
+var
+  putSt: PStmt;
+  rhs, mix: PExpr;
+  base: TSym;
+  td: TTypeDef;
+begin
+  Result := False;
+  if S^.Down or FDebug or FCheckPtr or (Length(FVPromo) <> 0) or
+    (Ctr.Typ <> TyInteger) or not PromoCand(Ctr) then Exit;
+  putSt := S^.Body;
+  if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
+    putSt := putSt^.Stmts[0];
+  if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') or
+    not PlainOrd(putSt^.Dest, Acc) or (Acc.Reg = '') or (Acc.Typ <> TyInteger) or
+    not PromoCand(Acc) or SamePlace(Acc, Ctr) then Exit;
+  rhs := putSt^.E;
+  if (rhs = nil) or (rhs^.Kind <> ekBin) or (rhs^.Bin <> boMul) or
+    (rhs^.Typ <> TyInteger) or (rhs^.R^.Kind <> ekInt) then Exit;
+  mix := rhs^.L;
+  if (mix^.Kind <> ekBin) or not (mix^.Bin in [boAdd, boSub, boXor]) or
+    (mix^.Typ <> TyInteger) or (mix^.L^.Kind <> ekVar) or
+    (mix^.L^.Typ <> TyInteger) or not SameSym(mix^.L^.Name, Acc.Name) then Exit;
+  Factor := rhs^.R^.Num;
+  Op := mix^.Bin;
+  Elem := mix^.R;
+  if (Elem^.Kind = ekUn) and (Elem^.Un = uoConv) and (Elem^.Typ = TyInteger) then
+    Elem := Elem^.L;
+  if (Elem^.Kind <> ekIndex) or (Elem^.R^.Kind <> ekVar) or
+    (Elem^.R^.Typ <> TyInteger) or not SameSym(Elem^.R^.Name, Ctr.Name) or
+    not OrdSimple(Elem, 0) then Exit;
+  if (Elem^.L^.Kind = ekStr) and IsStr(Elem^.L^.Typ) then
+  begin
+    Result := (Length(Elem^.L^.Txt) >= 32) and
+      IndexInRange(Elem^.R, 1, Length(Elem^.L^.Txt));
+    Exit;
+  end;
+  if (Elem^.L^.Kind <> ekVar) or not TryFindSym(Elem^.L^.Name, base) or
+    (base.Typ <> Elem^.L^.Typ) or base.Boxed or base.InBox or (base.Up <> 0) then Exit;
+  td := FTypes[base.Typ];
+  { ConvertInt may have widened the index node in place. Check the
+    stored element type independently of the expression type. }
+  if (td.Elem <> TyByte) or ((Elem^.Typ <> TyByte) and (Elem^.Typ <> TyInteger)) then Exit;
+  if IsDyn(base.Typ) then Result := SliceProven(Elem)
+  else Result := (td.Kind = tykArray) and not IsStr(base.Typ) and
+    (td.Hi - td.Lo >= 31) and IndexInRange(Elem^.R, td.Lo, td.Hi);
+end;
+
+{ Keep the byte order and every multiply, as in Go hash/fnv/fnv.go
+  and Rust's unrolled slice loop. The load, combine and multiply
+  need only one cursor and one constant per run. At Test the counter
+  names the last completed byte, including on an exact group. All
+  scratch registers are explicit so EmitFlat can reserve them. }
+procedure TEmitter.EmitByteFold(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Factor: Int64; const Body, Test: string);
+var
+  top, cursor, combine: string;
+  k: LongInt;
+begin
+  top := Lab;
+  EmitLoc(Elem^.PosLine);
+  EmitWordBase(Elem, 0);
+  cursor := OrdPool(0);
+  if FArm then
+  begin
+    Line('  sub x1, ' + FChunkReg + ', ' + Ctr.Reg);
+    Line('  add x1, x1, #1');
+    Line('  and x2, x1, #7');
+    Line('  lsr x1, x1, #3');
+    Line('  cbz x1, ' + Body);
+    Imm('x4', Factor);
+    if Op = boXor then combine := 'eor'
+    else if Op = boAdd then combine := 'add'
+    else combine := 'sub';
+    AlignLoop;
+    Line(top + ':');
+    for k := 0 to 7 do
+    begin
+      Line('  ldrb w3, [' + cursor + ', #' + IntToStr(k) + ']');
+      Line('  ' + combine + ' ' + Acc.Reg + ', ' + Acc.Reg + ', x3');
+      Line('  mul ' + Acc.Reg + ', ' + Acc.Reg + ', x4');
+    end;
+    Line('  add ' + cursor + ', ' + cursor + ', #8');
+    Line('  subs x1, x1, #1');
+    JumpCC('ne', top);
+    Line('  sub ' + Ctr.Reg + ', ' + FChunkReg + ', x2');
+  end
+  else
+  begin
+    Line('  movq %' + FChunkReg + ', %rcx');
+    Line('  subq %' + Ctr.Reg + ', %rcx');
+    Line('  incq %rcx');
+    Line('  shrq $5, %rcx');
+    JumpCC('eq', Body);
+    LoadImmR('rax', Factor);
+    if Op = boXor then combine := 'xorq'
+    else if Op = boAdd then combine := 'addq'
+    else combine := 'subq';
+    AlignLoop;
+    Line(top + ':');
+    for k := 0 to 31 do
+    begin
+      Line('  movzbl ' + IntToStr(k) + '(%' + cursor + '), %edx');
+      Line('  ' + combine + ' %rdx, %' + Acc.Reg);
+      Line('  imulq %rax, %' + Acc.Reg);
+    end;
+    Line('  addq $32, %' + cursor);
+    Line('  addq $32, %' + Ctr.Reg);
+    Line('  decq %rcx');
+    JumpCC('ne', top);
+    Line('  decq %' + Ctr.Reg);
+  end;
+  JumpCC('', Test);
+end;
+
 { A single ordered addition. A promoted local holds each sum, and a
   fact or the run's bounds proof covers every indexed load. }
 function TEmitter.OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
@@ -15917,6 +16037,8 @@ var
   strip, fact, ordered, affine, walking, packedFold, grouped: Boolean;
   foldOp: TBinOp;
   foldShift: LongInt;
+  foldFactor: Int64;
+  bytes: Boolean;
   walk: TPointerRun;
   recurrence: TAffineFill;
   proofs: array of TProof;
@@ -16007,14 +16129,15 @@ begin
     ProofScanS(S^.Body);
     FProvOn := True;
     packedFold := ArrayReduction(S, vs, elem, sum, foldOp, foldShift);
-    ordered := (not packedFold) and OrderedSum(S, vs, elem, sum);
+    bytes := (not packedFold) and ByteFold(S, vs, elem, sum, foldOp, foldFactor);
+    ordered := (not packedFold) and (not bytes) and OrderedSum(S, vs, elem, sum);
     affine := AffineFill(S, vs, recurrence, False);
     FProvOn := False;
     proofs := FProv;
     FProv := nil;
     FProvCtr := '';
     walking := (Length(proofs) = 0) and PointerRun(S, vs, walk);
-    grouped := packedFold or ordered or affine;
+    grouped := packedFold or bytes or ordered or affine;
     strip := (not FAsyncOK) or (Length(proofs) <> 0) or grouped or walking;
     if not strip then
     begin
@@ -16082,6 +16205,7 @@ begin
       FProvOn := True;
       if packedFold and (foldShift <> 0) then EmitShiftXor(elem, sum, vs, foldShift, body, test)
       else if packedFold then EmitArrayReduction(elem, sum, vs, foldOp, S^.Down, body, test)
+      else if bytes then EmitByteFold(elem, sum, vs, foldOp, foldFactor, body, test)
       else if affine then EmitAffineFill(recurrence, vs, body, test)
       else EmitOrderedSum(elem, sum, vs, body, test);
       FProvOn := False;
@@ -43538,6 +43662,21 @@ begin
   Result := False;
   if (R = '') or (E = nil) then
     Exit;
+  { Go cmd/compile/internal/ssa/_gen/ARM64.rules XORshiftLL/RL,
+    Arm ARM C6.2.156. Read both register operands before writing R.
+    Leave narrow results and non-immediate shifts to OrdOperand. }
+  if FArm and (Op = boXor) and (E^.Kind = ekBin) and
+    ((E^.Bin = boShl) or (E^.Bin = boShr)) and (TSize(E^.Typ) = 8) and
+    (E^.R^.Kind = ekInt) and (E^.R^.Num >= 0) and (E^.R^.Num <= 63) then
+  begin
+    xr := WordReg(E^.L);
+    if xr = '' then Exit;
+    if E^.Bin = boShl then xr := xr + ', lsl #'
+    else xr := xr + ', lsr #';
+    Line('  eor ' + R + ', ' + R + ', ' + xr + IntToStr(E^.R^.Num));
+    Result := True;
+    Exit;
+  end;
   if not ((Op = boAdd) or (FArm and (Op = boSub))) then
     Exit;
   if (not FArm) and (R = 'r13') then
@@ -50750,13 +50889,7 @@ begin
     Line('  testq %r12, %r12');
     Line('  jz .is_stack');
   end;
-  Line('  movq $32768, %rdi');
-  Line('  call rt_mmap');
-  Line('  movq %rax, %rdi');
-  Line('  pushq %rax');
-  Line('  call rt_guard');
-  Line('  popq %rax');
-  Line('  addq $32768, %rax');
+  EmitMStack;
   if FDynamic then Line('.is_stack:');
   Line('  movq %rax, 32(%r13)');
   { Only M0 runs from the start (P91): the others wait idle for the
@@ -50808,15 +50941,12 @@ begin
       A raw clone would share libc TLS. Call pthread_create on the
       guarded stack reserved for this M, never on a small G stack.
       The child uses its own pthread stack for g0 and C. The creating
-      thread recycles the scratch stack after success. A nil M is
-      sysmon, started on the initial thread before any G runs. }
+      thread recycles the scratch stack after success. The monitor
+      has its own M record and uses this same guarded path. }
     Line('  pushq %r9');
     Line('  pushq %r15');
     Line('  movq %rsp, %r15');
-    Line('  testq %rbx, %rbx');
-    Line('  jz .nm_boot');
     Line('  movq 32(%rbx), %rsp');
-    Line('.nm_boot:');
     Line('  andq $-16, %rsp');
     Line('  subq $16, %rsp');
     Line('  movq %rsp, %rdi');
@@ -50830,11 +50960,8 @@ begin
     Line('  call pthread_detach@PLT');
     Line('  leaq -32752(%rsp), %rdi');
     Line('  movq %r15, %rsp');
-    Line('  testq %rbx, %rbx');
-    Line('  jz .nm_ok');
     Line('  movq $32768, %rsi');
     Line('  call rt_stackfree');
-    Line('.nm_ok:');
     Line('  popq %r15');
     Line('  popq %r9');
     Line('  jmp .nm_made');
@@ -50937,8 +51064,6 @@ begin
   if FDynamic then
   begin
     Line('  subq $8, %rsp');
-    Line('  testq %rdi, %rdi');
-    Line('  jz rt_sysmon');
     Line('  movq %rdi, %r13');
     Line('  movq %rsp, 32(%r13)');
   end
@@ -50948,6 +51073,9 @@ begin
     Line('  movq 32(%r13), %rsp');
   end;
   Line('  xorq %rbp, %rbp');
+  Line('  leaq rt_sysm(%rip), %rax');
+  Line('  cmpq %rax, %r13');
+  Line('  je rt_sysmon');
   Line('  xorq %r14, %r14');
   Line('  call rt_sigstack');
   { the thread id, where sysmon's preemption signal goes (P293) }
@@ -57875,27 +58003,10 @@ begin
   Line('  movq $2, rt_stderr+32(%rip)');
   Line('  movq $1, rt_nlive(%rip)');
   Line('  call rt_initsched');
-  if FDynamic then
-  begin
-    Line('  xorq %rdi, %rdi');
-    Line('  call rt_newm');
-  end
-  else
-  begin
-    Line('  movq $8192, %rdi');
-    Line('  call rt_mmap');
-    Line('  leaq 8192(%rax), %rsi');
-    Line('  movq $0x50f00, %rdi');
-    Line('  xorq %rdx, %rdx');
-    Line('  xorq %r10, %r10');
-    Line('  xorq %r8, %r8');
-    Line('  movq $56, %rax');
-    Line('  syscall');
-    Line('  testq %rax, %rax');
-    Line('  jnz .boot_sm');
-    Line('  jmp rt_sysmon');
-  end;
-  Line('.boot_sm:');
+  { Reserve sysmon's stack with the workers' stacks. Keep rt_guardfail's
+    diagnostic on the boot stack, outside the spawning G's red zone. }
+  EmitMStack;
+  Line('  movq %rax, rt_sysm+32(%rip)');
   Line('  movq $' + IntToStr(RuntimeMainStackBytes) + ', %rdi');
   Line('  call rt_mmap');
   Line('  movq %rax, %rbx');
@@ -57917,12 +58028,7 @@ begin
   Line('  xorq %rbp, %rbp');
   Line('  call rt_heapinit');
   Line('  movq %r14, rt_maing(%rip)');
-  { The collector's generations, when every unit tells it of its
-    stores (PasGcStart reads the linker's count). Nothing else starts
-    here: the routine of the background collections is made when the
-    heap first asks for one (rt_gccollect), so a program begins as
-    it always did, with two threads; PasGcStart makes the descriptor
-    that routine will wait on, beside the poller's. }
+  { The first background collection can itself be the first spawn. }
   Line('  leaq __pasgc_compatible(%rip), %rdi');
   Line('  call p_f.7_pasheap10_pasgcstart');
   Line('  call pas_main');
@@ -59913,7 +60019,21 @@ begin
   Line('  incq %rax');
   Line('  movq %rax, rt_heapstate+144(%rip)');
   Line('  leaq rt_heapstate+160(%rip), %rdi');
+  { P851. As in Go runtime/proc.go newproc1, the list only grows.
+    Main owns slot one. Only the creator of slot two starts sysmon,
+    before that G can run or be recycled. This includes background
+    and collector Gs. With main alone no other G needs a P or a poll.
+    Release the list lock before starting the monitor. Use rt_newm
+    with the stack reserved at boot, exec interlock and EAGAIN retry. }
+  Line('  cmpq $2, %rax');
+  Line('  jne .ag_unlock');
   Line('  call rt_unlock');
+  Line('  leaq rt_sysm(%rip), %rdi');
+  Line('  call rt_newm');
+  Line('  jmp .ag_done');
+  Line('.ag_unlock:');
+  Line('  call rt_unlock');
+  Line('.ag_done:');
   Line('  popq %r11');
   Line('  popq %r10');
   Line('  popq %r9');
@@ -70498,16 +70618,7 @@ begin
     LdS('rt_syssp', 'x0');
     Line('  cbz x20, .is_stack');
   end;
-  Imm('x0', 32768);
-  Psh('x21');
-  Line('  bl rt_mmap');
-  Ppop('x21');
-  Psh('x21');
-  Psh('x0');
-  Line('  bl rt_guard');
-  Ppop('x0');
-  Ppop('x21');
-  AddImmArmT('x0', 'x0', 32768, 'x9');
+  EmitMStack;
   LeaS('rt_allm', 'x21');
   Line('  lsl x9, x20, #7');
   Line('  add x21, x21, x9');
@@ -70555,10 +70666,8 @@ begin
     { pthread_create and the two stacks as in amd64 rt_newm. }
     Line('  stp x19, x20, [sp, #-16]!');
     Line('  mov x19, sp');
-    Line('  cbz x21, .anm_boot');
     Line('  ldr x9, [x21, #32]');
     Line('  mov sp, x9');
-    Line('.anm_boot:');
     Line('  sub sp, sp, #16');
     Line('  mov x0, sp');
     Line('  mov x1, xzr');
@@ -70570,10 +70679,8 @@ begin
     Line('  bl pthread_detach');
     Line('  sub x0, sp, #32768');
     Line('  mov sp, x19');
-    Line('  cbz x21, .anm_ok');
     Imm('x1', 32768);
     Line('  bl rt_stackfree');
-    Line('.anm_ok:');
     Line('  ldp x19, x20, [sp], #16');
     Line('  b .anm_made');
     Line('.anm_error:');
@@ -70691,7 +70798,6 @@ begin
   begin
     Line('  mov x21, x0');
     Line('  mov x9, sp');
-    Line('  cbz x21, .anm_sysmon');
     Line('  str x9, [x21, #32]');
   end
   else
@@ -70701,6 +70807,9 @@ begin
     Line('  mov sp, x9');
   end;
   Line('  mov x29, xzr');
+  LeaS('rt_sysm', 'x9');
+  Line('  cmp x21, x9');
+  Line('  b.eq rt_sysmon');
   Line('  mov x28, xzr');
   Line('  bl rt_sigstack');
   Line('  mov x8, #178');
@@ -73144,36 +73253,10 @@ begin
   LeaS('rt_stderr', 'x9');
   Line('  str x0, [x9, #32]');
   Line('  bl rt_initsched');
-  if FDynamic then
-  begin
-    Line('  mov x0, xzr');
-    Line('  bl rt_newm');
-    Line('  b .boot_sm');
-    Line('.anm_sysmon:');
-    Line('  mov x29, xzr');
-    Line('  mov x28, xzr');
-    Line('  b rt_sysmon');
-  end
-  else
-  begin
-    { sysmon, on a thread of its own with an 8 KB stack, as on amd64. It was
-      never started on arm64, so nothing asked a routine that loops without
-      calls to leave its M (found by P93). }
-    Imm('x0', 8192);
-    Line('  bl rt_mmap');
-    AddImmArmT('x1', 'x0', 8192, 'x9');
-    Imm('x0', $50F00);
-    Line('  mov x2, xzr');
-    Line('  mov x3, xzr');
-    Line('  mov x4, xzr');
-    Line('  mov x8, #220');
-    Line('  svc #0');
-    Line('  cbnz x0, .boot_sm');
-    Line('  mov x29, xzr');
-    Line('  mov x28, xzr');
-    Line('  b rt_sysmon');
-  end;
-  Line('.boot_sm:');
+  { Reserve sysmon's stack at boot as on amd64. }
+  EmitMStack;
+  LeaS('rt_sysm', 'x9');
+  Line('  str x0, [x9, #32]');
   Imm('x0', RuntimeMainStackBytes);
   Line('  bl rt_mmap');
   Line('  mov x19, x0');
@@ -75417,7 +75500,19 @@ begin
   Line('  add x10, x10, #1');
   Line('  str x10, [x9, #144]');
   Line('  add x0, x9, #160');
+  { Start sysmon on the first spawn as on amd64. pthread_create
+    can also clobber x14 and x15. }
+  Line('  cmp x10, #2');
+  Line('  b.ne .ag_unlock');
   Line('  bl rt_unlock');
+  Line('  stp x14, x15, [sp, #-16]!');
+  LeaS('rt_sysm', 'x0');
+  Line('  bl rt_newm');
+  Line('  ldp x14, x15, [sp], #16');
+  Line('  b .ag_done');
+  Line('.ag_unlock:');
+  Line('  bl rt_unlock');
+  Line('.ag_done:');
   Line('  ldp x16, x17, [sp], #16');
   Line('  ldp x12, x13, [sp], #16');
   Line('  ldp x10, x11, [sp], #16');
@@ -78287,6 +78382,35 @@ begin
     Result := em.Emit(Prog);
   finally
     em.Free;
+  end;
+end;
+
+{ The guarded stack for a worker or sysmon. rt_newm uses its top
+  (rax or x0) for clone or as scratch space for pthread_create. }
+procedure TEmitter.EmitMStack;
+begin
+  if FArm then
+  begin
+    Imm('x0', 32768);
+    Psh('x21');
+    Line('  bl rt_mmap');
+    Ppop('x21');
+    Psh('x21');
+    Psh('x0');
+    Line('  bl rt_guard');
+    Ppop('x0');
+    Ppop('x21');
+    AddImmArmT('x0', 'x0', 32768, 'x9');
+  end
+  else
+  begin
+    Line('  movq $32768, %rdi');
+    Line('  call rt_mmap');
+    Line('  movq %rax, %rdi');
+    Line('  pushq %rax');
+    Line('  call rt_guard');
+    Line('  popq %rax');
+    Line('  addq $32768, %rax');
   end;
 end;
 
