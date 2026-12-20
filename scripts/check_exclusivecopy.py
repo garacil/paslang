@@ -47,11 +47,11 @@ def check_target(target, units, runner):
     env = dict(os.environ, PASLANG_MAXPROCS="1", PASLANG_GC="1000000",
                PASLANG_GCVERIFY="1", PASLANG_GCPOISON="1")
 
-    def program(name, source):
+    def program(name, source, checked=True):
         path = out / (name + ".paslang")
         path.write_text(source)
         exe = out / name
-        subprocess.run([compiler.resolve(), "-target", target, "-cpu", "base", "-checkptr",
+        subprocess.run([compiler.resolve(), "-target", target, "-cpu", "base", *(["-checkptr"] if checked else []),
                         "-Fu", units.resolve(), "-o", exe, path], check=True)
         return exe
 
@@ -114,6 +114,101 @@ def check_target(target, units, runner):
   Result := sum;""")
     if execute(program("keep-byte", keep), "fresh", "64", "long") != ["4096 1559740608"]:
         raise ValueError(f"{target}: published character overwritten")
+
+    # P865. Pointer checking retains the ordinary heap objects. Check
+    # the private mapping separately, including the compiler's proof,
+    # even where the host declines transparent huge pages.
+    def batch_program(name, text, optimized=True, checked=False):
+        exe = program("batch-" + name, text, checked=checked)
+        symbols = subprocess.check_output(["nm", exe], text=True)
+        if ("p_f.7_pasheap9_batchfill" in symbols) != optimized:
+            raise ValueError(f"{target} {name}: wrong batch allocation path")
+        return exe
+
+    batch = batch_program("copies", copies)
+    for mode in ("fresh", "alias", "reuse"):
+        for shape, checksum in (("long", "4096 1559740608"), ("short", "4096 1963939008")):
+            if execute(batch, mode, "64", shape) != [checksum]:
+                raise ValueError(f"{target} {mode}/{shape}: changing backing altered the checksum")
+    batch_program("checked", copies, False, checked=True)
+    batch_program("changed", switched, False)
+    batch_program("address", keep, False)
+    saved = replace(copies, "function Run", "var keep: string;\nfunction Run")
+    saved = replace(saved, "      Inc(current);", "      keep := templates[current];\n      Inc(current);")
+    batch_program("saved", saved, False)
+    skip = replace(copies, "    templates[i] :=", "    if i = 3 then Continue;\n    templates[i] :=")
+    batch_program("skip", skip, False)
+
+    # A direct loop without a case. Change the length in both directions,
+    # grow the pasroutine stack and collect while both arrays are alive.
+    # A second activation must start with empty rows, even after unwinding.
+    live = """program live;
+uses sysutils;
+var done: chan of Integer; peak: Integer;
+procedure Grow(n: Integer);
+var bytes: array[0..8191] of Byte;
+begin
+  bytes[n] := Byte(n);
+  if n > 0 then Grow(n-1) else GcCollect;
+  if bytes[n] <> n then Halt(31);
+end;
+procedure Work(fail: Boolean);
+var
+  texts: array[0..31] of string;
+  buffers: array[0..23] of string;
+  i, j, k, n, expected, actual: Integer;
+begin
+  for i := 0 to 31 do
+  begin
+    n := 40001 + (i mod 3) * 4096;
+    texts[i] := StringOfChar(Chr(65 + i), n);
+  end;
+  peak := HeapStat(3);
+  for k := 0 to 3 do
+  begin
+    for i := 0 to 23 do
+    begin
+      j := (i + k) mod 32;
+      n := Length(texts[j]);
+      if Length(buffers[i]) <> n then SetLength(buffers[i], n);
+      Move(texts[j][1], buffers[i][1], n);
+    end;
+    Grow(6);
+    if fail then raise Exception.Create('batch');
+    for i := 0 to 23 do
+    begin
+      expected := 65 + i + k;
+      n := Length(buffers[i]);
+      actual := Ord(buffers[i][1]) + Ord(buffers[i][n]);
+      if (n <> 40001 + ((i + k) mod 3) * 4096) or (actual <> 2 * expected) then Halt(32);
+    end;
+  end;
+end;
+procedure Worker;
+var before: Integer; caught: Boolean;
+begin
+  before := HeapStat(3);
+  caught := False;
+  try Work(True);
+  except
+    on e: Exception do caught := e.Message = 'batch';
+  end;
+  if not caught or (HeapStat(3) <> before) then Halt(33);
+  Work(False);
+  if (HeapStat(3) <> before) or (HeapCheck <> 0) then Halt(34);
+  Send(done, peak - before);
+end;
+begin
+  done := MakeChan();
+  pas Worker;
+  WriteLn(Recv(done));
+end.
+"""
+    live_exe = batch_program("live", live)
+    for processors in (1, 2):
+        charge = int(execute(live_exe, processors=processors)[0])
+        if charge not in (0, 2097152):
+            raise ValueError(f"{target}: unexpected mapping size {charge}")
 
     measured = program("measured", interval(fixture))
     pointers = [program(name, escaped(interval(fixture), after))

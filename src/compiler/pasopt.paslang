@@ -177,6 +177,11 @@ type
     function ExclusiveCopies(S: PStmt; const N: string; var Sites: TStmtArray): Boolean;
     function ReadOnlyRows(S: PStmt; const N: string; Skip: PStmt = nil): Boolean;
     procedure ScopeCopies(Body: PStmt);
+    function FillPrefix(S: PStmt; const Counter: string): Boolean;
+    function FirstByte(E: PExpr): PExpr;
+    function BatchPair(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
+    function BatchConsumer(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
+    procedure ScopeBuffers(Body: PStmt);
     procedure ReuseCopies(Body: PStmt);
     function NameUses(E: PExpr; const N: string): LongInt;
     function SafeArg(E: PExpr): Boolean;
@@ -4073,6 +4078,227 @@ begin
   end;
 end;
 
+{ Only the last statement of a complete pass may initialize the array.
+  The prefix computes scalar arguments. It cannot skip an element, change
+  the counter or observe a partly constructed string. }
+function TOpt.FillPrefix(S: PStmt; const Counter: string): Boolean;
+begin
+  if S = nil then Exit(True);
+  if S^.Kind = skIf then
+    Exit(Pure(S^.E) and FillPrefix(S^.ThenSt, Counter) and FillPrefix(S^.ElseSt, Counter));
+  Result := (S^.Kind = skAssign) and PrivateInteger(S^.Dest) and
+    not Named(S^.Dest, Counter) and Pure(S^.E);
+end;
+
+function TOpt.FirstByte(E: PExpr): PExpr;
+begin
+  Result := nil;
+  if (E = nil) or (E^.Kind <> ekAddr) then Exit;
+  E := E^.L;
+  if (E = nil) or (E^.Kind <> ekIndex) or (E^.Typ <> TyChar) or
+    (E^.R^.Kind <> ekInt) or (E^.R^.Num <> 1) then Exit;
+  Result := E^.L;
+end;
+
+{ Match a length test and a whole-buffer Move. Outside this arm both
+  arrays must pass ReadOnlyRows. The scalar indices and count cannot
+  publish either descriptor. Leave the Move itself, including its bounds
+  checks, writable destination and preemption points, in place. }
+function TOpt.BatchPair(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
+var check, resize, moveSt: PStmt; cmp, len, src, dst, n: PExpr; i, at: SizeInt;
+begin
+  Result := False;
+  if (S = nil) or (S^.Kind <> skBlock) then Exit;
+  at := -1;
+  for i := 1 to High(S^.Stmts) do
+    if (S^.Stmts[i] <> nil) and (S^.Stmts[i]^.Kind = skCall) and
+      (S^.Stmts[i]^.Name = 'rt_move') then
+    begin
+      at := i;
+      Break;
+    end;
+  if at < 1 then Exit;
+  check := S^.Stmts[at - 1];
+  moveSt := S^.Stmts[at];
+  if (check = nil) or (check^.Kind <> skIf) or (check^.ElseSt <> nil) or
+    (Length(moveSt^.Args) <> 3) or (moveSt^.Track <> '') then Exit;
+  src := FirstByte(moveSt^.Args[0]);
+  dst := FirstByte(moveSt^.Args[1]);
+  n := moveSt^.Args[2];
+  if not StringSlot(src, Templates, '') or not PrivateInteger(src^.R) or
+    (dst = nil) or (dst^.Kind <> ekIndex) or (dst^.Typ <> TyString) or
+    not PrivateArray(dst^.L, True) or
+    SameId(Templates, dst^.L^.Name) or not PrivateInteger(dst^.R) or
+    not PrivateInteger(n) then Exit;
+  resize := check^.ThenSt;
+  if (resize = nil) or (resize^.Kind <> skCall) or (resize^.Name <> 'rt_setlength') or
+    (Length(resize^.Args) <> 2) or (resize^.Args[0]^.Kind <> ekAddr) or
+    not StringSlot(resize^.Args[0]^.L, dst^.L^.Name, dst^.R^.Name) or
+    (resize^.Args[1]^.Typ <> TyInteger) or not Named(resize^.Args[1], n^.Name) then Exit;
+  cmp := check^.E;
+  if (cmp^.Kind <> ekBin) or (cmp^.Bin <> boNe) or not Named(cmp^.R, n^.Name) then Exit;
+  len := cmp^.L;
+  if (len^.Kind <> ekCall) or (len^.Name <> 'rt_length') or (Length(len^.Args) <> 1) or
+    not StringSlot(len^.Args[0], dst^.L^.Name, dst^.R^.Name) then Exit;
+  for i := 0 to High(S^.Stmts) do
+    if (i <> at) and (i <> at - 1) then
+      if not ReadOnlyRows(S^.Stmts[i], Templates) or
+        not ReadOnlyRows(S^.Stmts[i], dst^.L^.Name) then Exit;
+  P.Rows := dst^.L^.Name;
+  P.Produce := resize;
+  P.Choice := S;
+  Result := True;
+end;
+
+{ An optional case selector must be a value parameter with no other
+  mention. Its value at template construction therefore selects the same
+  arm throughout the procedure. }
+function TOpt.BatchConsumer(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
+var i, j: SizeInt; selector: PExpr; ok: Boolean;
+begin
+  Result := False;
+  if S = nil then Exit;
+  if BatchPair(S, Templates, P) then Exit(True);
+  if S^.Kind = skCase then
+  begin
+    selector := S^.E;
+    if not PrivateInteger(selector) then Exit;
+    ok := False;
+    for j := 0 to High(FProcs[FCur].Params) do
+      if SameId(FProcs[FCur].Params[j].Name, selector^.Name) then ok := True;
+    if not ok then Exit;
+    for i := 0 to High(S^.Arms) do
+      if (Length(S^.Arms[i].Vals) = 1) and (Length(S^.Arms[i].His) = 1) and
+        (S^.Arms[i].Vals[0] = S^.Arms[i].His[0]) and
+        BatchPair(S^.Arms[i].Body, Templates, P) then
+      begin
+        S^.E := nil;
+        ok := not NamesS(FProcs[FCur].Body, selector^.Name);
+        S^.E := selector;
+        if not ok then Exit;
+        P.Choice := S;
+        P.Tag := S^.Arms[i].Vals[0];
+        Exit(True);
+      end;
+    Exit;
+  end;
+  if S^.Kind = skFor then Exit(BatchConsumer(S^.Body, Templates, P));
+  if S^.Kind = skBlock then
+    for i := 0 to High(S^.Stmts) do
+      if BatchConsumer(S^.Stmts[i], Templates, P) then Exit(True);
+end;
+
+{ P865. A temporary plan holds only integers, never untracked stack
+  pointers. Bound the scratch array to about 8 KiB. Evaluate the original arguments once in producer order.
+  The runtime can decline the mapping and use ordinary strings. As in
+  ScopeCopies the mapping belongs to this activation, including unwind. }
+procedure TOpt.ScopeBuffers(Body: PStmt);
+var
+  i, j, k, t, count, rows: LongInt;
+  lo, hi: Int64;
+  pass, put, note, branch, fill, region, releaseSt, resize: PStmt;
+  p: TOwnerPass;
+  templates, plan, call, active, addr: PExpr;
+  ok: Boolean;
+begin
+  if (Body = nil) or (Body^.Kind <> skBlock) or (FProcs[FCur].Nest <> 0) or
+    (Length(FProcs[FCur].Shared) <> 0) or (Length(FProcs[FCur].Pins) <> 0) then Exit;
+  for i := 0 to High(Body^.Stmts) - 1 do
+  begin
+    pass := CountedPass(Body^.Stmts[i], lo, hi);
+    if (pass = nil) or (lo <> 0) or (hi < 1) or (hi > 511) or
+      not PrivateInteger(NewVar(pass^.Name, TyInteger)) then Continue;
+    k := High(pass^.Body^.Stmts);
+    if k < 0 then Continue;
+    put := pass^.Body^.Stmts[k];
+    if (put = nil) or (put^.Kind <> skAssign) or (put^.Dest = nil) or
+      (put^.Dest^.Kind <> ekIndex) or not PrivateArray(put^.Dest^.L, True) or
+      not Named(put^.Dest^.R, pass^.Name) then Continue;
+    templates := put^.Dest^.L;
+    t := templates^.Typ;
+    call := put^.E;
+    if (FProg^.Types[t].Lo <> 0) or (FProg^.Types[t].Hi <> hi) or
+      (call = nil) or (call^.Kind <> ekCall) or (Length(call^.Args) <> 2) or
+      (call^.Name <> ProcSym('passtr', 'PasStringOfChar')) or
+      not Pure(call^.Args[0]) or not Pure(call^.Args[1]) or
+      HasAsmS(Body) or Dumps(Body) then Continue;
+    ok := True;
+    for j := 0 to k - 1 do
+      if not FillPrefix(pass^.Body^.Stmts[j], pass^.Name) then ok := False;
+    if not ok then Continue;
+    p := Default(TOwnerPass);
+    ok := False;
+    for j := i + 1 to High(Body^.Stmts) do
+      if BatchConsumer(Body^.Stmts[j], templates^.Name, p) then
+      begin
+        ok := True;
+        Break;
+      end;
+    if not ok then Continue;
+    addr := put^.Dest;
+    { Exclude just the validated store. No read, even of a length,
+      is valid inside the loop while materialization is deferred. }
+    put^.Dest := nil;
+    ok := not NamesS(pass^.Body, templates^.Name) and
+      ReadOnlyRows(Body, templates^.Name, p.Choice) and ReadOnlyRows(Body, p.Rows, p.Choice);
+    put^.Dest := addr;
+    if not ok then Continue;
+    count := hi + 1;
+    resize := p.Produce;
+    t := resize^.Args[0]^.L^.L^.Typ;
+    rows := FProg^.Types[t].Hi - FProg^.Types[t].Lo + 1;
+    Inc(FN);
+    t := Length(FProg^.Types);
+    SetLength(FProg^.Types, t + 1);
+    FProg^.Types[t].Kind := tykArray;
+    FProg^.Types[t].Elem := TyInteger;
+    FProg^.Types[t].Hi := 2 + 2 * count;
+    FProg^.Types[t].Size := (3 + 2 * count) * 8;
+    plan := Hidden('batch.plan', t);
+    note := NewStmt(skCall);
+    note^.Line := put^.Line;
+    note^.Name := ProcSym('pasheap', 'PlanFill');
+    note^.Args := [NewAddr(CloneE(plan)), CloneE(addr^.R), CloneE(call^.Args[0]), CloneE(call^.Args[1])];
+    fill := NewStmt(skCall);
+    fill^.Name := ProcSym('pasheap', 'BatchFill');
+    fill^.Args := [NewAddr(CloneE(plan)), NewAddr(CloneE(templates)), NewInt(count), NewInt(rows)];
+    releaseSt := NewStmt(skCall);
+    releaseSt^.Name := ProcSym('pasheap', 'ReleaseCopies');
+    releaseSt^.Args := [NewAddr(CloneE(plan)), NewInt(0)];
+    if p.Choice^.Kind = skCase then
+    begin
+      active := NewBin(boEq, CloneE(p.Choice^.E), NewInt(p.Tag));
+      branch := NewStmt(skIf);
+      branch^.E := active;
+      branch^.ThenSt := note;
+      branch^.ElseSt := put;
+      note := branch;
+      branch := NewStmt(skIf);
+      branch^.E := CloneE(active);
+      branch^.ThenSt := fill;
+      fill := branch;
+      branch := NewStmt(skIf);
+      branch^.E := CloneE(active);
+      branch^.ThenSt := releaseSt;
+      releaseSt := branch;
+    end;
+    pass^.Body^.Stmts[k] := note;
+    resize^.Name := ProcSym('pasheap', 'BatchResize');
+    resize^.Args := [NewAddr(CloneE(plan)), resize^.Args[0], resize^.Args[1]];
+    region := NewStmt(skTry);
+    region^.Line := put^.Line;
+    region^.Name := 'finally';
+    region^.ThenSt := NewStmt(skBlock);
+    AddStmt(region^.ThenSt, fill);
+    for j := i + 1 to High(Body^.Stmts) do AddStmt(region^.ThenSt, Body^.Stmts[j]);
+    region^.ElseSt := NewStmt(skBlock);
+    AddStmt(region^.ElseSt, releaseSt);
+    Body^.Stmts[i + 1] := region;
+    SetLength(Body^.Stmts, i + 2);
+    Exit;
+  end;
+end;
+
 procedure TOpt.ReuseCopies(Body: PStmt);
 var
   i, j: SizeInt;
@@ -4378,6 +4604,7 @@ begin
         begin
           FCur := LongInt(i);
           RotateLoops(FProcs[i].Body);
+          if not Prog.CheckPtr then ScopeBuffers(FProcs[i].Body);
         end;
       end;
   FCur := -1;

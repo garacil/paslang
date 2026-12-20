@@ -152,3 +152,45 @@ cp "$out"/{launch,paslang,go,rust} "$repeat/"
 python3 measure.py "$out" --cpu 10 --previous "$previous"
 python3 measure.py "$repeat" --cpu 10 --previous "$previous" --reverse
 ```
+
+## P865 · Explicit buffer reuse
+
+The same program also resizes each output string only when its
+length changes. It then copies all the bytes with `Move`. An early
+implementation already produced a fast copy loop. The cost of the
+first writes to hundreds of different pages dominated the first batch.
+
+On December 20, 2026, the Ryzen 9 5950X ran Linux 7.3.8 with boost
+disabled and transparent huge pages enabled. The x86-64-v3 programs
+ran on CPU 10. Go was 1.27.5 and Rust was 1.100.1. Use the two commands
+above with `previous` built from `c25ffcc7`. The two entries in each
+cell are whole-process medians in milliseconds for opposite initial
+orders, with 48 measured samples each.
+
+| Explicit buffers | Previous Paslang | P865 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 256 short | 0.410 / 0.411 | 0.413 / 0.417 | 0.959 / 0.972 | 0.727 / 0.727 |
+| 4,096 short | 0.454 / 0.456 | 0.454 / 0.458 | 0.988 / 0.984 | 0.745 / 0.755 |
+| 256 long | 1.758 / 1.747 | 0.744 / 0.743 | 1.400 / 1.403 | 1.862 / 1.879 |
+| 4,096 long | 3.086 / 3.054 | 2.054 / 2.009 | 2.851 / 2.813 | 3.163 / 3.150 |
+
+For 4,096 long copies the middle halves were 1.968–2.193 and
+1.970–2.166 ms in Paslang, 2.661–2.973 and 2.707–2.925 in Go, and
+3.119–3.294 and 3.116–3.339 in Rust. Median peak RSS fell from
+2,580 to 2,444 KiB and median minor faults from 724 to 90.
+The separate `fresh` control took 3.045 / 3.040 ms against
+3.045 / 3.059 before, with a 4 KiB increase in peak RSS.
+With transparent huge pages disabled for the child processes, a
+separate 24-round run of `reuse 64 long` took 2.858 ms in Paslang,
+3.928 in Go and 3.137 in Rust.
+
+Each executable used 104 source addresses and 64 destinations,
+reused the same destination 4,032 times and copied 54,637,568 bytes.
+Go called `runtime.makeslice` and `runtime.memmove`. Rust kept each
+owned buffer and called `memcpy` after checking its capacity. In a
+debugger run, Linux backed Go's data with two 2 MiB pages. Paslang
+put all the inputs and 60 destinations in one such page, leaving
+four buffers on the ordinary heap. The kernel can decline this
+request. The [allocation rules](../../../../docs/GC.md) describe
+the fallback and lifetime. The compiler retains the original
+`Move`, including its overlap handling and preemption points.

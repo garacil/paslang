@@ -271,6 +271,36 @@ conservatively, word by word, and does not move what it finds that way.
    The [whole-process measurements](../scripts/bench/readplace/lifetime/README.md)
    include that cost.
 
+   **Fixed arrays with explicit buffer reuse (P865).** A complete
+   ascending pass can build a private, zero-based array of strings
+   with `StringOfChar`. A later pass may pair a conditional `SetLength`
+   with `Move` into another private array. The compiler checks both
+   arrays across the procedure. Only lengths and character values
+   can leave the pair of loops. A published address, capture, early
+   loop continuation or mutable case selector prevents the rewrite.
+   An invariant case selects the same arm at construction and during
+   every fill. Other arms keep their usual allocation policy.
+
+   `ScopeBuffers` records the character and signed count for each
+   input in order, then materializes every input before the first
+   read. It limits the plan to 512 entries. `BatchBytes` counts
+   ownership bytes and rounds each stride to 64 bytes. It considers
+   a single PMD-sized region of at most 4 MiB when the inputs alone
+   occupy half to all of it and the estimated first fill reaches its
+   end. The estimate uses the first input lengths up to the number
+   of destination slots. Every allocation still checks the actual
+   request against the remaining capacity.
+
+   The mapping uses the same charge and release as `ScopedCopies`.
+   Empty slots can claim disjoint, zeroed bytes. A resize of a
+   nonempty slot, an oversized request or a declined mapping uses
+   ordinary `SetLength`. The original `Move` still checks and copies
+   the bytes. A generated `finally` releases the mapping on return
+   or unwinding. The ordinary heap keeps its sparse-page policy.
+   Debug and checked-pointer builds keep their original allocations.
+   See the [reproduction and comparison](../scripts/bench/readplace/copies/README.md)
+   and run `make -j$(nproc) check-exclusivecopy` to test both targets.
+
 2. **Allocation.** `rt_alloc(size, type)`. The fast path stays in
    assembly and takes no lock: the P's `mcache` span for the class, the
    next free slot from a 64-bit window of the alloc bits (count trailing

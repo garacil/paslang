@@ -8866,6 +8866,33 @@ begin
   end;
 end;
 
+{ One charge and mapping for a private batch. As in Go runtime/mem.go
+  sysAlloc, undo the charge if mapping failed. }
+function MapCopies(H0, Bytes: Integer): Integer;
+var base: Integer;
+begin
+  Result := 0;
+  SpinLock(PInt(h0 + HLock));
+  if RdW(h0 + HMapped) + bytes > RdW(h0 + HCap) then
+  begin
+    SpinUnlock(PInt(h0 + HLock));
+    Exit;
+  end;
+  AtomicAdd(PInt(h0 + HMapped), bytes);
+  SpinUnlock(PInt(h0 + HLock));
+  base := SysMmap(0, bytes, 3, 34);
+  if MapFailed(base) or (base = 0) then
+  begin
+    if base = 0 then SysMunmap(base, bytes);
+    AtomicAdd(PInt(h0 + HMapped), -bytes);
+    Exit;
+  end;
+  { Private copy storage only. MAP_ANONYMOUS supplies a
+    zero ownership byte for each string. No advice on the sparse heap. }
+  if bytes >= -MHugePageMask then SysMadvise(base, bytes, AdviseHugePage);
+  Result := base;
+end;
+
 { Compiler-private backing for a complete pass of non-escaping copies.
   The local descriptor and the compiler's finally own the entire region.
   Its only pointers are to its own bytes. Neither a traced object nor an
@@ -8888,23 +8915,8 @@ begin
   if Count > MaxBytes div (stride + 16) then Exit;
   bytes := ((stride + 16) * Count + 4095) and (-4096);
   if bytes < MapStep div 4 then Exit;
-  SpinLock(PInt(h0 + HLock));
-  if RdW(h0 + HMapped) + bytes > RdW(h0 + HCap) then
-  begin
-    SpinUnlock(PInt(h0 + HLock));
-    Exit;
-  end;
-  AtomicAdd(PInt(h0 + HMapped), bytes);
-  SpinUnlock(PInt(h0 + HLock));
-  base := SysMmap(0, bytes, 3, 34);
-  if MapFailed(base) then
-  begin
-    AtomicAdd(PInt(h0 + HMapped), -bytes);
-    Exit;
-  end;
-  { Fully populated private mapping only. MAP_ANONYMOUS supplies a
-    zero ownership byte for each string. No advice on the sparse heap. }
-  if bytes >= -MHugePageMask then SysMadvise(base, bytes, AdviseHugePage);
+  base := MapCopies(h0, bytes);
+  if base = 0 then Exit;
   slot := base;
   item := base + Count * 16;
   for i := 1 to Count do
@@ -8921,10 +8933,96 @@ begin
   Result := bytes;
 end;
 
+{ P865. A compiler-private plan on the caller's stack. The first
+  three words are the mapping base, cursor and limit. Each following
+  pair holds a byte and a signed repeat count. Treat stack addresses as
+  pointers across calls, since a pasroutine's stack can move. }
+procedure PlanFill(Plan: Pointer; Index: Integer; C: Char; N: Integer);
+begin
+  WrW(Integer(Plan) + 24 + Index * 16, Ord(C));
+  WrW(Integer(Plan) + 32 + Index * 16, N);
+end;
+
+{ Estimate demand from one pass over the inputs and the first Rows
+  templates. Use only a whole PMD and only if the inputs alone fill at
+  least half of it. As in Go runtime/mem_linux.go sysHugePageOS, a hint
+  cannot require physical huge pages. Every slot has its own ownership
+  byte. One cache line per stride boundary keeps payload offsets equal. }
+function BatchBytes(Plan: Pointer; Count, Rows: Integer): Integer;
+var i, n, total, extra, chunk: Integer;
+begin
+  Result := 0;
+  if GcHeapState = 0 then Exit;
+  chunk := -MHugePageMask;
+  if chunk > MapStep then Exit;
+  total := 0;
+  extra := 0;
+  for i := 0 to Count - 1 do
+  begin
+    n := RdW(Integer(Plan) + 32 + i * 16);
+    if n > 0 then
+    begin
+      if n >= chunk then Exit;
+      n := (n + 64) and (-64);
+      Inc(total, n);
+      if i < Rows then Inc(extra, n);
+    end;
+  end;
+  if (total >= chunk div 2) and (total <= chunk) and (total + extra >= chunk) then
+    Result := chunk;
+end;
+
+{ The space estimate never determines a string length. Only an empty
+  slot may claim new space. If it changes length the usual SetLength
+  implementation preserves its old prefix and zeroes any extension. }
+procedure BatchResize(Plan, Slot: Pointer; N: Integer);
+type PText = ^string;
+var cursor: Integer;
+begin
+  cursor := RdW(Integer(Plan) + 8);
+  if (N > 0) and (N < RdW(Integer(Plan) + 16) - cursor) and
+    (RdW(Integer(Slot) + 8) = 0) then
+  begin
+    WrW(Integer(Slot), cursor + 1);
+    WrW(Integer(Slot) + 8, N);
+    WrW(Integer(Plan) + 8, cursor + ((N + 64) and (-64)));
+  end
+  else
+    SetLength(PText(Slot)^, N);
+end;
+
+procedure BatchFill(Plan, Templates: Pointer; Count, Rows: Integer);
+type PText = ^string;
+var i, bytes, base, n: Integer; slot: PText;
+begin
+  WrW(Integer(Plan), 0);
+  bytes := BatchBytes(Plan, Count, Rows);
+  base := 0;
+  if bytes <> 0 then base := MapCopies(GcHeapState, bytes);
+  if base = 0 then bytes := 0;
+  WrW(Integer(Plan), base);
+  WrW(Integer(Plan) + 8, base);
+  WrW(Integer(Plan) + 16, base + bytes);
+  for i := 0 to Count - 1 do
+  begin
+    n := RdW(Integer(Plan) + 32 + i * 16);
+    if n > 0 then
+    begin
+      slot := PText(Integer(Templates) + i * 16);
+      BatchResize(Plan, slot, n);
+      FillChar(slot^[1], n, RdW(Integer(Plan) + 24 + i * 16));
+    end;
+  end;
+end;
+
 procedure ReleaseCopies(Descriptor: Pointer; Bytes: Integer);
 var base: Integer;
 begin
   base := RdW(Integer(Descriptor));
+  if base = 0 then Exit;
+  { A batch plan supplies its end address. ScopedCopies supplies
+    the size directly and uses the third word for a slice capacity. }
+  if Bytes = 0 then Bytes := RdW(Integer(Descriptor) + 16) - base;
   WrW(Integer(Descriptor), 0);
   WrW(Integer(Descriptor) + 8, 0);
   WrW(Integer(Descriptor) + 16, 0);
