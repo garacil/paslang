@@ -160,12 +160,12 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **34 of the 40 rows** below.
+Paslang recorded the lowest median in **35 of the 40 rows** below.
 The two tables cover selected workloads and include two memory measurements.
-With 16 active workers, [dispatch overhead](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X#parallel-work)
-fell from 1.332 to **1.102 µs**. Rust took 1.272 µs and Go took
-60.984 µs. Go started the last worker earliest. Rust led on mean
-overhead and at the 99th percentile.
+In the [16-worker loop](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X#parallel-work),
+the last worker started after **0.600 µs**, compared with 0.660 µs in Go
+and 1.180 µs in Rust. Median overhead through return fell from 1.102
+to **0.972 µs**. Rust had lower mean and 99th-percentile overhead.
 
 On the Ryzen 9 5950X, Paslang wrote 200,000 flat JSON objects in
 **53.65 ms**, using **38% less time than Rust** and **80% less than Go**.
@@ -225,7 +225,7 @@ cases keep 512 copies alive until the workers finish. P812 uses
 a Paslang future, a Go goroutine and a fresh Rust OS thread for
 each task. A Rust thread pool would measure a different operation.
 
-The following measurements span December 16–19. Paslang led in the
+The following measurements span December 16–20. Paslang led in the
 array and retained-string cases. Rust led both read tests. The direct
 read medians for Paslang and Rust differed by 0.25% and their
 interquartile ranges overlapped.
@@ -250,8 +250,8 @@ interquartile ranges overlapped.
 | 65,535 bytes, 1 worker, THP off (P844), ms | **17.815** | 19.982 | 18.708 |
 | Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
 | 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | **90.324** |
-| Last of 16 workers to start (P859a), µs | 0.680 | **0.640** | 1.120 |
-| Dispatch overhead through return (P859a), µs | **1.102** | 60.984 | 1.272 |
+| Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
+| Dispatch overhead through return (P859b), µs | **0.972** | 61.143 | 1.332 |
 | Optional C call, compare 16 bytes (P823a), ns/call | 9.348 | 70.913 | **3.013** |
 | Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | **773.729** |
 | Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | **15.407** |
