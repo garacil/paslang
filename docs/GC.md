@@ -311,16 +311,25 @@ conservatively, word by word, and does not move what it finds that way.
    Reading through the pointer or publishing a character disqualifies
    the transfer from using a private mapping.
 
-   `ScopeBuffers` checks the retained length once before constructing
-   the templates. If it exceeds the number of row slots, ordinary
-   allocation handles the whole pass. Otherwise the templates and
-   fresh copies can share the region described above. Each payload has
-   its own ownership byte. `BatchCopy` uses ordinary `Copy` for clipped,
-   empty or single-character results and when the region has no room.
-   A later resize of the retained array cannot change the lifetime of
-   the region. The assignment barriers, same-length reuse check and
-   cleanup on exit or exception still apply.
-   See the [ring measurements](../scripts/bench/aggregateidentity/README.md#retaining-one-batch-of-strings).
+   **Retaining several batches (P836).** At the end of template
+   construction, `ScopeBuffers` passes the length of the retained
+   array to `BatchFill`. A single batch uses the same one-chunk
+   estimate as P865. For a larger array, `BatchBytes` counts the
+   templates themselves, complete passes over them and the prefix
+   for the remaining slots. It rounds the estimate up to a whole
+   PMD. The template density check still applies. The estimate must
+   fit the same 64 MiB limit as `ScopedCopies` and the heap must
+   accept the charge. The mapping counts towards `HeapStat(3)`.
+
+   The estimate only chooses a reservation size. Every fresh copy
+   gets disjoint bytes and its own ownership byte, even if the program
+   visits templates out of order or changes the retained length.
+   `BatchCopy` uses ordinary `Copy` for clipped, empty or single-byte
+   results, when the reservation fails or when it runs out of space.
+   The original descriptor barriers and same-length reuse check stay
+   in place. A generated `finally` releases the mapping on return or
+   exception. See the [ring](../scripts/bench/aggregateidentity/README.md#retaining-one-batch-of-strings)
+   and [full retention](../scripts/bench/aggregateidentity/README.md#retaining-all-string-copies) measurements.
 
 2. **Allocation.** `rt_alloc(size, type)`. The fast path stays in
    assembly and takes no lock: the P's `mcache` span for the class, the

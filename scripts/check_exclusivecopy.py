@@ -269,6 +269,27 @@ end.
 """
     if execute(batch_program("grow-ring", ring)) != ["ok"]:
         raise ValueError(f"{target} failed to release retained copies")
+    # P836. The full estimate exceeds one PMD. Exercise release on
+    # both exits and fallback when an oversized retention hint would
+    # exceed the mapping cap. Only 24 actual copies are ever required.
+    for slots, name in ((24, "full"), (1024, "over-cap")):
+        large = replace(ring, "  SetLength(kept, 8);", f"  SetLength(kept, {slots});")
+        large = replace(large, "    if k = 1 then SetLength(kept, 24);", "")
+        large = replace(large, "j, n, sum: Integer;", "j, n, sum, start: Integer;")
+        # A declined plan can grow the ordinary heap in MapStep units.
+        # Check its allocation counter separately from the mapped bytes.
+        counter = 3 if slots == 24 else 7
+        large = replace(large, "  for i := 0 to High(texts)", f"""  start := HeapStat({counter});
+  for i := 0 to High(texts)""")
+        test = "<> 4194304" if slots == 24 else "< 26 * 65539"
+        large = replace(large, "  sum := 0;", f"""  if HeapStat({counter}) - start {test} then Halt(67);
+  sum := 0;""")
+        if slots == 1024:
+            large = replace(large, "  if HeapStat(3) <> before then Halt(65);", "")
+            large = replace(large, "(HeapStat(3) <> before) or ", "")
+        if execute(batch_program(name, large)) != ["ok"]:
+            raise ValueError(f"{target}: retained copy lifetime for {slots} slots")
+
     batch_program("checked-ring", ring, False, checked=True)
     keep_text = replace(ring, "procedure Work", "var saved: string;\nprocedure Work")
     keep_text = replace(keep_text, "  sum := 0;", "  saved := texts[0];\n  sum := 0;")

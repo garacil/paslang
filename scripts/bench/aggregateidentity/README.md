@@ -311,9 +311,59 @@ and 65 destinations fit in one 2 MiB mapping on this machine.
 The other 63 destinations use the heap. No additional heap bytes
 were charged after batch two and no collection ran during the ring.
 
-When the retained array exceeds one batch, Paslang keeps the ordinary
-heap path. Go led both all-live controls. The middle halves of the
+P835 used the ordinary heap for more than one batch. Go led both
+all-live controls in that run. The middle halves of the
 two Paslang builds overlapped in each of these controls. ARM64 under
 QEMU checked correctness only. Run `make -j$(nproc) check-exclusivecopy`
 for both architectures, including stack relocation, collection,
 unwinding, aliases and a reader in another pasroutine.
+
+## Retaining all string copies
+
+P836 keeps all 4,096 results alive. Run the same programs and native
+parent as above with the argument `all`. Each executable still prints
+`4096 2069217152`. The two `ring` controls print `4096 1389511872`.
+
+The Ryzen 9 5950X ran Linux 7.3.8 on December 21, 2026 with boost off
+and transparent huge pages enabled. Both series used CPU 10, one
+runtime processor, x86-64-v3, Go 1.27.5 and Rust 1.100.1 (LLVM 23.1.7).
+Each cell gives the two medians in milliseconds from launch through
+exit. Each series used two warm-ups and 48 measured processes per
+build and case, with every order twice. The second reversed the first.
+
+| Array and results retained | Before P836 | P836 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Published, all 4,096 | 13.545 / 13.522 | 7.325 / 7.283 | 9.838 / 9.813 | 29.959 / 29.911 |
+| Published, last 64 | 2.591 / 2.602 | 2.627 / 2.628 | 5.441 / 5.431 | 3.719 / 3.668 |
+| Private, all 4,096 | 13.148 / 12.938 | 7.035 / 6.971 | 9.817 / 9.657 | 29.948 / 29.396 |
+| Private, last 64 | 2.564 / 2.585 | 2.584 / 2.554 | 5.561 / 5.516 | 3.715 / 3.670 |
+
+For the published array with full retention the first series had
+interquartile ranges of 7.282–7.371 ms in Paslang, 9.730–9.935 ms
+in Go and 29.767–30.116 ms in Rust. The two Paslang builds overlapped
+in the ring controls. A separate 24-round run with full retention
+put Paslang's median minor faults at 104, down from 3,252, and its
+peak RSS at 55,760 KiB, down from 59,352 KiB.
+
+Go calls `runtime.mallocgc` and `runtime.memmove` for each clone.
+Rust allocates in `String::clone` and calls `memcpy`. Paslang groups
+the private payloads into a 54 MiB mapping and keeps the original
+descriptor writes and barriers. A debugger trace found 4,096 disjoint
+destinations and 54,637,568 bytes copied in each executable. Publishing
+the array still adds a 1,024-byte heap object and two pointer stores
+around the passes. The published case took about 0.3 ms more than
+the private control. That difference includes the change in placement.
+
+In 36 separate instrumented runs, the median number of collections
+from template construction through the final traversal went from five
+to zero. Median cumulative pause time in that interval fell from
+1.10 ms to zero. The mapping is charged separately from heap allocations.
+The [storage rules](../../../docs/GC.md) describe the limits and cleanup.
+Run `make -j$(nproc) check-exclusivecopy` to test both architectures.
+ARM64 under QEMU checked correctness only.
+
+With transparent huge pages disabled only in the child processes,
+two further series of 24 rounds put the published case at
+29.016 / 29.752 ms in Paslang, 33.314 / 34.230 ms in Go and
+29.110 / 29.889 ms in Rust. Both middle halves overlapped Rust's.
+Treat these as parity. The table above uses the host policy throughout.

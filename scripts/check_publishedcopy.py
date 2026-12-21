@@ -13,7 +13,8 @@ profiles = [('amd64', 'base'), ('amd64', 'native'), ('arm64', 'base'), ('arm64',
 # Separate translations keep a real observer in a different program from an
 # identity-only observer. The exact same paired passes exercise every path.
 cases = {'identity': '', 'reverse': 'REVERSE', 'interior': 'INTERIOR',
-         'direct': 'DIRECTREAD', 'alias': 'ALIASREAD', 'overlay': 'FIELDOVERLAY', 'worker': 'READER'}
+         'inspect': 'LOCALREAD', 'direct': 'DIRECTREAD',
+         'alias': 'ALIASREAD', 'overlay': 'FIELDOVERLAY', 'worker': 'READER'}
 count = 8 * 24
 
 for target, cpu in profiles:
@@ -23,7 +24,7 @@ for target, cpu in profiles:
     units = arm_units if arm else native_units
     runner = [qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
     # P835. Force a dense template pass in the unchecked build. Only
-    # address comparisons can coexist with a scoped ring. A reference
+    # address comparisons can coexist with a scoped mapping. A reference
     # to the actual data must survive heap collection and stack growth.
     for size, flags in ((1024, ['-checkptr']), (65539, [])):
         expected_sum = sum(size + 65 + i % 26 for i in range(count))
@@ -52,6 +53,11 @@ for target, cpu in profiles:
                         if hold == 'ring' and case in ('identity', 'reverse', 'interior'):
                             if not 0 < charged < count * size // 4:
                                 raise ValueError(f'{executable}: ring charged {charged} bytes')
+                        elif hold == 'all' and scoped:
+                            # P836. These 192 owners fit in one private region.
+                            # The final walk in the program checks every value.
+                            if charged != 0:
+                                raise ValueError(f'{executable}: heap copies in a dense batch ({charged} bytes)')
                         elif hold == 'all' and charged < count * size:
                             raise ValueError(f'{executable} {hold}: missing live copies ({charged} bytes)')
     print(f'ok published copy {target}/{cpu}', flush=True)

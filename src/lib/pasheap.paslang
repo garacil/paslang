@@ -187,6 +187,7 @@ const
   MapNoReplace = 1048610;
   { The heap is mapped in steps of this much. }
   MapStep = 4194304;
+  MaxCopyBytes = 16 * MapStep;
   { Linux madvise(2), as in Go runtime/mem_linux.go. }
   AdviseDontNeed = 4;
   AdviseHugePage = 14;
@@ -8900,8 +8901,6 @@ end;
   and release them with the mapping, as Go runtime/mem.go sysAlloc and
   sysFree do. The normal allocator handles short and irregular groups. }
 function ScopedCopies(Descriptor: Pointer; Count: Integer; const Source: string; Requested: Integer): Integer;
-const
-  MaxBytes = 16 * MapStep;
 var
   h0, n, stride, bytes, base, slot, item, i: Integer;
 begin
@@ -8910,9 +8909,9 @@ begin
   if (h0 = 0) or (Count < 2) or (Requested < 4096) then Exit;
   n := Length(Source);
   if n > Requested then n := Requested;
-  if (n < 4096) or (n >= MaxBytes) then Exit;
+  if (n < 4096) or (n >= MaxCopyBytes) then Exit;
   stride := (n + 64) and (-64);
-  if Count > MaxBytes div (stride + 16) then Exit;
+  if Count > MaxCopyBytes div (stride + 16) then Exit;
   bytes := ((stride + 16) * Count + 4095) and (-4096);
   if bytes < MapStep div 4 then Exit;
   base := MapCopies(h0, bytes);
@@ -8943,18 +8942,28 @@ begin
   WrW(Integer(Plan) + 32 + Index * 16, N);
 end;
 
-{ Estimate demand from one pass over the inputs and the first Rows
-  templates. Use only a whole PMD and only if the inputs alone fill at
-  least half of it. As in Go runtime/mem_linux.go sysHugePageOS, a hint
-  cannot require physical huge pages. Every slot has its own ownership
-  byte. One cache line per stride boundary keeps payload offsets equal. }
-function BatchBytes(Plan: Pointer; Count, Rows: Integer): Integer;
-var i, n, total, extra, chunk: Integer;
+{ Estimate demand from one pass over the inputs and the expected
+  number of outputs. As in Go runtime/mem_linux.go sysHugePageOS,
+  advise whole chunks without requiring physical huge pages. Every
+  slot has its own ownership byte. One cache line per stride boundary
+  keeps payload offsets equal. }
+function BatchBytes(Plan: Pointer; Count, Rows, Retained: Integer): Integer;
+var i, n, total, extra, chunk, passes, prefix: Integer;
 begin
   Result := 0;
   if GcHeapState = 0 then Exit;
   chunk := -MHugePageMask;
   if chunk > MapStep then Exit;
+  { P836. For larger transfers, estimate the templates, complete
+    passes over them and the prefix of one last pass. Index order
+    and later resizes do not affect the per-copy capacity check. }
+  passes := 1;
+  prefix := Rows;
+  if Retained > Rows then
+  begin
+    Inc(passes, Retained div Count);
+    prefix := Retained mod Count;
+  end;
   total := 0;
   extra := 0;
   for i := 0 to Count - 1 do
@@ -8965,11 +8974,18 @@ begin
       if n >= chunk then Exit;
       n := (n + 64) and (-64);
       Inc(total, n);
-      if i < Rows then Inc(extra, n);
+      if i < prefix then Inc(extra, n);
     end;
   end;
-  if (total >= chunk div 2) and (total <= chunk) and (total + extra >= chunk) then
-    Result := chunk;
+  if (total < chunk div 2) or (total > chunk) then Exit;
+  if Retained <= Rows then
+  begin
+    if total + extra >= chunk then Result := chunk;
+    Exit;
+  end;
+  if passes > (MaxCopyBytes - extra) div total then Exit;
+  Inc(extra, passes * total);
+  if extra >= chunk then Result := (extra + chunk - 1) and (-chunk);
 end;
 
 { The space estimate never determines a string length. Only an empty
@@ -9007,12 +9023,12 @@ begin
     Result := Copy(Source, 1, N);
 end;
 
-procedure BatchFill(Plan, Templates: Pointer; Count, Rows: Integer);
+procedure BatchFill(Plan, Templates: Pointer; Count, Rows, Retained: Integer);
 type PText = ^string;
 var i, bytes, base, n: Integer; slot: PText;
 begin
   WrW(Integer(Plan), 0);
-  bytes := BatchBytes(Plan, Count, Rows);
+  bytes := BatchBytes(Plan, Count, Rows, Retained);
   base := 0;
   if bytes <> 0 then base := MapCopies(GcHeapState, bytes);
   if base = 0 then bytes := 0;
