@@ -1581,6 +1581,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_rotbounds.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_vfma.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_static_tail.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
+	@python3 -IB scripts/check_recframe.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_dist.py --offline
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
@@ -7049,6 +7050,7 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	@python3 -IB scripts/check_rotbounds.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_vfma.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_static_tail.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_recframe.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
 	@python3 -I scripts/check_sdk_state.py capture --manifest $(BUILDDIR)/sdk-state-check-arm64.json --profile arm64 $(A64DIR) $(LVL_A64) --debugger arm64 $(BUILDDIR)/dbg-arm64/pasdbg -- $(CORE_UNITS) $(LIB_UNITS)

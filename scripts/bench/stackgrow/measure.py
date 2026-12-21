@@ -15,6 +15,23 @@ EXPECTED = {'deep': b'30000000\n', 'many': b'60000000\n'}
 WARMUPS = 4
 
 
+def launch_orders(programs, rounds, reverse):
+    # Reserve the last four orders for warmup. Dropping the first four
+    # would make an otherwise complete set of permutations unbalanced.
+    shuffle = random.Random(869)
+    block = list(itertools.permutations(programs))
+    orders = []
+    while len(orders) < rounds + WARMUPS:
+        shuffle.shuffle(block)
+        orders += block
+    warmups = orders[rounds:rounds + WARMUPS]
+    orders = orders[:rounds]
+    if reverse:
+        orders = [order[::-1] for order in orders[::-1]]
+        warmups = [order[::-1] for order in warmups[::-1]]
+    return warmups + orders
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='directory containing launch, paslang, go and rust executables')
@@ -31,16 +48,9 @@ def main():
     programs = {language: folder / language for language in ('paslang', 'go', 'rust')}
     if args.previous:
         programs = {'previous': args.previous.resolve(), **programs}
-    # Every launch order of the programs, shuffled the same way each time.
-    shuffle = random.Random(869)
-    block = list(itertools.permutations(programs))
-    orders = []
-    while len(orders) < args.rounds + WARMUPS:
-        shuffle.shuffle(block)
-        orders += block
-    orders = orders[:args.rounds + WARMUPS]
-    if args.reverse:
-        orders = [order[::-1] for order in orders[::-1]]
+    if args.rounds < 2:
+        parser.error('at least two measured rounds are required')
+    orders = launch_orders(programs, args.rounds, args.reverse)
     args.output.mkdir()
     with (args.output / 'samples.csv').open('x') as raw, (args.output / 'medians.csv').open('x') as summary:
         samples = csv.writer(raw, lineterminator='\n')

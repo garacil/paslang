@@ -243,6 +243,7 @@ type
     Reg: string;      { the register a loop keeps the variable in (P93), '' in memory }
     Boxed: Boolean;   { in its routine's heap box at BoxOff; its slot holds the field's address (1.0.134) }
     BoxOff: LongInt;
+    RegOnly: Boolean;  { no stack slot between DWARF register ranges }
     InBox: Boolean;   { an outer routine's variable reached in a heap box (its routine's or a scope box), P698 }
   end;
 
@@ -317,6 +318,12 @@ type
   TAffineTable = record
     Multiplier, Mask: Int64;
     Factor, Offset: array[0..15] of Int64;
+  end;
+
+  TRecursiveStep = record
+    Test, Combine: PExpr;
+    Step, Value: Int64;
+    TestLine, BaseLine, CallLine: LongInt;
   end;
 
   TAffineFill = record
@@ -1451,6 +1458,8 @@ type
     procedure EmitDwarfLocals(ForceUnit: Boolean);
     function LeafWord(T: LongInt): Boolean;
     function LeafE(E: PExpr; const Par: TStrArray): Boolean;
+    function RecursiveStep(const Pr: TProc; out F: TRecursiveStep): Boolean;
+    procedure EmitRecursiveStep(const Pr: TProc; const F: TRecursiveStep);
     function StaticTail(const Pr: TProc): PStmt;
     function LeafProc(const Pr: TProc; out St: PStmt): Boolean;
     procedure LeafReg(const N, R: string; Dw: LongInt; const Proc, EndLab: string);
@@ -48438,6 +48447,194 @@ begin
   Result := st;
 end;
 
+{ P870. A direct self call can return its input alongside the result.
+  For F(n + k) the caller recovers n by subtracting k, modulo one word.
+  Only this private edge uses the extra return register. No other call
+  or observable store may intervene. Match the two assignments produced
+  by pasopt.SplitAt, including the identity of its sole temporary. }
+function TEmitter.RecursiveStep(const Pr: TProc; out F: TRecursiveStep): Boolean;
+var
+  s, base, more, save, combine, st: PStmt;
+  test, invoke, arg, e, term: PExpr;
+  n, tmp, dest: string;
+  i: LongInt;
+begin
+  Result := False;
+  if FDebug or FCheckPtr or FRtUnit or not Pr.IsFunc or Pr.IsCtor or Pr.RecCtor or
+    HasSelf(Pr) or (Pr.Nest <> 0) or Pr.IsAnon or Pr.Boxing or (Pr.CSymbol <> '') or
+    (Pr.RetTyp <> TyInteger) or (Length(Pr.Params) <> 1) or Pr.Params[0].ByRef or
+    (Pr.Params[0].Typ <> TyInteger) or (Length(Pr.Locals) <> 1) or
+    (Pr.Locals[0].Typ <> TyInteger) or (Length(Pr.Shared) <> 0) or (Length(Pr.Pins) <> 0) or
+    (Pr.Body = nil) or (Pr.Body^.Kind <> skBlock) or (Length(Pr.Body^.Stmts) <> 1) then Exit;
+  n := Pr.Params[0].Name;
+  tmp := Pr.Locals[0].Name;
+  if (Copy(tmp, 1, 4) <> 'inl.') or HasChildren(Pr) then Exit;
+  s := Pr.Body^.Stmts[0];
+  if (s = nil) or (s^.Kind <> skIf) then Exit;
+  test := s^.E;
+  if (test = nil) or (test^.Kind <> ekBin) or
+    not ((test^.Bin = boEq) or (test^.Bin = boNe) or (test^.Bin = boLe) or
+         (test^.Bin = boLt) or (test^.Bin = boGe) or (test^.Bin = boGt)) or
+    (test^.L = nil) or (test^.L^.Kind <> ekVar) or (test^.L^.Typ <> TyInteger) or
+    not SameSym(test^.L^.Name, n) or (test^.R = nil) or (test^.R^.Kind <> ekInt) or
+    (test^.R^.Typ <> TyInteger) then Exit;
+  base := s^.ThenSt;
+  more := s^.ElseSt;
+  if (more = nil) or (more^.Kind <> skBlock) or (Length(more^.Stmts) <> 2) then Exit;
+  save := more^.Stmts[0];
+  combine := more^.Stmts[1];
+  for i := 0 to 1 do
+  begin
+    if i = 0 then st := base else st := combine;
+    if (st = nil) or (st^.Kind <> skAssign) or (st^.E = nil) or (st^.Track <> '') then Exit;
+    dest := st^.Name;
+    if st^.Dest <> nil then
+    begin
+      if st^.Dest^.Kind <> ekVar then Exit;
+      dest := st^.Dest^.Name;
+    end;
+    if not (SameSym(dest, 'result') or SameSym(dest, Pr.Name)) then Exit;
+  end;
+  if (base^.E^.Kind <> ekInt) or (save = nil) or (save^.Kind <> skAssign) or
+    (save^.Track <> '') or (save^.Dest = nil) or (save^.Dest^.Kind <> ekVar) or
+    (save^.Dest^.Name <> tmp) then Exit;
+  invoke := save^.E;
+  if (invoke = nil) or (invoke^.Kind <> ekCall) or (invoke^.Name <> Pr.Sym) or
+    (invoke^.Typ <> TyInteger) or (Length(invoke^.Args) <> 1) then Exit;
+  arg := invoke^.Args[0];
+  if (arg = nil) or (arg^.Kind <> ekBin) or (arg^.Typ <> TyInteger) or
+    not ((arg^.Bin = boAdd) or (arg^.Bin = boSub)) or (arg^.L = nil) or
+    (arg^.L^.Kind <> ekVar) or (arg^.L^.Typ <> TyInteger) or not SameSym(arg^.L^.Name, n) or
+    (arg^.R = nil) or (arg^.R^.Kind <> ekInt) or (arg^.R^.Num = 0) or
+    (arg^.R^.Num < -4095) or (arg^.R^.Num > 4095) then Exit;
+  e := combine^.E;
+  if (e^.Kind <> ekBin) or (e^.Typ <> TyInteger) or (e^.L = nil) or
+    (e^.L^.Kind <> ekVar) or (e^.L^.Name <> tmp) or (e^.L^.Typ <> TyInteger) or
+    not ((e^.Bin = boAdd) or (e^.Bin = boSub) or (e^.Bin = boMul) or
+         (e^.Bin = boAnd) or (e^.Bin = boOr) or (e^.Bin = boXor)) then Exit;
+  { Only the input and immediate operands. A wide immediate can take
+    rax, which holds the recursive result throughout the calculation. }
+  term := e^.R;
+  while (term <> nil) and (term^.Kind = ekBin) do
+  begin
+    if (term^.Typ <> TyInteger) or (term^.R = nil) or (term^.R^.Kind <> ekInt) or
+      not Fits32(term^.R^.Num) or not ((term^.Bin = boAdd) or (term^.Bin = boSub) or
+      (term^.Bin = boAnd) or (term^.Bin = boOr) or (term^.Bin = boXor)) then Exit;
+    term := term^.L;
+  end;
+  if (term = nil) or (term^.Kind <> ekVar) or (term^.Typ <> TyInteger) or
+    not SameSym(term^.Name, n) then Exit;
+  F.Test := test;
+  F.Value := base^.E^.Num;
+  F.Step := arg^.R^.Num;
+  if arg^.Bin = boSub then F.Step := -F.Step;
+  F.Combine := e;
+  F.TestLine := s^.Line;
+  F.BaseLine := base^.Line;
+  F.CallLine := combine^.Line;
+  Result := True;
+end;
+
+{ As in Go cmd/internal/obj/x86/obj6.go and arm64/obj7.go, keep the stack
+  retry outside the range of asynchronous stops. The ordinary frame
+  chain and a zero-word map remain at every recursive call. }
+procedure TEmitter.EmitRecursiveStep(const Pr: TProc; const F: TRecursiveStep);
+var
+  recur, done, lost, back, finish, pool, name: string;
+begin
+  recur := Lab;
+  done := Lab;
+  lost := Lab;
+  back := Lab;
+  finish := Lab;
+  name := Pr.Params[0].Name;
+  Line('  .cfi_startproc');
+  if FArm then
+  begin
+    Line('  stp x29, x30, [sp, #-16]!');
+    Line('  .cfi_def_cfa_offset 16');
+    Line('  .cfi_offset 29, -16');
+    Line('  .cfi_offset 30, -8');
+    Line('  mov x29, sp');
+    Line('  .cfi_def_cfa_register 29');
+    LeafReg(name, 'x0', 0, Pr.Sym, lost);
+  end
+  else
+  begin
+    Line('  pushq %rbp');
+    Line('  .cfi_def_cfa_offset 16');
+    Line('  .cfi_offset %rbp, -16');
+    Line('  movq %rsp, %rbp');
+    Line('  .cfi_def_cfa_register %rbp');
+    LeafReg(name, 'rdi', 5, Pr.Sym, lost);
+  end;
+  MapBegin;
+  EmitLoc(F.TestLine);
+  CondBranch(F.Test, recur, False);
+  EmitLoc(F.BaseLine);
+  if FArm then
+  begin
+    Line('  mov x1, x0');
+    Line(lost + ':');
+    LeafReg(name, 'x1', 1, Pr.Sym, recur);
+    FLocRanges[High(FLocRanges)].B := lost;
+    Imm('x0', F.Value);
+    Line('  b ' + done);
+  end
+  else
+  begin
+    Line('  movq %rdi, %rdx');
+    if F.Value = 0 then Line('  xorl %eax, %eax') else LoadImmR('rax', F.Value);
+    Line('  jmp ' + done);
+  end;
+  Line(recur + ':');
+  EmitLoc(F.CallLine);
+  if not FArm then Line(lost + ':');
+  pool := FPool0;
+  if FArm then
+  begin
+    AddImmArm('x0', 'x0', F.Step);
+    Line('  bl ' + Pr.Sym);
+    AddImmArm('x1', 'x1', -F.Step);
+    LeafReg(name, 'x1', 1, Pr.Sym, finish);
+    FPool0 := 'x0';
+  end
+  else
+  begin
+    if F.Step = -1 then Line('  decq %rdi')
+    else if F.Step = 1 then Line('  incq %rdi')
+    else Line('  addq $' + IntToStr(F.Step) + ', %rdi');
+    Line('  call ' + Pr.Sym);
+    if F.Step = -1 then Line('  incq %rdx')
+    else if F.Step = 1 then Line('  decq %rdx')
+    else Line('  subq $' + IntToStr(F.Step) + ', %rdx');
+    LeafReg(name, 'rdx', 1, Pr.Sym, finish);
+    FPool0 := 'rax';
+  end;
+  Line(back + ':');
+  FLocRanges[High(FLocRanges)].B := back;
+  if FArm then EmitOrdBinArm(F.Combine, 0) else EmitOrdBinAmd(F.Combine, 0);
+  FPool0 := pool;
+  Line(done + ':');
+  FMapOn := False;
+  if FArm then
+  begin
+    Line('  ldp x29, x30, [sp], #16');
+    Line('  .cfi_def_cfa sp, 0');
+    Line('  .cfi_restore 29');
+    Line('  .cfi_restore 30');
+  end
+  else
+  begin
+    Line('  popq %rbp');
+    Line('  .cfi_def_cfa %rsp, 8');
+    Line('  .cfi_restore %rbp');
+  end;
+  Line('  ret');
+  Line(finish + ':');
+  Line('  .cfi_endproc');
+end;
+
 procedure TEmitter.EmitProcAt(const Pr: TProc);
 var
   i, j, n, nargs, slot, parentN, own, nlim, k, pl0: SizeInt;
@@ -48458,7 +48655,8 @@ var
   savedTD: array of LongInt;
   savedTR: array of Boolean;
   loc0, loc1: SizeInt;
-  leaf, flat, shortFill: Boolean;
+  leaf, flat, shortFill, compact: Boolean;
+  step: TRecursiveStep;
   recurrence: TAffineFill;
   lst, tail: PStmt;
   ck0, ck1, ms0: SizeInt;
@@ -48729,7 +48927,8 @@ begin
   { Keep the guard and direct transfer in one 32-byte fetch block
     for the common single-address case (AMD 56665 section 2.9). }
   tail := StaticTail(Pr);
-  if FArm or shortFill or (tail <> nil) then
+  compact := (not sysw) and (not leaf) and RecursiveStep(Pr, step);
+  if FArm or shortFill or compact or (tail <> nil) then
     Line('  .p2align 5');
   FOwnSec := Pr.Sym;
   FDbgFn := Pr.Sym;
@@ -48748,8 +48947,8 @@ begin
   FAsyncFrom := '';
   { a routine that calls nothing, every variable in a register and no
     frame (P296) }
-  flat := shortFill or ((tail = nil) and (not sysw) and (not leaf) and FlatProc(Pr) and EmitFlat(Pr));
-  if (not sysw) and (not leaf) and (not flat) and (tail = nil) then
+  flat := shortFill or ((not compact) and (tail = nil) and (not sysw) and (not leaf) and FlatProc(Pr) and EmitFlat(Pr));
+  if (not sysw) and (not leaf) and (not flat) and not compact and (tail = nil) then
     EmitStackCheck(Pr.Sym, FFrameSym);
   ck1 := FLen;
   if leaf then
@@ -48757,11 +48956,11 @@ begin
   else if shortFill then
     EmitAffineLeaf(Pr, recurrence)
   else if flat then
-  else if tail <> nil then
+  else if compact or (tail <> nil) then
   begin
-    { Keep the entry check and its kind-1 map even if the target is an
-      unchecked leaf. SP and the caller's return PC (LR on arm64) stay
-      intact. The jump neither creates a return PC nor needs a map. }
+    { Both forms need the red zone and a kind-1 retry map. A tail
+      transfer reuses the caller's return PC. A recursive step saves it
+      and registers the return PC of the inner call as well. }
     tailSlow := Lab;
     FAsyncFrom := Lab;
     StackCompare('0');
@@ -48770,15 +48969,20 @@ begin
     else
       Line('  jb ' + tailSlow);
     Line(FAsyncFrom + ':');
-    Line('  .cfi_startproc');
-    EmitLoc(tail^.Line);
-    for i := 0 to High(tail^.Args) do
-      DirectArg(tail^.Args[i], ArgOf(i), True);
-    if FArm then
-      Line('  b ' + tail^.Name)
+    if compact then
+      EmitRecursiveStep(Pr, step)
     else
-      Line('  jmp ' + tail^.Name);
-    Line('  .cfi_endproc');
+    begin
+      Line('  .cfi_startproc');
+      EmitLoc(tail^.Line);
+      for i := 0 to High(tail^.Args) do
+        DirectArg(tail^.Args[i], ArgOf(i), True);
+      if FArm then
+        Line('  b ' + tail^.Name)
+      else
+        Line('  jmp ' + tail^.Name);
+      Line('  .cfi_endproc');
+    end;
     Line(tailSlow + ':');
     FMapPro := True;
     StackRetry(Pr.Sym);
@@ -48975,7 +49179,7 @@ begin
     2 KB), as Go makes a leaf under StackSmall NOSPLIT
     (cmd/internal/obj/x86/obj6.go, preprocess). The check's text goes,
     and its site. Not an asm statement's body, whose text may call. }
-  if (not sysw) and (not leaf) and (not flat) and (tail = nil) and
+  if (not sysw) and (not leaf) and (not flat) and not compact and (tail = nil) and
     (Length(FMapSites) = ms0 + 1) and
     (FMapSites[ms0].Kind = 1) and
     (((LongInt(slot) + FScratchMax + 15) and (-16)) <= 256) and
@@ -48987,7 +49191,7 @@ begin
     FAsyncFrom := '';
   end;
 
-  if tail <> nil then
+  if compact or (tail <> nil) then
     MapEnd(0)
   else if not sysw then
     SetFrame(FFrameSym, LongInt(slot))
@@ -49017,7 +49221,7 @@ begin
       MapOutLine('.section pasasync.' + Pr.Sym + ',"awo",@progbits,' + Pr.Sym);
     MapOutLine('.balign 8');
     { A signal must never stop the retry between the test and morestack. }
-    if tail = nil then
+    if not compact and (tail = nil) then
       tailSlow := dend;
     MapOutLine('  .quad ' + FAsyncFrom + ', ' + tailSlow);
     { back to the plain .text's piece: the main block's and a unit's
@@ -49046,8 +49250,9 @@ begin
     routine nested two deep reaches its grandparent's variables through
     two links (1.0.134; it said unknown identifier) }
   for i := 0 to High(FSym) do
-    if not FSym[i].Global then
+    if not FSym[i].Global and (not compact or SameSym(FSym[i].Name, Pr.Params[0].Name)) then
     begin
+      FSym[i].RegOnly := compact;
       n := Length(FOwnSyms[own]);
       SetLength(FOwnSyms[own], n + 1);
       FOwnSyms[own][n] := FSym[i];
@@ -49310,7 +49515,9 @@ begin
             has := True;
         if has then
         begin
-          { In the frame, except where a loop keeps it in a register. }
+          { A loop has a spill between register ranges. A recursive
+            parameter has no spill. Leave its location empty until the
+            input has been recovered (DWARF 5 section 2.6.1.1.1). }
           a := Lab;
           Line('  .uleb128 4');
           Line('  .asciz "' + GasEscape(FOwnSyms[p][v].Name) + '"');
@@ -49334,8 +49541,11 @@ begin
               locs[nl + 1] := '  .quad ' + FLocRanges[r].B;
               locs[nl + 2] := '  .short ' + b + '-' + a;
               locs[nl + 3] := a + ':';
-              locs[nl + 4] := '  .byte 0x91';
-              locs[nl + 5] := '  .sleb128 ' + IntToStr(FOwnSyms[p][v].Off);
+              if not FOwnSyms[p][v].RegOnly then
+              begin
+                locs[nl + 4] := '  .byte 0x91';
+                locs[nl + 5] := '  .sleb128 ' + IntToStr(FOwnSyms[p][v].Off);
+              end;
               locs[nl + 6] := b + ':';
               locs[nl + 7] := '  .quad ' + FLocRanges[r].B;
               locs[nl + 8] := '  .quad ' + FLocRanges[r].E;
@@ -49362,8 +49572,11 @@ begin
           locs[nl + 1] := '  .quad ' + FOwnEnds[p];
           locs[nl + 2] := '  .short ' + b + '-' + a;
           locs[nl + 3] := a + ':';
-          locs[nl + 4] := '  .byte 0x91';
-          locs[nl + 5] := '  .sleb128 ' + IntToStr(FOwnSyms[p][v].Off);
+          if not FOwnSyms[p][v].RegOnly then
+          begin
+            locs[nl + 4] := '  .byte 0x91';
+            locs[nl + 5] := '  .sleb128 ' + IntToStr(FOwnSyms[p][v].Off);
+          end;
           locs[nl + 6] := b + ':';
           locs[nl + 7] := '  .quad 0';
           locs[nl + 8] := '  .quad 0';

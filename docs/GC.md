@@ -533,6 +533,18 @@ not miss every time (`pcvalueCache` and `pcvalue` in
 record has, with the same replacement. The walk of a stack that moved
 keeps the last two as well.
 
+A direct recursive call with a reversible integer step can keep its
+argument and result in registers (P870). Its frame holds the saved
+frame pointer and return PC. The entry guard still calls `rt_morestack`
+with a prologue map. The recursive call has a normal map of zero words
+below the frame pointer. When a stack moves, `PasStackAdjust` can follow
+a run of these frames by adjusting only their links. It first verifies
+the empty map and the frame size. At every link it checks the saved PC,
+the old address of the adjacent frame and the space for both records in
+the copy. The general walk handles the last link and any change of map.
+The checks in `scripts/check_recframe.py` cover both targets, including
+a caller with a live pointer and an exception handler.
+
 A frame's map is read from one set bit to the next, where it was read
 bit by bit: a frame of 48 numbers and two pointers took 53 steps. With
 the search gone the walk takes some 15 ns a frame and then waits for
