@@ -160,11 +160,19 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **40 of the 45 rows** below.
+Paslang recorded the lowest median in **42 of the 47 rows** below.
 The two tables cover selected workloads and include two memory measurements.
 Two rows measure the same embedded text checksum. Paslang finished the
 whole process first in both series. The loop alone was effectively tied
 with Rust.
+
+[Reading 4,096 long lines](scripts/bench/readplace/README.md#reading-long-lines-on-the-ryzen-9-5950x-p832)
+from a file took **10.800 ms** in Paslang, down from 12.794 ms.
+Paslang took **31.4% less time than Rust** and **64.0% less than Go**.
+The same input through a pipe took **11.695 ms**. Peak resident memory
+for the file was higher in Paslang at 12,256 KiB, against 3,820 in Rust
+and 8,312 in Go. Rust led on 32,768 short requests and on an oversized
+line. Go led when closures retained the short requests.
 
 Paslang made [4,096 owned copies of long strings](scripts/bench/readplace/copies/README.md)
 in **3.042 ms**, down from 7.317 ms. It took **12.5% less time than
@@ -256,9 +264,9 @@ a Paslang future, a Go goroutine and a fresh Rust OS thread for
 each task. A Rust thread pool would measure a different operation.
 
 The following measurements span December 16–21. Paslang led in the
-array and retained-string cases. Rust led both read tests. The direct
-read medians for Paslang and Rust differed by 0.25% and their
-interquartile ranges overlapped.
+array, retained-string and long-line cases. Rust led both 4 KiB
+positional read tests. The direct read medians for Paslang and Rust
+differed by 0.25% and their interquartile ranges overlapped.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
@@ -282,6 +290,8 @@ interquartile ranges overlapped.
 | 4,096 long copies into 64 reusable buffers (P865), ms | **2.054** | 2.851 | 3.163 |
 | 4,096 string copies, published array pointer, last 64 retained (P835), ms | **2.612** | 5.506 | 3.693 |
 | 4,096 string copies, published array pointer, all retained (P836), ms | **7.325** | 9.838 | 29.959 |
+| 4,096 long lines from a regular file, 64 fields per batch (P832), ms | **10.800** | 30.038 | 15.745 |
+| Same 4,096 long lines through a pipe (P832), ms | **11.695** | 31.658 | 16.604 |
 | Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
 | 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | **90.324** |
 | Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
