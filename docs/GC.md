@@ -835,6 +835,24 @@ the rules above.
   program to keep a pointer to the block while it uses one; the runtime
   itself never keeps one alone, and an empty string or slice points to
   nil or to its start.
+- A stack that moves takes with it only the words that name its live
+  part, from the stack pointer it stopped at up to its top (P869,
+  1.3.204). A mapping that ends where a stack begins gives a pointer
+  one past its end, or a limit kept as a number, the value of the
+  stack's low bound. `PasStackAdjust` took that word for a stack
+  address in a frame read by its map (a pointer) and in a frame that
+  calls the runtime, read word by word (an integer too), and sent it
+  into the new stack: a private batch of string copies whose 2 MiB
+  mapping lay under the routine's stack then wrote past its end, about
+  four runs in a thousand of the `grow-ring` program of
+  `scripts/check_exclusivecopy.py`, which moves the stack after each
+  collection (`PASLANG_GCVERIFY`). Nothing alive lies under the stack
+  pointer of a routine stopped at a stack check, and `rt_newstack`
+  copies nothing from there. Go tests the whole of the old bounds
+  (`adjustpointer`, `runtime/stack.go`) because every Go frame has a
+  map and no Go pointer rests past the end of its object.
+  `testdata/gcstackedge` puts such a word in both kinds of frame at
+  every depth of a stack that grows, on both machines.
 - `-checkptr`'s cache of the last object (G+160/+168 on amd64, G+120 on
   arm64, 1.0.111) is a pointer to that object in the G, which the
   collector scans word by word: the cached object stays alive, and its

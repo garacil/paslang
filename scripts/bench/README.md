@@ -16,6 +16,12 @@ refused before building. It is never counted as a win.
 [Help output](helptext/README.md) compares starting a process and
 writing the same short help text to a pipe in paslang, Go and Rust.
 
+## Stack growth (P869)
+
+[`b28stack`](stackgrow/README.md) recurses a million calls deep in one
+routine and 20,000 deep in each of 2000, in paslang, Go and Rust, with
+what the three binaries show of one call and of a stack that moves.
+
 ## Assignment diagnostics (P763)
 
 On 2026-12-12 the [build probe](build.py) generated 32 functions with

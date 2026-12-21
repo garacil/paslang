@@ -1,0 +1,206 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ A word that names the dead part of a stack is not the stack's.
+
+  When a routine's stack moves, the words that point into it move with
+  it. Only the bytes from the stack pointer up are alive: the routine
+  stopped at a prologue, before its next frame existed. An address
+  below the stack pointer and still inside the old bounds belongs to
+  nobody. The end of a mapping that lies right under the stack is such
+  an address, and so is any number that happens to fall there. Moving
+  it sends a cursor of the runtime, or a program's pointer one past the
+  end of its block, into the new stack.
+
+  Every worker is a new routine. Prime leaves it a stack of at least
+  8 KiB, so the bytes far under a frame near the stack's low end are
+  inside the old bounds when the stack grows again. The worker sinks to
+  a chosen depth in steps of 16 bytes, which puts the growth in each
+  prologue in turn. At the bottom it keeps such an address in a pointer
+  of a frame the stack's map describes (kind 0) and in an integer of a
+  frame that calls the runtime, whose words are all read (kind 1:
+  SetLength stores the new slice through the collector on this stack),
+  then makes the call that may grow the stack. When the frame's own address changed, the stack moved
+  under that word, and the word must still hold what it was given. A
+  pointer to a live record must have moved: the worker reads its record
+  through it afterwards. }
+program gcstackedge;
+
+uses pasheap;
+
+const
+  Levels = 96;
+  Offsets = 8;
+  Below = 2496;
+  Guard = $5A5A5A5A5A5A5A5A;
+
+type
+  TEdge = record
+    G0: Integer;
+    Edge: Pointer;
+    G1: Integer;
+    Count: Integer;
+    G2: Integer;
+  end;
+
+var
+  Workers: waitgroup;
+  Failures, SeenTyped, SeenPlain: Integer;
+  { Not in any stack: nothing moves these. }
+  WantEdge, WantMark, WasAt: Integer;
+
+procedure Fail(Kind, N, M: Integer; const What: string);
+begin
+  AtomicAdd(@Failures, 1);
+  WriteLn('gcstackedge: kind ', Kind, ' depth ', N, '+', M, ': ', What);
+end;
+
+function Prime(X: Integer): Integer;
+var
+  pad: array[0..2047] of Byte;
+begin
+  pad[X and 2047] := Byte(X);
+  Result := pad[X and 2047] + 1;
+end;
+
+function Inner(X: Integer): Integer;
+begin
+  Result := X + 1;
+end;
+
+{ A frame wider than the words its caller keeps for its own pushes:
+  the caller's check passes where this one's does not. }
+function Step(X: Integer): Integer;
+var
+  pad: array[0..255] of Byte;
+begin
+  pad[X and 255] := Byte(X);
+  Result := Inner(X) + pad[X and 255];
+end;
+
+{ The pointer is a field of the worker's record: a frame above this
+  one, moved by its map. }
+function Typed(var T: TEdge): Integer;
+var
+  here: Integer;
+begin
+  Result := 0;
+  here := 1;
+  T.Edge := Pointer(Integer(@here) - Below);
+  WantEdge := Integer(T.Edge);
+  WasAt := Integer(@here);
+  here := Step(here);
+  if Integer(@here) <> WasAt then
+  begin
+    AtomicAdd(@SeenTyped, 1);
+    if Integer(T.Edge) <> WantEdge then
+      Result := 1;
+  end;
+  if here <> 3 then
+    Result := 2;
+  T.Count := T.Count + 1;
+end;
+
+{ The integer is in this frame, which calls the runtime: SetLength
+  has no frame of its own and gives the collector the new slice on this
+  stack, so every word from there up to this frame's top is read. }
+function Plain(var T: TEdge): Integer;
+var
+  marks: array[0..1] of Integer;
+  grown: array of Integer;
+begin
+  Result := 0;
+  marks[0] := Integer(@marks) - Below;
+  marks[1] := Guard;
+  WantMark := marks[0];
+  WasAt := Integer(@marks);
+  SetLength(grown, 3);
+  if Integer(@marks) <> WasAt then
+  begin
+    AtomicAdd(@SeenPlain, 1);
+    if marks[0] <> WantMark then
+      Result := 1;
+  end;
+  if (marks[1] <> Guard) or (Length(grown) <> 3) then
+    Result := 2;
+  T.Count := T.Count + 1;
+end;
+
+{ Two frames that differ by 16 bytes: N of the first and M of the second
+  reach every 16-byte position. }
+function SinkWide(M, Kind: Integer; var T: TEdge): Integer;
+var
+  pad: array[0..23] of Byte;
+begin
+  pad[0] := Byte(M);
+  if M > 0 then
+    Result := SinkWide(M - 1, Kind, T)
+  else if Kind = 0 then
+    Result := Typed(T)
+  else
+    Result := Plain(T);
+  if pad[0] <> Byte(M) then
+    Result := 3;
+end;
+
+function Sink(N, M, Kind: Integer; var T: TEdge): Integer;
+var
+  pad: array[0..7] of Byte;
+begin
+  pad[0] := Byte(N);
+  if N > 0 then
+    Result := Sink(N - 1, M, Kind, T)
+  else
+    Result := SinkWide(M, Kind, T);
+  if pad[0] <> Byte(N) then
+    Result := 3;
+end;
+
+procedure Worker(Kind, N, M: Integer);
+var
+  t: TEdge;
+  r: Integer;
+begin
+  t.G0 := Guard;
+  t.G1 := Guard;
+  t.G2 := Guard;
+  t.Edge := nil;
+  t.Count := 0;
+  if Prime(N) <> Byte(N) + 1 then
+    Fail(Kind, N, M, 'the first frame lost its byte');
+  r := Sink(N, M, Kind, t);
+  if r = 1 then
+    Fail(Kind, N, M, 'a word naming the dead part of the old stack moved')
+  else if r <> 0 then
+    Fail(Kind, N, M, 'a word beside it changed');
+  if (t.G0 <> Guard) or (t.G1 <> Guard) or (t.G2 <> Guard) then
+    Fail(Kind, N, M, 'a word beside the record changed');
+  if t.Count <> 1 then
+    Fail(Kind, N, M, 'the record was not reached after the move');
+  Workers.Done;
+end;
+
+var
+  kind, n, m: Integer;
+
+begin
+  for kind := 0 to 1 do
+    for n := 0 to Levels - 1 do
+      for m := 0 to Offsets - 1 do
+      begin
+        Workers.Add(1);
+        pas Worker(kind, n, m);
+        Workers.Wait;
+      end;
+  if Failures <> 0 then
+  begin
+    WriteLn('gcstackedge: ', Failures, ' words went astray');
+    Halt(1);
+  end;
+  if (SeenTyped = 0) or (SeenPlain = 0) then
+  begin
+    WriteLn('gcstackedge: no stack moved under the word: ', SeenTyped, ' ', SeenPlain);
+    Halt(1);
+  end;
+  WriteLn('ok gcstackedge');
+end.

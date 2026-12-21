@@ -6889,6 +6889,9 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 # P745: what a pas statement gives a new routine while a full collection
 # marks beside the program is marked, though that mark never reads the
 # routine.
+# P869: a word that names the dead part of a stack that moves, under its
+# stack pointer, stays as it is: a pointer in a frame its map describes
+# and an integer in a frame that calls the runtime.
 .PHONY: check-gc-stores
 check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@set -e; \
@@ -6903,6 +6906,12 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackmove.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
 	  diff -u testdata/gcstackmove.out $$p.got; \
+	  p=$(BUILDDIR)/gcstackedge-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackedge.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcstackedge.out $$p.got; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCAUDIT PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_MAXPROCS=1 timeout 300 $$runner $$p > $$p.vgot; \
+	  diff -u testdata/gcstackedge.out $$p.vgot; \
 	  p=$(BUILDDIR)/gcrawstore-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcrawstore.paslang; \
 	  python3 -I scripts/check_rawstore.py $$p.s $$arm; \
