@@ -1304,7 +1304,7 @@ begin
     InPos := 0;
     if InEnd = capacity then
     begin
-      { ReadLine takes a full InputMaxWindow before requesting a refill. }
+      { ReadMore takes a full InputMaxWindow before requesting a refill. }
       capacity := capacity * 2;
       SetLength(InBuf, capacity);
     end;
@@ -1336,49 +1336,63 @@ begin
   if Last > 0 then Move(InBuf[InPos + 1], Result[used + 1], Last);
 end;
 
-{ Go's bufio.ReadSlice and Rust's default_read_until search only the
-  newly arrived bytes. The result owns its storage across later reads. }
+{ The caller searched the unread prefix under InMu. As in Go's
+  bufio.ReadSlice and Rust's default_read_until, search only new bytes
+  after each refill. Keep the fragment array out of complete reads. }
+function ReadMore(Scanned: Integer; var Ended: Boolean): string;
+var
+  rest, lf, total: Integer;
+  parts: TLineParts;
+begin
+  total := 0;
+  Ended := False;
+  repeat
+    if Scanned = InputMaxWindow then
+    begin
+      SetLength(parts, Length(parts) + 1);
+      parts[High(parts)] := InBuf;
+      total := total + Scanned;
+      InBuf := '';
+      SetLength(InBuf, InputMaxWindow);
+      InPos := 0;
+      InEnd := 0;
+      Scanned := 0;
+    end;
+    if not FillInput then Break;
+    rest := InEnd - InPos - Scanned;
+    lf := IndexByte(InBuf[InPos + Scanned + 1], rest, 10);
+    if lf >= 0 then
+    begin
+      Scanned := Scanned + lf;
+      Ended := True;
+      Break;
+    end;
+    Scanned := Scanned + rest;
+  until False;
+  if total > 0 then Result := JoinLine(parts, total, Scanned)
+  else if Scanned = 0 then Result := ''
+  else Result := Copy(InBuf, InPos + 1, Scanned);
+  InPos := InPos + Scanned + Ord(Ended);
+end;
+
 procedure ReadLine(var Line: string; var Fed: Boolean);
 var
-  scanned, rest, lf, used, total: Integer;
-  parts: TLineParts;
+  n, lf: Integer;
   ended: Boolean;
   got: string;
 begin
   PasMutexLock(InMu);
-  total := 0;
-  scanned := 0;
-  ended := False;
-  repeat
-    rest := InEnd - InPos - scanned;
-    if rest > 0 then
-    begin
-      lf := IndexByte(InBuf[InPos + scanned + 1], rest, 10);
-      if lf >= 0 then
-      begin
-        scanned := scanned + lf;
-        ended := True;
-        Break;
-      end;
-      scanned := scanned + rest;
-      if (InPos = 0) and (InEnd = InputMaxWindow) then
-      begin
-        SetLength(parts, Length(parts) + 1);
-        parts[High(parts)] := InBuf;
-        total := total + scanned;
-        InBuf := '';
-        SetLength(InBuf, InputMaxWindow);
-        InPos := 0;
-        InEnd := 0;
-        scanned := 0;
-      end;
-    end;
-  until not FillInput;
-  used := scanned + Ord(ended);
-  if total > 0 then got := JoinLine(parts, total, scanned)
-  else if scanned = 0 then got := ''
-  else got := Copy(InBuf, InPos + 1, scanned);
-  InPos := InPos + used;
+  n := InEnd - InPos;
+  lf := -1;
+  if n > 0 then lf := IndexByte(InBuf[InPos + 1], n, 10);
+  if lf >= 0 then
+  begin
+    if lf = 0 then got := ''
+    else got := Copy(InBuf, InPos + 1, lf);
+    InPos := InPos + lf + 1;
+    ended := True;
+  end
+  else got := ReadMore(n, ended);
   PasMutexUnlock(InMu);
   Fed := ended;
   Line := got;

@@ -160,3 +160,68 @@ For ordinary requests the file and pipe distributions overlap the previous SDK. 
 The P779 receiver peaked at a median 11,056 KiB on both sources, down from 14,636 KiB. Linking the v3 SDK reader with `-cpu v3+aes+pclmul` gave 30.643 ms for the file and 30.573 ms for the pipe. All measured processes returned the expected checksum with zero major faults.
 
 The [owned-string lifetime benchmark](lifetime/README.md) compares retaining the last 64 copies with keeping all 4,096 results alive.
+
+## Reading long lines on the Ryzen 9 5950X (P832)
+
+The regular file contains 4,096 lines and 54,641,664 bytes. The field
+reader retains 64 independent strings at a time. Every executable
+printed `4096 1559740608` for both the file and the pipe.
+
+Run the three build commands above. From this directory, generate the
+file and run the receiver with each compiler's executable.
+
+```sh
+python3 input.py 64 --long-lines > /tmp/requests-long
+export PASLANG_MAXPROCS=1 GOMAXPROCS=1
+for exe in /tmp/readplace-pas /tmp/readplace-go /tmp/readplace-rust; do
+    taskset -c 10 "$exe" fields < /tmp/requests-long
+    taskset -c 12 cat /tmp/requests-long | taskset -c 10 "$exe" fields
+done
+```
+
+On December 21, 2026, the receiver ran on CPU 10 under Linux 7.3.8
+with boost off. Go 1.27.5, Rust 1.100.1 and both Paslang builds targeted
+x86-64-v3. The native parent opened the input first, then timed process
+launch through exit. For the pipe, the producer ran separately on CPU 12.
+Each series used four warmups and 72 measured runs per build and input,
+with all 24 launch orders equally represented. The second series reversed
+the order. Each cell gives the two medians in milliseconds.
+
+| Input | Paslang P832 | Paslang before | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 long lines from a file | 10.800 / 10.815 | 12.794 / 12.792 | 30.038 / 29.802 | 15.745 / 15.730 |
+| Same input through a pipe | 11.695 / 11.640 | 13.757 / 13.695 | 31.658 / 31.416 | 16.604 / 16.557 |
+| 64 short requests | 0.366 / 0.363 | 0.366 / 0.362 | 0.940 / 0.938 | 0.688 / 0.680 |
+| 32,768 short requests | 3.547 / 3.579 | 3.760 / 3.781 | 3.531 / 3.551 | 3.200 / 3.193 |
+| Same short requests, closures | 5.432 / 5.466 | 5.642 / 5.672 | 4.125 / 4.142 | 4.528 / 4.547 |
+| One oversized line and 63 short lines | 1.784 / 1.798 | 1.829 / 1.844 | 1.596 / 1.612 | 1.450 / 1.475 |
+| [In-memory copies](copies/README.md), `fresh 64 long` | 3.025 / 3.022 | 3.008 / 3.011 | 5.459 / 5.484 | 3.447 / 3.441 |
+
+For the long file, the first series had middle halves of 10.781–10.825 ms
+in Paslang, 15.712–15.794 in Rust and 29.624–30.342 in Go. The median
+peak RSS was higher in Paslang at 12,256 KiB against 3,820 in Rust and
+8,312 in Go. The two Paslang builds overlapped on the 64 short requests
+and on the in-memory control. Rust led on sustained short requests and
+the oversized line. Go led on captured short requests.
+
+Both Paslang builds made 1,032 reads from the long file, including EOF.
+Go made 15,361 and Rust 6,672. Go's `ReadString` collects fragments and
+copies them into a builder. Rust's `read_line` extends a vector and checks
+UTF-8. The inputs here are ASCII. Paslang accepts arbitrary bytes and
+retains carriage returns.
+
+The linked Rust `memchr_aligned` tests two machine words together before
+locating a matching byte. Paslang now tests four vectors together in the
+shared amd64 `IndexByte` kernel, then searches a matching group in order.
+The base SDK skips 64 bytes per miss. The AVX2 SDK skips 128.
+The primary command above links the base SDK reader. A separate 24-round
+check with `-cpu v3+aes+pclmul` linked the AVX2 reader and took 10.336 ms
+against 10.706 before on the long file.
+
+The reader found 3,070 of the 4,096 lines entirely inside its current
+buffer. Only the rest entered the refill routine. In separate instrumented
+runs, time spent searching for line feeds fell from 3.427 to 1.387 ms.
+Both builds grew the window four times and joined no fragments on this
+input. The oversized case required a join. The [kernel tests](../../../testdata/strkern.paslang)
+compare the first match with a scalar reference. The [reader tests](../../check_readchunks.py)
+also exercise failed reads, a missing final newline and two parked readers.

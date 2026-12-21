@@ -160,7 +160,15 @@ begin
     end;
 end;
 
-{ AVX2 over 32 bytes a step, SSE2 under 32 and at the tail, after Go's
+{ P832. Like Rust core/src/slice/memchr.rs, test a group for any
+  match before looking for its first byte. OR four equality masks
+  into one, skipping only groups with no match. On a hit the pointer
+  is still at the start of the group. The ordered loop below finds
+  the first matching vector and byte, even with multiple matches in
+  the same lane. The last group starts at most N - 4 * width bytes
+  from P. A shorter tail still ends with the original in-range load.
+
+  AVX2 over 32-byte vectors, SSE2 for short runs, after Go's
   indexbytebody (indexbyte_amd64.s): the byte in every lane, vpcmpeqb,
   vptest to tell a match, vpmovmskb and bsf for its place; a run under
   16 bytes is read in one load that stays inside its page. NEON on
@@ -236,6 +244,26 @@ begin
     8:
     vpbroadcastb %xmm0, %ymm1
     leaq -32(%rsi,%rbx), %r11
+    cmpq $128, %rbx
+    jb 7f
+    leaq -128(%rsi,%rbx), %rax
+    .p2align 5
+    11:
+    vpcmpeqb (%rdi), %ymm1, %ymm2
+    vpcmpeqb 32(%rdi), %ymm1, %ymm3
+    vpcmpeqb 64(%rdi), %ymm1, %ymm4
+    vpcmpeqb 96(%rdi), %ymm1, %ymm5
+    vpor %ymm3, %ymm2, %ymm2
+    vpor %ymm5, %ymm4, %ymm4
+    vpor %ymm4, %ymm2, %ymm2
+    vpmovmskb %ymm2, %edx
+    testl %edx, %edx
+    jnz 7f
+    addq $128, %rdi
+    cmpq %rax, %rdi
+    jbe 11b
+    cmpq %r11, %rdi
+    ja 12f
     .p2align 5
     7:
     vmovdqu (%rdi), %ymm2
@@ -244,7 +272,8 @@ begin
     jnz 10f
     addq $32, %rdi
     cmpq %r11, %rdi
-    jl 7b
+    jb 7b
+    12:
     movq %r11, %rdi
     vmovdqu (%rdi), %ymm2
     vpcmpeqb %ymm1, %ymm2, %ymm3
@@ -328,7 +357,8 @@ begin
   end;
 end;
 
-{ The base processor's: SSE2 alone on amd64, the same NEON on arm64. }
+{ The same four-vector filter over 64 bytes with SSE2 on amd64.
+  NEON on arm64 already combines two vectors into one syndrome. }
 function PasIndexByteBase(P: Pointer; N, C: Int64): Int64;
 begin
   asm amd64 (P: in rsi; N: in rbx; C: in rax; Result: out rax)
@@ -340,6 +370,28 @@ begin
     jl 5f
     movq %rsi, %rdi
     leaq -16(%rsi,%rbx), %rax
+    leaq -64(%rsi,%rbx), %r11
+    cmpq $64, %rbx
+    jb 2f
+    .p2align 5
+    7:
+    movdqu (%rdi), %xmm1
+    movdqu 16(%rdi), %xmm2
+    movdqu 32(%rdi), %xmm3
+    movdqu 48(%rdi), %xmm4
+    pcmpeqb %xmm0, %xmm1
+    pcmpeqb %xmm0, %xmm2
+    pcmpeqb %xmm0, %xmm3
+    pcmpeqb %xmm0, %xmm4
+    por %xmm2, %xmm1
+    por %xmm4, %xmm3
+    por %xmm3, %xmm1
+    pmovmskb %xmm1, %edx
+    testl %edx, %edx
+    jnz 1f
+    addq $64, %rdi
+    cmpq %r11, %rdi
+    jbe 7b
     jmp 2f
     .p2align 5
     1:

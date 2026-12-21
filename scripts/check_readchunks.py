@@ -67,6 +67,23 @@ fragment = (pattern * 26215)[:131072]
 for fed in (True, False):
     check_file([(fragment[:-1], True), (fragment, fed)], "exact", run_env=no_gc)
 
+# Consecutive matches at the same lane of different vectors must
+# resolve in input order. The final short fragment has no delimiter.
+for width in (16, 32):
+    runs = [width * groups - 1 for groups in (1, 2, 4, 8, 9, 17)]
+    records = [(bytes([65 + i]) * n, True) for i, n in enumerate(runs * 4)]
+    check_file(records + [(b"", True), (b"tail", False)])
+
+# Reading from a directory fails. The reader treats a failed read as
+# EOF, including when a second read follows the lookahead.
+directory = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
+try:
+    result = subprocess.run(command, stdin=directory, stdout=subprocess.PIPE,
+                            env=env, timeout=60, check=True)
+    compare(result.stdout, [])
+finally:
+    os.close(directory)
+
 # Start the child before writing. The prefix exceeds two full fragments
 # plus the pipe's capacity, so two fragments must have been consumed
 # when the producer finishes writing. No LF or EOF has arrived yet.
@@ -103,4 +120,4 @@ finally:
     if write_fd >= 0:
         os.close(write_fd)
 
-print("ok ReadLn refill boundaries, retained binary lines and two parked readers")
+print("ok ReadLn refill boundaries, retained binary lines, multiple matches, errors and two parked readers")
