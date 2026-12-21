@@ -3,6 +3,8 @@
 """Check ReadLn across refills, including two readers waiting on one pipe."""
 import fcntl
 import os
+from pathlib import Path
+import re
 import select
 import subprocess
 import sys
@@ -33,7 +35,12 @@ def check_file(lines, *args, run_env=env):
         source.seek(0)
         result = subprocess.run([*command, *args], stdin=source, stdout=subprocess.PIPE,
                                 env=run_env, timeout=60, check=True)
-    compare(result.stdout, lines)
+        if args == ("frame",):
+            source.seek(0)
+            if result.stdout != source.read():
+                raise RuntimeError("local, slice or global line changed after GC")
+        else:
+            compare(result.stdout, lines)
 
 
 # Absolute delimiter positions cover either side of SIMD and refill edges.
@@ -74,6 +81,21 @@ for width in (16, 32):
     records = [(bytes([65 + i]) * n, True) for i, n in enumerate(runs * 4)]
     check_file(records + [(b"", True), (b"tail", False)])
 
+# Inspect the actual caller on both architectures. Locals receive a
+# value, while the slice and the global still use the tracked store.
+binary = Path(command[-1])
+assembly = binary.with_suffix(".s")
+if binary.parent == Path("."):
+    assembly = Path("build") / assembly
+body = assembly.read_text().split("p_f.0_10_checkframe:\n", 1)[1].split(".cfi_endproc", 1)[0]
+reader = "p_f.11_pasroutines12_pasreadvalue"
+calls = re.findall(r"^  (?:call|bl) (\S+)$", body, re.MULTILINE)
+reads = [name for name in calls if name in (reader, "rt_readln")]
+if reads != [reader, reader, "rt_readln", "rt_readln"]:
+    raise RuntimeError(f"unexpected frame and heap reads in {assembly}: {reads}")
+check_file([(b"", True), (b"field" + pattern * 13, True),
+            (b"A" * 131089, True), (b"tail", False)], "frame")
+
 # Reading from a directory fails. The reader treats a failed read as
 # EOF, including when a second read follows the lookahead.
 directory = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
@@ -87,37 +109,45 @@ finally:
 # Start the child before writing. The prefix exceeds two full fragments
 # plus the pipe's capacity, so two fragments must have been consumed
 # when the producer finishes writing. No LF or EOF has arrived yet.
-read_fd, write_fd = os.pipe()
-gate_read, gate_write = os.pipe()
-try:
-    os.set_blocking(read_fd, False)
-    os.set_blocking(gate_read, False)
-    capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
-    prefix = fragment + b"B" * len(fragment) + b"z" * (capacity + 8192)
-    process = subprocess.Popen([*command, "park", str(gate_read)], stdin=read_fd,
-                               stdout=subprocess.PIPE, env=env, pass_fds=(gate_read,))
+def check_park(mode):
+    read_fd, write_fd = os.pipe()
+    gate_read, gate_write = os.pipe()
     try:
-        # A failed reader cannot hang the test with a full input pipe.
-        subprocess.run(["cat"], input=prefix, stdout=write_fd, timeout=60, check=True)
-        os.write(gate_write, b"g")
-        if not select.select([process.stdout], [], [], 60)[0] or process.stdout.readline() != b"waiting\n":
-            raise RuntimeError("two readers did not park with a partial line")
-        os.write(write_fd, b"end\nsecond\0\r")
-        os.close(write_fd)
-        write_fd = -1
-        output, _ = process.communicate(timeout=60)
-        if process.returncode:
-            raise RuntimeError(f"parked readers exited with {process.returncode}")
-        compare(output, [(prefix + b"end", True), (b"second\0\r", False)])
+        os.set_blocking(read_fd, False)
+        os.set_blocking(gate_read, False)
+        capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+        prefix = fragment + b"B" * len(fragment) + b"z" * (capacity + 8192)
+        process = subprocess.Popen([*command, mode, str(gate_read)], stdin=read_fd,
+                                   stdout=subprocess.PIPE, env=env, pass_fds=(gate_read,))
+        try:
+            # A failed reader cannot hang the test with a full input pipe.
+            subprocess.run(["cat"], input=prefix, stdout=write_fd, timeout=60, check=True)
+            os.write(gate_write, b"g")
+            if not select.select([process.stdout], [], [], 60)[0] or process.stdout.readline() != b"waiting\n":
+                raise RuntimeError("two readers did not park with a partial line")
+            os.write(write_fd, b"end\nsecond\0\r")
+            os.close(write_fd)
+            write_fd = -1
+            output, _ = process.communicate(timeout=60)
+            if process.returncode:
+                raise RuntimeError(f"parked readers exited with {process.returncode}")
+            if mode == "parkframe":
+                if output != prefix + b"end\n" + framed([(b"second\0\r", False)]):
+                    raise RuntimeError("incorrect local field after waiting on a pipe")
+            else:
+                compare(output, [(prefix + b"end", True), (b"second\0\r", False)])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-finally:
-    os.close(read_fd)
-    os.close(gate_read)
-    os.close(gate_write)
-    if write_fd >= 0:
-        os.close(write_fd)
+        os.close(read_fd)
+        os.close(gate_read)
+        os.close(gate_write)
+        if write_fd >= 0:
+            os.close(write_fd)
 
-print("ok ReadLn refill boundaries, retained binary lines, multiple matches, errors and two parked readers")
+
+check_park("park")
+check_park("parkframe")
+print("ok ReadLn frame and heap destinations, refill boundaries, retained binary lines, multiple matches, errors and two parked readers")

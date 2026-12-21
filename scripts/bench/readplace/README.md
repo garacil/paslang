@@ -225,3 +225,74 @@ Both builds grew the window four times and joined no fragments on this
 input. The oversized case required a join. The [kernel tests](../../../testdata/strkern.paslang)
 compare the first match with a scalar reference. The [reader tests](../../check_readchunks.py)
 also exercise failed reads, a missing final newline and two parked readers.
+
+## Reading short requests into record fields (P866)
+
+On December 21, 2026, Paslang took **3.091 ms** to read 32,768 short
+requests into record fields, down from 3.575 ms. That is 13.5% less time
+than the previous build, 3.3% less than Rust and 13.4% less than Go.
+All four programs printed `32768 826288598` for the same 2,261,006 bytes.
+
+Build the three programs at the top of this page, then run the field
+reader with the file open before launch.
+
+```sh
+python3 input.py 512 > /tmp/requests-32768
+export PASLANG_MAXPROCS=1 GOMAXPROCS=1
+for exe in /tmp/readplace-pas /tmp/readplace-go /tmp/readplace-rust; do
+    taskset -c 10 "$exe" fields < /tmp/requests-32768
+done
+```
+
+The Ryzen 9 5950X ran Linux 7.3.8 with boost off. Both Paslang builds,
+Go 1.27.5 and Rust 1.100.1 targeted x86-64-v3. The P832 launch and
+measurement procedure above includes startup and exit. Each series
+used four warmups and 72 timed runs per executable per input. The
+second reversed both the round order and the order within each round.
+These are whole-process medians in milliseconds.
+
+| Input | Paslang P866 | Paslang before | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 32,768 short requests, fields | 3.091 / 3.039 | 3.575 / 3.521 | 3.570 / 3.533 | 3.198 / 3.186 |
+| 4,096 long lines from a file | 10.807 / 10.784 | 10.826 / 10.791 | 29.881 / 29.957 | 15.810 / 15.813 |
+| Same long lines through a pipe | 11.635 / 11.608 | 11.639 / 11.623 | 31.580 / 31.634 | 16.602 / 16.632 |
+| Short requests retained by closures | 5.258 / 5.287 | 5.424 / 5.438 | 4.115 / 4.139 | 4.522 / 4.521 |
+| 64 short requests | 0.354 / 0.363 | 0.357 / 0.366 | 0.956 / 0.977 | 0.683 / 0.682 |
+| One oversized line and 63 short lines | 1.808 / 1.799 | 1.806 / 1.796 | 1.627 / 1.590 | 1.484 / 1.476 |
+| In-memory copies, `fresh 64 long` | 3.013 / 3.048 | 3.041 / 3.072 | 5.475 / 5.491 | 3.437 / 3.454 |
+
+The middle halves of the short field timings were 3.077–3.114 and
+3.004–3.079 ms in Paslang, 3.166–3.244 and 3.152–3.221 in Rust,
+3.513–3.624 and 3.493–3.608 in Go. In the first series median peak
+RSS was 2,836 KiB in both Paslang builds, 2,280 in Rust and 5,736 in
+Go. Paslang incurred 678 minor faults against 87 in Rust and 135 in Go.
+There were no major faults. The two Paslang builds overlapped on long
+lines, tiny input, the oversized line and in-memory copies. Go still led
+on closures and Rust on the oversized line.
+
+The linked Rust program locks standard input once and unrolls the reads
+into the 64 records. It reserves string space, copies the bytes and
+checks UTF-8. Go stores the strings in its local array and uses
+`ReadString` to collect the fragments. Paslang keeps its per-call mutex.
+As in Go's stack write barrier analysis, the compiler now distinguishes
+destinations it can prove are in the current frame. For these, it saves
+the address before reading, tracks it through waits and stack moves, and
+stores the returned pointer and length directly. Other destinations
+keep the collector's store path. Every line still owns its bytes.
+
+Both Paslang builds and Rust made 278 reads including EOF. Go made
+559. In separate instrumented runs, 32,492 lines were already complete
+in Paslang's window. The SSE2 search now locates the first match using
+the four comparison masks it already computed. The median time inside
+the search probes fell from 1.224 to 1.103 ms. Result construction took
+2.292 and 2.289 ms. The probes add overhead to each call, so these
+figures cannot be added to reproduce the uninstrumented totals.
+The allocator charged 2,532,272 bytes after initial lookahead in both
+builds. Neither triggered a collection in this run.
+
+The primary build links the base SDK. In a separate 24-round check with
+`-cpu v3+aes+pclmul` and the AVX2 SDK, short requests took 3.133 ms
+against 3.550 before. ARM64 under QEMU was used for correctness only.
+The [reader tests](../../check_readchunks.py) inspect the calls for local
+and shared destinations, keep fields across collections and check two
+readers parked on one processor.

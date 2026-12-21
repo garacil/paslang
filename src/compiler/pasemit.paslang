@@ -1399,6 +1399,7 @@ type
     procedure StrPlaceStore;
     function TrackedCall(S: PStmt): PStmt;
     function OwnFramePlace(E: PExpr): Boolean;
+    procedure EmitReadLn(S: PStmt);
     function TrackedStore(S: PStmt): Boolean;
     function OuterPlace(E: PExpr): Boolean;
     function BoxVarTrack(S: PStmt): string;
@@ -35082,6 +35083,53 @@ begin
   Line(done + ':');
 end;
 
+{ Like Go's needwb for IsStackAddr (ssacompile/writebarrier.go),
+  OwnFramePlace excludes any destination that needs a write barrier.
+  Evaluate the destination once before consuming input. Keep its address
+  in the stack map while the reader can park or grow the stack. }
+procedure TEmitter.EmitReadLn(S: PStmt);
+var
+  dest: PExpr;
+begin
+  if S^.E = nil then
+  begin
+    dest := NewVar(S^.Name, TyString);
+    EmitAddr(dest);
+  end
+  else
+  begin
+    dest := nil;
+    if S^.E^.Kind = ekAddr then dest := S^.E^.L;
+    EmitExpr(S^.E);
+  end;
+  if not OwnFramePlace(dest) then
+  begin
+    if FArm then Line('  bl rt_readln')
+    else
+    begin
+      Line('  movq %rax, %rdi');
+      Line('  call rt_readln');
+    end;
+  end
+  else if FArm then
+  begin
+    PshK('x0', 1);
+    Line('  mov x0, xzr');
+    Line('  bl p_f.11_pasroutines12_pasreadvalue');
+    Ppop('x9');
+    Line('  stp x0, x2, [x9]');
+  end
+  else
+  begin
+    PushK('rax', 1);
+    Line('  xorl %edi, %edi');
+    Line('  call p_f.11_pasroutines12_pasreadvalue');
+    Line('  popq %rcx');
+    Line('  movq %rax, (%rcx)');
+    Line('  movq %rdx, 8(%rcx)');
+  end;
+end;
+
 procedure TEmitter.EmitStmtNow(S: PStmt);
 var
   i, j, n, nreg, nv, ns: SizeInt;
@@ -35481,14 +35529,7 @@ begin
             SpAdjArm('add', n * 16);
           end;
         end;
-      skReadLn:
-        begin
-          if S^.E = nil then
-            EmitAddr(NewVar(S^.Name, TyString))
-          else
-            EmitExpr(S^.E);
-          Line('  bl rt_readln');
-        end;
+      skReadLn: EmitReadLn(S);
       skSleep:
         begin
           EmitExpr(S^.E);
@@ -36267,15 +36308,7 @@ begin
         if n > 0 then
           Line('  addq $' + IntToStr(n * 16) + ', %rsp');
       end;
-    skReadLn:
-      begin
-        if S^.E = nil then
-          EmitAddr(NewVar(S^.Name, TyString))
-        else
-          EmitExpr(S^.E);
-        Line('  movq %rax, %rdi');
-        Line('  call rt_readln');
-      end;
+    skReadLn: EmitReadLn(S);
     skSleep:
       begin
         EmitExpr(S^.E);

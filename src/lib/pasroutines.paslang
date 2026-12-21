@@ -128,6 +128,8 @@ procedure Yield;
   pasroutine. The linked arm64 program selects DIT with -cpu. }
 function PasDitEnter: Boolean;
 procedure PasDitLeave(Previous: Boolean);
+type PLineFeed = ^Boolean;
+function PasReadValue(Fed: PLineFeed): string;
 procedure PasReadLn(Dest: Pointer);
 procedure PasReadLnFed(var Line: string; var Fed: Boolean);
 function PasEof: Boolean;
@@ -338,9 +340,8 @@ end;
 
 procedure PasMutexLock(var M: TPasMutex);
 begin
-  if AtomicCas(@M.State, 0, 1) then
-    Exit;
-  MutexLockSlow(M);
+  { Keep the successful CAS inline, as in Go internal/sync/mutex.go. }
+  if not AtomicCas(@M.State, 0, 1) then MutexLockSlow(M);
 end;
 
 { The slow path of Unlock, Go's unlockSlow: wake one waiter, unless none
@@ -1266,7 +1267,9 @@ end;
   kept, or at the end of the input or an error. A routine waiting for
   input parks on the poller (PasIoRead, P199) and its M runs others;
   one routine reads at a time, the rest wait on InMu. The runtime's
-  rt_readln jumps here with Dest, the string to fill. }
+  rt_readln passes Dest when publication can need a write barrier.
+  For a destination in the current frame the caller stores the two
+  words returned by PasReadValue directly. }
 type
   PStr = ^string;
 
@@ -1375,40 +1378,44 @@ begin
   InPos := InPos + Scanned + Ord(Ended);
 end;
 
-procedure ReadLine(var Line: string; var Fed: Boolean);
+function PasReadValue(Fed: PLineFeed): string;
 var
   n, lf: Integer;
   ended: Boolean;
-  got: string;
 begin
   PasMutexLock(InMu);
   n := InEnd - InPos;
   lf := -1;
-  if n > 0 then lf := IndexByte(InBuf[InPos + 1], n, 10);
+  { Only Eof on an empty window or bytes after the last LF can
+    leave data here. Both fit in the most recent read, at most
+    InputMaxRead bytes, the 64 KiB polling bound of passtr. }
+  if n > 0 then
+{$ifdef CPU_AVX2}
+    lf := PasIndexByteCpu(PByte(Pointer(InBuf)) + InPos, n, 10);
+{$else}
+    lf := PasIndexByteBase(PByte(Pointer(InBuf)) + InPos, n, 10);
+{$endif}
   if lf >= 0 then
   begin
-    if lf = 0 then got := ''
-    else got := Copy(InBuf, InPos + 1, lf);
+    if lf = 0 then Result := ''
+    else Result := Copy(InBuf, InPos + 1, lf);
     InPos := InPos + lf + 1;
     ended := True;
   end
-  else got := ReadMore(n, ended);
+  else Result := ReadMore(n, ended);
   PasMutexUnlock(InMu);
-  Fed := ended;
-  Line := got;
+  if Fed <> nil then Fed^ := ended;
 end;
 
 procedure PasReadLn(Dest: Pointer);
-var
-  fed: Boolean;
 begin
-  ReadLine(PStr(Dest)^, fed);
+  PStr(Dest)^ := PasReadValue(nil);
 end;
 
 { ReadLn(s, fed) }
 procedure PasReadLnFed(var Line: string; var Fed: Boolean);
 begin
-  ReadLine(Line, Fed);
+  Line := PasReadValue(@Fed);
 end;
 
 { Eof and Eof(Input) (P665): True when standard input has no octet
