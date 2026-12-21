@@ -160,11 +160,17 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **43 of the 48 rows** below.
+Paslang recorded the lowest median in **44 of the 49 rows** below.
 The two tables cover selected workloads and include two memory measurements.
 Two rows measure the same embedded text checksum. Paslang finished the
 whole process first in both series. The loop alone was effectively tied
 with Rust.
+
+Reading [one line over 1 MiB and 63 short lines](scripts/bench/readplace/README.md#reading-a-line-larger-than-the-input-window-p867)
+took **1.362 ms** in Paslang, down from 1.797 ms. That was **7.1% less
+time than Rust** and **15.6% less than Go**. Paslang reused its input
+buffer and cut peak resident memory from 2,580 to 1,692 KiB. In the
+second series Paslang took 1.386 ms, Rust 1.484 ms and Go 1.618 ms.
 
 Paslang read [32,768 short requests](scripts/bench/readplace/README.md#reading-short-requests-into-record-fields-p866)
 into record fields in **3.091 ms**, down from 3.575 ms. That took
@@ -178,8 +184,7 @@ from a file took **10.800 ms** in Paslang, down from 12.794 ms.
 Paslang took **31.4% less time than Rust** and **64.0% less than Go**.
 The same input through a pipe took **11.695 ms**. Peak resident memory
 for the file was higher in Paslang at 12,256 KiB, against 3,820 in Rust
-and 8,312 in Go. Rust led on an oversized line. Go led when closures
-retained the short requests.
+and 8,312 in Go. Go led when closures retained the short requests.
 
 Paslang made [4,096 owned copies of long strings](scripts/bench/readplace/copies/README.md)
 in **3.042 ms**, down from 7.317 ms. It took **12.5% less time than
@@ -297,6 +302,7 @@ differed by 0.25% and their interquartile ranges overlapped.
 | 4,096 long copies into 64 reusable buffers (P865), ms | **2.054** | 2.851 | 3.163 |
 | 4,096 string copies, published array pointer, last 64 retained (P835), ms | **2.612** | 5.506 | 3.693 |
 | 4,096 string copies, published array pointer, all retained (P836), ms | **7.325** | 9.838 | 29.959 |
+| One line over 1 MiB and 63 short lines, 64 record fields (P867), ms | **1.362** | 1.614 | 1.467 |
 | 32,768 short requests from a regular file, 64 fields per batch (P866), ms | **3.091** | 3.570 | 3.198 |
 | 4,096 long lines from a regular file, 64 fields per batch (P832), ms | **10.800** | 30.038 | 15.745 |
 | Same 4,096 long lines through a pipe (P832), ms | **11.695** | 31.658 | 16.604 |
