@@ -112,6 +112,51 @@ if reads != [reader, reader, "rt_readln", "rt_readln"]:
 check_file([(b"", True), (b"field" + pattern * 13, True),
             (b"A" * 131089, True), (b"tail", False)], "frame")
 
+# The local array and its checked consumer admit private copies. A
+# consumer that saves the string and a mutation keep the normal path.
+for proc, eligible in (("batch", True), ("escapes", False), ("changed", False)):
+    label = f"p_f.0_{len(proc)}_{proc}:\n"
+    section = assembly.read_text().split(label, 1)[1].split(".cfi_endproc", 1)[0]
+    for entry in ("takelinebatch", "readbatchline", "droplinebatch"):
+        called = f"p_f.11_pasroutines{len(entry)}_{entry}" in section
+        if called != eligible:
+            raise RuntimeError(f"unexpected {entry} selection for {proc}")
+
+
+def digest(records):
+    total = 0
+    for data in records:
+        n = len(data)
+        value = n * 257 + data[0] * 17 + data[n // 2] * 7 + data[-1] if n else 0
+        total = (total * 31 + value) & 0x7fffffff
+    return total
+
+
+def batch_input(records):
+    return b"".join(line + b"\n" for line in records)
+
+
+def batches(mode, data, expected, run_env=env):
+    result = subprocess.run([*command, mode], input=data, stdout=subprocess.PIPE,
+                            env=run_env, timeout=60, check=True)
+    if result.stdout != f"{expected}\n".encode():
+        raise RuntimeError(f"{mode} expected {expected}, got {result.stdout!r}")
+
+
+small = [payload(30 + i, 65 + i % 26) for i in range(64)]
+large = [payload(n, 65 + i) for i in range(8)
+         for n in (4095, 4096, 8191, 8192, 16387, 65539, 17, 197)]
+for records, repeats in ((small, 512), (large, 8)):
+    batches("batches", batch_input(records) * repeats, digest(records * repeats), no_gc)
+batches("overlap", batch_input(large + small), f"{digest(large)} {digest(small)}")
+batches("escape", b"first\nignored\nthird\nfourth\n" + batch_input(large), "first !ourth")
+# Fill the cached block, exceed it, cross whole input windows, then
+# reach EOF with no LF. Exercise the same path under forced collections.
+stress = [b"", b"x", payload(8191, 67)] + [payload(65539, 68 + i) for i in range(20)]
+stress += [huge, b"tail\x00\r"]
+batches("stress", batch_input(stress)[:-1], digest(stress + [b""] * (64 - len(stress))),
+        dict(env, PASLANG_GCSTRESS="1"))
+
 # Reading from a directory fails. The reader treats a failed read as
 # EOF, including when a second read follows the lookahead.
 directory = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
@@ -119,6 +164,10 @@ try:
     result = subprocess.run(command, stdin=directory, stdout=subprocess.PIPE,
                             env=env, timeout=60, check=True)
     compare(result.stdout, [])
+    result = subprocess.run([*command, "stress"], stdin=directory, stdout=subprocess.PIPE,
+                            env=env, timeout=60, check=True)
+    if result.stdout != b"0\n":
+        raise RuntimeError("batch did not see empty strings on read error")
 finally:
     os.close(directory)
 

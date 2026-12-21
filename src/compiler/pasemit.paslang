@@ -1499,6 +1499,7 @@ type
     procedure EmitMediumCopyX86;
     procedure EmitRotStepX86(Width, Count: LongInt; const Index, StoreOp: string);
     procedure EmitRotWordsX86;
+    procedure EmitCopyOverlapX86;
     procedure EmitMemcpyX86;
     procedure EmitStreamArm;
     procedure EmitRuntime;
@@ -9679,6 +9680,8 @@ procedure TEmitter.EmitMoveCall(S: PStmt);
 var target: string;
 begin
   if S^.Name = 'rt_movent' then target := 'rt_movent'
+  else if FIsUnit and not FArm and not HasFeat(CpuFeatBit('avx', False)) and
+    (S^.Args[2]^.Kind <> ekInt) then target := 'rt_memcpy_base'
   else target := 'rt_memcpy';
   if FArm then Line('  bl ' + target)
   else
@@ -9686,10 +9689,12 @@ begin
     Line('  call ' + target);
     { AMD 56665 section 2.11.6, Intel SDM VZEROUPPER and Go
       runtime/memmove_amd64.s. Like an inline wide move, leave AVX
-      before scalar SSE resumes. The shared copier itself must always
+      before scalar SSE resumes. A unit with a variable length can
+      also return to a caller built for SSE2. The copier itself must
       preserve live upper lanes, including across scheduler polls. }
     if (target = 'rt_memcpy') and (FVecTop = 0) and (FVecCopy = 0) and
-      (S^.Args[2]^.Kind = ekInt) and (S^.Args[2]^.Num > SmallMax) and
+      (((S^.Args[2]^.Kind = ekInt) and (S^.Args[2]^.Num > SmallMax)) or
+       (FIsUnit and (S^.Args[2]^.Kind <> ekInt))) and
       HasFeat(CpuFeatBit('avx', False)) then
       Line('  vzeroupper');
   end;
@@ -55241,6 +55246,17 @@ begin
   Line('.popsection');
 end;
 
+procedure TEmitter.EmitCopyOverlapX86;
+begin
+  Line('  movq %rdi, %rax');
+  Line('  subq %rsi, %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb .mcp_words');
+  Line('  negq %rax');
+  Line('  cmpq %rcx, %rax');
+  Line('  jb .mcp_words');
+end;
+
 procedure TEmitter.EmitMemcpyX86;
 var
   wordBytes, pair, limit: LongInt;
@@ -55269,6 +55285,20 @@ begin
     streamMove := 'movntdq';
     lo := '%xmm14';
     hi := '%xmm15';
+  end;
+  { A separately compiled SSE unit can be linked into an AVX program.
+    Avoid alternating YMM moves with its legacy XMM loads on every short
+    copy (AMD 56665 section 2.11.6). Use the same disjoint SSE2 kernel
+    as Copy, preserving XMM15 and all upper lanes. A base program needs
+    no second dispatch. }
+  Line('rt_memcpy_base:');
+  if wordBytes = 32 then
+  begin
+    Line('  leaq -17(%rcx), %rax');
+    Line('  cmpq $111, %rax');
+    Line('  ja rt_memcpy');
+    EmitCopyOverlapX86;
+    Line('  jmp .mcp_sse');
   end;
   { Load one byte separately at the front for 1..3 bytes, as in
     glibc's less_vec. Like Go's move_1or2, read two individual bytes
@@ -55318,13 +55348,7 @@ begin
   Line('.mcp_vec:');
   Line('  cmpq $262144, %rcx');
   Line('  ja .mcp_big');
-  Line('  movq %rdi, %rax');
-  Line('  subq %rsi, %rax');
-  Line('  cmpq %rcx, %rax');
-  Line('  jb .mcp_words');
-  Line('  negq %rax');
-  Line('  cmpq %rcx, %rax');
-  Line('  jb .mcp_words');
+  EmitCopyOverlapX86;
   if wordBytes = 32 then
   begin
     Line('  cmpl $257, %ecx');
@@ -60833,6 +60857,7 @@ begin
   Line('');
   Line('.globl rt_alloc');
   Line('.globl rt_memcpy');
+  Line('.globl rt_memcpy_base');
   { Strings with their own characters (1.0.82). rt_stralloc: rdi a
     length; the characters of a new string in rax, one byte into a block
     whose first byte says whether other strings share them (bit 0: copy

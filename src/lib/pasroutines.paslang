@@ -1319,11 +1319,71 @@ begin
   if Result then InEnd := InEnd + n;
 end;
 
+{ The compiler can lend a private array of lines one allocation cursor.
+  Like Go sync/pool.go Get and Put, take the object out before use.
+  Keep just one idle buffer for stdin. Returning it must never wait for
+  a reader holding InMu on an empty pipe. A return by exception simply
+  leaves the buffer to the collector. }
+type
+  PLineBatch = ^TLineBatch;
+  TLineBatch = record
+    Data: PByte;
+    Used, Capacity: Integer;
+  end;
+
+var
+  SpareBatch: PLineBatch;
+  BatchMu: TPasMutex;
+
+function TakeLineBatch: PLineBatch;
+begin
+  PasMutexLock(BatchMu);
+  Result := SpareBatch;
+  SpareBatch := nil;
+  PasMutexUnlock(BatchMu);
+  if Result = nil then New(Result);
+  Result^.Used := 0;
+end;
+
+procedure DropLineBatch(Batch: PLineBatch);
+begin
+  PasMutexLock(BatchMu);
+  SpareBatch := Batch;
+  PasMutexUnlock(BatchMu);
+end;
+
+{ A view owns its mark and its payload until the end of the invocation.
+  Never grow a block in place or overwrite a live view. Previous blocks
+  stay reachable through the interior pointers in the array. Bound the
+  idle storage and leave larger batches to ordinary string allocation. }
+function InputText(Batch: PLineBatch; N: Integer): string;
+const
+  MaxBatch = 8 * InputMaxWindow;
+var
+  dst: PByte;
+begin
+  if (Batch = nil) or (Batch^.Capacity - Batch^.Used <= N) then
+  begin
+    if (Batch = nil) or (Batch^.Capacity = MaxBatch) then
+      Exit(Copy(InBuf, InPos + 1, N));
+    if (Batch^.Capacity = 0) and (N < InputChunk) then
+      Batch^.Capacity := InputChunk
+    else Batch^.Capacity := MaxBatch;
+    Batch^.Data := GetMem(Batch^.Capacity, 0);
+    Batch^.Used := 0;
+  end;
+  dst := Batch^.Data + Batch^.Used;
+  Inc(Batch^.Used, N + 1);
+  dst^ := 1;
+  Move(InBuf[InPos + 1], (dst + 1)^, N);
+  Result := PasStrView(dst + 1, N);
+end;
+
 { The caller searched the unread prefix under InMu. As in Go's
   bufio.Reader.ReadSlice, search only new bytes after each refill.
   Like Rust's alloc/src/io/buf_read.rs default_read_until, append
   to one private result. rt_strappend can grow it in place. }
-function ReadMore(Scanned: Integer; var Ended: Boolean): string;
+function ReadMore(Scanned: Integer; var Ended: Boolean; Batch: PLineBatch): string;
 var
   rest, lf: Integer;
 begin
@@ -1352,13 +1412,13 @@ begin
   until False;
   if Scanned > 0 then
   begin
-    if Length(Result) = 0 then Result := Copy(InBuf, InPos + 1, Scanned)
+    if Length(Result) = 0 then Result := InputText(Batch, Scanned)
     else Result := Result + Copy(InBuf, InPos + 1, Scanned);
   end;
   InPos := InPos + Scanned + Ord(Ended);
 end;
 
-function PasReadValue(Fed: PLineFeed): string;
+function ReadInput(Fed: PLineFeed; Batch: PLineBatch): string;
 var
   n, lf: Integer;
   ended: Boolean;
@@ -1378,13 +1438,24 @@ begin
   if lf >= 0 then
   begin
     if lf = 0 then Result := ''
-    else Result := Copy(InBuf, InPos + 1, lf);
+    else if Batch = nil then Result := Copy(InBuf, InPos + 1, lf)
+    else Result := InputText(Batch, lf);
     InPos := InPos + lf + 1;
     ended := True;
   end
-  else Result := ReadMore(n, ended);
+  else Result := ReadMore(n, ended, Batch);
   PasMutexUnlock(InMu);
   if Fed <> nil then Fed^ := ended;
+end;
+
+function PasReadValue(Fed: PLineFeed): string;
+begin
+  Result := ReadInput(Fed, nil);
+end;
+
+function ReadBatchLine(Batch: PLineBatch): string;
+begin
+  Result := ReadInput(nil, Batch);
 end;
 
 procedure PasReadLn(Dest: Pointer);

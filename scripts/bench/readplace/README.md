@@ -374,3 +374,125 @@ longer than before. The [reader tests](../../check_readchunks.py)
 keep binary lines across refills, mutations and collections and check
 the allocation bound and parked readers. ARM64 under QEMU served
 only for correctness.
+
+## Reusing storage for private input records (P868)
+
+On December 21, 2026, reading 32,768 short lines took **1.838 ms**,
+40.4% less time than P867, 42.5% less than Rust and 48.6% less than Go.
+For 4,096 long lines the median fell from 11.030 to **7.956 ms**.
+The program still reads 64 independent fields before scoring them.
+The three benchmark sources and the input generator are unchanged.
+
+Use the build commands at the top of this page. In the following
+commands the file reader runs alone on one logical processor. The
+pipe producer has a separate processor.
+
+```sh
+python3 input.py 64 --long-lines > /tmp/requests-long
+python3 input.py 32768 > /tmp/requests-continuous
+export PASLANG_MAXPROCS=1 GOMAXPROCS=1
+for exe in /tmp/readplace-pas /tmp/readplace-go /tmp/readplace-rust; do
+    taskset -c 10 "$exe" fields < /tmp/requests-32768
+    taskset -c 10 "$exe" fields < /tmp/requests-long
+    taskset -c 12 cat /tmp/requests-long | taskset -c 10 "$exe" fields
+    taskset -c 10 "$exe" fields < /tmp/requests-continuous
+done
+```
+
+The expected counts and checksums are `32768 826288598`,
+`4096 1559740608` for both long inputs and `2097152 1158636670`
+for the continuous stream. For the closure control omit `fields`.
+Use an empty regular file and `input.py 1` for the startup controls.
+
+### Elapsed time
+
+The Ryzen 9 5950X ran Linux 7.3.8 with boost off. Paslang, Go 1.27.5
+and Rust 1.100.1 targeted x86-64-v3. The primary Paslang program
+linked the base SDK. Each series used four warmups and 72 measured
+runs of each build for each case. Each of the 24 orders occurred
+three times. The second series reversed the rounds and the order
+within each round. The native launcher used CLOCK_MONOTONIC from
+before posix_spawn through wait4, after opening the input. All
+outputs and exit statuses were checked. Each pair is the median
+in milliseconds in the two series.
+
+| Input | Paslang | P867 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 32,768 short lines | 1.838 / 1.854 | 3.083 / 3.096 | 3.576 / 3.624 | 3.198 / 3.179 |
+| 4,096 long lines | 7.956 / 7.995 | 11.030 / 11.194 | 30.024 / 30.336 | 15.747 / 15.822 |
+| Same long lines through a pipe | 8.821 / 8.797 | 11.699 / 11.693 | 31.855 / 31.423 | 16.651 / 16.611 |
+| Short lines in closures | 5.238 / 5.331 | 5.235 / 5.328 | 4.061 / 4.113 | 4.515 / 4.536 |
+| Oversized line and 63 short lines | 1.362 / 1.381 | 1.354 / 1.374 | 1.600 / 1.629 | 1.441 / 1.478 |
+| Empty file | 0.332 / 0.341 | 0.332 / 0.346 | 0.943 / 0.965 | 0.657 / 0.671 |
+| 64 short lines | 0.358 / 0.367 | 0.360 / 0.367 | 0.962 / 0.982 | 0.677 / 0.689 |
+| In-memory copies of the long lines | 3.055 / 3.075 | 3.016 / 3.022 | 5.484 / 5.458 | 3.448 / 3.453 |
+
+The middle half of Paslang's times for the short file, long file
+and pipe lay below all three other ranges in both series. For the
+short file it was 1.832–1.860 and 1.838–1.872 ms. For the long file
+it was 7.925–7.990 and 7.964–8.042 ms. Go led the closure control.
+The oversized line took 0.6% longer than P867 in the first series
+and 0.5% longer in the second. Its minor faults rose from 367 to 370.
+
+In 24 additional rounds the continuous stream took 97.311 ms against
+120.447 before, 163.231 in Go and 152.036 in Rust. Another 24 rounds
+with the AVX2 SDK (`-cpu v3+aes+pclmul`) gave 1.893 ms for the short
+file and 7.259 ms for the long file.
+
+### Memory and reads
+
+First-series medians from wait4 include startup. Each cell gives
+peak RSS in KiB followed by minor faults. No major faults occurred.
+
+| Input | Paslang | P867 | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Empty file | 1,692 / 41 | 1,692 / 41 | 3,572 / 97 | 2,284 / 81 |
+| 64 short lines | 1,692 / 48 | 1,692 / 48 | 3,572 / 97 | 2,284 / 84 |
+| 32,768 short lines | 1,692 / 49 | 2,836 / 678 | 6,764 / 135 | 2,284 / 85.5 |
+| 4,096 long lines | 1,692 / 321 | 12,260 / 1,111 | 8,308 / 375 | 3,822 / 488 |
+| Same long lines through a pipe | 1,692 / 321 | 12,256 / 1,110 | 8,312 / 376 | 3,820 / 487.5 |
+
+The 1,692 KiB floor also appears on empty input. Separate snapshots
+of /proc/PID/smaps at exit showed 112, 140 and 1,228 KiB of anonymous
+resident memory in Paslang on the empty, short and long files.
+Go had 4,096 KiB of anonymous huge pages on the short file in that
+snapshot. Page backing varied across runs. With strace, both Paslang
+builds made 278 reads on the short file and 1,032 on the long file
+including EOF. Go made 559 and 15,361, Rust 278 and 6,672.
+
+The old reader allocated a string per line. With one header byte,
+the short requests ask for 33–106 bytes. Rounding them to the five
+allocator classes from 48 through 112 bytes gives 2,518,080 bytes.
+In separate probes the charged total including startup and input
+fell from 2,589,104 to 73,088 bytes. It still stood at 73,088 after
+2,097,152 requests. On the long file the old reader ran 17 automatic
+collections. The new reader ran none and its charge stayed at
+1,449,344 bytes from the first batch through the last.
+
+Reuse retains one idle buffer. After a forced collection, live bytes
+increased from 9,472 to 17,688 for short lines and from 139,264 to
+1,187,864 for long lines. The long run mapped 4 MiB against 12 MiB
+before. It released no pages to the kernel, against 3,932,160 bytes
+before. These diagnostics ran separately from the timed processes.
+
+### How the three programs keep the strings
+
+Go's linked ReadString calls collectFragments and grows a builder.
+Rust grows each destination and drops the array at scope exit. Paslang
+now uses the lifetime of the local array to reuse storage. The
+compiler checks the consumer's body before passing it a view. An
+unknown consumer or one that publishes the string keeps ordinary
+allocation. Each record has its own marked range. The [collector
+contract](../../../docs/GC.md#26-rules-the-code-must-keep) explains
+how the cursor, old ranges and exceptional exits stay safe.
+
+The linked AMD64 program calls the SSE2 short copy kernel from
+the base unit for disjoint moves of 17–128 bytes. Alternating the
+AVX copy loop with the SSE2 delimiter scan took 4.622 ms in a
+separate diagnostic. Selecting SSE2 for those short copies took
+1.888 ms. In AVX units the compiler clears upper lanes after a
+variable-length Move when no vector is live. ARM64 retains its
+NEON copy kernel. The [reader tests](../../check_readchunks.py)
+exercise retained records across stack growth and collections,
+concurrent readers, escaping values, mutations, EOF and errors.
+ARM64 ran under QEMU for correctness only.
