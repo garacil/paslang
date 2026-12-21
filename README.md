@@ -160,7 +160,7 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **39 of the 44 rows** below.
+Paslang recorded the lowest median in **40 of the 45 rows** below.
 The two tables cover selected workloads and include two memory measurements.
 Two rows measure the same embedded text checksum. Paslang finished the
 whole process first in both series. The loop alone was effectively tied
@@ -180,7 +180,13 @@ cut median minor page faults from 724 to 90.
 When the program [retained the last 64 copies](scripts/bench/aggregateidentity/README.md#retaining-one-batch-of-strings)
 and checked the row array's address, Paslang took **2.612 ms**, down
 from 3.608 ms. That was **29.3% less time than Rust** and **52.6% less
-than Go**. Go was fastest when the program kept all 4,096 strings.
+than Go**.
+
+[Keeping all 4,096 strings](scripts/bench/aggregateidentity/README.md#retaining-all-string-copies)
+took **7.325 ms** in Paslang, down from 13.545 ms. That was **25.5%
+less time than Go** and **75.6% less than Rust** with the host's page
+policy. With transparent huge pages disabled, Paslang and Rust were
+within 0.5% of each other.
 
 In the [16-worker loop](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X#parallel-work),
 the last worker started after **0.600 µs**, compared with 0.660 µs in Go
@@ -244,11 +250,12 @@ The array tests process 65,536 arrays. The eight P844 cases keep
 512 copies alive until the workers finish. P831 replaces 64 strings
 per batch and scores them before filling the next batch. P865 uses
 the same input with 64 buffers that the program reuses. P835 moves
-each batch into a ring and revisits the final 64 strings. P812 uses
+each batch into a ring and revisits the final 64 strings. P836
+keeps all 4,096 copies and revisits each one. P812 uses
 a Paslang future, a Go goroutine and a fresh Rust OS thread for
 each task. A Rust thread pool would measure a different operation.
 
-The following measurements span December 16–20. Paslang led in the
+The following measurements span December 16–21. Paslang led in the
 array and retained-string cases. Rust led both read tests. The direct
 read medians for Paslang and Rust differed by 0.25% and their
 interquartile ranges overlapped.
@@ -274,6 +281,7 @@ interquartile ranges overlapped.
 | 4,096 owned copies of long strings, 64 live (P831), ms | **3.042** | 5.535 | 3.476 |
 | 4,096 long copies into 64 reusable buffers (P865), ms | **2.054** | 2.851 | 3.163 |
 | 4,096 string copies, published array pointer, last 64 retained (P835), ms | **2.612** | 5.506 | 3.693 |
+| 4,096 string copies, published array pointer, all retained (P836), ms | **7.325** | 9.838 | 29.959 |
 | Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
 | 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | **90.324** |
 | Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
