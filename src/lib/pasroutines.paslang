@@ -1276,7 +1276,7 @@ type
 const
   InputChunk = 8192;
   { Bound the reusable input window and the bytes read ahead in one call.
-    A longer line collects full windows and joins them at its end. }
+    A longer line accumulates full windows in its own string. }
   InputMaxWindow = 131072;
   InputMaxRead = 65536;
 
@@ -1307,7 +1307,7 @@ begin
     InPos := 0;
     if InEnd = capacity then
     begin
-      { ReadMore takes a full InputMaxWindow before requesting a refill. }
+      { ReadMore consumes a full InputMaxWindow before refilling. }
       capacity := capacity * 2;
       SetLength(InBuf, capacity);
     end;
@@ -1319,44 +1319,22 @@ begin
   if Result then InEnd := InEnd + n;
 end;
 
-{ Go's bufio.collectFragments holds full buffers until it knows the
-  line length. Transfer ours without copying, then allocate one exact
-  string for the result. No view of an input buffer leaves the lock. }
-type
-  TLineParts = array of string;
-
-function JoinLine(const Parts: TLineParts; Total, Last: Integer): string;
-var i, used: Integer;
-begin
-  if (Length(Parts) = 1) and (Last = 0) then Exit(Parts[0]);
-  SetLength(Result, Total + Last);
-  used := 0;
-  for i := 0 to High(Parts) do
-  begin
-    Move(Parts[i][1], Result[used + 1], Length(Parts[i]));
-    used := used + Length(Parts[i]);
-  end;
-  if Last > 0 then Move(InBuf[InPos + 1], Result[used + 1], Last);
-end;
-
 { The caller searched the unread prefix under InMu. As in Go's
-  bufio.ReadSlice and Rust's default_read_until, search only new bytes
-  after each refill. Keep the fragment array out of complete reads. }
+  bufio.Reader.ReadSlice, search only new bytes after each refill.
+  Like Rust's alloc/src/io/buf_read.rs default_read_until, append
+  to one private result. rt_strappend can grow it in place. }
 function ReadMore(Scanned: Integer; var Ended: Boolean): string;
 var
-  rest, lf, total: Integer;
-  parts: TLineParts;
+  rest, lf: Integer;
 begin
-  total := 0;
+  Result := '';
   Ended := False;
   repeat
     if Scanned = InputMaxWindow then
     begin
-      SetLength(parts, Length(parts) + 1);
-      parts[High(parts)] := InBuf;
-      total := total + Scanned;
-      InBuf := '';
-      SetLength(InBuf, InputMaxWindow);
+      { The whole window belongs to this line. Append before reusing
+        it, even when the next read will find LF, EOF or an error. }
+      Result := Result + InBuf;
       InPos := 0;
       InEnd := 0;
       Scanned := 0;
@@ -1372,9 +1350,11 @@ begin
     end;
     Scanned := Scanned + rest;
   until False;
-  if total > 0 then Result := JoinLine(parts, total, Scanned)
-  else if Scanned = 0 then Result := ''
-  else Result := Copy(InBuf, InPos + 1, Scanned);
+  if Scanned > 0 then
+  begin
+    if Length(Result) = 0 then Result := Copy(InBuf, InPos + 1, Scanned)
+    else Result := Result + Copy(InBuf, InPos + 1, Scanned);
+  end;
   InPos := InPos + Scanned + Ord(Ended);
 end;
 

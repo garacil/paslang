@@ -66,13 +66,29 @@ check_file([(huge + b"delimited", True), (b"", True), (b"tail\0\r\xff", True),
             (b"z" * 32749, True), (huge + b"unterminated\r\0", False)], "drop")
 
 # With automatic collection disabled, HeapStat includes every prefix
-# allocated during the read. An exact fragment may transfer ownership
-# whether LF or EOF ends it.
+# allocated during the read. Count complete windows even if the
+# delimiter or EOF is found only in the next read.
 no_gc = dict(env, PASLANG_GC="off", PASLANG_GCSTRESS="0")
 check_file([(huge + b"delimited", True)], "allocation", run_env=no_gc)
 fragment = (pattern * 26215)[:131072]
 for fed in (True, False):
     check_file([(fragment[:-1], True), (fragment, fed)], "exact", run_env=no_gc)
+
+# Reuse the window across different binary lines. Keep their results
+# through mutation and collection. Exercise full and partial last
+# windows, an empty line and EOF immediately after a complete window.
+window = len(fragment)
+
+
+def payload(n, tag):
+    body = bytes([tag]) + pattern
+    return (body * (n // len(body) + 1))[:n]
+
+
+edges = [(2, -1), (2, 0), (2, 1), (8, 0), (8, 13), (9, -1)]
+records = [(payload(k * window + delta, 65 + i), True)
+           for i, (k, delta) in enumerate(edges)]
+check_file(records + [(b"", True), (payload(3 * window, 90), False)])
 
 # Consecutive matches at the same lane of different vectors must
 # resolve in input order. The final short fragment has no delimiter.
@@ -106,8 +122,8 @@ try:
 finally:
     os.close(directory)
 
-# Start the child before writing. The prefix exceeds two full fragments
-# plus the pipe's capacity, so two fragments must have been consumed
+# Start the child before writing. The prefix exceeds two full windows
+# plus the pipe's capacity, so two windows must have been consumed
 # when the producer finishes writing. No LF or EOF has arrived yet.
 def check_park(mode):
     read_fd, write_fd = os.pipe()
