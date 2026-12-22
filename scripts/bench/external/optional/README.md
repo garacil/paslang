@@ -21,9 +21,14 @@ python3 -IB "$src/measure.py"
 ```
 
 The two sizes are 65,536 bytes for 32,768 calls and 16 bytes for
-1,000,000 calls. The short case exposes the cost of the general C
-bridge. The longer case includes the memory scan. The arm build
+1,000,000 calls. The short case measures the call and the counting loop. The longer case includes the memory scan. The arm build
 target requires a cross compiler, a Rust compiler with the AArch64 GNU
 target (set RUST_ARM if needed), and a target sysroot. Run those
 binaries for correctness only under QEMU. The external test in the
 main suite separately removes a fixture from the loader search path.
+
+See the [two balanced series](../README.md#fixed-signature-calls-on-the-ryzen-9-5950x-p849)
+and [raw samples](../p849.csv) for the updated comparison. The script
+above retains the original 16-round rotation. For the balanced design,
+run all 24 permutations of the four clients and reverse each order
+for the second series, with two warm-ups per client before each series.

@@ -106,3 +106,21 @@ int waitInC(int id, const char *text, int *out) {
     *out = id;
     return 0;
 }
+
+/* Each invocation changes the next result. Keep the arguments alive
+   across a signal, a scheduler handoff and a collection in another G. */
+int32_t nextValue(int64_t *p, const char *s, int64_t step) {
+    if (*p == 0) {
+        if (raise(SIGURG)) abort();
+        atomic_fetch_add(&entered, 1);
+        while (!atomic_load(&released)) usleep(1000);
+    }
+    if (strcmp(s, "live while collecting")) abort();
+    *p += step;
+    return *p & 1 ? INT32_MIN : 7;
+}
+
+int64_t sixWords(int64_t a, int64_t b, int64_t c, int64_t *d, int64_t e, int64_t f) {
+    *d = a + 2*b + 3*c + 5*e + 6*f;
+    return *d - INT64_C(4294967296);
+}

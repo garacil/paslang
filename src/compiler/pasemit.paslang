@@ -1498,6 +1498,11 @@ type
     procedure EmitProcAt(const Pr: TProc);
     procedure ExternalSlotArm(const Sym, Op, Reg: string);
     procedure ExternalImports(const Prog: TProgram);
+    procedure CallEntry(const Name: string);
+    procedure ExternalCheck(const Pr: TProc);
+    procedure ExternalEnter(const Entry: string; Count: LongInt);
+    function ExternalFold(S: PStmt): Boolean;
+    procedure ExternalFoldAdapter(const Pr: TProc; const Entry: string; Sign: Boolean);
     procedure ExternalCall(const Pr: TProc);
     procedure ExternalAdapter(const Pr: TProc);
     function MainFrameVars(const Prog: TProgram): LongInt;
@@ -16050,6 +16055,189 @@ begin
   Line(done + ':');
 end;
 
+{ One syscall interval for a reduction over repeated foreign calls.
+  Like Go runtime/cgocall.go and asm_amd64.s and asm_arm64.s asmcgocall,
+  publish the Pascal frame before switching stacks. The adapter may
+  change only private integer state in registers. Every C call still
+  runs, in order, even if its arguments point to changing data. }
+function TEmitter.ExternalFold(S: PStmt): Boolean;
+var
+  body: PStmt;
+  update, invoke, arg: PExpr;
+  acc, ctr, v: TSym;
+  sign: Boolean;
+  i, target: LongInt;
+  entry, done: string;
+
+  function Stable(const X: TSym): Boolean;
+  begin
+    Result := PromoCand(X) and not SameSym(X.Name, ctr.Name) and
+      not SameSym(X.Name, acc.Name);
+  end;
+
+begin
+  Result := False;
+  if FDebug or FCheckPtr or not FAsyncOK or not FMapOn or S^.Down or
+    (S^.E^.Kind <> ekInt) or (S^.E^.Num <> 1) or (S^.Body = nil) then Exit;
+  body := S^.Body;
+  if (body^.Kind = skBlock) and (Length(body^.Stmts) = 1) then body := body^.Stmts[0];
+  if body = nil then Exit;
+  sign := body^.Kind = skIf;
+  if sign then
+  begin
+    if (body^.ElseSt <> nil) or (body^.E^.Kind <> ekBin) or
+      (body^.E^.Bin <> boLt) or (body^.E^.R^.Kind <> ekInt) or
+      (body^.E^.R^.Num <> 0) then Exit;
+    invoke := body^.E^.L;
+    body := body^.ThenSt;
+    if (body <> nil) and (body^.Kind = skBlock) and (Length(body^.Stmts) = 1) then
+      body := body^.Stmts[0];
+  end;
+  if (body = nil) or (body^.Track <> '') or not SelTarget(body, acc, update) or
+    (acc.Typ <> TyInteger) or (update^.Kind <> ekBin) or (update^.Bin <> boAdd) or
+    (update^.Typ <> TyInteger) or not SameExpr(update^.L, body^.Dest) then Exit;
+  if sign then
+  begin
+    if (update^.R^.Kind <> ekInt) or (update^.R^.Num <> 1) then Exit;
+  end
+  else invoke := update^.R;
+  if (invoke^.Kind = ekUn) and (invoke^.Un = uoConv) and (invoke^.Typ = TyInteger) then
+    invoke := invoke^.L;
+  if (invoke^.Kind <> ekCall) or (Length(invoke^.Args) > 3) or
+    (Length(FProcHash) = 0) then Exit;
+  target := FProcHash[ProcSlot(invoke^.Name)];
+  if (target < 0) or (FProgProcs[target].CSymbol = '') or
+    (FProgProcs[target].RetTyp <> TyInt32) or (invoke^.Typ <> TyInt32) or
+    (Length(FProgProcs[target].Params) <> Length(invoke^.Args)) then Exit;
+  ctr := FindSym(S^.Name);
+  if (ctr.Typ <> TyInteger) or SameSym(ctr.Name, acc.Name) or
+    not PromoCand(ctr) or not PromoCand(acc) then Exit;
+  if not DirectArg(S^.E2, ArgOf(4), False) then Exit;
+  if (S^.E2^.Kind <> ekInt) and
+    (not PlainOrd(S^.E2, v) or not Stable(v)) then Exit;
+  for i := 0 to High(invoke^.Args) do
+  begin
+    arg := invoke^.Args[i];
+    if FProgProcs[target].Params[i].ByRef or
+      (CScalar(FTypes[FProgProcs[target].Params[i].Typ], False) <> csWord) or
+      not DirectArg(arg, ArgOf(i), False) then Exit;
+    case arg^.Kind of
+      ekVar: if not WordInt(arg^.Typ) or not Stable(FindSym(arg^.Name)) then Exit;
+      ekAddr: if (arg^.Num <> 0) or not FindSym(arg^.L^.Name).Global then Exit;
+      ekInt: ;
+    else Exit;
+    end;
+  end;
+
+  done := Lab;
+  entry := 'pcfold' + Lab;
+  EmitExpr(S^.E);
+  ForEnter(S, done);
+  { A missing slot throws with the first counter value, and an empty
+    loop never inspects the slot. The loader never rewrites it. }
+  ExternalCheck(FProgProcs[target]);
+  for i := 0 to High(invoke^.Args) do DirectArg(invoke^.Args[i], ArgOf(i), True);
+  DirectArg(S^.E2, ArgOf(4), True);
+  LoadPlain(acc, ArgOf(5));
+  ExternalEnter(entry, Length(invoke^.Args));
+  StoreVar(body^.Dest^.Name);
+  EmitExpr(S^.E2);
+  StoreVar(S^.Name);
+  Line(done + ':');
+  ExternalFoldAdapter(FProgProcs[target], entry, sign);
+  Result := True;
+end;
+
+{ Keep the adapter outside the Pascal PC ranges and frame maps.
+  The ABI saves AAPCS64 r19..r28 or the SysV nonvolatile
+  registers across each call. rt_ccall already saved the Pascal values.
+  The last two arguments carry the trip count and the initial sum. }
+procedure TEmitter.ExternalFoldAdapter(const Pr: TProc; const Entry: string; Sign: Boolean);
+const
+  saved: array[0..2] of string = ('r12', 'r13', 'rbp');
+var
+  i, j: LongInt;
+  tail: array[1..8] of string;
+begin
+  FMapOn := False;
+  Line('.pushsection .text.' + Entry + ',"ax"');
+  Line(Entry + ':');
+  if FArm then
+  begin
+    Line('  mov x22, x4');
+    Line('  mov x23, x5');
+    for i := 0 to High(Pr.Params) do Line('  mov x' + IntToStr(24 + i) + ', x' + IntToStr(i));
+    if Pr.OptionalLib <> '' then ExternalSlotArm(Pr.Sym, 'ldr', 'x27');
+    Line('  and w9, w22, #7');
+  end
+  else
+  begin
+    { Save the G stack pointer and M as a pair on the aligned C stack.
+      r14 remains G. rt_cdone restores the caller's rbp from the G. }
+    Line('  pushq %r12');
+    Line('  pushq %r13');
+    Line('  movq %r8, %rbx');
+    Line('  movq %r9, %r15');
+    for i := 0 to High(Pr.Params) do Line('  movq %' + ArgReg(i) + ', %' + saved[i]);
+    if HasFeat(CpuFeatBit('avx', False)) then Line('  vzeroupper');
+    Line('  movl %ebx, %eax');
+    Line('  andl $7, %eax');
+  end;
+  { Enter the last r calls for a nonzero remainder r. At each back
+    edge subtract eight and branch only for a count above eight
+    before subtraction. Zero and unsigned borrow both finish. }
+  for j := 1 to 8 do
+  begin
+    tail[j] := Lab;
+    if j = 8 then Break;
+    if FArm then Line('  cmp w9, #' + IntToStr(j))
+    else Line('  cmpl $' + IntToStr(j) + ', %eax');
+    JumpCC('eq', tail[j]);
+  end;
+  AlignLoop;
+  for j := 8 downto 1 do
+  begin
+    Line(tail[j] + ':');
+    if FArm then
+    begin
+      for i := 0 to High(Pr.Params) do Line('  mov x' + IntToStr(i) + ', x' + IntToStr(24 + i));
+      if Pr.OptionalLib <> '' then Line('  blr x27') else Line('  bl ' + Pr.CSymbol);
+      if Sign then
+      begin
+        Line('  lsr w0, w0, #31');
+        Line('  add x23, x23, x0');
+      end
+      else Line('  add x23, x23, w0, sxtw');
+    end
+    else
+    begin
+      for i := 0 to High(Pr.Params) do Line('  movq %' + saved[i] + ', %' + ArgReg(i));
+      if Pr.OptionalLib <> '' then Line('  call *pc.' + Pr.Sym + '(%rip)')
+      else Line('  call *' + Pr.CSymbol + '@GOTPCREL(%rip)');
+      if Sign then Line('  shrl $31, %eax') else Line('  cltq');
+      Line('  addq %rax, %r15');
+    end;
+  end;
+  if FArm then
+  begin
+    Line('  subs x22, x22, #8');
+    Line('  b.hi ' + tail[8]);
+    Line('  mov x0, x23');
+    Line('  b rt_cdone');
+  end
+  else
+  begin
+    Line('  subq $8, %rbx');
+    Line('  ja ' + tail[8]);
+    Line('  movq %r15, %rax');
+    Line('  popq %r13');
+    Line('  popq %r12');
+    Line('  jmp rt_cdone');
+  end;
+  Line('.popsection');
+  FMapOn := True;
+end;
+
 { for S: the counter is compared with the limit before it steps, so it
   stops on the limit and never passes it: a loop up to High(Integer)
   ends, and the counter holds the limit after a loop that ran to its
@@ -16076,6 +16264,7 @@ var
   strings: TStringWalk;
   slow, finish: string;
 begin
+  if FDynamic and ExternalFold(S) then Exit;
   finish := '';
   if StringWalk(S, strings) then
   begin
@@ -20302,6 +20491,13 @@ begin
   if E = nil then
     Exit;
   case E^.Kind of
+    ekNil:
+      begin
+        { A bare nil passed as a word needs only its argument register.
+          A typed slice, method or interface still needs all its words. }
+        Result := (E^.Typ = TyNone) or (TKind(E^.Typ) = tykPointer);
+        if Result and Put then LoadImmR(R, 0);
+      end;
     ekInt:
       begin
         k := TKind(E^.Typ);
@@ -21340,7 +21536,7 @@ begin
     end;
     EmitLink(ProcNest(Name));
     ResBuf(rt, ce);
-    Line('  bl ' + Name);
+    CallEntry(Name);
     Exit;
   end;
   if FArm then
@@ -21440,7 +21636,7 @@ begin
     end;
     EmitLink(ProcNest(Name));
     ResBuf(rt, ce);
-    Line('  bl ' + Name);
+    CallEntry(Name);
     if n > nreg then
     begin
       off := ((n - nreg) * 8 + 15) and (-16);
@@ -21508,7 +21704,7 @@ begin
     ShiftArgs(kd, kd, 0);
     EmitLink(ProcNest(Name));
     ResBuf(rt, ce);
-    Line('  call ' + Name);
+    CallEntry(Name);
     Exit;
   end;
   if n > 6 then
@@ -21518,7 +21714,7 @@ begin
   ShiftArgs(n, nreg, 0);
   EmitLink(ProcNest(Name));
   ResBuf(rt, ce);
-  Line('  call ' + Name);
+  CallEntry(Name);
   if n > nreg then
     Line('  addq $' + IntToStr((n - nreg) * 8) + ', %rsp');
 end;
@@ -39700,10 +39896,7 @@ begin
       if not MoveLeaf(args[i], ar, True, r) then
         Refuse(ToolFormat('a call alone in a region: an argument of %1 is no leaf', [nm]));
     end;
-  if FArm then
-    Line('  bl ' + nm)
-  else
-    Line('  call ' + nm);
+  CallEntry(nm);
   if FIsleCall[K] = 2 then
   begin
     j := -1;
@@ -48245,7 +48438,42 @@ begin
   Line('.popsection');
 end;
 
-procedure TEmitter.ExternalCall(const Pr: TProc);
+{ Skip the wrapper frame only when rt_ccall saves every argument
+  and the adapter needs no Pascal homes. On amd64 rcx is scratch
+  during publication. The C adapter itself and the mapped return
+  through rt_cdone are shared with calls through a procedure value. }
+procedure TEmitter.CallEntry(const Name: string);
+var
+  i, target: LongInt;
+  ok: Boolean;
+begin
+  if FDynamic and FAsyncOK and FMapOn and not FDebug and not FCheckPtr and
+    (FColdAt < 0) and (Length(FProcHash) <> 0) then
+  begin
+    target := FProcHash[ProcSlot(Name)];
+    if (target >= 0) and (FProgProcs[target].CSymbol <> '') and
+      (FProgProcs[target].RetTyp in [TyInteger, TyInt32]) and
+      (Length(FProgProcs[target].Params) <= 8) and
+      (FArm or (Length(FProgProcs[target].Params) <= 6)) then
+    begin
+      ok := True;
+      for i := 0 to High(FProgProcs[target].Params) do
+        if CScalar(FTypes[FProgProcs[target].Params[i].Typ],
+          FProgProcs[target].Params[i].ByRef) <> csWord then ok := False;
+      if ok then
+      begin
+        ExternalCheck(FProgProcs[target]);
+        ExternalEnter('.Lc.' + Name, Length(FProgProcs[target].Params));
+        if FProgProcs[target].RetTyp = TyInt32 then
+          if FArm then Line('  sxtw x0, w0') else Line('  cltq');
+        Exit;
+      end;
+    end;
+  end;
+  if FArm then Line('  bl ' + Name) else Line('  call ' + Name);
+end;
+
+procedure TEmitter.ExternalCheck(const Pr: TProc);
 var
   msg: string;
 begin
@@ -48270,19 +48498,32 @@ begin
     end;
     ColdEnd;
   end;
-  { The standard Pascal prologue has homed all register arguments. The
-    stack check can move the frame before this point. From rt_ccall to
-    rt_cdone the collector sees the same saved frame as in rt_syscall. }
+end;
+
+procedure TEmitter.ExternalEnter(const Entry: string; Count: LongInt);
+begin
   if FArm then
   begin
-    LeaS('.Lc.' + Pr.Sym, 'x17');
+    LeaS(Entry, 'x17');
     Line('  bl rt_ccall');
   end
   else
   begin
-    Line('  leaq .Lc.' + Pr.Sym + '(%rip), %r11');
+    { Preserve the fourth word across the exchange that publishes M.
+      rt_ccall saves r10 with the other syscall arguments. }
+    if Count >= 4 then Line('  movq %rcx, %r10');
+    Line('  leaq ' + Entry + '(%rip), %r11');
     Line('  call rt_ccall');
   end;
+end;
+
+procedure TEmitter.ExternalCall(const Pr: TProc);
+begin
+  ExternalCheck(Pr);
+  { The standard Pascal prologue has homed all register arguments. The
+    stack check can move the frame before this point. From rt_ccall to
+    rt_cdone the collector sees the same saved frame as in rt_syscall. }
+  ExternalEnter('.Lc.' + Pr.Sym, Length(Pr.Params));
 end;
 
 { AMD64 psABI 3.2.3 and AAPCS64 6.8-6.9. Pascal passes floats as bits,
@@ -48364,7 +48605,11 @@ begin
       register. rt_ccall preserves all eight Arm arguments and all
       but rcx on amd64 until the branch here. Mixed signatures may
       need to repack one of the two banks. }
-    if (arg.Kind = csWord) and (arg.Reg = i) and (FArm or (i <> 3)) and not FHasRes then Continue;
+    if (arg.Kind = csWord) and (arg.Reg = i) and not FHasRes then
+    begin
+      if not FArm and (i = 3) then Line('  movq %r10, %rcx');
+      Continue;
+    end;
     mem := IntToStr(arg.Off) + '(%rbp)';
     if arg.Kind in [csWord, csFloat] then
     begin
@@ -62611,7 +62856,9 @@ begin
       if not Prog.IsUnit then
       begin
         BindRoutineScope(i);
-        if HasAsm(Prog.Procs[i].Body) then FGlobalAsm := True;
+        { ExternalProc uses skAsm as an opaque body. Only real assembler
+          can name Pascal storage without an address in the tree. }
+        if (Prog.Procs[i].CSymbol = '') and HasAsm(Prog.Procs[i].Body) then FGlobalAsm := True;
         NameScanS(Prog.Procs[i].Body);
       end;
       ScanAddrS(Prog.Procs[i].Body);

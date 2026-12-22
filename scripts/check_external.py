@@ -81,6 +81,21 @@ def check(compiler, units, qemu, arch, directory):
         for workers in (1, 4):
             got = execute(image, workers, 'hello')
             assert got == 'C scalars\nC workers 12\nC finalization\n', got
+        # Match the generated adapter only for private reductions. Changing
+        # inputs and shared accumulators must still return after each call.
+        for flags in (['-inline', '0'], [], ['-checkptr']):
+            folds = build('testdata/externalfold.paslang', 'folds', *flags)
+            asm = folds.with_suffix('.s').read_text()
+            if flags:
+                for name in ('sum', 'countneg', 'unavailable', 'vary', 'sharedsum'):
+                    label = f'p_f.0_{len(name)}_{name}:'
+                    body = asm.split(label, 1)[1].split('.cfi_endproc', 1)[0]
+                    chosen = '-checkptr' not in flags and name in ('sum', 'countneg', 'unavailable')
+                    assert ('pcfold.' in body) == chosen, (arch, cpu, name, flags)
+            for procs in (1, 4):
+                assert execute(folds, procs) == 'folds\nC finalization\n'
+        print(f'ok foreign reductions {arch} {cpu} roots, signals, handoff and fallback')
+
         # The same ABI stress, now with only the test library optional.
         source = directory / 'optionalstress.paslang'
         source.write_text(Path('testdata/external.paslang').read_text().replace(
@@ -122,6 +137,11 @@ def check(compiler, units, qemu, arch, directory):
         assert re.fullmatch(r'2098176 [0-9]+\n', got), got
         short = build('scripts/bench/external/short/query.paslang', 'short')
         verify_elf(short, 'libsqlite3.so.0', 'libc.so.6')
+        for image in (short, build('scripts/bench/external/optional/lookup.paslang', 'lookup')):
+            main = image.with_suffix('.s').read_text().split('pas_main:', 1)[1]
+            assert 'pcfold.' in main.split('.cfi_endproc', 1)[0], (arch, cpu, image)
+        work = query.with_suffix('.s').read_text().split('p_f.0_4_work:', 1)[1]
+        assert work.split('.cfi_endproc', 1)[0].count('rt_ccall') == 6, (arch, cpu)
         for args, count in ((['one'], 1), ([], 1000000)):
             got = execute(short, 1, *args)
             assert re.fullmatch(rf'{count} [0-9]+\n', got), got

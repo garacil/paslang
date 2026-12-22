@@ -54,6 +54,58 @@ variadic functions that this workload does not use.
 )
 ```
 
+## Fixed-signature calls on the Ryzen 9 5950X (P849)
+
+On December 22, 2026, the same programs ran on logical CPU 4 with
+boost disabled, one process at a time, and one scheduler processor in
+Paslang and Go. Linux ran natively on amd64 with glibc 2.44 and
+SQLite 3.55.0. The optional test used native tuning for Paslang and
+Rust. SQLite used x86-64-v3. Go 1.27.5 used v3 throughout. Rust
+1.100.1 used `-O`. The arm64 runs under QEMU checked the results.
+
+Each series has two warm-ups and 24 timed rounds. All four clients
+ran in each possible order once. Series 2 reverses each round's
+launch order. To reproduce the order, start with Paslang, Rust, Go
+and the control. Shuffle the list of permutations once with Python's
+`random.Random(849).shuffle`. The table gives medians in series order.
+
+| Workload | Paslang | Go | Rust | Control |
+| --- | ---: | ---: | ---: | ---: |
+| Optional memcmp, 16 bytes, ns/call | 2.835 / 2.836 | 70.722 / 70.629 | 3.026 / 3.024 | 2.875 / 2.875 |
+| Optional memcmp, 64 KiB, ns/call | 1218.338 / 1217.994 | 1348.179 / 1347.439 | 1218.916 / 1218.864 | 1218.168 / 1217.928 |
+| SQLite autocommit, ns/call | 9.323 / 9.328 | 43.407 / 43.658 | 9.536 / 9.544 | 10.679 / 10.674 |
+| SQLite, 256 full queries, ms | 90.814 / 91.188 | 91.955 / 91.586 | 90.786 / 90.475 | 91.047 / 90.546 |
+
+The memcmp control uses a required Paslang import. The SQLite control
+starts and joins one Rust thread before opening the database. For both
+short tests, the upper quartile of Paslang times fell below the lower
+quartiles of Go and Rust in both series. The 64 KiB ranges overlap
+Rust. For the 256 queries Rust led by 0.03% and 0.79%. The middle
+halves of those times overlap in both series, including 90.483–91.340 ms
+for Paslang and 90.285–91.258 ms for Rust in series 1.
+
+With the previous compiler in the rotation, the 16-byte call fell
+from 9.264 to 2.833 ns and autocommit from 15.709 to 9.318 ns in
+the first series. When the arguments stay fixed and only a private
+sum or sign count changes, the compiler switches to the system stack
+once. It keeps the arguments, accumulator and count in registers.
+Each call runs in order, eight per full group. A missing optional entry still raises on the Pascal stack
+before the first call. An empty loop needs no lookup at the call site.
+
+The 256 queries still use all 1,536 transitions and check every
+return code. Each call now enters its adapter from the caller's
+mapped frame. Paslang publishes the frame, switches stacks and checks
+for collection or a scheduler handoff on return. Rust makes direct
+calls. Go enters cgo on each iteration.
+
+[All 1,872 samples](p849.csv) include warm-ups. Exclude rounds below
+zero. Group by `run`, `test`, `series` and
+`client`. Divide `ns` by `count` for `16`, `64k` and `short`.
+For `bench`, divide by one million to get milliseconds per batch.
+The grid uses `main`, series 1. In `paired`, the previous Paslang
+compiler replaces Go. In `threaded`, Rust after joining one thread
+replaces the required import in the 16-byte comparison.
+
 ## Short calls and monitor wakeups (P846)
 
 Repeat the build and run commands from `short/` to measure a million
