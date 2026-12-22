@@ -16,7 +16,7 @@ right before an ldp or stp from [x0] that could take it.
 
 Since P698 a store into an element, a field or a global the collector
 tracks is a call of the collector's routine for that store, which must
-hear of it: pasheap's GcProbeMoveValue for a value of two words,
+hear of it. P748 uses rt_gcstorep for a routine, method or interface,
 GcProbeStringAssign and its Move and Take, and GcProbeSliceAssign. Such
 a call counts toward --pairs beside the pairs at their operands. The
 loads, and the stores into the routine's own frame (Local's array, which
@@ -31,8 +31,8 @@ import re
 import sys
 
 # a tracked store of a value of two or three words (P698)
-TRACKED = re.compile(r"^  (call|bl) p_f[.]7_pasheap\d+_gcprobe"
-                     r"(movevalue|stringassign|stringmove|stringtake|sliceassign)$")
+TRACKED = re.compile(r"^  (call|bl) (?:rt_gcstorep|p_f[.]7_pasheap\d+_gcprobe"
+                     r"(stringassign|stringmove|stringtake|sliceassign))$")
 
 ROUTINES = ("p_f.0_6_sumfns", "p_f.0_5_local", "p_f.0_4_strs", "p_f.0_5_boxes", "p_f.0_6_slices", "p_f.0_6_fields")
 

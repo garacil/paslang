@@ -7698,10 +7698,24 @@ end;
   Sixteen slots fit ZeroFrame's inline prologue, before any call map. }
 function TEmitter.MainFrameVars(const Prog: TProgram): LongInt;
 var
-  i: SizeInt;
+  i, j, extra: SizeInt;
   names: TStrArray;
 begin
   Result := 0;
+  { P748. The optimizer proved these fixed arrays private. Both the
+    routine pairs and their typed environments must be in the frame.
+    ZeroFrame uses no call up to 256 KiB. MapBegin describes all the
+    pointer words before the first call, including the movable links. }
+  for j := 0 to High(Prog.MainSlots) do
+    for i := 0 to High(Prog.Vars) do
+      if FSym[i].Name = Prog.MainSlots[j] then
+      begin
+        Inc(Result, Align8(SlotSize(FSym[i].Typ)));
+        FSym[i].Off := -Result;
+        FSym[i].Global := False;
+        Break;
+      end;
+  extra := Result;
   if FDebug or not HasLoop(Prog.Body) or HasAsm(Prog.Body) or
     (Prog.InitBody <> nil) or (Prog.FiniBody <> nil) then Exit;
   for i := 0 to High(Prog.Vars) do
@@ -7717,7 +7731,7 @@ begin
       Inc(Result, 8);
       FSym[i].Off := -Result;
       FSym[i].Global := False;
-      if Result = 128 then Exit;
+      if Result - extra = 128 then Exit;
     end;
 end;
 
@@ -18826,9 +18840,12 @@ end;
   words may wait in registers while the address is worked out. }
 function TEmitter.KeptStore(Dest: PExpr): Boolean;
 begin
-  Result := (Dest <> nil) and ((Dest^.Kind = ekVar) or (Dest^.Kind = ekField) or
-    (Dest^.Kind = ekIndex) or (Dest^.Kind = ekDeref)) and (not EHasCall(Dest)) and
-    (not FPromoOn) and (not FFlat) and not (FArm and IsDyn(Dest^.Typ));
+  { P748. EHasCall sees explicit calls only. Require an address
+    the register pool can form. An index such as Ord(L < R) for
+    strings calls rt_strcmp, which writes r10 or x8. }
+  Result := (Dest <> nil) and not FPromoOn and not FFlat and
+    not (FArm and IsDyn(Dest^.Typ)) and not EHasCall(Dest) and
+    ((Dest^.Kind = ekVar) or WordMemOK(Dest, 0));
 end;
 
 { P386: Dest's address is registers and a constant alone, so no code
@@ -18950,11 +18967,16 @@ var
   sym, smap, op, ab: string;
   av: Int64;
   slot, foff, i, nu, k: LongInt;
+  kept: Boolean;
 begin
-  { Procedure values carry an environment, methods carry Self, and
-    interfaces carry their object. Snapshot both words before evaluating
-    the destination. ScratchT preserves the managed word if the address
-    calculation calls a routine or grows its stack. }
+  { P748. Follow GcMark and Go's runtime/mbarrier.go. Only the
+    environment or Self (word 1), or the interface object (word 0),
+    needs the hybrid pointer barrier. Write the static code or table
+    first so the old pointer is still in place when rt_gcstorep shades
+    it. Readers synchronize as for any other multiword assignment.
+    Snapshot both words before evaluating the address once. Use P330's
+    registers for simple places and a typed slot across a possible call
+    or stack move. }
   if NeedsPairBarrier(Dest) then
   begin
     if Dest^.Kind = ekProp then
@@ -18964,26 +18986,77 @@ begin
       if foff < 0 then Refuse(ToolText('read only property'));
       Dest := NewField(Dest^.L, '', Dest^.Typ, foff);
     end;
-    slot := ScratchT(16, Dest^.Typ);
+
+    kept := KeptStore(Dest) and not FCheckPtr;
+    if not kept then slot := ScratchT(16, Dest^.Typ);
     if FArm then
     begin
-      StFP('x0', slot);
-      StFP('x2', slot + 8);
+      if kept then
+      begin
+        Line('  mov x8, x0');
+        Line('  mov x27, x2');
+      end
+      else
+      begin
+        StFP('x0', slot);
+        StFP('x2', slot + 8);
+      end;
       EmitAddr(Dest);
-      Line('  mov x1, x0');
-      AddFP('x0', slot);
-      Imm('x2', 16);
-      Line('  bl p_f.7_pasheap16_gcprobemovevalue');
+      if not kept then
+      begin
+        LdFP('x8', slot);
+        LdFP('x27', slot + 8);
+      end;
+      if TKind(Dest^.Typ) = tykInterface then
+      begin
+        Line('  str x27, [x0, #8]');
+        Line('  mov x1, x0');
+        Line('  mov x0, x8');
+      end
+      else
+      begin
+        Line('  str x8, [x0]');
+        Line('  add x1, x0, #8');
+        Line('  mov x0, x27');
+      end;
+      Line('  bl rt_gcstorep');
     end
     else
     begin
-      Line('  movq %rax, ' + IntToStr(slot) + '(%rbp)');
-      Line('  movq %rdx, ' + IntToStr(slot + 8) + '(%rbp)');
-      EmitAddr(Dest);
-      Line('  movq %rax, %rsi');
-      Line('  leaq ' + IntToStr(slot) + '(%rbp), %rdi');
-      Line('  movl $16, %edx');
-      Line('  call p_f.7_pasheap16_gcprobemovevalue');
+      if kept then
+      begin
+        Line('  movq %rax, %r11');
+        Line('  movq %rdx, %r10');
+        k := FPoolCap;
+        FPoolCap := 3;
+        EmitAddr(Dest);
+        FPoolCap := k;
+      end
+      else
+      begin
+        Line('  movq %rax, ' + IntToStr(slot) + '(%rbp)');
+        Line('  movq %rdx, ' + IntToStr(slot + 8) + '(%rbp)');
+        EmitAddr(Dest);
+        Line('  movq ' + IntToStr(slot) + '(%rbp), %r11');
+        Line('  movq ' + IntToStr(slot + 8) + '(%rbp), %r10');
+      end;
+      op := AddrOp('r11,r10');
+      if TKind(Dest^.Typ) = tykInterface then
+      begin
+        Line('  movq %r10, ' + OpPlus(op, 8));
+        if op = '(%rax)' then
+          Line('  movq %rax, %rsi')
+        else
+          Line('  leaq ' + op + ', %rsi');
+        Line('  movq %r11, %rdi');
+      end
+      else
+      begin
+        Line('  movq %r11, ' + op);
+        Line('  leaq ' + OpPlus(op, 8) + ', %rsi');
+        Line('  movq %r10, %rdi');
+      end;
+      Line('  call rt_gcstorep');
     end;
     Exit;
   end;

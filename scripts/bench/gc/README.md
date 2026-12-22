@@ -374,6 +374,94 @@ with four cores, `PASLANG_MAXPROCS=4` and `GOMAXPROCS=4`. Compile
 Paslang with `-cpu native`, Go with `GOAMD64=v3`, and Rust with
 `-C opt-level=3 -C target-cpu=x86-64-v3`.
 
+## Retained closures on the Ryzen 9 5950X (P748)
+
+On December 22, 2026, replacing eight million closures and calling
+another slot each time took **33.565 ms** in Paslang. It took
+567.200 ms before the change. All three source programs are unchanged
+from P746. The second benchmark retains each of 64 input lines until
+the end of its batch and then calls each closure in order. All builds
+printed `31999926751128` and `32768 826288598`, respectively.
+
+Median process times in milliseconds, forward / reverse
+
+| Workload | Paslang | Previous (P868) | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 8 million replacements | 33.565 / 33.539 | 567.200 / 567.206 | 198.804 / 198.301 | 97.279 / 97.412 |
+| 32,768 short lines in closures | 1.768 / 1.772 | 5.175 / 5.175 | 4.079 / 4.082 | 4.503 / 4.523 |
+
+Peak resident memory in KiB / minor page faults, first series medians
+
+| Workload | Paslang | Previous | Go | Rust |
+| --- | ---: | ---: | ---: | ---: |
+| 8 million replacements | 1,692 / 47 | 6,184 / 2,201 | 8,298 / 737.5 | 2,288 / 83 |
+| 32,768 short lines in closures | 1,692 / 49 | 3,864 / 1,084 | 7,808 / 144 | 2,268 / 85.5 |
+
+The first-series middle halves for replacements were 33.529–33.672 ms
+in Paslang, 96.795–98.201 in Rust and 198.381–199.450 in Go. For input
+they were 1.763–1.793, 4.480–4.526 and 4.047–4.112 ms, respectively.
+The intervals stayed separate when the run order reversed.
+
+### What the executables do
+
+In the replacement loop, Go inlines the factory and allocates 40 bytes
+per closure, including a code pointer. Rust increments two reference
+counts and replaces a 32-byte boxed environment. It drops the old box
+and calls through the table. The previous Paslang factory allocated
+40 bytes and the caller used a locked block copy. The new loop keeps
+the indirect call and the string sharing check. It uses 64 typed
+32-byte environments and 64 code and link pairs in the caller's frame.
+A copied or published closure keeps independent storage.
+
+For the input test, Go allocates a 24-byte environment per line and
+Rust boxes a three-word string. The previous Paslang loop allocates
+both a cell and a scope box on every iteration. The new loop reads
+into the private array and calls the consumer directly in the second
+pass. It preserves the timing of the call and all input checks.
+See [the reader](../readplace/README.md) and [collector contracts](../../../docs/GC.md).
+
+A separate [Paslang control](heapstore.paslang) replaces references in
+a heap slice after a collection. The sources exist before the loop.
+Each of the 64 slots occupies 16 bytes. Both loops use the same
+pointer barrier at offset eight. The callback also stores a static
+code word, keeping the pair in registers while the pointer loop
+uses stack temporaries. Eight million callback stores took
+34.199 / 34.201 ms against 37.538 / 37.531 ms for pointer stores.
+Both modes check all slots and print `2080`.
+
+### Reproduce
+
+The machine ran Linux 7.3.8 on native amd64 with boost off, CPU 10,
+one scheduler processor, x86-64-v3, the base Paslang SDK, Go 1.27.5
+and Rust 1.100.1. ARM64 under QEMU served for correctness only.
+Run from the repository root on an idle host.
+
+```sh
+set -eu
+out=$(mktemp -d)
+for name in closures readplace; do
+    src=scripts/bench/gc/closures
+    if test "$name" = readplace; then src=scripts/bench/readplace/readplace; fi
+    paslangc -cpu v3 -o "$out/$name-paslang" "$src.paslang"
+    GOAMD64=v3 go build -trimpath -o "$out/$name-go" "$src.go"
+    rustc --edition 2021 -O -C target-cpu=x86-64-v3 -o "$out/$name-rust" "$src.rs"
+done
+paslangc -cpu v3 -o "$out/heapstore" scripts/bench/gc/heapstore.paslang
+cc -std=c17 -O2 -Wall -Wextra -Werror -o "$out/launch" scripts/bench/stackgrow/launch.c
+python3 scripts/bench/readplace/input.py 512 > "$out/short"
+python3 scripts/bench/gc/closures.py "$out" "$out/results.csv" --cpu 10
+```
+
+For the published comparison, add `closures-previous` and
+`readplace-previous` built with the preceding SDK to the output
+directory and pass `--previous`. Each series includes four warmups
+and 48 measured rounds. All 24 program orders occur twice. The second
+series reverses the rounds and the order within each round. The
+launcher measures from before process creation through `wait4`,
+including startup and exit. [All 1,040 observations](p748.csv)
+include the separate store control. Exclude negative rounds, group
+by series, case and program, and divide `ns` by one million.
+
 ## Closures that keep their routine's parameters (P746)
 
 The three `closures` programs make 8,000,000 closures. Each keeps a
@@ -398,15 +486,14 @@ through the collector. 1.3.122 moved them with the machine and lost
 them to a collection that marked meanwhile. The pointer costs 4 ns and
 the string 4.5 ns.
 
-Paslang takes 3.7 times as long as Go here, and 3.4 times before the
-change: a closure that keeps only the number takes 536 ms in 1.3.122.
-A sampler gave 55 to 60% of the process to the store of the routine
-value into the array and 13% to the allocation of the block. A routine value is two words, and its
-store takes the collector's locked move of a block where a pointer
-takes a short stub. Go's function value is one word, stored after one
-test of `runtime.writeBarrier`. P748 tracks the store of a routine
-value, the allocation of the block and its string. Build and pin the
-three programs as for `spawnargs` above.
+In P746, Paslang took 3.7 times as long as Go, and 3.4 times before
+the change. Keeping only the number took 536 ms in 1.3.122. A sampler
+attributed 55 to 60% of the process to storing the routine value in
+the array and 13% to allocating the block. The two-word store used
+a locked block move where a pointer used a short stub. Go stored one
+word after testing `runtime.writeBarrier`. The P748 comparison above
+measures the revised stores and allocation. Build and pin the three
+programs as for `spawnargs` above.
 
 ## Concurrent young marking (P711)
 

@@ -6907,6 +6907,17 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackmove.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \
 	  diff -u testdata/gcstackmove.out $$p.got; \
+	  p=$(BUILDDIR)/gcclosureslots-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcclosureslots.paslang; \
+	  python3 -I scripts/check_closureslots.py $$p.s; \
+	  for modes in "" PASLANG_GCPOISON=1 PASLANG_GCSTRESS=50 "PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_GCSTRESS=3"; do \
+	    env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT $$modes PASLANG_MAXPROCS=4 timeout 120 $$runner $$p > $$p.got; \
+	    grep -Fxq ok $$p.got; \
+	  done; \
+	  p=$(BUILDDIR)/gccapturedlines-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gccapturedlines.paslang; \
+	  python3 -I scripts/check_capturedlines.py $$runner $$p; \
+	  echo "ok private closures $$profile"; \
 	  p=$(BUILDDIR)/gcstackedge-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackedge.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \

@@ -38,7 +38,12 @@ uses sysutils, pastime, pasheap;
     5  the link: a routine value made before the mark, whose parent's
        box nothing else names, makes its own box when it is called.
 
-  The closures stay in the maker's frame. Every full collection is
+  P748 also gives each fresh heap record a closure, a bound method
+  and an interface, all made before the mark. Their environment, Self
+  and object are distinct. Remove one of those barriers and the audit
+  finds an unmarked pointer in a new block.
+
+  The six sets of checks stay in the maker's frame. Every full collection is
   audited (GcProbeAuditMajors): when its mark ends, every pointer in a
   block made while it ran must name a marked block, or the program
   stops there. After the collection each maker fills the heap again and
@@ -72,6 +77,21 @@ type
   end;
   TCheck = procedure;
   TMake = function(D: PCell): TCheck;
+  TGet = function: Integer;
+  TRead = function: Integer of object;
+  IValue = interface
+    function ReadValue: Integer;
+  end;
+  TValue = class(IValue)
+    Stamp: Integer;
+    function ReadValue: Integer;
+  end;
+  PCallbacks = ^TCallbacks;
+  TCallbacks = record
+    Fn: TGet;
+    Bound: TRead;
+    Reader: IValue;
+  end;
   THolder = class
     V, W: Integer;
     function Keeper(Id: Integer): TCheck;
@@ -146,6 +166,23 @@ begin
     end;
 end;
 
+function TValue.ReadValue: Integer;
+begin
+  Result := Stamp;
+end;
+
+function Getter(Id: Integer): TGet;
+begin
+  Result := function: Integer begin Result := Id end;
+end;
+
+procedure Publish(P: PCallbacks; Fn: TGet; Bound: TRead; Reader: IValue);
+begin
+  P^.Fn := Fn;
+  P^.Bound := Bound;
+  P^.Reader := Reader;
+end;
+
 procedure NoCheck;
 begin
 end;
@@ -164,6 +201,10 @@ var
   nameds: array[0..Batch - 1] of TNamed;
   makes: array[0..Batch - 1] of TMake;
   checks: array[0..Kinds * Batch - 1] of TCheck;
+  getters: array[0..Batch - 1] of TGet;
+  receivers, objects: array[0..Batch - 1] of TValue;
+  callbacks: array[0..Batch - 1] of PCallbacks;
+  reader: IValue;
   run: TCheck;
   filler: PCell;
   r, i, k, n, id, given: Integer;
@@ -186,6 +227,11 @@ begin
       nameds[i].C := NewCell(k + 4);
       makes[i] := Outer(k + 5, NewCell(k + 5));
       seconds[i] := NewCell(k + 5);
+      getters[i] := Getter(k + 6);
+      receivers[i] := TValue.Create;
+      receivers[i].Stamp := k + 7;
+      objects[i] := TValue.Create;
+      objects[i].Stamp := k + 8;
     end;
     AtomicAdd(@Ready, 1);
     { running, not asleep: a mark reads a sleeping routine's stack as it
@@ -211,6 +257,13 @@ begin
       checks[n + 5] := makes[i](seconds[i]);
       makes[i] := NoMake;
       seconds[i] := nil;
+      New(callbacks[i]);
+      reader := objects[i];
+      Publish(callbacks[i], getters[i], @receivers[i].ReadValue, reader);
+      getters[i] := nil;
+      receivers[i] := nil;
+      objects[i] := nil;
+      reader := nil;
       if GcProbeMarkActive then given := given + Kinds;
     end;
     AtomicAdd(@Beside, given);
@@ -230,6 +283,14 @@ begin
       run;
     end;
     run := Nothing;
+    for i := 0 to Batch - 1 do
+    begin
+      k := id + Kinds * i;
+      if callbacks[i]^.Fn() <> k + 6 then Halt(6);
+      if callbacks[i]^.Bound() <> k + 7 then Halt(7);
+      if callbacks[i]^.Reader.ReadValue <> k + 8 then Halt(8);
+      callbacks[i] := nil;
+    end;
     id := id + Kinds * Batch;
   end;
   AtomicAdd(@Finished, 1);

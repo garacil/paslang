@@ -20,7 +20,8 @@ variable of the frame that holds the object, inside a with), a record
 method's Self, a slice's element (the slice a parameter or a variable
 of the frame), a global, a variable a closure took to its routine's box
 (in the routine and in the closure) and an outer routine's variable.
-Each must call the collector four times at least.
+Each must call the collector four times at least, with two single
+pointer barriers for the node and the routine's environment (P748).
 
 Three more make one store each that a mark beside the program must hear
 of for the pointers it erases: a function's result assigned to a global
@@ -35,10 +36,9 @@ import sys
 # any call of the collector's own routines: Frame makes none
 COLLECTOR = re.compile(r"^  (?:call|bl) (?:p_f[.]7_pasheap\d+_(?:gcprobe|pasgc)\w+|rt_gcstore\w*)$")
 # a call that makes a store the collector hears of: the runtime's stub for
-# a pointer and pasheap's routines for a string, a slice and a value of
-# two words
+# a pointer and pasheap's routines for a string or a slice
 TRACKED = re.compile(r"^  (?:call|bl) (?:rt_gcstorep|p_f[.]7_pasheap\d+_gcprobe"
-                     r"(?:assign|stringassign|stringmove|stringtake|sliceassign|movevalue))$")
+                     r"(?:assign|stringassign|stringmove|stringtake|sliceassign))$")
 
 FRAME = ("p_f.0_5_frame", "p_f.0_8_makecell", "p_f.0_11_frameresult")
 # one store each: the routine and the call of pasheap it must make
@@ -104,6 +104,8 @@ def main():
             continue
         n = sum(1 for l in b if TRACKED.match(l))
         total += n
+        if sum(l.endswith(" rt_gcstorep") for l in b) < 2 or any("gcprobemove" in l for l in b):
+            bad.append(f"{name}: expected pointer barriers for Node and Fn, no block copy")
         if n < 4:
             bad.append(f"{name}: {n} stores call the collector, 4 at least")
     if bad:

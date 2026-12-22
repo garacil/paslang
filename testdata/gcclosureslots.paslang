@@ -1,0 +1,104 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcclosureslots;
+uses sysutils, pasheap;
+type
+  PItem = ^TItem;
+  TItem = record Value: Integer end;
+  TRead = function: Integer;
+  TSlots = array[3..12] of TRead;
+
+function Capture(P: PItem; const Text: string; Offset: Integer): TRead;
+begin
+  Result := function: Integer begin Result := P^.Value + Length(Text) + Offset + Ord(Text[1]) end;
+end;
+
+function Grow(N: Integer): Integer;
+begin
+  if N = 0 then Exit(GcProbeFullCollect);
+  Result := Grow(N - 1) + 1;
+end;
+
+function Escape(N: Integer): TRead;
+var table: TSlots;
+begin
+  table[3] := function: Integer begin Result := N end;
+  Result := table[3];
+end;
+
+procedure SharedCopy;
+var table: TSlots; saved: TRead; p: PItem; s: string;
+begin
+  New(p);
+  p^.Value := 42;
+  s := 'abc';
+  table[5] := Capture(p, s, 1);
+  saved := table[5];
+  table[5] := Capture(p, s, 2);
+  if saved() <> 143 then Halt(7);
+  saved := Escape(21);
+  if saved() <> 21 then Halt(8);
+end;
+
+{ A reference to the original closure survives slot reuse. The select
+  arm owns a separate expression which the proof must not overlook. }
+procedure ThroughChannel;
+var table: TSlots; saved: TRead; p: PItem; s: string; ch: chan of TRead;
+begin
+  New(p);
+  p^.Value := 42;
+  s := 'abc';
+  ch := MakeChan(1);
+  table[5] := Capture(p, s, 1);
+  select
+    Send(ch, table[5]): p^.Value := 43;
+  end;
+  table[5] := Capture(p, s, 2);
+  saved := Recv(ch);
+  if saved() <> 144 then Halt(9);
+end;
+
+{ A private local uses the same slot layout as the main frame. }
+procedure LocalTable;
+var table: TSlots; p: PItem; s: string; k: Integer;
+begin
+  New(p);
+  s := 'abc';
+  for k := 3 to 12 do table[k] := Capture(p, s, k);
+  p^.Value := 4;
+  p := nil;
+  s[1] := 'd';
+  if Grow(512) <> 513 then Halt(3);
+  for k := 3 to 12 do
+    if table[k]() <> 104 + k then Halt(4);
+end;
+
+var
+  readers: TSlots;
+  item: PItem;
+  source: string;
+  i, j: Integer;
+begin
+  GcProbeAuditMajors;
+  SharedCopy;
+  ThroughChannel;
+  LocalTable;
+  for j := 1 to 5 do
+  begin
+    for i := 3 to 12 do
+    begin
+      New(item);
+      item^.Value := j * 100 + i;
+      source := 'row' + IntToStr(i);
+      readers[i] := Capture(item, source, i);
+      item^.Value := item^.Value + 1;
+      item := nil;
+      source[1] := 'x';
+      source := '';
+    end;
+    if Grow(j * 300) <> j * 300 + 1 then Halt(1);
+    for i := 12 downto 3 do
+      if readers[i]() <> j * 100 + 2 * i + 4 + Length(IntToStr(i)) + Ord('r') then Halt(2);
+  end;
+  WriteLn('ok');
+end.

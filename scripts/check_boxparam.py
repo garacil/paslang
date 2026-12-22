@@ -19,7 +19,9 @@ parameter with no pointer is moved by the machine.
 Between the call that makes the block and the first line of the body,
 each routine of the test makes the calls listed here, in this order,
 and no more machine stores into the block than its parameters without
-pointers; none copies words in a loop.
+pointers. None copies words in a loop. Publish (P748) also transfers a
+closure, method and interface into a new heap record during the mark.
+It must report exactly three pointers in field order.
 """
 
 import re
@@ -90,6 +92,11 @@ def main():
             bad.append(f"{name}: its box copies words in a loop: {loops[0]}")
         tracked += len(calls)
         plain += len(stores)
+    publish = body(lines, "p_f.0_7_publish")
+    tracked_pairs = [m.group(1) for m in map(CALL.match, publish)
+                     if m and m.group(1) != "rt_morestack"]
+    if tracked_pairs != ["rt_gcstorep"] * 3:
+        bad.append(f"Publish: expected one pointer store per pair, got {tracked_pairs}")
     if bad:
         print("\n".join(bad[:12]))
         raise SystemExit(f"check_boxparam: {len(bad)} boxes wrong in {args[0]}")

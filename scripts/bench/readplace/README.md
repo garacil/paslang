@@ -1,5 +1,13 @@
 # Read a request into the variable retained by a closure
 
+On December 22, P748 reduced the median for 32,768 short lines
+retained by closures from 5.175 to **1.768 ms**. Go took 4.079 ms
+and Rust 4.503 ms. With launch order reversed the times were
+1.772, 4.082 and 4.523 ms, respectively. See the [P748 measurements,
+binary comparison and commands](../gc/README.md#retained-closures-on-the-ryzen-9-5950x-p748)
+and [raw samples](../gc/p748.csv). Earlier sections below report
+the results for their own revisions.
+
 Each program reads newline-terminated ASCII requests from standard input in
 batches of 64. In the default mode every pass reads one line and saves a
 closure over that line. Once the batch is complete, the program calls the

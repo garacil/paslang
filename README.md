@@ -160,11 +160,25 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **46 of the 51 rows** below.
+Paslang recorded the lowest median in **52 of the 57 rows** below.
 The two tables cover selected workloads and include four memory measurements.
 Two rows measure the same embedded text checksum. Paslang finished the
 whole process first in both series. The loop alone was effectively tied
 with Rust.
+
+Creating [eight million closures in 64 slots](scripts/bench/gc/README.md#retained-closures-on-the-ryzen-9-5950x-p748)
+took **33.565 ms**, down from 567.200 ms. Paslang took **65.5% less
+time than Rust** and **83.1% less than Go**. When the old closure
+cannot be used after replacement, the compiler reuses the storage
+in its slot. Keeping 32,768 input lines in closures took **1.768 ms**
+against 4.079 ms in Go and 4.503 ms in Rust.
+
+[Recursive calls](scripts/bench/stackgrow/README.md#recursive-frames-p870-21-december-2026)
+used 16 bytes of stack per frame. Twenty descents to a million calls
+took **78.787 ms** on one CPU. Running 2,000 tasks to a depth of
+20,000 calls each took **33.085 ms** on 32 CPUs. Paslang had the
+lowest time and peak resident memory in all four cases. Go incurred
+the fewest minor page faults.
 
 Reading [one line over 1 MiB and 63 short lines](scripts/bench/readplace/README.md#reading-a-line-larger-than-the-input-window-p867)
 took **1.362 ms** in Paslang, down from 1.797 ms. That was **7.1% less
@@ -176,7 +190,7 @@ Paslang read [32,768 short requests](scripts/bench/readplace/README.md#reusing-s
 into record fields in **1.765 ms**, down from 3.079 ms. That took
 **44.9% less time than Rust** and **51.0% less than Go**. Reversing
 the run order gave 1.767 ms for Paslang, 3.182 ms for Rust and
-3.535 ms for Go. Go led when closures retained the short requests.
+3.535 ms for Go.
 
 Reading 4,096 long lines from a file took **7.593 ms**, down from
 11.044 ms. The same input through a pipe took **8.437 ms**. Reusing
@@ -301,6 +315,12 @@ differed by 0.25% and their interquartile ranges overlapped.
 | 4,096 long copies into 64 reusable buffers (P865), ms | **2.054** | 2.851 | 3.163 |
 | 4,096 string copies, published array pointer, last 64 retained (P835), ms | **2.612** | 5.506 | 3.693 |
 | 4,096 string copies, published array pointer, all retained (P836), ms | **7.325** | 9.838 | 29.959 |
+| 8 million closures in 64 slots (P748), ms | **33.565** | 198.804 | 97.279 |
+| 32,768 short requests retained by closures (P748), ms | **1.768** | 4.079 | 4.503 |
+| Deep recursion, 1 CPU (P870), ms | **78.787** | 184.532 | 185.407 |
+| Many recursive tasks, 1 CPU (P870), ms | **151.100** | 1790.053 | 809.703 |
+| Deep recursion, 32 CPUs (P870), ms | **80.127** | 176.363 | 198.730 |
+| Many recursive tasks, 32 CPUs (P870), ms | **33.085** | 120.397 | 151.171 |
 | One line over 1 MiB and 63 short lines, 64 record fields (P867), ms | **1.362** | 1.614 | 1.467 |
 | 32,768 short requests from a regular file, 64 fields per batch (P868), ms | **1.765** | 3.603 | 3.204 |
 | 32,768 short requests from a regular file, 64 fields per batch (P868), KiB | **1,692** | 7,788 | 2,288 |
@@ -318,7 +338,8 @@ differed by 0.25% and their interquartile ranges overlapped.
 | Embedded text checksum, 125 KiB × 256, whole process (P851), ms | **40.360** | 41.327 | 40.697 |
 
 Lower is better. Where a test ran in multiple series, the table shows
-the first. The array and string tests include process startup and
+the first series of the named milestone. The array, closure, stack
+and string tests include process startup and
 exit. The dispatch used 100 µs bodies, a 200 µs pause and a 1,500 µs
 spin budget. Dispatch overhead subtracts the duration of one body.
 THP stands for transparent huge pages.

@@ -823,6 +823,27 @@ the rules above.
   it; the routine's record is scanned whole and word by word
   (`GRecSize`, 288 bytes), so the box stays alive, and `PasStackAdjust`
   moves G+248 when it points into a stack that moved.
+- *Private closure arrays (P748).* For a fixed table with one factory
+  and only immediate calls, the compiler can prove that each replacement
+  ends the old environment's lifetime. The factory must return a single
+  anonymous function that only reads its captures. The table and one
+  typed record per slot fit in 32 KiB of the caller's frame. The record
+  layout matches the captured parameters in the ordinary box. The
+  factory has no enclosing link. The call still reads the original
+  code and the link to the current record. The frame map covers both
+  links and captured pointers. String assignment marks shared storage
+  before any later change to the original. A pointer still observes
+  changes to its target at the time of the call.
+- *Captured input (P748).* A complete pass over an otherwise unused
+  local string array can put the input for each anonymous function
+  in that array. The consumer must only observe the line and return
+  an integer. The calls run after the fill at their original program
+  points. The existing private input batch owns the bytes until the
+  last call. A retained function, a second write to the captured
+  variable or a possible publication through a select keeps the heap
+  path. Both optimizations stay off with debugging, pointer checking
+  or inlining disabled. See `gcclosureslots` and `gccapturedlines`
+  under `check-gc-stores`.
 - *Trees, heaps and the store (1.0.141–1.0.145, P110).* A tree's header
   and every node of it (`pastree`) come from two-argument `GetMem`,
   scanned word by word: a node holds its parent, its neighbours and its
@@ -940,17 +961,35 @@ reads what changed, and a full one marks while the program runs.
 
 The collector must hear of a pointer written into an object it will not
 read again in a young collection, and of every pointer written while a
-full mark runs. The compiler writes that into each store whose value
-can hold a pointer:
+full mark runs. The compiler chooses a barrier according to the type
+of the value.
 
-- a pointer, a class or another reference of one word (a channel, a
-  map, a tree, a JSON document): `rt_gcstorep`, an assembly routine of
-  the runtime;
-- a string or a slice: a routine of `pasheap` that stores its words;
-- a value of several words that holds one of those (a record, a static
-  array, an interface or a routine value), `Move` and `FillChar` on a
-  destination whose type holds one: the block routine, which reads the
-  words it copies.
+- A pointer, a class or another reference of one word (a channel, a
+  map, a tree, a JSON document) uses `rt_gcstorep`, an assembly routine
+  of the runtime.
+- A routine, method or interface assignment (P748) uses the same
+  `rt_gcstorep` for its one managed pointer. In a routine or a method
+  that is the second word (the environment or `Self`). In an interface
+  it is the first word (the object).
+- A string or a slice uses a routine of `pasheap` that stores its words.
+- A record or static array containing pointers, or a `Move` or
+  `FillChar` on a destination containing pointers, uses a block
+  routine that examines the words it copies or clears.
+
+For a two-word callback or interface, `StoreTo` saves both words before
+evaluating the destination once. Where the address may call a routine,
+a typed slot keeps the pointer visible to the collector and to a stack
+move. A call may be implicit. In `testdata/twostore`, an index
+`Ord(L < R)` compares strings through `rt_strcmp`, which overwrites a
+register holding a callback word on each target. `KeptStore` now
+requires a register-safe address for both heap and frame stores.
+
+The compiler stores the code or dispatch table first. Neither
+points into the heap. The pointer barrier still sees the old pointer
+and the incoming one, including when a nil value replaces a callback.
+There is no lock for copying the pair on the fast path. As with other
+multiword assignments, readers and writers sharing a slot must
+synchronize access to it.
 
 An integer store through a pointer (`p^ := n`, `StoreLE64`), `Move` and
 `FillChar` on bytes, and every store of a type without pointers are the
@@ -1345,6 +1384,14 @@ machines, and `scripts/check_boxparam.py` refuses the assembly.
 1.3.122, which has no such audit, fails every run of the test, plain
 and with `PASLANG_GCPOISON=1`: a closure finds what another allocation
 put where its cell was, or the program dies reading it.
+
+P748 adds `Publish` to the same test. Each maker transfers an existing
+closure, bound method and interface into a record allocated during
+the mark and clears its local references. The record now holds the
+only references to three distinct objects. After the collection the
+test calls all three and checks their results. The assembly check
+requires one pointer barrier for each transfer.
+
 `testdata/boxconst` holds the value of a kept `const` parameter against
 the caller's later writes.
 
@@ -1369,10 +1416,11 @@ objects is faster than in Go and slower than it was. The last two
 rows are the price of the generations today, and they are open work: a pointer store calls `rt_gcstorep` where Go's compiler
 writes one compare and a branch into the store itself
 (`cmd/compile/internal/ssacompile/writebarrier.go`), and a string store
-calls a routine of `pasheap`, as does the store of an interface, a
-routine value or a slice into a tracked place, which had gone there
-from the registers (P330; `scripts/check_twostore.py` counts the call
-now). The test belongs in the compiled store, with the instructions
+calls a routine of `pasheap`, as does a slice store. P748 changed
+tracked routine, method and interface assignments to use one
+`rt_gcstorep` call each. `scripts/check_twostore.py` counts these
+calls and rejects a return to the block copy. The test belongs in
+the compiled store, with the instructions
 between the test and the store marked as a place where a signal must
 not stop the routine, as Go marks its own.
 

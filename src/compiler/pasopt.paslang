@@ -153,8 +153,21 @@ type
     function CountedPass(S: PStmt; out Lo, Hi: Int64; SingleBody: TStmtKind = skBlock): PStmt;
     function PrivateInteger(E: PExpr): Boolean;
     function LineConsumer(S: PStmt; const N: string): Boolean;
+    function LineFunction(const Sym: string): Boolean;
+    function CapturedCalls(E: PExpr; const N: string; T: LongInt; var Calls: TExprArray): Boolean;
+    function CapturedUses(S: PStmt; const N: string; T: LongInt; var Calls: TExprArray): Boolean;
+    function PinnedLine(E: PExpr; const Pin: string): Boolean;
+    function LineObserver(Idx: LongInt): PExpr;
+    procedure CapturedLines(Body: PStmt);
+    procedure BatchRead(Body, Producer, Site: PStmt; Field: PExpr);
     function LineUse(E, Field: PExpr; const N: string): Boolean;
     function PrivateLines(S, Site: PStmt; Field: PExpr; const N: string): Boolean;
+    function CaptureRead(E: PExpr): Boolean;
+    function ClosureBody(Idx: LongInt): PExpr;
+    function SlotFactory(Idx, T: LongInt; out Layout: TTypeDef): Boolean;
+    function SlotSites(S: PStmt; const N: string; T: LongInt;
+      var Maker: LongInt; var Sites: TStmtArray): Boolean;
+    procedure ClosureSlots(Body: PStmt; const Vars: TVarDeclArray);
     procedure ScopeReads(Body: PStmt);
     procedure RotateLoops(S: PStmt);
     function PrivateArray(E: PExpr; Fixed: Boolean; AllowReached: Boolean = False): Boolean;
@@ -4021,8 +4034,21 @@ begin
   Result := True;
 end;
 
+function TOpt.LineFunction(const Sym: string): Boolean;
+var idx: LongInt; pr: TProc;
+begin
+  idx := FindProc(Sym);
+  if (idx < 0) or (Length(FNested[idx]) <> 0) then Exit(False);
+  pr := FProcs[idx];
+  if pr.IsExt or (pr.Body = nil) or pr.Boxing or (pr.Nest <> 0) or
+    (pr.RetTyp <> TyInteger) or (Length(pr.Params) <> 1) or
+    (pr.Params[0].Typ <> TyString) or not pr.Params[0].IsConst or
+    not LineConsumer(pr.Body, pr.Params[0].Name) then Exit(False);
+  Result := True;
+end;
+
 function TOpt.LineUse(E, Field: PExpr; const N: string): Boolean;
-var arg: PExpr; idx: LongInt; pr: TProc;
+var arg: PExpr;
 begin
   if NameUses(E, N) = 0 then Exit(True);
   if E^.Kind = ekBin then Exit(LineUse(E^.L, Field, N) and LineUse(E^.R, Field, N));
@@ -4039,13 +4065,7 @@ begin
     if Named(arg, N) and ((E^.Name = 'rt_high') or (E^.Name = 'rt_length')) then Exit(True);
     if E^.Name <> 'rt_length' then
     begin
-      idx := FindProc(E^.Name);
-      if (idx < 0) or (Length(FNested[idx]) <> 0) then Exit(False);
-      pr := FProcs[idx];
-      if pr.IsExt or (pr.Body = nil) or pr.Boxing or (pr.Nest <> 0) or
-        (pr.RetTyp <> TyInteger) or (Length(pr.Params) <> 1) or
-        (pr.Params[0].Typ <> TyString) or not pr.Params[0].IsConst or
-        not LineConsumer(pr.Body, pr.Params[0].Name) then Exit(False);
+      if not LineFunction(E^.Name) then Exit(False);
       if arg^.Kind = ekAddr then arg := arg^.L;
     end;
   end;
@@ -4072,6 +4092,392 @@ begin
   Result := True;
 end;
 
+{ P748. As in Go cmd/compile/internal/escape/escape.go (flowClosure),
+  keep an immutable captured value directly. Here a private array has
+  one owner per slot, like the Box replaced by Rust's indexed assignment.
+  Reuse storage only if a call cannot export a link or reenter the
+  writer. In particular a read of a captured pointer is still a read
+  at invocation time, not a snapshot of its pointee at creation. }
+function TOpt.CaptureRead(E: PExpr): Boolean;
+begin
+  if E = nil then Exit(False);
+  case E^.Kind of
+    ekInt, ekVar: Result := True;
+    ekField, ekDeref, ekUn: Result := CaptureRead(E^.L);
+    ekBin, ekIndex: Result := CaptureRead(E^.L) and CaptureRead(E^.R);
+    ekCall: Result := (E^.Name = 'rt_length') and (Length(E^.Args) = 1) and
+      CaptureRead(E^.Args[0]);
+  else
+    Result := False;
+  end;
+end;
+
+function TOpt.ClosureBody(Idx: LongInt): PExpr;
+var s: PStmt;
+begin
+  Result := nil;
+  s := FProcs[Idx].Body;
+  if (s <> nil) and (s^.Kind = skBlock) and (Length(s^.Stmts) = 1) then s := s^.Stmts[0];
+  if (s <> nil) and (s^.Kind = skAssign) and Named(s^.Dest, 'result') then Result := s^.E;
+end;
+
+{ A plain factory returning its one anonymous function. Match BoxSetup
+  field for field. No parent link, pins, mutable locals or padding
+  changes. Keep the ordinary entry point and the two-word call ABI. }
+function TOpt.SlotFactory(Idx, T: LongInt; out Layout: TTypeDef): Boolean;
+var pr, childProc: TProc; e: PExpr; i, child, pt: LongInt;
+begin
+  Result := False;
+  if (Idx < 0) or (Length(FNested[Idx]) <> 1) or not SameCpu(Idx) then Exit;
+  pr := FProcs[Idx];
+  if (pr.Nest <> 0) or (pr.ClassTyp <> 0) or (pr.RetTyp <> T) or not pr.Boxing or
+    (Length(pr.Shared) = 0) or (Length(pr.Shared) <> Length(pr.Params)) then Exit;
+  child := FNested[Idx][0];
+  childProc := FProcs[child];
+  e := ClosureBody(Idx);
+  if (e = nil) or (e^.Kind <> ekProcPtr) or (e^.Name <> childProc.Sym) or
+    not childProc.IsAnon or (Length(childProc.Pins) <> 0) or childProc.Boxing or
+    (Length(childProc.Params) <> 0) or (childProc.RetTyp <> TyInteger) or
+    not CaptureRead(ClosureBody(child)) then Exit;
+  Layout := Default(TTypeDef);
+  Layout.Kind := tykRecord;
+  SetLength(Layout.Fields, Length(pr.Shared));
+  for i := 0 to High(pr.Shared) do
+  begin
+    pt := pr.Params[i].Typ;
+    if not SameId(pr.Params[i].Name, pr.Shared[i]) or pr.Params[i].ByRef or
+      ((pt <> TyInteger) and (pt <> TyString) and (TypKind(pt) <> tykPointer)) then Exit;
+    Layout.Fields[i].Name := pr.Shared[i];
+    Layout.Fields[i].Off := Layout.Size;
+    Layout.Fields[i].Typ := pt;
+    Inc(Layout.Size, FProg^.Types[pt].Size);
+  end;
+  Result := (Layout.Size > 0) and (Layout.Size <= 128);
+end;
+
+{ Every use is either an immediate invocation or a replacement by the
+  same factory. Reject implicit destinations, handlers, select arms,
+  copies, addresses and asynchronous calls. No application code can
+  observe a partial replacement, even when bounds checking fails. }
+function TOpt.SlotSites(S: PStmt; const N: string; T: LongInt;
+  var Maker: LongInt; var Sites: TStmtArray): Boolean;
+var i, idx: LongInt; a, d: PExpr; calls: TExprArray;
+begin
+  if S = nil then Exit(True);
+  Result := False;
+  if not (S^.Kind in [skBlock, skFor, skWhile, skIf, skAssign, skCall, skNew,
+    skInc, skDec, skHalt, skWrite, skWriteLn, skExit]) or SameId(S^.Name, N) or
+    (S^.Name = 'rt_dumplocs') or (NameUses(S^.E2, N) <> 0) then Exit;
+  for i := 0 to High(S^.Args) do if NameUses(S^.Args[i], N) <> 0 then Exit;
+  d := S^.Dest;
+  if NameUses(d, N) <> 0 then
+  begin
+    if (S^.Kind <> skAssign) or (d^.Kind <> ekIndex) or not Named(d^.L, N) or
+      (d^.L^.Typ <> T) or (d^.Typ <> FProg^.Types[T].Elem) or
+      not (d^.R^.Kind in [ekInt, ekVar]) or (d^.R^.Typ <> TyInteger) or
+      (S^.E = nil) or (S^.E^.Kind <> ekCall) or (NameUses(S^.E, N) <> 0) then Exit;
+    { The slot index is reused for each captured field. Only a
+      private variable or a literal is stable throughout the stores. }
+    if d^.R^.Kind = ekVar then
+      if FCur < 0 then
+      begin
+        if not MainOwned(d^.R^.Name) then Exit;
+      end
+      else if not PrivateInteger(d^.R) then Exit;
+    idx := FindProc(S^.E^.Name);
+    if (idx < 0) or ((Maker >= 0) and (Maker <> idx)) or
+      (Length(S^.E^.Args) <> Length(FProcs[idx].Params)) then Exit;
+    for i := 0 to High(S^.E^.Args) do
+    begin
+      a := S^.E^.Args[i];
+      if (a^.Kind = ekAddr) and FProcs[idx].Params[i].IsConst and
+        (FProcs[idx].Params[i].Typ = TyString) then a := a^.L;
+      if (a^.Typ <> FProcs[idx].Params[i].Typ) or
+        not ((a^.Kind in [ekInt, ekVar]) or
+          ((a^.Kind = ekIndex) and (a^.L^.Kind = ekVar) and (TypKind(a^.L^.Typ) = tykArray) and
+           (FProg^.Types[a^.L^.Typ].Elem = a^.Typ) and (a^.R^.Typ = TyInteger) and
+           (FProg^.Types[a^.L^.Typ].Lo = FProg^.Types[T].Lo) and
+           (FProg^.Types[a^.L^.Typ].Hi = FProg^.Types[T].Hi) and
+           (d^.R^.Kind = ekVar) and Named(a^.R, d^.R^.Name))) then Exit;
+    end;
+    Maker := idx;
+    SetLength(Sites, Length(Sites) + 1);
+    Sites[High(Sites)] := S;
+  end
+  else
+  begin
+    calls := nil;
+    if not CapturedCalls(S^.E, N, T, calls) then Exit;
+  end;
+  if not SlotSites(S^.ThenSt, N, T, Maker, Sites) or
+    not SlotSites(S^.ElseSt, N, T, Maker, Sites) or
+    not SlotSites(S^.Body, N, T, Maker, Sites) then Exit;
+  for i := 0 to High(S^.Stmts) do
+    if not SlotSites(S^.Stmts[i], N, T, Maker, Sites) then Exit;
+  Result := True;
+end;
+
+procedure TOpt.ClosureSlots(Body: PStmt; const Vars: TVarDeclArray);
+var
+  i, j, k, t, maker, rec, arr: LongInt;
+  slots, layout: TTypeDef;
+  sites: TStmtArray;
+  site, block, put: PStmt;
+  env, row, a, dest: PExpr;
+  n: string;
+begin
+  if (Body = nil) or (Body^.Kind <> skBlock) or FProg^.Debug or FProg^.CheckPtr or
+    (FMax <= 0) or FAnyAsm or FProg^.IsUnit then Exit;
+  if (FCur >= 0) and (FProcs[FCur].Boxing or (FProcs[FCur].Nest <> 0) or
+    (Length(FNested[FCur]) <> 0) or (Length(FProcs[FCur].Shared) <> 0)) then Exit;
+  for i := 0 to High(Vars) do if Vars[i].Alias then Exit;
+  for i := 0 to High(Vars) do
+  begin
+    t := Vars[i].Typ;
+    if (TypKind(t) <> tykArray) or (TypKind(FProg^.Types[t].Elem) <> tykProc) or
+      (Vars[i].Sym <> '') or Vars[i].Ext or Vars[i].Pub or (Vars[i].Init <> '') then Continue;
+    n := Vars[i].Name;
+    if (FCur < 0) and (not MainOwned(n) or (FProg^.InitBody <> nil) or
+      (FProg^.FiniBody <> nil)) then Continue;
+    slots := FProg^.Types[t];
+    if (slots.Hi < slots.Lo) or (slots.Size > 16384) then Continue;
+    maker := -1;
+    sites := nil;
+    if not SlotSites(Body, n, t, maker, sites) or
+      not SlotFactory(maker, slots.Elem, layout) then Continue;
+    if (slots.Hi - slots.Lo + 1) * (layout.Size + 16) > 32768 then Continue;
+    rec := Length(FProg^.Types);
+    arr := rec + 1;
+    SetLength(FProg^.Types, rec + 2);
+    FProg^.Types[rec] := layout;
+    FProg^.Types[arr].Kind := tykArray;
+    FProg^.Types[arr].Lo := slots.Lo;
+    FProg^.Types[arr].Hi := slots.Hi;
+    FProg^.Types[arr].Elem := rec;
+    FProg^.Types[arr].Size := (slots.Hi - slots.Lo + 1) * layout.Size;
+    Inc(FN);
+    env := Hidden('captures', arr);
+    FMayAddr[FCur + 1] := True;
+    if FCur < 0 then FProg^.MainSlots := [n, env^.Name];
+    for j := 0 to High(sites) do
+    begin
+      site := sites[j];
+      block := NewStmt(skBlock);
+      block^.Line := site^.Line;
+      dest := site^.Dest;
+      row := NewIndex(CloneE(env), CloneE(dest^.R), rec);
+      for k := 0 to High(layout.Fields) do
+      begin
+        a := site^.E^.Args[k];
+        if a^.Kind = ekAddr then a := a^.L;
+        put := AddStmt(block, NewStmt(skAssign));
+        put^.Line := site^.Line;
+        put^.Dest := NewField(CloneE(row), layout.Fields[k].Name,
+          layout.Fields[k].Typ, layout.Fields[k].Off);
+        put^.E := a;
+      end;
+      { A method value already constructs a code and environment pair.
+        Its second word here points to the typed slot, not an object. }
+      put := AddStmt(block, NewStmt(skAssign));
+      put^.Line := site^.Line;
+      put^.Dest := dest;
+      put^.E := NewMethPtr(NewAddr(row), ClosureBody(maker)^.Name, -1);
+      put^.E^.Typ := slots.Elem;
+      site^ := block^;
+    end;
+    Exit;
+  end;
+end;
+
+procedure TOpt.BatchRead(Body, Producer, Site: PStmt; Field: PExpr);
+var batch: PExpr; take, drop: PStmt;
+begin
+  Inc(FN);
+  batch := Hidden('lines', TyPointer);
+  take := NewStmt(skAssign);
+  take^.Dest := batch;
+  take^.E := NewCall(ProcSym('pasroutines', 'TakeLineBatch'), [], TyPointer);
+  site^.Kind := skAssign;
+  site^.Dest := field;
+  site^.E := NewCall(ProcSym('pasroutines', 'ReadInput'), [NewNil, CloneE(batch)], TyString);
+  BeforeOwnerSite(Producer, take);
+  drop := NewStmt(skCall);
+  drop^.Name := ProcSym('pasroutines', 'DropLineBatch');
+  drop^.Args := [CloneE(batch)];
+  AddStmt(Body, drop);
+end;
+
+{ P748. As in Go cmd/compile/internal/escape/escape.go (flowClosure),
+  an immutable capture can travel by value. For a table filled with one
+  closure body, later calls can also pass that value directly, like
+  directClosureCall in walk/closure.go. Keep the calls in place. Even a
+  consumer of a const string may observe or change unrelated state. }
+function TOpt.CapturedCalls(E: PExpr; const N: string; T: LongInt; var Calls: TExprArray): Boolean;
+begin
+  if NameUses(E, N) = 0 then Exit(True);
+  if E^.Kind = ekBin then
+    Exit(CapturedCalls(E^.L, N, T, Calls) and CapturedCalls(E^.R, N, T, Calls));
+  if E^.Kind = ekUn then Exit(CapturedCalls(E^.L, N, T, Calls));
+  if (E^.Kind <> ekMethod) or (E^.Off <> -4) or (Length(E^.Args) <> 0) or
+    (E^.Typ <> TyInteger) or (E^.L = nil) or (E^.L^.Kind <> ekIndex) or
+    not Named(E^.L^.L, N) or (E^.L^.L^.Typ <> T) or
+    (E^.L^.Typ <> FProg^.Types[T].Elem) or (NameUses(E^.L^.R, N) <> 0) then Exit(False);
+  SetLength(Calls, Length(Calls) + 1);
+  Calls[High(Calls)] := E;
+  Result := True;
+end;
+
+{ No assignment, return, address or publication of a routine value.
+  In particular a select may send one through an arm's own expression. }
+function TOpt.CapturedUses(S: PStmt; const N: string; T: LongInt; var Calls: TExprArray): Boolean;
+var i: SizeInt;
+begin
+  if S = nil then Exit(True);
+  if not (S^.Kind in [skAssign, skCall, skIf, skFor, skBlock, skWrite, skWriteLn]) or
+    SameId(S^.Name, N) or (S^.Name = 'rt_dumplocs') or
+    (NameUses(S^.Dest, N) + NameUses(S^.E2, N) <> 0) or
+    not CapturedCalls(S^.E, N, T, Calls) then Exit(False);
+  for i := 0 to High(S^.Args) do
+    if not CapturedCalls(S^.Args[i], N, T, Calls) then Exit(False);
+  if not CapturedUses(S^.ThenSt, N, T, Calls) or not CapturedUses(S^.ElseSt, N, T, Calls) or
+    not CapturedUses(S^.Body, N, T, Calls) then Exit(False);
+  for i := 0 to High(S^.Stmts) do
+    if not CapturedUses(S^.Stmts[i], N, T, Calls) then Exit(False);
+  Result := True;
+end;
+
+function TOpt.PinnedLine(E: PExpr; const Pin: string): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekDeref) and (E^.Typ = TyString) and Named(E^.L, Pin);
+end;
+
+function TOpt.LineObserver(Idx: LongInt): PExpr;
+var pr: TProc; e, arg: PExpr;
+begin
+  Result := nil;
+  pr := FProcs[Idx];
+  if not pr.IsAnon or pr.Boxing or (Length(pr.Pins) <> 1) or
+    (Length(pr.Params) <> 0) or (pr.RetTyp <> TyInteger) or not SameCpu(Idx) then Exit;
+  e := ClosureBody(Idx);
+  if (e = nil) or (e^.Kind <> ekCall) or (e^.Typ <> TyInteger) or
+    (Length(e^.Args) <> 1) then Exit;
+  arg := e^.Args[0];
+  if e^.Name <> 'rt_length' then
+  begin
+    if not LineFunction(e^.Name) then Exit;
+    if arg^.Kind = ekAddr then arg := arg^.L;
+  end;
+  if PinnedLine(arg, pr.Pins[0]) then Result := e;
+end;
+
+{ LowerForIn and PerIter have made the following sequence:
+    new(cell), copy in, load from the source array, body, copy back.
+  Eliminate these copies only for a private counter and a private
+  source array that nothing else uses. Its existing string slots become
+  the environment table. Their bounds must match the routine table's
+  exactly so that the original subscript and its check are preserved. }
+procedure TOpt.CapturedLines(Body: PStmt);
+var
+  i, j, child, t: LongInt;
+  lo, hi: Int64;
+  init, loop, pass, load, work, inputSite, put, step, back: PStmt;
+  observer, line, slot, saved, index, call, value: PExpr;
+  pin: string;
+  calls: TExprArray;
+  local: Boolean;
+begin
+  if FAnyAsm or (Body^.Kind <> skBlock) or (FProcs[FCur].Nest <> 0) or
+    (Length(FNested[FCur]) <> 1) or (Length(FProcs[FCur].Shared) <> 0) or
+    (Length(FProcs[FCur].Pins) <> 0) then Exit;
+  for j := 0 to High(FProcs[FCur].Locals) do
+    if FProcs[FCur].Locals[j].Alias then Exit;
+  child := FNested[FCur][0];
+  observer := LineObserver(child);
+  if observer = nil then Exit;
+  pin := FProcs[child].Pins[0];
+  for i := 1 to High(Body^.Stmts) do
+  begin
+    loop := Body^.Stmts[i];
+    if (loop = nil) or (loop^.Kind <> skBlock) or (Length(loop^.Stmts) <> 1) then Continue;
+    if (loop^.Stmts[0] = nil) or (loop^.Stmts[0]^.Kind <> skFor) then Continue;
+    loop := CountedPass(loop^.Stmts[0], lo, hi);
+    if (loop = nil) or (lo >= hi) then Continue;
+    pass := loop^.Body;
+    if (Length(pass^.Stmts) <> 4) or (pass^.Stmts[0] = nil) or
+      (pass^.Stmts[0]^.Kind <> skNew) or not Named(pass^.Stmts[0]^.Dest, pin) then Continue;
+    init := Body^.Stmts[i - 1];
+    if (init = nil) or (init^.Kind <> skAssign) or not PrivateInteger(init^.Dest) or
+      (init^.E = nil) or (init^.E^.Kind <> ekInt) or (init^.E^.Num <> lo) then Exit;
+    index := init^.Dest;
+    if (pass^.Stmts[1] = nil) or (pass^.Stmts[1]^.Kind <> skAssign) or
+      (pass^.Stmts[3] = nil) or (pass^.Stmts[3]^.Kind <> skAssign) then Exit;
+    line := pass^.Stmts[1]^.E;
+    back := pass^.Stmts[3];
+    if not StringLocal(line) or not PinnedLine(pass^.Stmts[1]^.Dest, pin) or
+      not Named(back^.Dest, line^.Name) or not PinnedLine(back^.E, pin) then Exit;
+    pass := pass^.Stmts[2];
+    if (pass = nil) or (pass^.Kind <> skBlock) or (Length(pass^.Stmts) <> 2) then Exit;
+    load := pass^.Stmts[0];
+    work := pass^.Stmts[1];
+    if (load = nil) or (load^.Kind <> skAssign) or (load^.E = nil) or not PinnedLine(load^.Dest, pin) or
+      (work = nil) or (work^.Kind <> skBlock) or (Length(work^.Stmts) <> 3) then Exit;
+    slot := load^.E;
+    if (slot^.Kind <> ekIndex) or not Named(slot^.R, loop^.Name) or
+      not PrivateArray(slot^.L, True) then Exit;
+    t := slot^.L^.Typ;
+    if (FProg^.Types[t].Lo <> lo) or (FProg^.Types[t].Hi <> hi) then Exit;
+    inputSite := work^.Stmts[0];
+    put := work^.Stmts[1];
+    step := work^.Stmts[2];
+    if (inputSite = nil) or (inputSite^.Kind <> skReadLn) or (inputSite^.E = nil) or
+      (inputSite^.E^.Kind <> ekAddr) or not PinnedLine(inputSite^.E^.L, pin) or
+      (put = nil) or (put^.Kind <> skAssign) or (put^.Dest = nil) or
+      (put^.Dest^.Kind <> ekIndex) or not Named(put^.Dest^.R, index^.Name) or
+      (put^.Dest^.R^.Typ <> TyInteger) or (put^.E = nil) or
+      (put^.E^.Kind <> ekProcPtr) or (put^.E^.Name <> FProcs[child].Sym) or
+      (step = nil) or (step^.Kind <> skInc) or not Named(step^.Dest, index^.Name) or
+      (step^.Dest^.Typ <> TyInteger) or (step^.E = nil) or (step^.E^.Kind <> ekInt) or (step^.E^.Num <> 1) then Exit;
+    saved := put^.Dest^.L;
+    t := saved^.Typ;
+    if (saved^.Kind <> ekVar) or (TypKind(t) <> tykArray) or
+      (TypKind(FProg^.Types[t].Elem) <> tykProc) or (put^.Dest^.Typ <> FProg^.Types[t].Elem) or
+      (FProg^.Types[t].Lo <> lo) or (FProg^.Types[t].Hi <> hi) or
+      SameId(saved^.Name, 'result') or SameId(saved^.Name, FProcs[FCur].Name) then Exit;
+    local := False;
+    for j := 0 to High(FProcs[FCur].Locals) do
+      if SameId(FProcs[FCur].Locals[j].Name, saved^.Name) and
+        (FProcs[FCur].Locals[j].Typ = t) and (FProcs[FCur].Locals[j].Sym = '') and
+        not FProcs[FCur].Locals[j].Alias and (FProcs[FCur].Locals[j].Init = '') then local := True;
+    if not local then Exit;
+
+    { Every call follows a complete fill. No alternate route may
+      observe an uninitialized slot, the original seed or the copy back. }
+    calls := nil;
+    for j := 0 to High(Body^.Stmts) do
+      if j <> i then
+      begin
+        if NamesS(Body^.Stmts[j], slot^.L^.Name) or NamesS(Body^.Stmts[j], line^.Name) or
+          not CapturedUses(Body^.Stmts[j], saved^.Name, t, calls) then Exit;
+        if (j < i) and (Length(calls) <> 0) then Exit;
+      end;
+    if Length(calls) = 0 then Exit;
+    for j := 0 to High(calls) do
+    begin
+      call := CloneE(observer);
+      value := NewIndex(CloneE(slot^.L), calls[j]^.L^.R, TyString);
+      if call^.Args[0]^.Kind = ekAddr then call^.Args[0]^.L := value
+      else call^.Args[0] := value;
+      calls[j]^ := call^;
+    end;
+    loop^.Body := NewStmt(skBlock);
+    AddStmt(loop^.Body, inputSite);
+    AddStmt(loop^.Body, step);
+    BatchRead(Body, Body^.Stmts[i], inputSite, slot);
+    FProg^.Procs[FCur].Boxing := False;
+    Exit;
+  end;
+end;
+
 { P868. Rust drops a local array of Strings at the end of its scope.
   Reuse backing storage across invocations only after proving the whole
   lifetime ends here. An exceptional exit drops the hidden GC root and
@@ -4080,8 +4486,8 @@ procedure TOpt.ScopeReads(Body: PStmt);
 var
   i, j, t: LongInt;
   lo, hi: Int64;
-  loop, site, take, drop: PStmt;
-  field, rows, batch: PExpr;
+  loop, site: PStmt;
+  field, rows: PExpr;
 begin
   if (Body^.Kind <> skBlock) or (FProcs[FCur].Nest <> 0) or
     (Length(FNested[FCur]) <> 0) or (Length(FProcs[FCur].Shared) <> 0) or
@@ -4113,19 +4519,7 @@ begin
         not FProcs[FCur].Locals[j].Alias and (FProcs[FCur].Locals[j].Init = '') and
         PrivateLines(Body, site, field, rows^.Name) then
       begin
-        Inc(FN);
-        batch := Hidden('lines', TyPointer);
-        take := NewStmt(skAssign);
-        take^.Dest := batch;
-        take^.E := NewCall(ProcSym('pasroutines', 'TakeLineBatch'), [], TyPointer);
-        site^.Kind := skAssign;
-        site^.Dest := field;
-        site^.E := NewCall(ProcSym('pasroutines', 'ReadInput'), [NewNil, CloneE(batch)], TyString);
-        BeforeOwnerSite(Body^.Stmts[i], take);
-        drop := NewStmt(skCall);
-        drop^.Name := ProcSym('pasroutines', 'DropLineBatch');
-        drop^.Args := [CloneE(batch)];
-        AddStmt(Body, drop);
+        BatchRead(Body, Body^.Stmts[i], site, field);
         Exit;
       end;
   end;
@@ -4772,12 +5166,15 @@ begin
   FProcNamed := FReach;
   FReach := nil;
   FindRowIdentities;
+  FCur := -1;
+  ClosureSlots(Prog.Body, Prog.Vars);
   for i := 0 to High(Prog.Procs) do
     if (not Prog.Procs[i].IsExt) and (Prog.Procs[i].Body <> nil) then
     begin
       FCur := LongInt(i);
       if not Prog.Debug then
       begin
+        ClosureSlots(Prog.Procs[i].Body, Prog.Procs[i].Locals);
         ReuseCopies(Prog.Procs[i].Body);
         if not Prog.CheckPtr then ScopeCopies(Prog.Procs[i].Body);
       end;
@@ -4843,6 +5240,13 @@ begin
     Prog.InitBody := FoldStmt(Prog.InitBody);
     Prog.FiniBody := FoldStmt(Prog.FiniBody);
   end;
+  if not Prog.Debug and not Prog.CheckPtr and (FMax > 0) then
+    for i := 0 to High(Prog.Procs) do
+      if Prog.Procs[i].Boxing and (Prog.Procs[i].Body <> nil) then
+      begin
+        FCur := LongInt(i);
+        CapturedLines(Prog.Procs[i].Body);
+      end;
   { P400: a call out of the rest of its statement, in the routines a
     region may keep in registers }
   if not Prog.Debug then

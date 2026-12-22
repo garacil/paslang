@@ -1,0 +1,137 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gccapturedlines;
+uses pasheap;
+
+type
+  TGet = function: Integer;
+  TLines = array[2..5] of string;
+  TCalls = array[2..5] of TGet;
+var
+  bias, sum: Integer;
+  kept: TGet;
+  sink: chan of string;
+  done: waitgroup;
+
+function Value(const S: string): Integer;
+begin
+  Result := bias + Length(S);
+  if Length(S) > 0 then Result := Result + Ord(S[1]) + Ord(S[Length(S)]);
+end;
+
+procedure Grow(Depth: Integer);
+var bytes: array[0..1023] of Byte;
+begin
+  bytes[Depth] := Byte(Depth);
+  if Depth = 0 then GcCollect else Grow(Depth - 1);
+  if bytes[Depth] <> Depth then Halt(1);
+end;
+
+{ A complete fill, then reads in a different order. Observe bias at
+  the time of each call. Grow the stack and collect between passes. }
+procedure PrivateTable(var Total: Integer);
+var source: TLines; table: TCalls; text: string; i: Integer;
+begin
+  i := 2;
+  for text in source do
+  begin
+    ReadLn(text);
+    table[i] := function: Integer begin Result := Value(text) end;
+    Inc(i);
+  end;
+  Grow(18);
+  bias := i;
+  for i := 5 downto 2 do
+    Total := (Total * 31 + table[i]()) and $7fffffff;
+  bias := 29;
+  Total := Total + table[2]() + table[5]();
+end;
+
+{ A published closure can keep its line through later calls. }
+procedure Escapes;
+var source: TLines; table: TCalls; text: string; i: Integer;
+begin
+  i := 2;
+  for text in source do
+  begin
+    ReadLn(text);
+    table[i] := function: Integer begin Result := Value(text) end;
+    Inc(i);
+  end;
+  kept := table[2];
+  sum := table[5]();
+end;
+
+{ The captured variable is shared with the rest of the iteration. }
+procedure Changed;
+var source: TLines; table: TCalls; text: string; i: Integer;
+begin
+  i := 2;
+  for text in source do
+  begin
+    ReadLn(text);
+    table[i] := function: Integer begin Result := Value(text) end;
+    text := '!';
+    Inc(i);
+  end;
+  sum := sum + table[3]();
+end;
+
+{ A select in either scope can publish a value. }
+function SendLine(const S: string): Integer;
+begin
+  select
+    Send(sink, S): Result := Length(S);
+  end;
+end;
+
+procedure ViaCall;
+var source: TLines; table: TCalls; text: string; i: Integer;
+begin
+  i := 2;
+  for text in source do
+  begin
+    ReadLn(text);
+    table[i] := function: Integer begin Result := SendLine(text) end;
+    Inc(i);
+  end;
+  sum := sum + table[3]();
+end;
+
+procedure ViaArm;
+var source: TLines; table: TCalls; text: string; i: Integer;
+begin
+  i := 2;
+  for text in source do
+  begin
+    ReadLn(text);
+    table[i] := function: Integer begin Result := Value(text) end;
+    Inc(i);
+  end;
+  select
+    Send(sink, text): sum := sum + table[4]();
+  end;
+end;
+
+procedure Worker;
+begin
+  Escapes;
+  Changed;
+  ViaCall;
+  ViaArm;
+  PrivateTable(sum);
+  PrivateTable(sum);
+  GcCollect;
+  WriteLn(sum, ' ', kept());
+  WriteLn(Recv(sink));
+  WriteLn(Recv(sink));
+  done.Done;
+end;
+
+begin
+  GcProbeAuditMajors;
+  sink := MakeChan(2);
+  done.Add(1);
+  pas Worker;
+  done.Wait;
+end.

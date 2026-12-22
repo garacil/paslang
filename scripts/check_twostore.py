@@ -3,24 +3,17 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # paslang is free software under the GNU General Public License,
 # version 3 or (at your option) any later version; see the file COPYING.
-"""A value goes to its place without the stack (P330), read in the
-assembly paslangc wrote for testdata/twostore.paslang, amd64 or with
---arm arm64: FillFns stores routine values and strings into elements
-with nothing pushed for them (amd64: the words from r11 and r10, into
-the element's own operand since P329; arm64: one stp of x8 and x27, its
-offset the field's or the frame's), and FillRecs stores interfaces,
-routine values, strings and method values so too (amd64 its slices from
-r11, r10 and r9; arm64 keeps a slice's three words on the stack).
+"""Check the stores in testdata/twostore.paslang on both targets.
 
-Since P698 a store into a place the collector tracks (an element, a
-field, a global, what a pointer points to) is a call of the collector's
-routine for that store, which must hear of it: pasheap's GcProbeMoveValue
-for a value of two words, GcProbeStringAssign and its Move and Take, and
-GcProbeSliceAssign. Such a call counts here beside the store from
-registers, which is left for the places nothing tracks; the old form,
-the value's words pushed and popped around its place, is still refused.
-The store from registers comes back to tracked places when the store's
-test is compiled into it (docs/GC.md 3.4, open).
+FillFns and FillRecs assign routine values, methods and interfaces
+to tracked places. Require one pointer store for each such pair
+(P748). Strings and slices use the collector's own routines. An
+untracked pair can still go directly from r11 and r10 or x8 and x27
+to the destination (P330). Refuse pushes of the pair around the
+simple address expressions in these two routines.
+
+The executable also checks Compared. Its index contains a hidden
+call, so a saved value must survive the comparison.
 """
 
 import re
@@ -29,7 +22,8 @@ import sys
 
 # a tracked store of a value of two or three words (P698)
 TRACKED = re.compile(r"^  (call|bl) p_f[.]7_pasheap\d+_gcprobe"
-                     r"(movevalue|stringassign|stringmove|stringtake|sliceassign)$")
+                     r"(stringassign|stringmove|stringtake|sliceassign)$")
+POINTER = re.compile(r"^  (call|bl) rt_gcstorep$")
 
 
 def body(lines, name):
@@ -38,7 +32,7 @@ def body(lines, name):
         if l == name + ":":
             on = True
             continue
-        if on and re.match(r"^\.set \.Lfr", l):
+        if on and (l.strip() == ".cfi_endproc" or re.match(r"^\.set \.Lfr", l)):
             break
         if on and not re.match(r"^\s*\.(loc|cfi)", l) and not l.startswith(".LL"):
             out.append(l)
@@ -65,14 +59,17 @@ def main():
         raise SystemExit("usage: check_twostore.py file.s [--arm]")
     lines = open(args[0]).read().splitlines()
     bad = []
-    for name, want in (("p_f.0_7_fillfns", 2), ("p_f.0_8_fillrecs", 7)):
+    for name, want, pairs in (("p_f.0_7_fillfns", 2, 1), ("p_f.0_8_fillrecs", 12, 7)):
         b = body(lines, name)
         if arm:
             kept = sum(1 for l in b if re.match(r"^  stp x8, x27, \[(x\d+|sp)(, #-?\d+)?\]$", l))
         else:
             kept = sum(1 for i, l in enumerate(b) if i + 1 < len(b) and
                        next8(l, b[i + 1]))
-        tracked = sum(1 for l in b if TRACKED.match(l))
+        pointers = sum(1 for l in b if POINTER.match(l))
+        if pointers != pairs or any("gcprobemove" in l for l in b):
+            bad.append(f"{name}: expected {pairs} pointer stores and no block copy, got {pointers}")
+        tracked = pointers + sum(1 for l in b if TRACKED.match(l))
         if kept + tracked < want:
             bad.append(f"{name}: {kept} two-word stores from registers and {tracked} through the "
                        f"collector, {want} at least")
