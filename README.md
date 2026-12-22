@@ -160,11 +160,12 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **52 of the 57 rows** below.
+Paslang recorded the lowest median in **53 of the 57 rows** below.
 The two tables cover selected workloads and include four memory measurements.
-Two rows measure the same embedded text checksum. Paslang finished the
-whole process first in both series. The loop alone was effectively tied
-with Rust.
+Two rows time the same embedded text checksum. Paslang led both
+the loop and the whole process in both series. The loop fell from
+38.883 to **13.428 ms**. Rust led the two 4 KiB reads, the optional C
+call and the SQLite queries.
 
 Creating [eight million closures in 64 slots](scripts/bench/gc/README.md#retained-closures-on-the-ryzen-9-5950x-p748)
 took **33.565 ms**, down from 567.200 ms. Paslang took **65.5% less
@@ -334,8 +335,8 @@ differed by 0.25% and their interquartile ranges overlapped.
 | Optional C call, compare 16 bytes (P823a), ns/call | 9.348 | 70.913 | **3.013** |
 | Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | **773.729** |
 | Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | **15.407** |
-| Embedded text checksum, 125 KiB × 256, loop (P851), ms | 38.868 | 39.222 | **38.863** |
-| Embedded text checksum, 125 KiB × 256, whole process (P851), ms | **40.360** | 41.327 | 40.697 |
+| Embedded text checksum, 125 KiB × 256, loop (P872), ms | **13.428** | 39.234 | 38.883 |
+| Embedded text checksum, 125 KiB × 256, whole process (P872), ms | **15.058** | 41.628 | 40.990 |
 
 Lower is better. Where a test ran in multiple series, the table shows
 the first series of the named milestone. The array, closure, stack
@@ -344,14 +345,15 @@ exit. The dispatch used 100 µs bodies, a 200 µs pause and a 1,500 µs
 spin budget. Dispatch overhead subtracts the duration of one body.
 THP stands for transparent huge pages.
 
-The [embedded text test](scripts/bench/includetext/README.md) reads
-32,768,000 bytes. Rust led the loop by 5.3 µs in the first series.
-Paslang led by 1.0 µs in the second. The middle halves overlap.
+The [embedded text test](scripts/bench/includetext/README.md) processes
+32,768,000 bytes. After the low byte of the accumulator repeats,
+Paslang runs four passes together and combines their results in order.
+The reverse series took **13.420 ms** for the loop against 39.224 ms in Go
+and 38.872 ms in Rust.
 
 The whole-process row includes the Python driver's cost of starting
-the program, collecting its output and waiting for exit. In the repeat
-Paslang took **40.372 ms**, Rust 40.668 ms and Go 41.295 ms. A program
-that runs only its main routine now avoids starting a monitor thread.
+the program, collecting its output and waiting for exit. In the reverse
+series Paslang took **15.030 ms**, Go 41.571 ms and Rust 40.949 ms.
 
 [More results, measurement methods, source revisions, quartiles and CSV data](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X)
 

@@ -141,6 +141,78 @@ const
     collector or for another routine (§19). }
   StrMaxBytes = 65536;
 
+{ P872. Fold the same immutable byte range repeatedly. Like sum64a.Write
+  in Go hash/fnv/fnv.go, each step XORs one byte before multiplying.
+  For two seeds with the same low byte, XOR changes both by the same
+  amount. Their difference after n steps is the original difference
+  times Factor^n modulo 2^64. Thus a pass can start with just its low
+  byte and receive the high part of its seed after the pass.
+
+  An odd factor permutes the 256 low bytes. Record their actual orbit
+  during the first passes. Once it repeats, run four passes together
+  and resolve their incoming high parts in order. Each lane consumes
+  the whole range. No input-dependent state survives this invocation. }
+function FoldFourPasses(data: PByte; n, Factor, scale, a, b, c, d: Integer): Integer;
+var i, x: Integer;
+begin
+  for i := 0 to n - 1 do
+  begin
+    x := Integer(data[i]);
+    a := (a xor x) * Factor;
+    b := (b xor x) * Factor;
+    c := (c xor x) * Factor;
+    d := (d xor x) * Factor;
+  end;
+  b := b + (a and -256) * scale;
+  c := c + (b and -256) * scale;
+  Result := d + (c and -256) * scale;
+end;
+
+function RepeatByteFold(S: string; First, Last, Count, H, Factor: Integer): Integer;
+var
+  data: PByte;
+  seeds: array[0..255] of Byte;
+  period, phase, i, b, c, d, scale, powN, n: Integer;
+begin
+  data := PByte(Pointer(S)) + (First - 1);
+  period := 0;
+  repeat
+    seeds[period] := Byte(H);
+    Inc(period);
+    for i := 0 to Last - First do
+      H := (H xor Integer(data[i])) * Factor;
+    Dec(Count);
+    if Count = 0 then Exit(H);
+  until Byte(H) = seeds[0];
+
+  scale := 1;
+  powN := Factor;
+  n := Last - First + 1;
+  while n > 0 do
+  begin
+    if Odd(n) then scale := scale * powN;
+    powN := powN * powN;
+    n := n shr 1;
+  end;
+  phase := 0;
+  while Count >= 4 do
+  begin
+    b := seeds[(phase + 1) mod period];
+    c := seeds[(phase + 2) mod period];
+    d := seeds[(phase + 3) mod period];
+    phase := (phase + 4) mod period;
+    H := FoldFourPasses(data, Last - First + 1, Factor, scale, H, b, c, d);
+    Dec(Count, 4);
+  end;
+  while Count > 0 do
+  begin
+    for i := 0 to Last - First do
+      H := (H xor Integer(data[i])) * Factor;
+    Dec(Count);
+  end;
+  Result := H;
+end;
+
 { ---- IndexByte ---- }
 
 { The place of byte C in P[0..N-1] from 0, -1 when it is not there: the

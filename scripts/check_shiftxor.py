@@ -209,10 +209,80 @@ def check_bytes(image, runner, env, a64):
             raise ValueError(f'{image}: wrong byte fold selection for {name}')
 
 
+def repeated(folder, compiler, native, arm, qemu, env):
+    # Different starts, odd and even multipliers, full and partial groups,
+    # low-byte cycles, and a loop that must still fault on its first byte.
+    text = ''.join(chr(65 + (j * 17 + j // 9) % 26) for j in range(1111))
+    program = [f"program folds; const Data = '{text}';"]
+    calls, expected, selected = [], [], []
+    cases = [(1, 32, 257, 1), (2, 33, 261, -11), (4, 97, 259, 257),
+             (8, 1024, 260, 16777619), (16, 1025, 263, 1099511628211),
+             (32, len(text), 519, 3), (3, 73, 7, 17), (1, 31, 20, 7),
+             (7, 81, 19, 22), (1, 98, 17, 0), (1, 111, 21, 31)]
+    for j, (first, last, count, factor) in enumerate(cases):
+        name = f'case{j}'
+        bound = 'Length(Data)' if last == len(text) else str(last)
+        arg = 'var h' if j == len(cases) - 1 else 'h'
+        program.append(f"""procedure {name}({arg}: Integer);
+var i, pass: Integer;
+begin
+  for pass := 3 to {count + 2} do
+    for i := {first} to {bound} do
+      h := (h xor Ord(Data[i])) * ({factor});
+  WriteLn(h, ' ', i, ' ', pass);
+end;""")
+        calls.append(f'h := -999; {name}(h);')
+        value = -999
+        for _ in range(count):
+            for byte in text[first - 1:last].encode():
+                value = ((value ^ byte) * factor) & MASK
+        if value >> 63:
+            value -= 1 << 64
+        expected.append(f'{value} {last} {count + 2}')
+        selected.append((name, j < 6))
+    program.append("""procedure Fault;
+var i, pass, h: Integer;
+begin
+  h := 3;
+  for pass := 1 to 21 do
+    for i := 0 to 70 do
+      h := (h xor Ord(Data[i])) * 13;
+  WriteLn(h);
+end;
+var h: Integer;
+begin
+  if ParamCount > 0 then Fault;""")
+    program.extend(calls + ['end.'])
+    source = folder / 'folds.paslang'
+    source.write_text('\n'.join(program) + '\n')
+    for target, cpu in [('amd64', 'base'), ('amd64', 'native'),
+                        ('arm64', 'base'), ('arm64', 'max')]:
+        a64 = target == 'arm64'
+        runner = [qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if a64 else []
+        image = folder / f'{target}-{cpu}-passes'
+        subprocess.run([compiler, '-target', target, '-cpu', cpu, '-inline', '0',
+                        '-Fu', arm if a64 else native, '-o', image, source], check=True)
+        actual = subprocess.check_output([*runner, image], env=env, timeout=30, text=True)
+        if actual.splitlines() != expected:
+            raise ValueError(f'{image}: incorrect repeated fold or final counter\n{actual}')
+        bad = subprocess.run([*runner, image, 'bounds'], env=env, timeout=30,
+                             capture_output=True, text=True)
+        if bad.returncode != 1 or 'index 0 out of range' not in bad.stderr:
+            raise ValueError(f'{image}: incorrect repeated fold failure {bad.stderr}')
+        asm = image.with_suffix('.s').read_text()
+        for name, enabled in selected + [('fault', False)]:
+            label = f'p_f.0_{len(name)}_{name}:'
+            body = asm.split(label, 1)[1].split('.cfi_endproc', 1)[0]
+            if ('p_f.6_passtr14_repeatbytefold' in body) != enabled:
+                raise ValueError(f'{image}: wrong repeated fold selection for {name}')
+    print('ok repeated byte folds, counters and checked fallback on amd64 and arm64')
+
+
 def check(compiler, native, arm, qemu):
     folder = native / 'shiftxor-tests'
     folder.mkdir(exist_ok=True)
     env = dict(os.environ, PASLANG_MAXPROCS='1')
+    repeated(folder, compiler, native, arm, qemu, env)
     for step in (1, 2, 3, 4, 5, 63, 'bytes'):
         source = folder / f'fold{step}.paslang'
         if step == 'bytes':

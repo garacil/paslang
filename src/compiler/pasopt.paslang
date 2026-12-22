@@ -152,6 +152,7 @@ type
     function InlineS(S: PStmt): PStmt;
     function CountedPass(S: PStmt; out Lo, Hi: Int64; SingleBody: TStmtKind = skBlock): PStmt;
     function PrivateInteger(E: PExpr): Boolean;
+    function RepeatedBytes(S: PStmt): PStmt;
     function LineConsumer(S: PStmt; const N: string): Boolean;
     function LineFunction(const Sym: string): Boolean;
     function CapturedCalls(E: PExpr; const N: string; T: LongInt; var Calls: TExprArray): Boolean;
@@ -860,6 +861,7 @@ begin
       Exit;
     end;
   end;
+  if S^.Kind = skFor then Exit(RepeatedBytes(S));
   if (S^.Kind = skIf) and (S^.E <> nil) and (S^.E^.Kind = ekInt) then
   begin
     if S^.E^.Num = 0 then
@@ -3430,6 +3432,71 @@ begin
       Exit((FProcs[FCur].Locals[i].Typ = TyInteger) and
         not FProcs[FCur].Locals[i].Alias and not Reached(E^.Name));
   Result := False;
+end;
+
+{ P872. Only collapse a rectangular nest with two private counters,
+  one private word and a proven range of immutable bytes. The inner
+  limit may be the temporary of HoistLimit once Length has folded.
+  Preserve the final counter stores as in NoBodyFor. }
+function TOpt.RepeatedBytes(S: PStmt): PStmt;
+var
+  inner, put, st: PStmt;
+  product, mix, elem, acc, outerCtr, innerCtr: PExpr;
+  first, last, count, lo, hi: Int64;
+  j: SizeInt;
+begin
+  Result := S;
+  if (FCur < 0) or FProg^.Debug or FProg^.CheckPtr or FAnyAsm or
+    FProcs[FCur].Boxing or (Length(FNested[FCur]) <> 0) or S^.Down or
+    (S^.E^.Kind <> ekInt) or (S^.E2^.Kind <> ekInt) then Exit;
+  lo := S^.E^.Num;
+  hi := S^.E2^.Num;
+  if (hi < lo) or (hi - lo < 7) or (hi - lo = High(Int64)) then Exit;
+  count := hi - lo + 1;
+  inner := CountedPass(S^.Body, first, last, skAssign);
+  if (inner = nil) or (first < 1) or (last < first) or (last - first < 31) then Exit;
+  if S^.Body^.Kind = skBlock then
+    if (Copy(inner^.E2^.Name, 1, 7) <> 'for.lim') or
+      (S^.Body^.Stmts[0]^.E^.Kind <> ekInt) then Exit;
+  put := inner^.Body;
+  if (put^.Kind = skBlock) and (Length(put^.Stmts) = 1) then put := put^.Stmts[0];
+  if (put = nil) or (put^.Kind <> skAssign) or (put^.Track <> '') then Exit;
+  acc := put^.Dest;
+  product := put^.E;
+  if (product = nil) or (product^.Kind <> ekBin) or (product^.Bin <> boMul) or
+    (product^.Typ <> TyInteger) or (product^.R^.Kind <> ekInt) or
+    not Odd(product^.R^.Num) or not PrivateInteger(acc) then Exit;
+  mix := product^.L;
+  if (mix^.Kind <> ekBin) or (mix^.Bin <> boXor) or (mix^.Typ <> TyInteger) or
+    not Named(mix^.L, acc^.Name) or (mix^.L^.Typ <> TyInteger) then Exit;
+  elem := mix^.R;
+  if (elem^.Kind = ekUn) and (elem^.Un = uoConv) and (elem^.Typ = TyInteger) then
+    elem := elem^.L;
+  if (elem^.Kind <> ekIndex) or (elem^.L^.Kind <> ekStr) or
+    (elem^.L^.Typ <> TyString) or (last > Length(elem^.L^.Txt)) or
+    not Named(elem^.R, inner^.Name) or (elem^.R^.Typ <> TyInteger) then Exit;
+  outerCtr := NewVar(S^.Name, TyInteger);
+  innerCtr := elem^.R;
+  if not PrivateInteger(outerCtr) or not PrivateInteger(innerCtr) or
+    Named(acc, S^.Name) or Named(acc, inner^.Name) or Named(innerCtr, S^.Name) then Exit;
+  for j := 0 to High(FProcs[FCur].Locals) do
+    if FProcs[FCur].Locals[j].Alias then Exit;
+
+  Result := NewStmt(skBlock);
+  Result^.Line := S^.Line;
+  st := AddStmt(Result, NewStmt(skAssign));
+  st^.Line := put^.Line;
+  st^.Dest := acc;
+  st^.E := NewCall(ProcSym('passtr', 'RepeatByteFold'),
+    [elem^.L, NewInt(first), NewInt(last), NewInt(count), mix^.L, product^.R], TyInteger);
+  st := AddStmt(Result, NewStmt(skAssign));
+  st^.Line := inner^.Line;
+  st^.Dest := innerCtr;
+  st^.E := NewInt(last);
+  st := AddStmt(Result, NewStmt(skAssign));
+  st^.Line := S^.Line;
+  st^.Dest := outerCtr;
+  st^.E := NewInt(hi);
 end;
 
 function TOpt.PrivateArray(E: PExpr; Fixed: Boolean; AllowReached: Boolean): Boolean;
