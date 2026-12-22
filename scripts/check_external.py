@@ -69,6 +69,19 @@ def check(compiler, units, qemu, arch, directory):
         control = build('testdata/hello.paslang', 'control')
         verify_elf(control)
         assert execute(control, 1) == 'hello world\n'
+        # Sample M0 before spawning. Vary the size of the initial stack
+        # and exercise both direct calls and the checked wrapper.
+        stack = directory / 'stack.paslang'
+        stack.write_text("program stacktest; function callOffset: Int32; cdecl; "
+                         "external 'libfixture.so'; begin WriteLn(callOffset()) end.\n")
+        for flags in ([], ['-checkptr']):
+            probe = build(stack, 'callstack', *flags)
+            for size in (0, 1536, 4095):
+                offset, final = execute(probe, 1, 'x' * size).splitlines()
+                assert final == 'C finalization'
+                assert int(offset) % 16 == 0, (arch, cpu, flags, offset)
+                if arch == 'amd64':
+                    assert int(offset) == 3200, (arch, cpu, flags, offset)
         # Neither the source of the unit nor a local declaration is required.
         indirect = directory / 'indirect.paslang'
         indirect.write_text("program indirect; uses externalunit; begin "
@@ -140,6 +153,9 @@ def check(compiler, units, qemu, arch, directory):
         for image in (short, build('scripts/bench/external/optional/lookup.paslang', 'lookup')):
             main = image.with_suffix('.s').read_text().split('pas_main:', 1)[1]
             assert 'pcfold.' in main.split('.cfi_endproc', 1)[0], (arch, cpu, image)
+            adapter = main.split('.pushsection .text.pcfold.', 1)[1].split('.popsection', 1)[0]
+            align = 6 if arch == 'amd64' else 5
+            assert f'.p2align {align}\n' in adapter, (arch, cpu, image)
         work = query.with_suffix('.s').read_text().split('p_f.0_4_work:', 1)[1]
         assert work.split('.cfi_endproc', 1)[0].count('rt_ccall') == 6, (arch, cpu)
         for args, count in ((['one'], 1), ([], 1000000)):

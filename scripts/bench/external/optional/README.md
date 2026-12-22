@@ -27,8 +27,8 @@ target (set RUST_ARM if needed), and a target sysroot. Run those
 binaries for correctness only under QEMU. The external test in the
 main suite separately removes a fixture from the loader search path.
 
-See the [two balanced series](../README.md#fixed-signature-calls-on-the-ryzen-9-5950x-p849)
-and [raw samples](../p849.csv) for the updated comparison. The script
-above retains the original 16-round rotation. For the balanced design,
+See the [two balanced series](../README.md#full-sqlite-queries-on-the-ryzen-9-5950x-p873)
+and [raw samples](../p873.csv) for the updated comparison. The script
+above retains the original 16-round rotation. For the optional call,
 run all 24 permutations of the four clients and reverse each order
 for the second series, with two warm-ups per client before each series.

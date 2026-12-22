@@ -160,14 +160,16 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **54 of the 57 rows** below.
+Paslang recorded the lowest median in **55 of the 57 rows** below.
 The two tables cover selected workloads and include four memory measurements.
 Two rows time the same embedded text checksum. Paslang led both
 the loop and the whole process in both series. The loop fell from
-38.883 to **13.428 ms**. The [optional C call](scripts/bench/external/README.md#fixed-signature-calls-on-the-ryzen-9-5950x-p849)
-took **2.835 ns** against 3.026 ns in Rust and 70.722 ns in Go.
-Rust led the two 4 KiB reads and the 256 SQLite queries. The SQLite
-medians differed by 0.028 ms with overlapping quartiles.
+38.883 to **13.428 ms**. The [optional C call](scripts/bench/external/README.md#full-sqlite-queries-on-the-ryzen-9-5950x-p873)
+took **2.836 ns** against 3.022 ns in Rust and 70.409 ns in Go.
+The [256 SQLite queries](scripts/bench/external/README.md#full-sqlite-queries-on-the-ryzen-9-5950x-p873)
+took **89.861 ms** in Paslang, 90.771 ms in Rust and 91.801 ms in Go.
+Paslang led both series with overlapping quartiles against Rust.
+Rust led the two 4 KiB reads.
 
 Creating [eight million closures in 64 slots](scripts/bench/gc/README.md#retained-closures-on-the-ryzen-9-5950x-p748)
 took **33.565 ms**, down from 567.200 ms. Paslang took **65.5% less
@@ -331,10 +333,10 @@ differed by 0.25% and their interquartile ranges overlapped.
 | 4,096 long lines from a regular file, 64 fields per batch (P868), KiB | **1,692** | 8,308 | 3,826 |
 | Same 4,096 long lines through a pipe, 64 fields per batch (P868), ms | **8.437** | 31.848 | 16.502 |
 | Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
-| 256 in-memory SQLite queries (P849), ms | 90.814 | 91.955 | **90.786** |
+| 256 in-memory SQLite queries (P873), ms | **89.861** | 91.801 | 90.771 |
 | Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
 | Dispatch overhead through return (P859b), µs | **0.972** | 61.143 | 1.332 |
-| Optional C call, compare 16 bytes (P849), ns/call | **2.835** | 70.722 | 3.026 |
+| Optional C call, compare 16 bytes (P873), ns/call | **2.836** | 70.409 | 3.022 |
 | Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | **773.729** |
 | Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | **15.407** |
 | Embedded text checksum, 125 KiB × 256, loop (P872), ms | **13.428** | 39.234 | 38.883 |

@@ -54,6 +54,81 @@ variadic functions that this workload does not use.
 )
 ```
 
+## Full SQLite queries on the Ryzen 9 5950X (P873)
+
+On December 22, 2026, the three original clients above ran the same
+256 queries on CPU 4 with boost off, one process at a time. Paslang
+and Go each used one scheduler processor. The SQLite builds used x86-64-v3
+on native amd64 with glibc 2.44 and the same SQLite 3.55.0 shared
+library. Each batch returned 537165696. The memcmp tests used native
+tuning for Paslang and Rust. Rust 1.100.1 used `-O` and Go 1.27.5
+used v3 with cgo throughout. QEMU checked the arm64 results.
+
+Medians are in series order. The memcmp control requires the import.
+
+| Median | Paslang | Go | Rust | Control |
+| --- | ---: | ---: | ---: | ---: |
+| 256 SQLite queries, ms | 89.861 / 90.138 | 91.801 / 91.869 | 90.771 / 90.802 | 90.871 / 90.794 |
+| Autocommit, ns/call | 9.325 / 9.317 | 42.737 / 42.750 | 9.554 / 9.554 | 10.679 / 10.680 |
+| Optional memcmp, 16 bytes, ns/call | 2.836 / 2.833 | 70.409 / 70.497 | 3.022 / 3.027 | 2.838 / 2.835 |
+| Optional memcmp, 64 KiB, ns/call | 1217.703 / 1217.994 | 1343.424 / 1348.979 | 1218.263 / 1218.847 | 1217.959 / 1217.913 |
+
+Each series starts with two warm-ups. For the main query runs, shuffle
+all permutations of Paslang, Rust, Go and the control once with Python's
+`random.Random(873).shuffle`. Repeat this sequence four times, giving
+96 rounds. Reverse each round in series 2. The SQLite control starts
+and joins a Rust thread before opening the database. The paired run uses
+Paslang, previous Paslang, Rust and the thread control for 48 rounds
+per series. The other comparisons use 24 rounds.
+
+Paslang used 1.00% and 0.73% less time than Rust in the main query
+series and 2.11% and 1.88% less than Go. Paslang beat Rust in 80 and
+67 of 96 rounds. Their middle halves overlapped in both series. In
+the paired runs Paslang took 90.071 and 90.004 ms, compared with
+91.099 and 91.304 ms for the previous compiler and 90.990 and
+90.940 ms for Rust. Including process startup and exit, the main
+series took 92.157 and 92.401 ms in Paslang, 93.043 and 93.079 ms in
+Rust and 95.028 and 95.045 ms in Go.
+
+The separate C control, compiled with GCC at `-O3`,
+`-march=x86-64-v3` and `-fno-plt`, performed every prepare, bind,
+step, read, second step and finalize in the shared helper. Its medians
+were 90.967 and 90.738 ms for Paslang, 90.859 and 90.922 ms for Go
+and 90.490 and 90.738 ms for Rust. The lead on the original clients
+does not carry over to that call layout.
+
+An initial profile attributed 94.3% of user cycle samples to SQLite
+and 5.4% to libc. Moving the six calls per query to a common C loop
+and entering it once still left overlapping times. Go made seven
+pointer checks per query. Rust kept the statement slot on its stack
+and the loop counter and sum in registers. Paslang keeps all 1,536
+transitions, including the stack maps and scheduler checks.
+
+On amd64 the compiler now positions the initial system stack at offset
+3,200 within a 4 KiB page for dynamically linked programs. Two separate
+sweeps of stack positions on this workload favored this offset. The
+adjustment runs once, before the clock starts. It keeps the 16-byte
+ABI alignment, fixes the low twelve bits of this stack pointer and uses
+at most 4,080 extra bytes. The other worker stacks, static programs
+and arm64 are unchanged. The effect can depend on the processor,
+library build and data layout.
+
+[All 3,056 samples](p873.csv) include warm-ups. Exclude negative rounds.
+Group by `run`, `test`, `series` and `client`. Divide `ns` by one million
+for milliseconds per batch in `bench` and its single-entry C control
+`batch`. For `16`, `64k` and `short`, divide by `count` for nanoseconds
+per call. The grid uses `main`, series 1. The `process_ns` column also
+includes Python launching the child, reading the output and waiting
+for exit. The `baseline` runs preceded tuning. The `control` run repeats
+the C loop with the new compiler.
+
+The longer startup sequence initially moved the short-call loops by
+32 bytes. On amd64 the compiler now aligns the eight-call loop to
+64 bytes, keeping its calls in the same positions within instruction
+cache lines. This recovered about 0.04 ns per call on both short
+tests. The long query binary was byte-identical before and after this
+loop alignment change.
+
 ## Fixed-signature calls on the Ryzen 9 5950X (P849)
 
 On December 22, 2026, the same programs ran on logical CPU 4 with

@@ -32,6 +32,12 @@ __attribute__((destructor)) static void finish(void) {
     puts("C finalization");
 }
 
+/* The caller's stack pointer before a register-only call. No Pascal
+   frame offsets or runtime symbols enter this measurement. */
+int callOffset(void) {
+    return (uintptr_t)__builtin_dwarf_cfa() & 4095;
+}
+
 struct pair { int32_t x, y; };
 void exchange(struct pair *p, int32_t *old) {
     *old = p->x;
