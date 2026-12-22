@@ -1,7 +1,7 @@
 { Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
   SPDX-License-Identifier: GPL-3.0-or-later }
 program readchunks;
-uses pasheap;
+uses pasheap, sysutils;
 
 type
   TLine = record
@@ -157,10 +157,212 @@ begin
 end;
 
 var
+  arrived, resume: chan of Integer;
+  firstSum: Integer;
+
+procedure PauseBatch;
+begin
+  Send(arrived, 1);
+  if Recv(resume) <> 2 then Halt(14);
+end;
+
+{ A stack move and a full collection between filling and using the
+  records must keep all previous blocks, including the first 8 KiB. }
+procedure Pressure(Depth, Mode: Integer);
+var bytes: array[0..1023] of Byte;
+begin
+  bytes[Depth] := Byte(Depth);
+  if Depth = 0 then
+  begin
+    if Mode = 1 then PauseBatch;
+    if Mode = 3 then raise Exception.Create('stop batch');
+    GcCollect;
+  end
+  else Pressure(Depth - 1, Mode);
+  if bytes[Depth] <> Depth then Halt(13);
+end;
+
+function Value(const S: string): Integer;
+var n: Integer;
+begin
+  n := Length(S);
+  if n = 0 then Exit(0);
+  Result := n * 257 + Ord(S[1]) * 17 + Ord(S[1 + n div 2]) * 7 + Ord(S[n]);
+end;
+
+procedure Batch(var Sum: Integer; Mode: Integer);
+var rows: array[0..63] of TLine; i: Integer;
+begin
+  for i := 0 to High(rows) do ReadLn(rows[i].Text);
+  if Mode <> 0 then Pressure(12, Mode);
+  for i := 0 to 63 do
+    Sum := (31 * Sum + Value(rows[i].Text)) and $7fffffff;
+end;
+
+procedure Early;
+begin
+  Batch(firstSum, 1);
+  if ParamStr(1) = 'parkbatch' then WriteLn('released');
+  done.Done;
+end;
+
+{ A const function can still publish its argument. }
+function Publish(const S: string): Integer;
+begin
+  saved[0].Text := S;
+  Result := Length(S);
+end;
+
+procedure Escapes;
+var rows: array[1..2] of TLine; i: Integer;
+begin
+  for i := 1 to 2 do
+  begin
+    ReadLn(rows[i].Text);
+  end;
+  firstSum := Publish(rows[1].Text);
+end;
+
+procedure Changed;
+var rows: array[1..2] of TLine; i: Integer;
+begin
+  for i := 1 to 2 do
+  begin
+    ReadLn(rows[i].Text);
+  end;
+  rows[2].Text[1] := '!';
+  saved[1].Text := rows[2].Text;
+end;
+
+var
+  outbox: chan of string;
+  otherSum: Integer;
+
+{ A send publishes a descriptor, even through a const parameter. }
+function Selected(const S: string): Integer;
+begin
+  select
+    Send(outbox, S): Result := Length(S);
+  end;
+end;
+
+procedure ViaCall;
+var rows: array[0..1] of TLine; i: Integer;
+begin
+  for i := 0 to 1 do ReadLn(rows[i].Text);
+  firstSum := Selected(rows[0].Text);
+end;
+
+procedure ViaArm;
+var rows: array[0..1] of TLine; i: Integer;
+begin
+  for i := 0 to 1 do ReadLn(rows[i].Text);
+  select
+    Send(outbox, rows[1].Text): firstSum := 0;
+  end;
+end;
+
+procedure Late;
+begin
+  AtomicStore(readers[1], GId);
+  Batch(otherSum, 2);
+  done.Done;
+end;
+
+procedure CheckBatches;
+var sum, before, charged, live: Integer;
+begin
+  GcCollect;
+  before := HeapStat(1);
+  if ParamStr(1) = 'unwind' then
+  begin
+    { An exception after filling the records skips DropLineBatch.
+      After collection only the input window may remain. }
+    try
+      Batch(sum, 3);
+      Halt(17);
+    except
+      GcCollect;
+    end;
+    GcCollect;
+    if HeapStat(1) - before > 512 * 1024 then Halt(18);
+    Batch(sum, 2);
+    WriteLn(sum);
+    Exit;
+  end;
+  if ParamStr(1) = 'publish' then
+  begin
+    outbox := MakeChan(2);
+    ViaCall;
+    ViaArm;
+    Batch(sum, 2);
+    WriteLn(Recv(outbox), ' ', Recv(outbox));
+    Exit;
+  end;
+  if (ParamStr(1) = 'overlap') or (ParamStr(1) = 'parkbatch') then
+  begin
+    arrived := MakeChan();
+    resume := MakeChan();
+    done.Add(1);
+    pas Early;
+    if Recv(arrived) <> 1 then Halt(14);
+    if ParamStr(1) = 'parkbatch' then
+    begin
+      { The second reader owns the input lock while waiting for a line.
+        The first must be able to return its batch without that lock. }
+      done.Add(1);
+      pas Late;
+      while (AtomicLoad(readers[1]) = 0) or not GcProbeParked(AtomicLoad(readers[1])) do Yield;
+      GcCollect;
+      Send(resume, 2);
+      Exit;
+    end;
+    Batch(sum, 2);
+    Send(resume, 2);
+    done.Wait;
+    WriteLn(firstSum, ' ', sum);
+    Exit;
+  end;
+  if ParamStr(1) = 'escape' then
+  begin
+    Escapes;
+    Changed;
+    Batch(sum, 2);
+    WriteLn(saved[0].Text, ' ', saved[1].Text);
+    Exit;
+  end;
+  charged := HeapStat(7);
+  if ParamStr(1) = 'stress' then Batch(sum, 2)
+  else
+  begin
+    while not Eof do Batch(sum, 0);
+    { A long stream reuses storage. Include input window growth. }
+    if HeapStat(7) - charged > 1536 * 1024 then Halt(15);
+  end;
+  GcCollect;
+  live := HeapStat(1) - before;
+  if live > 1280 * 1024 then Halt(16);
+  WriteLn(sum);
+end;
+
+var
   i, count, gate, code: Integer;
   s: string;
   fed: Boolean;
 begin
+  if ParamStr(1) = 'parkbatch' then
+  begin
+    CheckBatches;
+    done.Wait;
+    WriteLn(firstSum, ' ', otherSum);
+    Halt(0);
+  end;
+  if (ParamStr(1) = 'unwind') or (ParamStr(1) = 'publish') or (ParamStr(1) = 'batches') or (ParamStr(1) = 'stress') or
+    (ParamStr(1) = 'overlap') or (ParamStr(1) = 'escape') then
+  begin
+    CheckBatches;
+    Halt(0);
+  end;
   if (ParamCount > 0) and ((ParamStr(1) = 'allocation') or (ParamStr(1) = 'exact')) then
   begin
     CheckAllocation(ParamStr(1) = 'exact');

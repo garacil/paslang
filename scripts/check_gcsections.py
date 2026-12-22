@@ -54,7 +54,12 @@ def main():
     arm = '--arm' in sys.argv[1:]
     hello, none, uses = args[0], args[1], args[2]
     budget = int(args[3]) if len(args) > 3 else 0
-    bad = sqlite_syms(syms(hello, arm))
+    names = syms(hello, arm)
+    readers = names & {'rt_readln', 'p_f.11_pasroutines9_pasreadln',
+                       'p_f.11_pasroutines9_readinput', 'p_f.11_pasroutines9_inputtext'}
+    if readers:
+        raise SystemExit('check_gcsections: hello links unused line input ' + ' '.join(sorted(readers)))
+    bad = sqlite_syms(names)
     if bad:
         raise SystemExit('check_gcsections: hello carries %d of sqlite: %s' % (len(bad), ' '.join(bad[:8])))
     unit = sqlite_syms(syms(none, arm))

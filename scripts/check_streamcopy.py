@@ -9,6 +9,60 @@ import sys
 import tempfile
 
 
+def check_base_unit(cc, units, folder):
+    # A base unit may be linked with a wider native program. Exercise
+    # both overlap directions as well as equality and adjacent ranges.
+    source = folder / 'basecopy.paslang'
+    source.write_text('''unit basecopy;
+interface
+procedure Transfer(Src, Dst: PByte; N: Integer);
+implementation
+procedure Transfer(Src, Dst: PByte; N: Integer);
+begin
+  Move(Src^, Dst^, N);
+end;
+end.
+''')
+    unit = source.with_suffix('')
+    subprocess.run([cc, '-cpu', 'base', '-target', 'amd64', '-Fu', units,
+                    '-c', '-o', unit, source], check=True, timeout=30)
+    if 'call rt_memcpy_base\n' not in unit.with_suffix('.s').read_text():
+        raise SystemExit('base unit does not request the SSE2 copy entry')
+    program = folder / 'mixed.paslang'
+    program.write_text('''program mixed;
+uses basecopy;
+var a: array[0..1023] of Byte;
+    n, d, i, start, expected: Integer;
+begin
+  for n := 0 to 258 do
+    for d := -n - 1 to n + 1 do
+    begin
+      start := 320 + d;
+      for i := 0 to High(a) do a[i] := Byte(i);
+      Transfer(@a[320], @a[start], n);
+      for i := 0 to High(a) do
+      begin
+        expected := i;
+        if (i >= start) and (i < start + n) then expected := i - d;
+        if a[i] <> Byte(expected) then Halt(1);
+      end;
+    end;
+end.
+''')
+    exe = program.with_suffix('')
+    for cpu in ('base', 'native'):
+        subprocess.run([cc, '-cpu', cpu, '-Fu', folder, '-Fu', units,
+                        '-o', exe, program], check=True, timeout=30)
+        subprocess.run([exe], check=True, timeout=30)
+    subprocess.run([cc, '-cpu', 'v3', '-target', 'amd64', '-Fu', units,
+                    '-c', '-o', unit, source], check=True, timeout=30)
+    # Skip the GC map label at the return PC.
+    instructions = [line.strip() for line in unit.with_suffix('.s').read_text().splitlines()
+                    if line.startswith('  ') and not line.startswith('  .')]
+    if 'call rt_memcpy\nvzeroupper' not in '\n'.join(instructions):
+        raise SystemExit('AVX unit returns to SSE with dirty upper lanes')
+
+
 def main():
     cc, units, target = sys.argv[1:]
     arm = target == 'arm64'
@@ -38,6 +92,8 @@ def main():
         compile_case('Move(a,b,n)')
         check_link(False)
         if not arm:
+            if os.uname().machine == 'x86_64':
+                check_base_unit(cc, units, Path(tmp))
             # With plain variables and the same byte index, materialize
             # the offset once. A different destination index must survive.
             for index in ('i', 'j'):
@@ -117,7 +173,11 @@ def main():
                 medium = '.mcp_medium:' in copy
                 if medium != reverse:
                     raise SystemExit(f'{cpu}: expected medium AVX moves only with AVX')
+                entry = asm.split('\nrt_memcpy_base:\n', 1)[1].split('\nrt_memcpy:\n', 1)[0]
                 if medium:
+                    if (entry.count('jb .mcp_words') != 2 or 'ja rt_memcpy' not in entry or
+                            'jmp .mcp_sse' not in entry):
+                        raise SystemExit('missing size or overlap guard for the SSE2 entry')
                     guards, middle = copy.split('.mcp_medium:', 1)
                     middle = middle.split('.mcp_sse:', 1)[0]
                     if (guards.count('jb .mcp_words') != 2 or 'call ' in middle or

@@ -882,10 +882,27 @@ the rules above.
   its block (`PasStrBlock` asks the heap which object holds it, and in
   a block of more than 16 bytes a string whose byte before is not the
   block's first is never marked by it) and writes the byte before a
-  string's characters only when its bit 0 is clear; a view's is set, so a block of views is never
-  written after it is made. `testdata/strview` holds 40 views of a block
+  string's characters only when its bit 0 is clear. A view's bit is
+  set. Its mark and payload stay immutable while the view is live.
+  `testdata/strview` holds 40 views of a block
   through 32 routines, the collector's stress, poison and verify modes
   and `-checkptr`, and reads the block's sum unchanged.
+- For a counted loop reading string fields of a private local array
+  (P868), `ScopeReads` can prove that only lengths and loaded bytes
+  survive the routine. It checks the entire routine and the body of
+  any admitted consumer of a field. Even a `const` parameter could
+  publish a copy. Captured arrays, escaping descriptors, addresses,
+  mutations and unknown consumers keep ordinary `ReadLn` allocation.
+  The optimization is disabled with debugging or pointer checking.
+  Each invocation holds a traced cursor. Each nonempty view occupies
+  disjoint bytes with its own shared mark. When the initial 8 KiB runs
+  out, earlier views keep that block alive. A block of at most 1 MiB
+  serves further requests. A line that cannot fit uses its own string.
+  Only normal completion returns the cursor and its last block to a
+  single spare slot. Exceptions leave reclamation to the collector.
+  A separate mutex lets a completed reader return storage even when
+  another reader holds the input mutex waiting on a pipe. See
+  [the reader checks](../scripts/check_readchunks.py).
 - Nothing parks while it holds a runtime lock (a rule since 1.0.51).
 - A routine whose result is a record, a static array or a set of 32
   bytes writes it into its caller's buffer at its end (P153, 1.1.213):

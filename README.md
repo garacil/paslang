@@ -160,8 +160,8 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **44 of the 49 rows** below.
-The two tables cover selected workloads and include two memory measurements.
+Paslang recorded the lowest median in **46 of the 51 rows** below.
+The two tables cover selected workloads and include four memory measurements.
 Two rows measure the same embedded text checksum. Paslang finished the
 whole process first in both series. The loop alone was effectively tied
 with Rust.
@@ -172,19 +172,18 @@ time than Rust** and **15.6% less than Go**. Paslang reused its input
 buffer and cut peak resident memory from 2,580 to 1,692 KiB. In the
 second series Paslang took 1.386 ms, Rust 1.484 ms and Go 1.618 ms.
 
-Paslang read [32,768 short requests](scripts/bench/readplace/README.md#reading-short-requests-into-record-fields-p866)
-into record fields in **3.091 ms**, down from 3.575 ms. That took
-**3.3% less time than Rust** and **13.4% less than Go**. Reversing
-the run order gave 3.039 ms for Paslang, 3.186 ms for Rust and
-3.533 ms for Go. Peak resident memory in the first series was
-2,836 KiB in Paslang, 2,280 KiB in Rust and 5,736 KiB in Go.
+Paslang read [32,768 short requests](scripts/bench/readplace/README.md#reusing-storage-for-private-input-records-p868)
+into record fields in **1.765 ms**, down from 3.079 ms. That took
+**44.9% less time than Rust** and **51.0% less than Go**. Reversing
+the run order gave 1.767 ms for Paslang, 3.182 ms for Rust and
+3.535 ms for Go. Go led when closures retained the short requests.
 
-[Reading 4,096 long lines](scripts/bench/readplace/README.md#reading-long-lines-on-the-ryzen-9-5950x-p832)
-from a file took **10.800 ms** in Paslang, down from 12.794 ms.
-Paslang took **31.4% less time than Rust** and **64.0% less than Go**.
-The same input through a pipe took **11.695 ms**. Peak resident memory
-for the file was higher in Paslang at 12,256 KiB, against 3,820 in Rust
-and 8,312 in Go. Go led when closures retained the short requests.
+Reading 4,096 long lines from a file took **7.593 ms**, down from
+11.044 ms. The same input through a pipe took **8.437 ms**. Reusing
+storage for private records cut peak RSS from 2,836 KiB for the
+short file and 12,260 KiB for the long file to 1,692 KiB for each.
+The same program with empty input peaked at 1,692 KiB. Minor page faults fell
+from 677 to 49 and from 1,110 to 321, respectively.
 
 Paslang made [4,096 owned copies of long strings](scripts/bench/readplace/copies/README.md)
 in **3.042 ms**, down from 7.317 ms. It took **12.5% less time than
@@ -275,7 +274,7 @@ keeps all 4,096 copies and revisits each one. P812 uses
 a Paslang future, a Go goroutine and a fresh Rust OS thread for
 each task. A Rust thread pool would measure a different operation.
 
-The following measurements span December 16–21. Paslang led in the
+The following measurements span December 16–22. Paslang led in the
 array, retained-string and line reading cases. Rust led both 4 KiB
 positional read tests. The direct read medians for Paslang and Rust
 differed by 0.25% and their interquartile ranges overlapped.
@@ -303,9 +302,11 @@ differed by 0.25% and their interquartile ranges overlapped.
 | 4,096 string copies, published array pointer, last 64 retained (P835), ms | **2.612** | 5.506 | 3.693 |
 | 4,096 string copies, published array pointer, all retained (P836), ms | **7.325** | 9.838 | 29.959 |
 | One line over 1 MiB and 63 short lines, 64 record fields (P867), ms | **1.362** | 1.614 | 1.467 |
-| 32,768 short requests from a regular file, 64 fields per batch (P866), ms | **3.091** | 3.570 | 3.198 |
-| 4,096 long lines from a regular file, 64 fields per batch (P832), ms | **10.800** | 30.038 | 15.745 |
-| Same 4,096 long lines through a pipe (P832), ms | **11.695** | 31.658 | 16.604 |
+| 32,768 short requests from a regular file, 64 fields per batch (P868), ms | **1.765** | 3.603 | 3.204 |
+| 32,768 short requests from a regular file, 64 fields per batch (P868), KiB | **1,692** | 7,788 | 2,288 |
+| 4,096 long lines from a regular file, 64 fields per batch (P868), ms | **7.593** | 29.834 | 15.556 |
+| 4,096 long lines from a regular file, 64 fields per batch (P868), KiB | **1,692** | 8,308 | 3,826 |
+| Same 4,096 long lines through a pipe, 64 fields per batch (P868), ms | **8.437** | 31.848 | 16.502 |
 | Launch, compute and join, fresh Rust thread (P812), ns/task | **326.113** | 441.003 | 39,470.754 |
 | 256 in-memory SQLite queries (P846), ms | 90.950 | 91.695 | **90.324** |
 | Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
@@ -316,7 +317,7 @@ differed by 0.25% and their interquartile ranges overlapped.
 | Embedded text checksum, 125 KiB × 256, loop (P851), ms | 38.868 | 39.222 | **38.863** |
 | Embedded text checksum, 125 KiB × 256, whole process (P851), ms | **40.360** | 41.327 | 40.697 |
 
-Lower is faster. Where a test ran in multiple series, the table shows
+Lower is better. Where a test ran in multiple series, the table shows
 the first. The array and string tests include process startup and
 exit. The dispatch used 100 µs bodies, a 200 µs pause and a 1,500 µs
 spin budget. Dispatch overhead subtracts the duration of one body.

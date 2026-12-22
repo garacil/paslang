@@ -150,8 +150,12 @@ type
     function OwnContinue(S: PStmt; Loops: LongInt): Boolean;
     function LoopAt(S: PStmt): PStmt;
     function InlineS(S: PStmt): PStmt;
-    function CountedPass(S: PStmt; out Lo, Hi: Int64; Fill: Boolean = False): PStmt;
+    function CountedPass(S: PStmt; out Lo, Hi: Int64; SingleBody: TStmtKind = skBlock): PStmt;
     function PrivateInteger(E: PExpr): Boolean;
+    function LineConsumer(S: PStmt; const N: string): Boolean;
+    function LineUse(E, Field: PExpr; const N: string): Boolean;
+    function PrivateLines(S, Site: PStmt; Field: PExpr; const N: string): Boolean;
+    procedure ScopeReads(Body: PStmt);
     procedure RotateLoops(S: PStmt);
     function PrivateArray(E: PExpr; Fixed: Boolean; AllowReached: Boolean = False): Boolean;
     function RowAddressOf(E: PExpr; const N: string): Boolean;
@@ -3361,7 +3365,7 @@ end;
 
 { The for limit may be a parser temporary immediately initialized to a
   constant. Only matched ascending ranges within the static array take part. }
-function TOpt.CountedPass(S: PStmt; out Lo, Hi: Int64; Fill: Boolean): PStmt;
+function TOpt.CountedPass(S: PStmt; out Lo, Hi: Int64; SingleBody: TStmtKind): PStmt;
 var bound: PStmt; limit: PExpr; t: LongInt;
 begin
   Result := nil;
@@ -3375,7 +3379,7 @@ begin
   end;
   if (S = nil) or (S^.Kind <> skFor) or S^.Down or (S^.E^.Kind <> ekInt) or
     (S^.Body = nil) or ((S^.Body^.Kind <> skBlock) and
-      not (Fill and (S^.Body^.Kind = skAssign))) then Exit;
+      (S^.Body^.Kind <> SingleBody)) then Exit;
   limit := S^.E2;
   if bound <> nil then
   begin
@@ -3390,7 +3394,7 @@ begin
   begin
     { High of a named fixed array has a constant bound. Preserve
       the original evaluation of the for limit in the program. }
-    if not Fill or (limit^.Kind <> ekCall) or (limit^.Name <> 'rt_high') or
+    if (SingleBody = skBlock) or (limit^.Kind <> ekCall) or (limit^.Name <> 'rt_high') or
       (Length(limit^.Args) <> 1) or (limit^.Args[0]^.Kind <> ekVar) then Exit;
     t := limit^.Args[0]^.Typ;
     if (TypKind(t) <> tykArray) or (FProg^.Types[t].Hi < FProg^.Types[t].Lo) then Exit;
@@ -4000,6 +4004,133 @@ begin
   Result := True;
 end;
 
+{ A const parameter alone does not prevent publishing a copy of the
+  string. As in Go cmd/compile/internal/escape/call.go, follow a direct
+  call only when the actual callee is known. Admit scalar observations
+  of the parameter and reject every store of its descriptor or address. }
+function TOpt.LineConsumer(S: PStmt; const N: string): Boolean;
+var i: SizeInt;
+begin
+  if S = nil then Exit(True);
+  if not (S^.Kind in [skBlock, skAssign, skIf, skExit]) or
+    (Length(S^.Args) <> 0) or (NameUses(S^.Dest, N) <> 0) or
+    not StringRead(S^.E, N) or not StringRead(S^.E2, N) or
+    not LineConsumer(S^.ThenSt, N) or not LineConsumer(S^.ElseSt, N) then Exit(False);
+  for i := 0 to High(S^.Stmts) do
+    if not LineConsumer(S^.Stmts[i], N) then Exit(False);
+  Result := True;
+end;
+
+function TOpt.LineUse(E, Field: PExpr; const N: string): Boolean;
+var arg: PExpr; idx: LongInt; pr: TProc;
+begin
+  if NameUses(E, N) = 0 then Exit(True);
+  if E^.Kind = ekBin then Exit(LineUse(E^.L, Field, N) and LineUse(E^.R, Field, N));
+  if E^.Kind = ekUn then Exit(LineUse(E^.L, Field, N));
+  if E^.Kind = ekIndex then
+  begin
+    if (E^.Typ <> TyChar) or (NameUses(E^.R, N) <> 0) then Exit(False);
+    arg := E^.L;
+  end
+  else
+  begin
+    if (E^.Kind <> ekCall) or (Length(E^.Args) <> 1) then Exit(False);
+    arg := E^.Args[0];
+    if Named(arg, N) and ((E^.Name = 'rt_high') or (E^.Name = 'rt_length')) then Exit(True);
+    if E^.Name <> 'rt_length' then
+    begin
+      idx := FindProc(E^.Name);
+      if (idx < 0) or (Length(FNested[idx]) <> 0) then Exit(False);
+      pr := FProcs[idx];
+      if pr.IsExt or (pr.Body = nil) or pr.Boxing or (pr.Nest <> 0) or
+        (pr.RetTyp <> TyInteger) or (Length(pr.Params) <> 1) or
+        (pr.Params[0].Typ <> TyString) or not pr.Params[0].IsConst or
+        not LineConsumer(pr.Body, pr.Params[0].Name) then Exit(False);
+      if arg^.Kind = ekAddr then arg := arg^.L;
+    end;
+  end;
+  Result := (arg^.Kind = ekField) and (arg^.Typ = TyString) and
+    (arg^.Off = Field^.Off) and (arg^.L^.Kind = ekIndex) and
+    Named(arg^.L^.L, N) and (NameUses(arg^.L^.R, N) = 0);
+end;
+
+function TOpt.PrivateLines(S, Site: PStmt; Field: PExpr; const N: string): Boolean;
+var i: SizeInt;
+begin
+  if (S = nil) or (S = Site) then Exit(True);
+  if not (S^.Kind in [skBlock, skFor, skAssign, skIf, skCall]) or
+    SameId(S^.Name, N) or (S^.Name = 'rt_dumplocs') or
+    (NameUses(S^.Dest, N) + NameUses(S^.E2, N) <> 0) or
+    not LineUse(S^.E, Field, N) then Exit(False);
+  for i := 0 to High(S^.Args) do
+    if NameUses(S^.Args[i], N) <> 0 then Exit(False);
+  if not PrivateLines(S^.ThenSt, Site, Field, N) or
+    not PrivateLines(S^.ElseSt, Site, Field, N) or
+    not PrivateLines(S^.Body, Site, Field, N) then Exit(False);
+  for i := 0 to High(S^.Stmts) do
+    if not PrivateLines(S^.Stmts[i], Site, Field, N) then Exit(False);
+  Result := True;
+end;
+
+{ P868. Rust drops a local array of Strings at the end of its scope.
+  Reuse backing storage across invocations only after proving the whole
+  lifetime ends here. An exceptional exit drops the hidden GC root and
+  cannot return a partly consumed batch to the cache. }
+procedure TOpt.ScopeReads(Body: PStmt);
+var
+  i, j, t: LongInt;
+  lo, hi: Int64;
+  loop, site, take, drop: PStmt;
+  field, rows, batch: PExpr;
+begin
+  if (Body^.Kind <> skBlock) or (FProcs[FCur].Nest <> 0) or
+    (Length(FNested[FCur]) <> 0) or (Length(FProcs[FCur].Shared) <> 0) or
+    (Length(FProcs[FCur].Pins) <> 0) then Exit;
+  for i := 0 to High(Body^.Stmts) do
+  begin
+    loop := CountedPass(Body^.Stmts[i], lo, hi, skReadLn);
+    if (loop = nil) or (hi <= lo) then Continue;
+    site := loop^.Body;
+    if site^.Kind = skBlock then
+    begin
+      if Length(site^.Stmts) <> 1 then Continue;
+      site := site^.Stmts[0];
+    end;
+    if (site^.Kind <> skReadLn) or (site^.E = nil) or (site^.E^.Kind <> ekAddr) then Continue;
+    field := site^.E^.L;
+    if (field^.Kind <> ekField) or (field^.Typ <> TyString) or
+      (field^.L^.Kind <> ekIndex) or not Named(field^.L^.R, loop^.Name) or
+      not PrivateInteger(field^.L^.R) then Continue;
+    rows := field^.L^.L;
+    t := rows^.Typ;
+    if (rows^.Kind <> ekVar) or (TypKind(t) <> tykArray) or
+      (field^.L^.Typ <> FProg^.Types[t].Elem) or (TypKind(field^.L^.Typ) <> tykRecord) or
+      (lo < FProg^.Types[t].Lo) or (hi > FProg^.Types[t].Hi) or
+      SameId(rows^.Name, 'result') or SameId(rows^.Name, FProcs[FCur].Name) then Continue;
+    for j := 0 to High(FProcs[FCur].Locals) do
+      if SameId(FProcs[FCur].Locals[j].Name, rows^.Name) and
+        (FProcs[FCur].Locals[j].Typ = t) and (FProcs[FCur].Locals[j].Sym = '') and
+        not FProcs[FCur].Locals[j].Alias and (FProcs[FCur].Locals[j].Init = '') and
+        PrivateLines(Body, site, field, rows^.Name) then
+      begin
+        Inc(FN);
+        batch := Hidden('lines', TyPointer);
+        take := NewStmt(skAssign);
+        take^.Dest := batch;
+        take^.E := NewCall(ProcSym('pasroutines', 'TakeLineBatch'), [], TyPointer);
+        site^.Kind := skAssign;
+        site^.Dest := field;
+        site^.E := NewCall(ProcSym('pasroutines', 'ReadInput'), [NewNil, CloneE(batch)], TyString);
+        BeforeOwnerSite(Body^.Stmts[i], take);
+        drop := NewStmt(skCall);
+        drop^.Name := ProcSym('pasroutines', 'DropLineBatch');
+        drop^.Args := [CloneE(batch)];
+        AddStmt(Body, drop);
+        Exit;
+      end;
+  end;
+end;
+
 { A complete ascending pass of independent Copy operations into a fresh
   dynamic array. Like Go's escape/assign.go, reason about the destination
   before moving storage out of the traced heap. No application address
@@ -4240,7 +4371,7 @@ begin
     (Length(FProcs[FCur].Pins) <> 0) then Exit;
   for i := 0 to High(Body^.Stmts) - 1 do
   begin
-    pass := CountedPass(Body^.Stmts[i], lo, hi, True);
+    pass := CountedPass(Body^.Stmts[i], lo, hi, skAssign);
     if (pass = nil) or (lo <> 0) or (hi < 1) or (hi > 511) or
       not PrivateInteger(NewVar(pass^.Name, TyInteger)) then Continue;
     k := High(pass^.Body^.Stmts);
@@ -4722,6 +4853,7 @@ begin
         (not HasAsmS(Prog.Procs[i].Body)) then
       begin
         FCur := LongInt(i);
+        if not Prog.CheckPtr then ScopeReads(Prog.Procs[i].Body);
         Prog.Procs[i].Body := SplitS(Prog.Procs[i].Body);
       end;
     FCur := -1;
