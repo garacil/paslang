@@ -820,6 +820,7 @@ type
     procedure PopTry;
     procedure UnwindTry(MinDep: LongInt);
     procedure PushEpi(Fin: PStmt);
+    procedure SingleCall(const Shared: string; Known: Boolean);
     procedure EmitSyscall(const Args: TExprArray);
     function FindSym(const N: string): TSym;
     procedure EmitAddr(E: PExpr);
@@ -4066,8 +4067,8 @@ begin
     (TKind(Id) = tykInterface) or (TKind(Id) = tykQuad) or (TKind(Id) = tykProc);
 end;
 
-{ A global's alignment: 16 when a Quad is in it, as C's _Float128
-  (1.0.115); else 8. }
+{ A global containing a Quad needs at least 16 as for C's _Float128.
+  A large standalone array can use stricter alignment than a field. }
 function TEmitter.GlobAlign(Id: LongInt): LongInt;
 var
   i: SizeInt;
@@ -4078,15 +4079,21 @@ begin
   else if TKind(Id) = tykRecord then
   begin
     for i := 0 to High(FTypes[Id].Fields) do
-      if GlobAlign(FTypes[Id].Fields[i].Typ) = 16 then
+      if GlobAlign(FTypes[Id].Fields[i].Typ) >= 16 then
         Result := 16;
   end
   else if (TKind(Id) = tykArray) and not IsDyn(Id) then
   begin
     Result := GlobAlign(FTypes[Id].Elem);
-    { a table of 16 bytes or more sits on 16 (1.1.1), so a kernel may
-      take it as a vector operand (paddd K(%rax) in SHA-256) }
-    if TSize(Id) >= 16 then
+    { A table of 16 bytes or more sits on at least 16 so a kernel
+      can take it as a vector operand (paddd K(%rax) in SHA-256).
+      As in Go cmd/link/internal/ld/data.go symalign, use the size
+      of the whole symbol. For page-sized buffers keep the first two
+      cache lines together. This avoids the expensive offset 64 seen
+      on loopback receives on Zen 3. No change to field layout. }
+    if TSize(Id) >= 4096 then
+      Result := 128
+    else if TSize(Id) >= 16 then
       Result := 16;
   end;
 end;
@@ -7582,13 +7589,128 @@ begin
     FPushK[j] := savedK[j];
 end;
 
+{ P830. Publish the ordinary syscall state when main is still the
+  sole owner. See rt_syscall for the lifetime proof. A known pread64
+  needs none of the fork, exec or close dispatch. }
+procedure TEmitter.SingleCall(const Shared: string; Known: Boolean);
+begin
+  if FArm then
+  begin
+    LdS('rt_heapstate+144', 'x16');
+    Line('  cmp x16, #1');
+    Line('  b.ne ' + Shared);
+    LdS('rt_mstarted', 'x16');
+    Line('  cmp x16, #1');
+    Line('  b.ne ' + Shared);
+    if not Known then
+    begin
+      Line('  cmp x8, #220');
+      Line('  b.eq ' + Shared);
+      Line('  cmp x8, #221');
+      Line('  b.eq ' + Shared);
+      Line('.asy_single:');
+    end;
+    Line('  mov x16, sp');
+    Line('  stp x16, xzr, [x28, #40]');
+    Line('  str x29, [x28, #56]');
+    Line('  ldr x16, [x28, #32]');
+    Line('  ldr x17, [x16, #88]');
+    Line('  add x17, x17, #1');
+    Line('  str x17, [x16, #88]');
+    Line('  mov x17, #2');
+    Line('  str x17, [x16, #120]');
+    Line('  svc #0');
+    Line('  str xzr, [x16, #120]');
+  end
+  else
+  begin
+    Line('  cmpq $1, rt_heapstate+144(%rip)');
+    Line('  jne ' + Shared);
+    Line('  cmpq $1, rt_mstarted(%rip)');
+    Line('  jne ' + Shared);
+    if not Known then
+    begin
+      Line('  cmpq $56, %rax');
+      Line('  jb .sy_single');
+      Line('  cmpq $59, %rax');
+      Line('  jbe ' + Shared);
+      Line('.sy_single:');
+    end;
+    Line('  movq %rsp, 40(%r14)');
+    Line('  movq %rbp, 56(%r14)');
+    Line('  movq $0, 48(%r14)');
+    Line('  movq 32(%r14), %rcx');
+    Line('  incq 88(%rcx)');
+    Line('  movq $2, 120(%rcx)');
+    Line('  syscall');
+    Line('  movq 32(%r14), %rcx');
+    Line('  movq $0, 120(%rcx)');
+  end;
+end;
+
 procedure TEmitter.EmitSyscall(const Args: TExprArray);
 var
   i, n: SizeInt;
+  direct, positional: Boolean;
+  sym: TSym;
+  shared, done: string;
 begin
   n := Length(Args);
   if n > 7 then
     Refuse(ToolText('syscall: at most 7 arguments'));
+  { Go internal/runtime/syscall/linux/asm_linux_amd64.s and asm_linux_arm64.s,
+    Syscall6. Place the words directly in the Linux argument registers,
+    including r10 for the fourth word on amd64. Only constants and
+    plain words in memory qualify. A promoted register could otherwise
+    be overwritten before the last argument is read. }
+  direct := (n > 0) and (Args[0]^.Kind = ekInt) and (Args[0]^.Typ = TyInteger);
+  if direct then
+    for i := 1 to n - 1 do
+      if not (Args[i]^.Kind in [ekInt, ekVar]) or not WordInt(Args[i]^.Typ) or
+        ((Args[i]^.Kind = ekInt) and (Args[i]^.Typ <> TyInteger)) or
+        ((Args[i]^.Kind = ekVar) and (not TryFindSym(Args[i]^.Name, sym) or (sym.Reg <> ''))) or
+        not DirectArg(Args[i], ArgOf(i - 1), False) then
+      begin
+        direct := False;
+        Break;
+      end;
+  if direct then
+  begin
+    for i := n - 1 downto 1 do
+      if (i = 4) and not FArm then DirectArg(Args[i], 'r10', True)
+      else DirectArg(Args[i], ArgOf(i - 1), True);
+    if FArm then DirectArg(Args[0], 'x8', True)
+    else DirectArg(Args[0], 'rax', True);
+    { In a non-preemptible wrapper keep a positional read in the
+      caller, as Rust std/sys/fd/unix.rs read_at does. Never expose
+      the transition to asynchronous preemption. }
+    positional := not FAsyncOK and (n = 5) and
+      ((FArm and (Args[0]^.Num = 67)) or (not FArm and (Args[0]^.Num = 17)));
+    if positional then
+    begin
+      shared := Lab;
+      done := Lab;
+      if FArm then
+      begin
+        Line('  cbz x28, ' + shared);
+        Line('  ldr w16, [x28, #184]');
+        Line('  cbnz w16, ' + shared);
+      end
+      else
+      begin
+        Line('  testq %r14, %r14');
+        Line('  jz ' + shared);
+        Line('  cmpl $0, 184(%r14)');
+        Line('  jne ' + shared);
+      end;
+      SingleCall(shared, True);
+      if FArm then Line('  b ' + done) else Line('  jmp ' + done);
+      Line(shared + ':');
+    end;
+    if FArm then Line('  bl rt_syscall') else Line('  call rt_syscall');
+    if positional then Line(done + ':');
+    Exit;
+  end;
   if FArm then
   begin
     for i := n - 1 downto 0 do
@@ -60153,7 +60275,21 @@ begin
   Line('  cmpq $3, %rax');
   Line('  jne .sy_go');
   Line('  call rt_closeout');
+  Line('  jmp .sy_shared');
   Line('.sy_go:');
+  { Go runtime/proc.go reentersyscall and exitsyscall publish the
+    stack and transition to syscall and back. Before rt_allgadd has
+    registered a second G (including background Gs), there is no
+    sysmon. Also require M0 alone, since a GC can start other Ms.
+    Both counts only grow. The only possible creator is this caller.
+    Thus no collector, retaker or waiter can claim state 2, and the
+    kernel keeps the register roots live in place. No exchange, CAS,
+    spill frame or wake is needed. The first spawn permanently ends
+    this case, even after all other routines exit. Keep close, fork,
+    clone, exec and all C transitions on their original paths. }
+  SingleCall('.sy_shared', False);
+  Line('  ret');
+  Line('.sy_shared:');
   if FDynamic then
   begin
     { Go runtime/cgocall.go entersyscall and exitsyscall. A separate
@@ -75621,7 +75757,14 @@ begin
   { close (57): out of the poller's set first, as on amd64 (P401);
     x16 and x17 are kept above, x0 to x3 and x8 here }
   Line('  cmp x8, #57');
-  Line('  b.ne .asy_go');
+  Line('  b.eq .asy_close');
+  { See amd64 .sy_single. No concurrent observer until a second G
+    or M is created. x16 and x17 have already been saved. Linux
+    preserves the rest, including x8 and x30, across SVC. }
+  SingleCall('.asy_go', False);
+  Line('  ldp x16, x17, [sp], #16');
+  Line('  ret');
+  Line('.asy_close:');
   { the routines that wait on it first, as amd64's rt_closeout says
     (P441): PasPollClosing takes their tokens, byte G+258 marks the
     close as this routine's, and PasPollClosed is called on the way out.

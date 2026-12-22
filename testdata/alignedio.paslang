@@ -7,7 +7,30 @@ type
 var
   fd, parts, finished, ready, tick: Integer;
   jobs: TaskGroup;
+  pageBuffer: array[0..4095] of Byte;
   fail: Boolean;
+
+procedure SoloRead;
+var p: Pointer; page, status: Integer;
+begin
+  { Exercise all six Linux argument registers with immediate words
+    and a file descriptor from memory. See Go syscall/zsysnum_linux
+    and zerrors_linux for mmap, munmap, PROT_READ and MAP_PRIVATE. }
+  if Amd64 = 1 then page := Syscall(9, 0, 4096, 1, 2, fd, 0)
+  else page := Syscall(222, 0, 4096, 1, 2, fd, 0);
+  if (page < 0) or (PByte(page)[1] <> 46) then Halt(50);
+  if Amd64 = 1 then status := Syscall(11, page, 4096)
+  else status := Syscall(215, page, 4096);
+  if status <> 0 then Halt(51);
+  p := GetMemAligned(8192, 4096);
+  PByte(p)[19] := 113;
+  if (FileReadAt(fd, p, 8192, 8192) <> 19) or (PByte(p)[19] <> 113)
+    or (PByte(p)[18] <> 27) then Halt(46);
+  if (FileReadAt(fd, p, 1, 8211) <> 0) or (FileReadAt(fd, p, 1, -1) <> -22)
+    or (FileReadAt(fd+4294967296, p, 1, 0) <> -9)
+    or (FileReadAt(-1, nil, 1, 0) <> -22) or (FileReadAt(-1, nil, 0, 0) <> -9)
+    or (FileReadAt(fd, p, -1, -1) <> -22) then Halt(47);
+end;
 
 procedure Buffers;
 var p: Pointer; slot: PSlot; i: Integer;
@@ -15,6 +38,15 @@ begin
   if (GetMemAligned(1, 0) <> nil) or (GetMemAligned(1, 3) <> nil) or
     (GetMemAligned(0, 1) <> nil) or (GetMemAligned(High(Integer), 2) <> nil) or
     (GetMemAligned(High(Integer), 1) <> nil) then Halt(1);
+  { Both halves of a heap page can hold one aligned block. }
+  for i := 1 to 4 do
+  begin
+    p := GetMemAligned(4096, 4096);
+    if ((Integer(p) and 4095) <> 0) or (MemSize(p) <> 4096) then Halt(48);
+    PByte(p)[4095] := 113;
+  end;
+  p := GetMemAligned(8192, 4096);
+  if ((Integer(p) and 4095) <> 0) or (MemSize(p) <> 8192) then Halt(49);
   p := GetMemAligned(8192, 65536);
   if (p = nil) or ((Integer(p) and 65535) <> 0) then Halt(2);
   if MemUnmap(p, 8192) <> -22 then Halt(3);
@@ -176,26 +208,31 @@ end;
 procedure Blocked;
 var p: Pointer;
 begin
-  p := MemMap(65536);
+  if ParamStr(2) = 'heapread' then p := GetMemAligned(65536, 4096)
+  else p := MemMap(65536);
   if p = nil then Halt(32);
   pas Other;
   while AtomicLoad(ready) = 0 do Yield;
-  if ParamStr(2) = 'read' then
+  if (ParamStr(2) = 'read') or (ParamStr(2) = 'heapread') then
   begin
     if FileReadAt(fd, p, 4096, 0) <> 4096 then Halt(33);
   end
   else if MemPrefault(p, 65536) <> 0 then Halt(34);
   if AtomicLoad(tick) <> 1 then Halt(35);
-  if MemUnmap(p, 65536) <> 0 then Halt(36);
+  if (ParamStr(2) <> 'heapread') and (MemUnmap(p, 65536) <> 0) then Halt(36);
 end;
 
 begin
   fd := FileOpen(ParamStr(1), fmOpenRead);
   if fd < 0 then Halt(37);
+  if (Integer(@pageBuffer) and 127) <> 0 then Halt(45);
   if ParamStr(2) = 'ranges' then Ranges
   else if ParamCount > 1 then Blocked
   else
   begin
+    { The first transfer must retry EINTR, even before a second G
+      exists. Leave a sentinel after a partial read. }
+    SoloRead;
     Buffers;
     Direct;
     Mapping;

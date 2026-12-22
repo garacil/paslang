@@ -18,7 +18,7 @@
   You should have received a copy of the GNU General Public License
   along with paslang.  If not, see <https://www.gnu.org/licenses/>. }
 
-{ Linux kernel system calls. No libc and no assembler: Syscall is the compiler. }
+{ Linux kernel system calls. The compiler implements Syscall without libc. }
 unit paslinux;
 
 interface
@@ -380,10 +380,64 @@ end;
 function FileReadAt(Fd: Integer; P: Pointer; Count, Offset: Integer): Integer;
 var nr: Integer;
 begin
-  if (Offset < 0) or (Count < 0) or ((Count <> 0) and (P = nil)) then Exit(-22);
+  { Offset and Count are signed. Test their sign bits together.
+    A non-nil destination needs no zero-length exception. }
+  if ((Offset or Count) < 0) or ((P = nil) and (Count <> 0)) then Exit(-22);
   if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
   if Count = 0 then Exit(0);
   if Count > 1073741824 then Count := 1073741824;
+  { The same page lookup as PasGcReadAt in pasheap and Go
+    runtime/mheap.go spanOf and spanClass.noscan. The caller owns
+    the entire destination. Only a live noscan heap buffer qualifies.
+    Acquire HCursor (32) before reading HTable (48). HBase is at 8,
+    PageShift is 13 and SClass at 40 has the noscan flag in bit 0.
+    Keep P typed across the call. All other destinations and EINTR
+    use the general read below, including its write barrier. }
+  asm amd64 (P: in rsi; Result: out rax)
+    movq %rsi, %rax
+    subq rt_heapstate+8(%rip), %rax
+    jb 1f
+    cmpq rt_heapstate+32(%rip), %rsi
+    jae 1f
+    shrq $13, %rax
+    movq rt_heapstate+48(%rip), %r11
+    movq (%r11,%rax,8), %rax
+    testq %rax, %rax
+    jz 1f
+    movl 40(%rax), %eax
+    andl $1, %eax
+    jmp 2f
+  1:
+    xorl %eax, %eax
+  2:
+  end;
+  asm arm64 (P: in x1; Result: out x0)
+    adrp x9, rt_heapstate
+    add x9, x9, :lo12:rt_heapstate
+    ldr x10, [x9, #8]
+    subs x10, x1, x10
+    b.lo 1f
+    add x11, x9, #32
+    ldar x11, [x11]
+    cmp x1, x11
+    b.hs 1f
+    lsr x10, x10, #13
+    ldr x9, [x9, #48]
+    ldr x10, [x9, x10, lsl #3]
+    cbz x10, 1f
+    ldr w9, [x10, #40]
+    and w0, w9, #1
+    b 2f
+  1:
+    mov x0, xzr
+  2:
+  end;
+  if Result <> 0 then
+  begin
+    if Amd64 = 1 then Result := Syscall(17, Fd, P, Count, Offset)
+    else Result := Syscall(67, Fd, P, Count, Offset);
+    if Result <> -4 then Exit;
+  end;
   if Amd64 = 1 then nr := 17 else nr := 67;
   repeat
     Result := PasGcReadAt(nr, Fd, P, Count, Offset);
@@ -405,6 +459,16 @@ begin
   if (Bytes <= 0) or (Align <= 0) then Exit(nil);
   mask := Align - 1;
   if ((Align and mask) <> 0) or (Bytes > PasHeapReserve - mask) then Exit(nil);
+  { Go internal/runtime/gc/sizeclasses.go and rt_alloc give a
+    pointer-free multiple of 4096 a whole number of 4096-byte
+    slots or pages, with no scan header. Save the extra slot.
+    Check the address too, as early persistent storage can have
+    weaker alignment. }
+  if (Scan = 0) and (Align <= 4096) and ((Bytes and 4095) = 0) then
+  begin
+    base := GetMem(Bytes, 0);
+    if (Integer(base) and mask) = 0 then Exit(base);
+  end;
   base := GetMem(Bytes + mask, Scan);
   { MarkIn recognizes interior pointers. The rounded address still
     belongs to this allocation, including for a one-byte result. }

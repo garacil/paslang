@@ -55,6 +55,74 @@ if not arm:
     # The return PC, saved count and call to rt_anytimer each use a word.
     saved_stack = bytes(gdb.selected_inferior().read_memory(registers[sp] - 24, 24))
 
+# Before the first spawn there is no sysmon or other M. Exercise the
+# transition itself and each exclusion independently, with nlive = 1.
+def first_syscall():
+    inferior = gdb.selected_inferior()
+    g = value("(unsigned long)&rt_g")
+    m = value("(unsigned long)&rt_allm")
+    count = value("(unsigned long)&rt_heapstate") + 144
+    top = (registers[sp] - 16) & ~15
+    saved = [(a, inferior.read_memory(a, n).tobytes()) for a, n in
+             ((top - 16, 24), (g + 32, 32), (g + 184, 4), (m + 88, 8),
+              (m + 120, 8), (count, 8))]
+
+    def put(addr, number):
+        inferior.write_memory(addr, number.to_bytes(8, "little"))
+
+    def get(addr):
+        return int.from_bytes(inferior.read_memory(addr, 8), "little")
+
+    single = ".asy_single" if arm else ".sy_single"
+    shared = ".asy_go" if arm else ".sy_shared"
+    first = value(f"(unsigned long)&'{single}'")
+    other = value(f"(unsigned long)&'{shared}'")
+    ins = gdb.newest_frame().architecture().disassemble(first, count=16)
+    trap = next(i["addr"] for i in ins if i["asm"].split()[0] == ("svc" if arm else "syscall"))
+    points = [gdb.Breakpoint(f"*{a}", internal=True) for a in (trap, other, resume)]
+    put(g + 32, m)
+    inferior.write_memory(g + 184, bytes(4))
+    setword("rt_nlive", 1)
+    for gs, ms in ((1, 1), (2, 1), (1, 2)):
+        put(count, gs)
+        setword("rt_mstarted", ms)
+        put(m + 88, 73)
+        put(m + 120, 0)
+        setregister("x28" if arm else "r14", g)
+        setregister("x8" if arm else "rax", 172 if arm else 39)
+        setregister(sp, top)
+        if arm:
+            setregister("x30", resume)
+        else:
+            put(top, resume)
+        setregister(pc, value("(unsigned long)&rt_syscall"))
+        gdb.execute("continue", to_string=True)
+        if gs > 1 or ms > 1:
+            if value("$" + pc) != other:
+                raise gdb.GdbError("single-owner syscall after a second G or M")
+            continue
+        if (value("$" + pc) != trap or get(m + 120) != 2 or get(m + 88) != 74 or
+                get(g + 40) != value("$" + sp) or get(g + 48) != 0 or
+                get(g + 56) != value("$x29" if arm else "$rbp")):
+            raise gdb.GdbError("missing syscall generation, state or frame")
+        gdb.execute("continue", to_string=True)
+        if (value("$" + pc) != resume or get(m + 120) != 0 or get(m + 88) != 74 or
+                value("$x0" if arm else "$rax") <= 0):
+            raise gdb.GdbError("invalid single-owner return")
+    for point in points:
+        point.delete()
+    for address, data in saved:
+        inferior.write_memory(address, data)
+    setword("rt_nlive", snapshot["rt_nlive"])
+    setword("rt_mstarted", 1)
+    for name, number in registers.items():
+        setregister(name, number)
+    gdb.write("first syscall publication, return and both exclusions passed\n")
+
+
+first_syscall()
+
+
 # Run the emitted monitor's delay selection on the boot thread, before
 # sysmon starts. Give it its own frame and a fixed monotonic clock.
 # Stop at the sleep or the poll, before either can change runtime state.

@@ -53,3 +53,86 @@ routine, both builds recorded 62. These counts come from wait4.
 Separate system call traces verified 8,192 sends and 8,192 receives
 per program. Tracing affects scheduling, so the timings above use
 untraced runs.
+
+## Short system calls on the Ryzen 9 5950X (P830)
+
+The [balanced comparison](../alignedio/README.md#short-system-calls-on-the-ryzen-9-5950x-p830)
+on December 22, 2026 used one scheduler processor. The second CPU was
+the SMT sibling of the first. Each pair of medians below comes
+from the same programs with opposite orders. Each series has 96 rounds per
+UDP case. Lower elapsed times are better.
+
+| Workload | Paslang | Go | Rust |
+| --- | ---: | ---: | ---: |
+| UDP, 1 CPU, ms | 34.005 / 34.098 | 42.979 / 43.043 | 34.635 / 34.711 |
+| UDP, 2 CPUs, ms | 32.431 / 34.026 | 39.940 / 42.154 | 33.166 / 34.640 |
+
+At the first-series medians Paslang processed 240,908 packets/s on
+one CPU and 252,595 with its SMT sibling available. Both variants
+used one scheduler processor. The two-CPU elapsed times varied
+between series in all three languages.
+
+The older Ryzen 7 numbers above remain specific to that machine.
+On the Ryzen 9 the runtime already delayed starting the monitor until
+the first spawn. The ordinary UDP client never started it. In separate
+instrumented runs, changing the wake policy had no effect on the
+number of wakes in this case. After a second routine had exited,
+arming at the first observation instead of checking the generation
+again produced 2,693 to 7,944 wakes on two logical CPUs in three
+instrumented runs. With the generation check the count was zero
+in each run. The runtime keeps that check.
+
+We assembled two versions of each of the previous and intermediate
+Paslang binaries, keeping all other symbol addresses fixed. Moving
+the receive buffer forward by 64 bytes onto a 128-byte boundary cut
+the median from 44.641 to 34.454 ms in the previous build and from
+44.483 to 34.297 ms in the intermediate one (40 runs each).
+Moving the sending buffer alone did not give this reduction. The measurement isolates the placement effect on
+this host. Its hardware cause is unknown. A standalone fixed global array
+of at least 4096 bytes now starts on a 128-byte boundary. This can add
+up to 112 bytes of padding per array relative to 16-byte alignment.
+Record fields retain their layout.
+
+### Scheduler controls
+
+The [control samples](p830-controls.csv) compare the December 22
+builds before and after P830. Each UDP variant has 40 timed processes
+per CPU mask, balanced over all four rotations and their reversals.
+The [parked variant](controls/parked.paslang) keeps a second routine
+on a channel during the same packet loop. The other control checks
+100,000 calls to getpid against an initial call in
+[Paslang](controls/pid.paslang), [Go](controls/pid.go) and
+[Rust](controls/pid.rs), with 30 processes per mask and language.
+User and kernel times and switch counts come from wait4. Columns
+show medians except for the 95th percentile of wall time.
+
+| Control | CPUs | Wall ms | p95 ms | User ms | Kernel ms | Voluntary | Involuntary |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| UDP before | 1 | 42.663 | 47.248 | 3.379 | 33.110 | 0 | 3 |
+| UDP after | 1 | 32.323 | 35.525 | 3.918 | 22.215 | 0 | 3 |
+| Parked before | 1 | 43.499 | 48.412 | 3.393 | 33.354 | 62 | 65 |
+| Parked after | 1 | 33.275 | 36.383 | 3.583 | 23.087 | 61 | 64 |
+| UDP before | 2 | 42.669 | 45.803 | 3.776 | 32.186 | 1 | 1 |
+| UDP after | 2 | 32.377 | 35.447 | 3.173 | 22.941 | 1 | 1 |
+| Parked before | 2 | 43.330 | 43.769 | 5.084 | 31.526 | 63 | 1 |
+| Parked after | 2 | 33.248 | 36.615 | 3.198 | 23.737 | 62 | 0.5 |
+| Paslang PID | 1 | 34.975 | 35.177 | 22.784 | 11.879 | 0 | 3 |
+| Go PID | 1 | 35.427 | 35.727 | 22.866 | 11.960 | 65 | 65 |
+| Rust PID | 1 | 35.293 | 35.458 | 22.467 | 12.408 | 0 | 3 |
+| Paslang PID | 2 | 34.983 | 35.161 | 24.173 | 10.553 | 1 | 1 |
+| Go PID | 2 | 35.389 | 35.582 | 22.604 | 12.607 | 66 | 2 |
+| Rust PID | 2 | 35.201 | 35.373 | 21.483 | 13.480 | 1 | 1 |
+
+On one CPU the separate 100,000-call getpid control took 34.975 ms
+in Paslang, 35.427 ms in Go and 35.292 ms in Rust. A second routine
+parked on a channel increased Paslang's UDP median from 32.323 to
+33.275 ms in the control run. This comparison used a separate set
+of processes from the three-language table.
+
+In a [blocked pipe read](controls/pipe.paslang), Linux reported
+zero extra CPU time for the process over a 250 ms sleeping interval
+in all six runs per build and CPU mask. Each run checked the blocked
+thread in /proc and then sent one byte, X. Separate allocation probes
+reported no additional heap bytes or collection cycles in either UDP
+loop or the two read loops. Traces counted exactly 8,192 sends and
+8,192 receives in each language. The timings exclude probes and traces.

@@ -10,15 +10,14 @@ import sys
 import tempfile
 
 
-def blocked(command, trace, call, env):
+def blocked(command, trace, call, env, mode):
     # Hold the only P's system thread until another routine's timer has fired.
-    mode = 'read' if call == 'pread64' else 'populate'
     tracer = ['strace', '-f', '-o', trace, '-e', 'trace=' + call,
               '-e', 'inject=' + call + ':delay_exit=200ms']
     run = subprocess.run([*tracer, *command, mode], env=env, text=True,
                          capture_output=True, timeout=60)
     lines = trace.read_text().splitlines()
-    marker = '4096, 0) = 4096' if mode == 'read' else 'MADV_POPULATE_WRITE) = 0'
+    marker = '4096, 0) = 4096' if call == 'pread64' else 'MADV_POPULATE_WRITE) = 0'
     if (run.returncode or run.stdout != 'ok\n' or
             not any(marker in line and '(DELAYED)' in line for line in lines)):
         raise RuntimeError((run, lines[-12:]))
@@ -53,9 +52,10 @@ def check(compiler, units, target, qemu=None):
                                capture_output=True, timeout=60)
             if cpu == 'base' and shutil.which('strace'):
                 trace = Path(work) / 'trace'
-                blocked(command, trace, 'pread64', env)
+                for mode in ('read', 'heapread'):
+                    blocked(command, trace, 'pread64', env, mode)
                 if not qemu:
-                    blocked(command, trace, 'madvise', env)
+                    blocked(command, trace, 'madvise', env, 'populate')
                     subprocess.run(['strace', '-f', '-o', trace, '-e', 'trace=madvise',
                                     *command, 'ranges'], check=True, env=env,
                                    capture_output=True, timeout=60)

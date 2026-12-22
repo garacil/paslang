@@ -282,6 +282,43 @@ test in `scripts/inject_syscall_handoff.py` forces the return between
 arming the note and entering the wait. See
 [the SQLite comparison](../scripts/bench/external/README.md).
 
+## Linux system calls before the first spawn
+
+On both targets, `TEmitter.SingleCall` in `src/compiler/pasemit.paslang`
+publishes the stack and frame pointers, clears the saved PC, advances the
+syscall generation and sets the worker state to 2. Linux preserves the
+live registers across `syscall` or `svc`. The worker restores state 0 on
+return. These are base instructions on all CPU profiles.
+
+The shortcut requires exactly one registered routine and one started
+worker. Both counts only grow. Main alone can create the second routine
+that starts the monitor. With no other worker, nobody can scan a saved
+register, retake a processor or claim the worker state. This is why the
+transition can omit the spill frame and atomic exchange used in the
+shared case. Once either count grows, even a return to one live routine
+uses the shared path. Close, fork, clone, exec and foreign calls retain
+their existing paths. See Go runtime/proc.go, reentersyscall,
+exitsyscall and retake.
+
+For a fixed syscall number, `EmitSyscall` can place up to six integer
+constants or plain memory words directly in Linux argument registers.
+A file mapping in the aligned I/O test exercises all six. Expressions
+and register residents retain the general argument sequence. For a
+known pread64 in a wrapper without asynchronous preemption, the compiler
+can also emit the same transition in the caller. Other states still
+enter `rt_syscall`. In `src/lib/paslinux.paslang`, `FileReadAt` uses the
+heap cursor and span class to recognize pointer-free storage. The cursor
+load has acquire ordering (MOV on amd64, LDAR on arm64). A typed pointer
+keeps the allocation live. Other destinations and interrupted calls go
+through `PasGcReadAt` with its ordinary staging and write barrier rules.
+
+The GDB probes in `scripts/inject_syscall_handoff.py` check the published
+frame, generation, state, return value and both exclusions. The EINTR
+probe intercepts the result of either kernel entry. The aligned I/O test
+checks partial transfers, alignment, allocation size and progress with
+one processor during delayed reads into mapped and heap storage.
+See the [read and UDP measurements](../scripts/bench/alignedio/README.md).
+
 ## Parallel loop scheduling
 
 The scheduler in `src/lib/pasroutines.paslang` uses the ordinary Pascal

@@ -160,7 +160,7 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-Paslang recorded the lowest median in **55 of the 57 rows** below.
+Paslang recorded the lowest median in **59 of the 59 rows** below.
 The two tables cover selected workloads and include four memory measurements.
 Two rows time the same embedded text checksum. Paslang led both
 the loop and the whole process in both series. The loop fell from
@@ -169,7 +169,10 @@ took **2.836 ns** against 3.022 ns in Rust and 70.409 ns in Go.
 The [256 SQLite queries](scripts/bench/external/README.md#full-sqlite-queries-on-the-ryzen-9-5950x-p873)
 took **89.861 ms** in Paslang, 90.771 ms in Rust and 91.801 ms in Go.
 Paslang led both series with overlapping quartiles against Rust.
-Rust led the two 4 KiB reads.
+In the [read and UDP tests](scripts/bench/alignedio/README.md#short-system-calls-on-the-ryzen-9-5950x-p830), Paslang had the lowest median
+in both orders. It read 4 KiB from cache in **762.246 ns** and handled
+8,192 UDP datagrams on one CPU in **34.005 ms**. Direct reads were
+effectively tied with Rust at about **15.35 µs**.
 
 Creating [eight million closures in 64 slots](scripts/bench/gc/README.md#retained-closures-on-the-ryzen-9-5950x-p748)
 took **33.565 ms**, down from 567.200 ms. Paslang took **65.5% less
@@ -293,10 +296,11 @@ keeps all 4,096 copies and revisits each one. P812 uses
 a Paslang future, a Go goroutine and a fresh Rust OS thread for
 each task. A Rust thread pool would measure a different operation.
 
-The following measurements span December 16–22. Paslang led in the
-array, retained-string and line reading cases. Rust led both 4 KiB
-positional read tests. The direct read medians for Paslang and Rust
-differed by 0.25% and their interquartile ranges overlapped.
+The following measurements span December 16–22. The UDP rows time
+a complete process. Both use one scheduler processor. The second
+also allows the sibling logical CPU on the same core. The read
+rows time the loop alone. The older P807 read measurements remain
+in the [Ryzen 9 results](https://github.com/garacil/paslang/wiki/Benchmarks-Ryzen-5950X#file-reads-and-memory).
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
@@ -337,8 +341,10 @@ differed by 0.25% and their interquartile ranges overlapped.
 | Last of 16 workers to start (P859b), µs | **0.600** | 0.660 | 1.180 |
 | Dispatch overhead through return (P859b), µs | **0.972** | 61.143 | 1.332 |
 | Optional C call, compare 16 bytes (P873), ns/call | **2.836** | 70.409 | 3.022 |
-| Cached 4 KiB positional read (P807), ns/read | 850.366 | 899.397 | **773.729** |
-| Direct 4 KiB positional read (P807), µs/read | 15.446 | 16.139 | **15.407** |
+| Cached 4 KiB positional read (P830), ns/read | **762.246** | 895.755 | 767.108 |
+| Direct 4 KiB positional read (P830), µs/read | **15.345** | 16.000 | 15.371 |
+| 8,192 UDP datagrams of 4 KiB, 1 CPU (P830), ms | **34.005** | 42.979 | 34.635 |
+| 8,192 UDP datagrams of 4 KiB, 2 SMT siblings (P830), ms | **32.431** | 39.940 | 33.166 |
 | Embedded text checksum, 125 KiB × 256, loop (P872), ms | **13.428** | 39.234 | 38.883 |
 | Embedded text checksum, 125 KiB × 256, whole process (P872), ms | **15.058** | 41.628 | 40.990 |
 
