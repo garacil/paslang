@@ -38,7 +38,36 @@ end;
 
 var
   initial, grown: Integer;
-  joined: waitgroup;
+  joined, parked: waitgroup;
+  gate: chan of Integer;
+  count, errors, wide, small: Integer;
+
+{ A live pointer and a local keep these frames on the general map
+  walk. Hold four batches plus one stack to check the return to
+  ordinary growth above the reservation threshold. }
+function Visit(N: Integer; Owner: ^Integer): Integer;
+var saved: Integer;
+begin
+  saved := Owner^;
+  if N = 0 then
+  begin
+    if Capacity = 4194304 then AtomicAdd(@wide, 1)
+    else if (Capacity = 131072) or (Capacity = 524288) then AtomicAdd(@small, 1)
+    else AtomicAdd(@errors, 1);
+    parked.Done;
+    Result := Recv(gate);
+  end
+  else Result := Visit(N - 1, Owner) + 1;
+  if Owner^ <> saved then AtomicAdd(@errors, 1);
+end;
+
+procedure Branch(Id: Integer);
+var value: Integer;
+begin
+  value := Id;
+  if Visit(2000, @value) <> 2000 then AtomicAdd(@errors, 1);
+  joined.Done;
+end;
 
 { The driver gives this process one P. No other user routine can
   displace this hint between dispatch and the load. }
@@ -68,5 +97,16 @@ begin
   joined.Add(1);
   pas CheckHint;
   joined.Wait;
+  gate := MakeChan();
+  joined.Add(65);
+  parked.Add(65);
+  for count := 1 to 65 do pas Branch(count);
+  parked.Wait;
+  if (errors <> 0) or (wide <> 64) or (small <> 1) then Halt(6);
+  if (Mapped - grown < 268435456) or (Mapped - grown >= 335544320) then Halt(7);
+  if GcCollect <> 1 then Halt(8);
+  Close(gate);
+  joined.Wait;
+  if errors <> 0 then Halt(9);
   WriteLn('ok stack spans');
 end.

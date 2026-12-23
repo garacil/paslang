@@ -123,6 +123,7 @@ const
   RuntimeMainStackBytes = 65536;
   RuntimeGSlabBytes = 65536;
   RuntimeTimerHeapBytes = 67108864;
+  RuntimePopulateWrite = 23;  { MADV_POPULATE_WRITE, Linux madvise(2) }
   RuntimeNoHugePage = 15;  { MADV_NOHUGEPAGE, Linux madvise(2) }
   MsgAtPc = ' at pc 0x';
   MsgOomStack = 'paslang: out of stack memory: ';
@@ -1548,6 +1549,7 @@ type
     procedure EmitXxh3Arm;
     procedure EmitMapGetStrArm;
     procedure EmitStackSpan;
+    procedure EmitDeepStack;
     procedure EmitMStack;
     procedure EmitScheduler;
     procedure BranchPollReady(Ready: Boolean; const Target: string);
@@ -51049,6 +51051,10 @@ begin
     lock (P98). The first xchg may overwrite a 2 with a 1, so a waiter
     that saw 2 puts 2 back when it takes the lock, as Go's does. Only rax
     changes; rdi stays the lock. }
+  { Keep the scheduler's hot entry points on amd64 decode boundaries
+    as the code for stack growth changes size (AMD Family 19h SOG,
+    section 2.9). None of these entries takes a fall-through path. }
+  Line('.balign 16');
   Line('rt_lock:');
   Line('  movl $1, %eax');
   Line('  xchgl %eax, (%rdi)');
@@ -51237,6 +51243,7 @@ begin
   Line('  movq %r8, %rax');
   Line('  ret');
   Line('');
+  Line('.balign 16');
   Line('rt_runqput:');
   Line('  movq %rsi, %rax');
   Line('  xchgq %rax, 24(%rdi)');
@@ -51573,6 +51580,7 @@ begin
     Each P has its own timers (P352): this M runs its own P's here and
     another P's due ones before it steals from that P, as Go's stealWork
     does. }
+  Line('.balign 16');
   Line('rt_findrunnable:');
   Line('  movq 8(%r13), %rdi');
   Line('  cmpq $0, 2152(%rdi)');
@@ -51672,6 +51680,7 @@ begin
   Line('.fr_done:');
   Line('  ret');
   Line('');
+  Line('.balign 16');
   Line('rt_execute:');
   if FStoreBarriers then Line('  call rt_gcrootnote');
   Line('  movq %rdi, 16(%r13)');
@@ -52382,6 +52391,7 @@ begin
   Line('  popq %rbx');
   Line('  jmp rt_unlock');
   Line('.popsection');
+  Line('.balign 16');
   Line('rt_wakep:');
   Line('  cmpq $0, rt_nspinning(%rip)');
   Line('  jne .wp_done');
@@ -52817,7 +52827,7 @@ begin
   Line('  cmpq %rax, %r13');
   Line('  je rt_sysmon');
   Line('  xorq %r14, %r14');
-  Line('  call rt_sigstack');
+  Line('  call rt_workersig');
   { the thread id, where sysmon's preemption signal goes (P293) }
   Line('  movq $186, %rax');
   Line('  syscall');
@@ -57603,6 +57613,127 @@ begin
   end;
 end;
 
+{ P752. Like Go stackalloc, try an exact spare before taking a span.
+  Reserve sixteen 4 MiB ranges together. Once the process has 256 MiB
+  of stack mappings or the optional mmap fails, return zero and use
+  ordinary growth. The only other caller of .mm_try is rt_mmap. Both
+  charge successful reservations to rt_stacktot.
+
+  Each range has a private guard. Fault in the top 512 KiB in one
+  request. Linux may populate fewer pages and the copy works either way.
+  With concurrent workers avoid forcing a 2 MiB page per stack on first
+  touch (Go runtime/mem_linux.go sysNoHugePageOS). With one P, leave
+  page size to the kernel. Neither advice affects correctness. }
+procedure TEmitter.EmitDeepStack;
+begin
+  if FArm then
+  begin
+    Line('rt_deepstack:');
+    Line('  stp x19, x30, [sp, #-16]!');
+    Line('  mov x0, #4194304');
+    Line('  bl rt_spareget');
+    Line('  cbnz x0, .ds_done');
+    LeaS('rt_stackarena', 'x0');
+    Line('  bl rt_lock');
+    Line('  ldp x19, x9, [x0, #80]');
+    Line('  cmp x19, x9');
+    Line('  b.lo .ds_take');
+    LdS('rt_stacktot', 'x9');
+    Line('  mov x10, #268435456');
+    Line('  cmp x9, x10');
+    Line('  b.hs .ds_full');
+    Line('  mov x0, #67108864');
+    Line('  bl .mm_try');
+    Line('  cmp x0, #0');
+    Line('  b.lt .ds_full');
+    Line('  mov x19, x0');
+    LdS('rt_nproc', 'x9');
+    Line('  cmp x9, #1');
+    Line('  b.eq .ds_ready');
+    Line('  mov x1, #67108864');
+    Imm('x2', RuntimeNoHugePage);
+    Line('  mov x8, #233');
+    Line('  svc #0');
+    Line('.ds_ready:');
+    LeaS('rt_stackarena', 'x0');
+    Line('  mov x9, #67108864');
+    Line('  add x9, x19, x9');
+    Line('  str x9, [x0, #88]');
+    Line('.ds_take:');
+    Line('  add x9, x19, #1024, lsl #12');
+    Line('  str x9, [x0, #80]');
+    Line('  bl rt_unlock');
+    Line('  mov x0, x19');
+    Line('  bl rt_guard');
+    Line('  add x0, x19, #896, lsl #12');
+    Line('  mov x1, #524288');
+    Imm('x2', RuntimePopulateWrite);
+    Line('  mov x8, #233');
+    Line('  svc #0');
+    Line('  mov x0, x19');
+    Line('  b .ds_done');
+    Line('.ds_full:');
+    LeaS('rt_stackarena', 'x0');
+    Line('  bl rt_unlock');
+    Line('  mov x0, xzr');
+    Line('.ds_done:');
+    Line('  ldp x19, x30, [sp], #16');
+    Line('  ret');
+  end
+  else
+  begin
+    Line('rt_deepstack:');
+    Line('  pushq %rbx');
+    Line('  movl $4194304, %edi');
+    Line('  call rt_spareget');
+    Line('  testq %rax, %rax');
+    Line('  jnz .ds_done');
+    Line('  leaq rt_stackarena(%rip), %rdi');
+    Line('  call rt_lock');
+    Line('  movq 80(%rdi), %rbx');
+    Line('  cmpq 88(%rdi), %rbx');
+    Line('  jb .ds_take');
+    Line('  cmpq $268435456, rt_stacktot(%rip)');
+    Line('  jae .ds_full');
+    Line('  movl $67108864, %edi');
+    Line('  call .mm_try');
+    Line('  testq %rax, %rax');
+    Line('  js .ds_full');
+    Line('  movq %rax, %rbx');
+    Line('  cmpq $1, rt_nproc(%rip)');
+    Line('  je .ds_ready');
+    Line('  movq %rbx, %rdi');
+    Line('  movl $67108864, %esi');
+    Line('  movl $' + IntToStr(RuntimeNoHugePage) + ', %edx');
+    Line('  movl $28, %eax');
+    Line('  syscall');
+    Line('.ds_ready:');
+    Line('  leaq rt_stackarena(%rip), %rdi');
+    Line('  leaq 67108864(%rbx), %rax');
+    Line('  movq %rax, 88(%rdi)');
+    Line('.ds_take:');
+    Line('  leaq 4194304(%rbx), %rax');
+    Line('  movq %rax, 80(%rdi)');
+    Line('  call rt_unlock');
+    Line('  movq %rbx, %rdi');
+    Line('  call rt_guard');
+    Line('  leaq 3670016(%rbx), %rdi');
+    Line('  movl $524288, %esi');
+    Line('  movl $' + IntToStr(RuntimePopulateWrite) + ', %edx');
+    Line('  movl $28, %eax');
+    Line('  syscall');
+    Line('  movq %rbx, %rax');
+    Line('  jmp .ds_done');
+    Line('.ds_full:');
+    Line('  leaq rt_stackarena(%rip), %rdi');
+    Line('  call rt_unlock');
+    Line('  xorl %eax, %eax');
+    Line('.ds_done:');
+    Line('  popq %rbx');
+    Line('  ret');
+  end;
+end;
+
 procedure TEmitter.EmitRuntime;
 begin
   Line('');
@@ -57617,6 +57748,11 @@ begin
   Line('  movabs $68719476736, %rcx');
   Line('  cmpq %rcx, %rax');
   Line('  ja rt_dieoomstk');
+  Line('  call .mm_try');
+  Line('  testq %rax, %rax');
+  Line('  js rt_diemmap');
+  Line('  ret');
+  Line('.mm_try:');
   Line('  movq %rdi, %rsi');
   Line('  xorq %rdi, %rdi');
   Line('  movq $3, %rdx');
@@ -57626,11 +57762,13 @@ begin
   Line('  movq $9, %rax');
   Line('  syscall');
   Line('  testq %rax, %rax');
-  Line('  js rt_diemmap');
+  Line('  js .mm_return');
   Line('  lock addq %rsi, rt_stacktot(%rip)');
+  Line('.mm_return:');
   Line('  ret');
   Line('');
   EmitStackSpan;
+  EmitDeepStack;
   Line('rt_guard:');
   Line('  movq $4096, %rsi');
   Line('  movq $102, %rdx');
@@ -58711,12 +58849,21 @@ begin
   Line('  syscall');
   Line('  ret');
   { 16 KB for the signal frame of this M; sigaltstack is per thread. }
+  Line('rt_workersig:');
+  Line('  movq (%r13), %rcx');
+  Line('  cmpq rt_nproc(%rip), %rcx');
+  Line('  jae rt_sigstack');
+  Line('  shlq $14, %rcx');
+  Line('  movq rt_allp(%rip), %rax');
+  Line('  subq %rcx, %rax');
+  Line('  jmp .sig_install');
   Line('rt_sigstack:');
+  Line('  movl $16384, %edi');
+  Line('  call rt_mmap');
+  Line('.sig_install:');
   Line('  pushq %rbp');
   Line('  movq %rsp, %rbp');
   Line('  subq $32, %rsp');
-  Line('  movq $16384, %rdi');
-  Line('  call rt_mmap');
   Line('  movq %rax, -24(%rbp)');
   Line('  movl $0, -16(%rbp)');
   Line('  movq $16384, -8(%rbp)');
@@ -59969,8 +60116,16 @@ begin
   Line('  xorq %r14, %r14');
   Line('.boot_nproc:');
   Line('  movq %rax, rt_nproc(%rip)');
-  Line('  imulq $' + IntToStr(RuntimePBytes) + ', %rax, %rdi');
+  { Go runtime/os_linux.go mpreinit provisions gsignal before the
+    worker starts. Reserve 16 KiB per initial worker other than M0
+    immediately below the P array. Index by immutable M id, even when
+    a syscall hands its P to a different worker. }
+  Line('  imulq $' + IntToStr(RuntimePBytes + 16384) + ', %rax, %rdi');
+  Line('  subq $16384, %rdi');
   Line('  call rt_mmap');
+  Line('  movq rt_nproc(%rip), %rcx');
+  Line('  shlq $14, %rcx');
+  Line('  leaq -16384(%rax,%rcx), %rax');
   Line('  movq %rax, rt_allp(%rip)');
   Line('  leaq rt_heap(%rip), %rax');
   Line('  movq %rax, rt_heapp(%rip)');
@@ -60142,6 +60297,22 @@ begin
   Line('  subq %r12, %rdi');
   Line('  cmpq $0, (%rsp)');
   Line('  jne .ns_same');
+  { After three growths, avoid repeated copies and general map walks.
+    A caller with only a link and return PC already has the cheap P870
+    walk. Its FP is 16 bytes above the saved SP on both machines. }
+  Line('  cmpq $32768, %rdi');
+  Line('  jne .ns_regular');
+  Line('  leaq 16(%r15), %rax');
+  Line('  cmpq %rax, 56(%r14)');
+  Line('  jbe .ns_regular');
+  Line('  call rt_deepstack');
+  Line('  movl $32768, %edi');
+  Line('  testq %rax, %rax');
+  Line('  jz .ns_regular');
+  Line('  movq %rax, %rbx');
+  Line('  movl $4194304, %esi');
+  Line('  jmp .ns_have');
+  Line('.ns_regular:');
   { Like Go's runtime/stack.go newstack, skip intermediate copies
     and leave a forced move at its old size. Here we grow by two
     orders when the doubled size is between 64 KiB and the cache
@@ -61534,6 +61705,7 @@ begin
     registers are on its stack above G+40 for the cycle to scan, and on
     the way out it waits for a cycle that counted it as stopped (P95b). }
   Line('.globl rt_syscall');
+  Line('.balign 16');
   Line('rt_syscall:');
   Line('  testq %r14, %r14');
   Line('  jz .sy_raw');
@@ -65352,10 +65524,15 @@ begin
     Line('rt_spare:');
     Line('  .space 131584');
     { Lock, small mapping budget used, eight free halves from 8 KiB
-      through 1 MiB. Only rt_stackspan owns these unsplit ranges. }
+      through 1 MiB, then the cursor and limit of the deep stacks.
+      Both allocators use this lock. }
     Line('rt_stackarena:');
-    Line('  .space 80');
-    Line('.balign 8');
+    Line('  .space 96');
+    { Keep the heap layout independent of the stack arena. The syscall
+      return path reads HGcGen at +216. HandOut writes HAllocated at
+      +240. With rt_heapstate 32 bytes into the line, the allocation
+      counter is on the next 64-byte line. }
+    Line('.balign 128');
     Line('rt_heapp:');
     Line('  .quad 0');
     Line('rt_heape:');
@@ -65364,7 +65541,7 @@ begin
       limit, mapped (rt_maptot), cursor, end of the mapping, table, span
       pool and its end, spans, class tables, cap, mcaches, Ps, mcache
       size, span list. }
-    Line('.balign 8');
+    Line('.balign 32');
     Line('rt_heapstate:');
     Line('  .quad 0');
     Line('  .quad 0');
@@ -65425,8 +65602,6 @@ begin
     Line('  .quad 0');
     Line('rt_glockseq:');
     Line('  .quad 0');
-    Line('rt_glockring:');
-    Line('  .zero 2048');
     Line('rt_ghead:');
     Line('  .quad 0');
     { The global queue is first in, first out, as Go's sched.runq: the
@@ -65454,9 +65629,14 @@ begin
     Line('  .zero 24');
     Line('rt_msleep:');
     Line('  .quad 0');
-    { A private futex with one sleeper, the system monitor. }
+    { The shared syscall path reads the monitor note. A socket wait
+      changes the waiter count. Keep them on different lines, as Go
+      keeps sched.sysmonnote and netpollWaiters apart (runtime2.go,
+      netpoll.go). Use the CachePadded alignment of rt_nlive. }
+    Line('.balign 128');
     Line('rt_sysmonnote:');
     Line('  .quad 0');
+    Line('.balign 128');
     Line('rt_npollwait:');
     Line('  .quad 0');
     { rt_lastpoll: when an M last looked at the poller; rt_sysm: the M
@@ -65590,6 +65770,11 @@ begin
       the heap's slow paths on it }
     Line('rt_allg0:');
     Line('  .space ' + IntToStr(RuntimeMaxMs * 288));
+    { Keep the diagnostic ring beyond the streams. The stdout header
+      and a short first line then fit on the same page as the scheduler
+      even as stack allocation adds state and alignment above. }
+    Line('rt_glockring:');
+    Line('  .zero 2048');
     Line('rt_allp:');
     Line('  .quad 0');
     Line('.balign 16');
@@ -69363,6 +69548,13 @@ begin
   Imm('x10', 68719476736);
   Line('  cmp x9, x10');
   Line('  b.hi rt_dieoomstk');
+  Line('  str x30, [sp, #-16]!');
+  Line('  bl .mm_try');
+  Line('  ldr x30, [sp], #16');
+  Line('  cmp x0, #0');
+  Line('  b.lt rt_diemmap');
+  Line('  ret');
+  Line('.mm_try:');
   Line('  mov x1, x0');
   Line('  mov x0, xzr');
   Line('  mov x2, #3');
@@ -69372,15 +69564,17 @@ begin
   Line('  mov x8, #222');
   Line('  svc #0');
   Line('  cmp x0, #0');
-  Line('  b.lt rt_diemmap');
+  Line('  b.lt .mm_return');
   LeaS('rt_stacktot', 'x16');
   Line('.mm_add:');
   Line('  ldaxr x9, [x16]');
   Line('  add x9, x9, x1');
   Line('  stlxr w10, x9, [x16]');
   Line('  cbnz w10, .mm_add');
+  Line('.mm_return:');
   Line('  ret');
   EmitStackSpan;
+  EmitDeepStack;
   Line('rt_guard:');
   Line('  str x30, [sp, #-16]!');
   Line('  mov x1, #4096');
@@ -70315,12 +70509,23 @@ begin
   Line('  mov x8, #134');
   Line('  svc #0');
   Line('  ret');
+  Line('rt_workersig:');
+  Line('  ldr x10, [x21]');
+  LdS('rt_nproc', 'x9');
+  Line('  cmp x10, x9');
+  Line('  b.hs rt_sigstack');
+  LdS('rt_allp', 'x0');
+  Line('  sub x0, x0, x10, lsl #14');
+  Line('  b .sig_install');
   Line('rt_sigstack:');
+  Line('  str x30, [sp, #-16]!');
+  Imm('x0', 16384);
+  Line('  bl rt_mmap');
+  Line('  ldr x30, [sp], #16');
+  Line('.sig_install:');
   Line('  stp x29, x30, [sp, #-16]!');
   Line('  mov x29, sp');
   Line('  sub sp, sp, #32');
-  Imm('x0', 16384);
-  Line('  bl rt_mmap');
   Line('  str x0, [sp]');
   Line('  str wzr, [sp, #8]');
   Imm('x9', 16384);
@@ -72983,7 +73188,7 @@ begin
   Line('  cmp x21, x9');
   Line('  b.eq rt_sysmon');
   Line('  mov x28, xzr');
-  Line('  bl rt_sigstack');
+  Line('  bl rt_workersig');
   Line('  mov x8, #178');
   Line('  svc #0');
   Line('  str x0, [x21, #80]');
@@ -75433,9 +75638,14 @@ begin
   Line('  mov x28, xzr');
   Line('.boot_nproc:');
   StS('x0', 'rt_nproc');
-  Imm('x9', RuntimePBytes);
+  { Same prefix of signal stacks as on amd64. }
+  Imm('x9', RuntimePBytes + 16384);
   Line('  mul x0, x0, x9');
+  Line('  sub x0, x0, #4, lsl #12');
   Line('  bl rt_mmap');
+  LdS('rt_nproc', 'x9');
+  Line('  add x0, x0, x9, lsl #14');
+  Line('  sub x0, x0, #4, lsl #12');
   StS('x0', 'rt_allp');
   LeaS('rt_heap', 'x0');
   StS('x0', 'rt_heapp');
@@ -75599,6 +75809,20 @@ begin
   Line('  mov x21, x0');
   Line('  sub x0, x22, x20');
   Line('  cbnz x21, .ns_same');
+  Line('  cmp x0, #8, lsl #12');
+  Line('  b.ne .ns_regular');
+  Line('  ldr x9, [x28, #40]');
+  Line('  ldr x10, [x28, #56]');
+  Line('  add x9, x9, #16');
+  Line('  cmp x10, x9');
+  Line('  b.ls .ns_regular');
+  Line('  bl rt_deepstack');
+  Line('  mov x19, x0');
+  Line('  mov x0, #32768');
+  Line('  cbz x19, .ns_regular');
+  Line('  mov x21, #4194304');
+  Line('  b .ns_have');
+  Line('.ns_regular:');
   { Same growth interval and forced-move rule as on amd64. }
   Line('  lsl x0, x0, #1');
   Line('  cmp x0, #16, lsl #12');

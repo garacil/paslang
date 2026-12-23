@@ -757,6 +757,77 @@ on four cores with four workers, 21 fresh processes of each in turn:
 5.1, 4.5, 5.1 s natively in 1.3.124 and 3.6, 3.1, 2.3 s in 1.3.125, and
 under QEMU for arm64 255.3 s and 54.2, 120.3, 131.5 s.
 
+## Concurrent recursion on Ryzen 9 (P752, 23 December 2026)
+
+Sixteen independent routines start from cold stacks. Each keeps one
+cell alive through every call and checks it on return. Narrow uses
+30,000 calls to one function. Alternating uses the same depth through
+two functions. Wide uses 6,000 calls with 48 extra integers apiece.
+The three sources are unchanged. Rust reserves 256 MiB per thread,
+or 4 GiB for these sixteen, and keeps the array materialized using
+`black_box`. Go and Rust keep recursive calls out of line.
+
+The table reports median `dive_ns` in milliseconds. It includes starting
+the routines and reaching the barrier. Unwinding and collection happen
+afterwards. Every process had to return 120 and report the expected
+collection count. Each series has four sets of five rotations of the
+five binaries. The second series reverses the rounds and launch order.
+The pooled medians use 40 processes per cell after two warm-ups.
+The [historical compiler](https://github.com/garacil/paslang/commit/1528948110d7b719b089c768fd8eae095b8f3422)
+was rebuilt for this host and used `-cpu v3`. The
+[previous compiler](https://github.com/garacil/paslang/commit/f104fd67c4ad3b71dc4377c845e733fec8181450)
+and the current one used native tuning.
+
+| CPUs | Recursion | Historical | Previous | Paslang | Go | Rust |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Narrow | 24.505 | 7.434 | **3.544** | 40.261 | 11.663 |
+| 1 | Alternating | 24.163 | 7.631 | **3.332** | 39.885 | 11.453 |
+| 1 | Wide | 17.588 | 11.030 | **8.823** | 15.263 | 20.204 |
+| 16 | Narrow | 7.323 | 3.123 | **1.576** | 7.493 | 1.725 |
+| 16 | Alternating | 7.609 | 3.195 | **1.516** | 7.207 | 1.870 |
+| 16 | Wide | 11.087 | 7.936 | **2.495** | 8.954 | 2.674 |
+
+Go grows its stacks by copying them and uses the average scanned
+stack size to set the starting size after collection. None of these
+routines benefits from that estimate before the first collection.
+Rust keeps the stack at one address. Paslang now skips three copies
+for a routine that goes from a 32 KiB stack to more than 2 MiB.
+It shares a reservation across sixteen ranges and installs one guard
+per stack. Small initial stacks and the compact recursive frames of
+`b28stack` keep their previous policy.
+
+The 16-CPU descent improved in all three cases. Rust still used less
+resident memory and incurred fewer minor faults in those processes.
+Go's parallel collector finished the later forced collection sooner
+on 16 CPUs. Rust has no corresponding collection.
+
+[Individual measurements](https://raw.githubusercontent.com/wiki/garacil/paslang/p752-recursion.csv) · [Separate series and controls](https://github.com/garacil/paslang/wiki/Concurrent-recursion)
+
+### Repeating the descent
+
+The host was a Ryzen 9 5950X with boost off, Linux 7.3.8, transparent
+huge pages set to `always`, Go 1.27.5 and Rust 1.100.1. Physical page
+availability matters, particularly on one CPU. Run from a clean build
+directory with `src` pointing to the absolute path of this directory.
+
+```sh
+paslangc -cpu native -tune native -o scan-paslang "$src/stackscan.paslang"
+GOAMD64=v3 go build -trimpath -o scan-go "$src/stackscan.go"
+rustc --edition 2021 -O -C target-cpu=native -o scan-rust "$src/stackscan.rs"
+for cpus in 1 16; do
+  mask=2
+  if test "$cpus" = 16; then mask=0-15; fi
+  export GOMAXPROCS=$cpus PASLANG_MAXPROCS=$cpus
+  for way in 1 2 3; do
+    frames=30000
+    if test "$way" = 3; then frames=6000; fi
+    for program in scan-paslang scan-go scan-rust; do
+      taskset -c "$mask" "./$program" 16 "$frames" 1 "$way"
+    done
+  done
+done
+```
+
 ## The walk of a deep stack (P734)
 
 On 2026-12-05 the three `stackscan` programs ran on the Ryzen 7 4800H.
@@ -821,7 +892,7 @@ processor they are held to it with `taskset`. The walk of a stack that
 moved keeps two descriptors where it kept one, and reads its maps by
 their set bits. Paslang is ahead of Go in every case and takes
 1.7 to 3.6 times Rust's time: a Rust thread is given its whole stack
-at the start and never moves it. P752 tracks that difference.
+at the start and never moves it. See P752 above for the later comparison.
 
 Under QEMU for arm64, an emulator with no cache to miss, three
 processes of five collections each, in milliseconds a collection:

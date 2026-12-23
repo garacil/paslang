@@ -170,16 +170,20 @@ end.
 MAPPING = re.compile(r'^([0-9a-f]+)-([0-9a-f]+) ([r-])', re.MULTILINE)
 
 
-def sparse_addresses(image):
-    # Sample inside the collector's root log and stack-page index, and the
-    # scheduler's per-thread records. nm reports addresses in the linked ELF.
-    names = ('v_pasheap.gcrootnoted', 'v_pasheap.stackpageindex', 'rt_allg0')
+def linked_addresses(image, names):
     symbols = {}
     for line in subprocess.check_output(['nm', '-P', image], text=True).splitlines():
         fields = line.split()
         if fields[0] in names:
             symbols[fields[0]] = int(fields[2], 16)
     return {name: symbols[name] for name in names}
+
+
+def sparse_addresses(image):
+    # Sample inside the collector's root log and stack-page index, and the
+    # scheduler's per-thread records. nm reports addresses in the linked ELF.
+    names = ('v_pasheap.gcrootnoted', 'v_pasheap.stackpageindex', 'rt_allg0')
+    return linked_addresses(image, names)
 
 
 def vm_pages(pid, addresses):
@@ -421,6 +425,25 @@ def check_stack_layout(assembly, unit, arm):
     fresh = assembly.split('\n.ns_fresh:\n')[1].split('\n.ns_have:\n')[0]
     if not 0 <= fresh.find(call + 'rt_stackspan') < fresh.find(call + 'rt_guard'):
         raise RuntimeError('stack guard must follow span acquisition')
+    # Deep ranges are disjoint before the arena lock is released.
+    # Their guards precede the optional prefault of the top 512 KiB.
+    take = assembly.split('\n.ds_take:\n')[1].split('\n.ds_full:\n')[0]
+    publish = 'str x9, [x0, #80]' if arm else 'movq %rax, 80(%rdi)'
+    start = 'add x0, x19, #896, lsl #12' if arm else 'leaq 3670016(%rbx), %rdi'
+    size = 'mov x1, #524288' if arm else 'movl $524288, %esi'
+    advise = 'mov x2, #23' if arm else 'movl $23, %edx'
+    if not (0 <= take.find(publish) < take.find(call + 'rt_unlock') <
+            take.find(call + 'rt_guard') < take.find(start) < take.find(size) < take.find(advise)):
+        raise RuntimeError('invalid reservation, guard or prefault of deep stack')
+    # M0 and replacement workers map separately. The initial workers
+    # index backwards from the P array by their own immutable M id.
+    worker = assembly.split('\nrt_workersig:\n')[1].split('\nrt_sigstack:\n')[0]
+    code = (['ldr x10, [x21]', 'cmp x10, x9', 'b.hs rt_sigstack',
+             'sub x0, x0, x10, lsl #14', 'b .sig_install'] if arm else
+            ['movq (%r13), %rcx', 'cmpq rt_nproc(%rip), %rcx', 'jae rt_sigstack',
+             'shlq $14, %rcx', 'subq %rcx, %rax', 'jmp .sig_install'])
+    if call + 'rt_workersig' not in assembly or any(op not in worker for op in code):
+        raise RuntimeError('incorrect worker signal stack')
     # The worker checks the scheduler side dynamically. The collector
     # must clear exactly that slot when it consumes a note.
     hint = unit.split('_roothintslot:\n')[1].split('.cfi_endproc')[0]
@@ -435,6 +458,22 @@ def check_stack_spans(compiler, units, launch, work, target, cpu):
                     '-o', image, 'testdata/stackspan.paslang'], check=True, timeout=90)
     check_stack_layout(image.with_suffix('.s').read_text(), (units / 'pasheap.s').read_text(),
                        target == 'arm64')
+    # A larger stack arena must not put the generation read on syscall
+    # return and the byte counter written by HandOut on the same line.
+    entries = ('rt_lock', 'rt_runqput', 'rt_findrunnable', 'rt_execute',
+               'rt_wakep', 'rt_syscall') if target == 'amd64' else ()
+    names = ('rt_heapstate', 'rt_stdout', 'rt_sysmonnote', 'rt_npollwait')
+    addresses = linked_addresses(image, (*names, *entries))
+    stream = addresses['rt_stdout']
+    if stream // 4096 != (stream + 127) // 4096:
+        raise RuntimeError(f'{image}: stdout header and first 64 bytes on separate pages')
+    if addresses['rt_sysmonnote'] // 128 == addresses['rt_npollwait'] // 128:
+        raise RuntimeError(f'{image}: shared system monitor and poller counters')
+    heap = addresses['rt_heapstate']
+    if (heap + 216) // 128 == (heap + 240) // 128:
+        raise RuntimeError(f'{image}: shared GC generation and allocation counter')
+    if any(addresses[name] % 16 for name in entries):
+        raise RuntimeError(f'{image}: unaligned scheduler entry')
     result = subprocess.run([*launch, image], env=dict(os.environ, PASLANG_MAXPROCS='1'),
                             capture_output=True, timeout=30)
     if (result.returncode, result.stdout, result.stderr) != (0, b'ok stack spans\n', b''):

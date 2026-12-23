@@ -545,12 +545,37 @@ A growing stack first looks for a guarded spare of its exact size.
 On a miss, the runtime can share a fresh 2 MiB mapping with other
 stacks and the slabs that hold new routine records. The allocator
 splits the smallest available range that fits, saving each unused
-half. The first store in a new mapping precedes any guard installation
+half. The first store in this mapping precedes any guard installation
 so that Linux can supply a transparent huge page. Each grown stack
 gets its own guard before the copy. A stack evicted from the cache
 releases only its own range. The collector still uses each routine's
 individual stack bounds. The reservation and the order of the first
 store and guard are checked by `scripts/check_heap_hugepages.py`.
+
+After a stack reaches 32 KiB, the next growth can skip directly to
+4 MiB (P752). The runtime takes this path when the caller has more
+than the saved frame pointer and return PC. The distance from the
+saved stack pointer to the caller's frame pointer exceeds 16 bytes
+on both targets. A forced move keeps its size. A larger call can
+still grow the stack again when its prologue retries.
+
+`rt_deepstack` checks the existing spare cache first. On a miss, the
+arena lock protects a cursor into a 64 MiB reservation. Each worker
+claims a separate 4 MiB range, releases the lock, installs its guard
+and asks Linux to populate the top 512 KiB for writing. When multiple
+workers can fault pages concurrently, the runtime also requests base
+pages for the reservation. Both requests are optional. A guard failure
+remains fatal. If stack mappings already total at least 256 MiB at
+refill time or Linux declines the reservation, ordinary growth resumes.
+The same accounting covers both paths. Each released range can be
+cached or unmapped independently.
+
+The initial workers also reserve their 16 KiB signal stacks together,
+immediately below the array of P records. Each worker finds its slot
+by M number even if its P changes. M0 registers its own signal stack
+before the P count is known. Replacement workers beyond the initial
+set also map their own. The signal stacks stay separate from the
+moving stacks the collector scans.
 
 A direct recursive call with a reversible integer step can keep its
 argument and result in registers (P870). Its frame holds the saved
