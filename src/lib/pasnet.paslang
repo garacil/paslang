@@ -111,6 +111,11 @@ function UdpRecvFromMs(Fd, MaxN, Ms: Integer; out Host: string; out Port: Intege
   limit. A server of tens of thousands of connections calls it first. }
 function RaiseFdLimit: Integer;
 
+{ Best effort at listener startup. Pre-size the process descriptor table
+  through Fd + Count without occupying slots or changing the limit.
+  Returns zero or a negative errno. Keep Fd open for the call. }
+function TcpReserve(Fd, Count: Integer): Integer;
+
 { DNS messages (RFC 1035) for a resolver or a server: a question for
   an A record, the first A of an answer, the name a question asks,
   and the answers a server sends back: an A record, or no such name. }
@@ -1029,31 +1034,34 @@ end;
   stream, with whatever was left in Line. }
 function TcpReadLine(Fd: Integer; var Buf: string; out Line: string): Boolean;
 var
-  i, n: Integer;
+  i, n, start: Integer;
   part: string;
 begin
   Result := False;
   Line := '';
+  start := 1;
   while True do
   begin
     n := Length(Buf);
-    for i := 1 to n do
-      if Buf[i] = #10 then
-      begin
-        if (i > 1) and (Buf[i - 1] = #13) then
-          Line := Copy(Buf, 1, i - 2)
-        else
-          Line := Copy(Buf, 1, i - 1);
-        Buf := Copy(Buf, i + 1, n - i);
-        Result := True;
-        Exit;
-      end;
+    { Go bufio.Reader.ReadSlice and Tokio read_until search only bytes
+      not yet examined. A CR may be the last byte of the previous read. }
+    i := Pos(#10, Buf, start);
+    if i > 0 then
+    begin
+      if (i > 1) and (Buf[i - 1] = #13) then
+        Line := Copy(Buf, 1, i - 2)
+      else
+        Line := Copy(Buf, 1, i - 1);
+      Buf := Copy(Buf, i + 1, n - i);
+      Result := True;
+      Exit;
+    end;
     if n > 1048576 then
       Exit;
-    { a kilobyte a read: a request's lines are short, and what a read
-      leaves over is copied into Buf (4 KB a read doubled the heap of
-      ten thousand connections) }
-    NetRead(Fd, 1024, part);
+    start := n + 1;
+    { Keep the first allocation small for short protocol lines. }
+    if n = 0 then NetRead(Fd, 256, part)
+    else NetRead(Fd, 1024, part);
     if part = '' then
     begin
       Line := Buf;
@@ -1219,6 +1227,24 @@ end;
 function UdpRecvFrom(Fd, MaxN: Integer; out Host: string; out Port: Integer): string;
 begin
   Result := UdpRecvWithin(Fd, MaxN, 0, Host, Port);
+end;
+
+{ Linux fs/file.c expand_fdtable waits for RCU when threads share the
+  table. Grow it before a connection burst, as early as possible. As in
+  Go internal/poll.DupCloseOnExec, take a free slot atomically. Only
+  the temporary duplicate is closed. No I/O has been registered on it. }
+function TcpReserve(Fd, Count: Integer): Integer;
+const
+  DupFdCloExec = 1030;
+var
+  nr, temp: Integer;
+begin
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  if (Count < 1) or (Count > 2147483647 - Fd) then Exit(-22);
+  if Amd64 = 1 then nr := 72 else nr := 25;
+  temp := Syscall(nr, Fd, DupFdCloExec, Fd + Count);
+  if temp < 0 then Exit(temp);
+  Result := Syscall(SnClose, temp);
 end;
 
 { ---- the limit ---- }

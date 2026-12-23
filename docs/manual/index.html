@@ -5454,6 +5454,7 @@ UdpBind  UdpPort  UdpSend  UdpRecv  UdpClose</code></pre>
 <thead><tr><th scope="col">Word</th><th scope="col">What it does</th></tr></thead>
 <tbody>
 <tr><td><code>TcpListenAt(host, port, backlog)</code></td><td>a listener at <code>host</code> of either family (<code>''</code>, <code>0.0.0.0</code> or <code>::</code> for every address; on <code>::</code> IPv4 connections come too), <code>SO_REUSEADDR</code> and <code>TCP_NODELAY</code> set, the backlog 4096 when 0 or less; <code>NetAccept</code> and <code>TcpAccept</code> park on it</td></tr>
+<tr><td><code>TcpReserve(fd, count)</code></td><td>Ask Linux to grow the process descriptor table through slot <code>fd + count</code> before starting workers. Keep the listener open during the call. A temporary close-on-exec duplicate is closed immediately. No slot stays occupied and the open-file limit stays unchanged. Returns zero or a negative errno. On failure the server can still accept connections within its limits.</td></tr>
 <tr><td><code>TcpConnectTo(host, port)</code></td><td>a connection to a literal of either family or a name, parking while it is made as Go's <code>connect</code> waits: a spurious wake or an interrupted call waits on, a refused or unreachable one fails; -1 when it fails</td></tr>
 <tr><td><code>TcpConnectToMs(host, port, ms)</code></td><td>the same within <code>ms</code> milliseconds of the call, the name's resolution included, as Go's <code>Dialer.Timeout</code> bounds both, else -1; 0 or less is a deadline already past, as <code>WaitMs</code> takes it (Go's <code>Timeout</code> of 0 is no limit, which here is <code>TcpConnectTo</code>) (1.1.102)</td></tr>
 <tr><td><code>TcpPeer(fd)</code>, <code>TcpLocal(fd)</code></td><td>the two ends as <code>host:port</code>, <code>[host]:port</code> for IPv6; <code>''</code> on an error</td></tr>
@@ -5680,7 +5681,7 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
   TcpClose(C);
 <span class="kw">end</span>;
 
-<span class="kw">procedure</span> Listen(L: <span class="kw">Integer</span>);
+<span class="kw">procedure</span> AcceptLoop(L: <span class="kw">Integer</span>);
 <span class="kw">var</span>
   c: <span class="kw">Integer</span>;
 <span class="kw">begin</span>
@@ -5691,6 +5692,18 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
       <span class="kw">Break</span>;
     <span class="kw">pas</span> Serve(c);
   <span class="kw">end</span>;
+<span class="kw">end</span>;
+
+<span class="cmt">{ Four acceptors share the runtime's poller and the same listener.
+  Reserve before starting any clients or acceptors. Failure to grow
+  the table in advance leaves ordinary descriptor allocation intact. }</span>
+<span class="kw">procedure</span> Listen(L: <span class="kw">Integer</span>);
+<span class="kw">var</span>
+  i: <span class="kw">Integer</span>;
+<span class="kw">begin</span>
+  <span class="kw">for</span> i := <span class="num">1</span> <span class="kw">to</span> <span class="num">3</span> <span class="kw">do</span>
+    <span class="kw">pas</span> AcceptLoop(L);
+  AcceptLoop(L);
 <span class="kw">end</span>;
 
 <span class="kw">function</span> StrToIntDef(<span class="kw">const</span> S: <span class="kw">string</span>; Def: <span class="kw">Integer</span>): <span class="kw">Integer</span>;
@@ -5790,7 +5803,7 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
 
 <span class="kw">procedure</span> SelfTest(N: <span class="kw">Integer</span>);
 <span class="kw">var</span>
-  l, i, lim: <span class="kw">Integer</span>;
+  l, i, lim, port: <span class="kw">Integer</span>;
   st: TStats;
   e: EJsonError;
 <span class="kw">begin</span>
@@ -5803,23 +5816,27 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     <span class="kw">WriteLn</span>(<span class="str">'httpd: cannot listen'</span>);
     <span class="kw">Halt</span>(<span class="num">1</span>);
   <span class="kw">end</span>;
+  TcpReserve(l, <span class="num">4096</span>);
+  port := TcpPort(l);
   <span class="kw">pas</span> Listen(l);
   done.Add(N);
   <span class="kw">for</span> i := <span class="num">1</span> <span class="kw">to</span> N <span class="kw">do</span>
-    <span class="kw">pas</span> Client(TcpPort(l), i);
+    <span class="kw">pas</span> Client(port, i);
   done.Wait;
   <span class="kw">WriteLn</span>(N, <span class="str">' clients, '</span>, N * Requests, <span class="str">' requests, '</span>, served, <span class="str">' served, '</span>, bad, <span class="str">' bad'</span>);
   <span class="kw">if</span> (served &lt;&gt; N * Requests) <span class="kw">or</span> (bad &lt;&gt; <span class="num">0</span>) <span class="kw">then</span>
     <span class="kw">Halt</span>(<span class="num">1</span>);
   <span class="cmt">{ the counters as JSON, read back into the record: this request is
     the last one served and its connection the last opened }</span>
-  <span class="kw">if</span> <span class="kw">not</span> TryJsonDecode(Fetch(TcpPort(l), <span class="str">'/stats.json'</span>), st, e) <span class="kw">then</span>
+  <span class="kw">if</span> <span class="kw">not</span> TryJsonDecode(Fetch(port, <span class="str">'/stats.json'</span>), st, e) <span class="kw">then</span>
   <span class="kw">begin</span>
     <span class="kw">WriteLn</span>(<span class="str">'httpd: /stats.json: '</span>, e.Message);
     <span class="kw">Halt</span>(<span class="num">1</span>);
   <span class="kw">end</span>;
   <span class="kw">WriteLn</span>(<span class="str">'stats.json: '</span>, st.Connections, <span class="str">' connections, '</span>, st.Requests, <span class="str">' requests, '</span>, st.Bad, <span class="str">' bad'</span>);
-  <span class="kw">Halt</span>(<span class="num">0</span>);                <span class="cmt">{ the server routine parks for ever: end without waiting for it }</span>
+  <span class="kw">if</span> (st.Connections &lt;&gt; N + <span class="num">1</span>) <span class="kw">or</span> (st.Requests &lt;&gt; N * Requests + <span class="num">1</span>) <span class="kw">or</span> (st.Bad &lt;&gt; <span class="num">0</span>) <span class="kw">then</span>
+    <span class="kw">Halt</span>(<span class="num">1</span>);
+  <span class="kw">Halt</span>(<span class="num">0</span>);                <span class="cmt">{ the acceptors stay parked until process exit }</span>
 <span class="kw">end</span>;
 
 <span class="kw">var</span>
@@ -5843,6 +5860,7 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     <span class="kw">WriteLn</span>(<span class="str">'httpd: cannot listen on port '</span>, port);
     <span class="kw">Halt</span>(<span class="num">1</span>);
   <span class="kw">end</span>;
+  TcpReserve(l, <span class="num">4096</span>);
   <span class="kw">WriteLn</span>(<span class="str">'httpd: listening on port '</span>, TcpPort(l), <span class="str">' (GET /, /hello, /stats, /stats.json)'</span>);
   Listen(l);
 <span class="kw">end</span>.</code></pre>

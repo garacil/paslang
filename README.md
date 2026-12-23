@@ -179,6 +179,8 @@ incurred fewer minor page faults in the stack tests. See the
 [separate series, dispatch tails and page faults](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#both-series),
 the [new dispatch results](https://github.com/garacil/paslang/wiki/Parallel-dispatch) and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
 
+[Plain HTTP timings and peak memory](https://github.com/garacil/paslang/wiki/Plain-HTTP)
+
 [JSON API timings and peak memory](https://github.com/garacil/paslang/wiki/Json-API)
 
 [Concurrent recursion timings](https://github.com/garacil/paslang/wiki/Concurrent-recursion)
@@ -215,6 +217,33 @@ two unbuffered channels and one Rust worker thread.
 | 2,000 tasks × 20,000 calls, 32 CPUs, ms | **27.896** | 119.199 | 150.448 |
 | 8 million closures in 64 slots, ms | **33.628** | 199.250 | 97.176 |
 | 32,768 short requests retained by closures, ms | **1.904** | 4.110 | 4.598 |
+
+#### Plain HTTP on loopback
+
+Each client opened one TCP connection and checked three HTTP/1.1
+greetings. A final request checked the counters as JSON. These
+times include both clients and server on the same
+Ryzen 9 5950X, from process launch through shutdown. We ran all 24
+orders of the four programs on 23 December 2026. Each cell shows
+the median of 24 runs.
+
+| Profile | Clients | Measure | Previous Paslang | Paslang | Go | Rust |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| native | 2,000 | Time (ms) | 139.76 | **35.13** | 129.04 | 103.15 |
+| native | 2,000 | Peak (MiB) | 34.64 | 18.48 | 59.01 | **7.90** |
+| native | 10,000 | Time (ms) | 1,261.69 | **159.33** | 1,397.86 | 2,144.40 |
+| native | 10,000 | Peak (MiB) | 89.53 | 35.23 | 163.17 | **23.99** |
+| base | 2,000 | Time (ms) | 134.82 | **34.17** | 128.08 | 106.83 |
+| base | 2,000 | Peak (MiB) | 34.00 | 18.58 | 58.47 | **7.76** |
+| base | 10,000 | Time (ms) | 1,297.55 | **160.02** | 1,392.54 | 1,375.39 |
+| base | 10,000 | Peak (MiB) | 90.05 | 32.85 | 166.80 | **23.69** |
+
+Paslang finished first at both loads in both profiles. Peak memory
+includes the clients. The 10,000-client burst can fill the TCP
+accept queue. Elapsed times include retransmissions.
+This experiment is separate from the 96 comparisons above.
+
+[Reproduce the comparison](scripts/bench/servers/httpd-rust/README.md) · [Raw samples and Go budget](https://github.com/garacil/paslang/wiki/Plain-HTTP)
 
 #### JSON API on loopback
 

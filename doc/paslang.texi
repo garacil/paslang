@@ -12915,6 +12915,10 @@ read and write them.
 @item Word -- @code{TcpListenAt(host, port, backlog)}
 @emph{What it does} -- a listener at @code{host} of either family (@code{''}, @code{0.0.0.0} or @code{::} for every address; on @code{::} IPv4 connections come too), @code{SO_REUSEADDR} and @code{TCP_NODELAY} set, the backlog 4096 when 0 or less; @code{NetAccept} and @code{TcpAccept} park on it
 
+@findex TcpReserve
+@item Word -- @code{TcpReserve(fd, count)}
+@emph{What it does} -- Ask Linux to grow the process descriptor table through slot @code{fd + count} before starting workers. Keep the listener open during the call. A temporary close-on-exec duplicate is closed immediately. No slot stays occupied and the open-file limit stays unchanged. Returns zero or a negative errno. On failure the server can still accept connections within its limits.
+
 @findex TcpConnectTo
 @item Word -- @code{TcpConnectTo(host, port)}
 @emph{What it does} -- a connection to a literal of either family or a name, parking while it is made as Go's @code{connect} waits: a spurious wake or an interrupted call waits on, a refused or unreachable one fails; -1 when it fails
@@ -13431,7 +13435,7 @@ begin
   TcpClose(C);
 end;
 
-procedure Listen(L: Integer);
+procedure AcceptLoop(L: Integer);
 var
   c: Integer;
 begin
@@ -13442,6 +13446,18 @@ begin
       Break;
     pas Serve(c);
   end;
+end;
+
+@{ Four acceptors share the runtime's poller and the same listener.
+  Reserve before starting any clients or acceptors. Failure to grow
+  the table in advance leaves ordinary descriptor allocation intact. @}
+procedure Listen(L: Integer);
+var
+  i: Integer;
+begin
+  for i := 1 to 3 do
+    pas AcceptLoop(L);
+  AcceptLoop(L);
 end;
 
 function StrToIntDef(const S: string; Def: Integer): Integer;
@@ -13553,7 +13569,7 @@ end;
 
 procedure SelfTest(N: Integer);
 var
-  l, i, lim: Integer;
+  l, i, lim, port: Integer;
   st: TStats;
   e: EJsonError;
 begin
@@ -13566,10 +13582,12 @@ begin
     WriteLn('httpd: cannot listen');
     Halt(1);
   end;
+  TcpReserve(l, 4096);
+  port := TcpPort(l);
   pas Listen(l);
   done.Add(N);
   for i := 1 to N do
-    pas Client(TcpPort(l), i);
+    pas Client(port, i);
   done.Wait;
 @iftex
   WriteLn(N, ' clients, ', N * Requests, ' requests, ', served, ' served, ',
@@ -13582,7 +13600,7 @@ begin
     Halt(1);
   @{ the counters as JSON, read back into the record: this request is
     the last one served and its connection the last opened @}
-  if not TryJsonDecode(Fetch(TcpPort(l), '/stats.json'), st, e) then
+  if not TryJsonDecode(Fetch(port, '/stats.json'), st, e) then
   begin
     WriteLn('httpd: /stats.json: ', e.Message);
     Halt(1);
@@ -13595,12 +13613,14 @@ begin
   WriteLn('stats.json: ', st.Connections, ' connections, ', st.Requests, ' requests, ', st.Bad, ' bad');
 @end ifnottex
 @iftex
-  Halt(0);                @{ the server routine parks for ever: end without
-  waiting for it @}
+  if (st.Connections <> N + 1) or (st.Requests <> N * Requests + 1) or (st.Bad
+  <> 0) then
 @end iftex
 @ifnottex
-  Halt(0);                @{ the server routine parks for ever: end without waiting for it @}
+  if (st.Connections <> N + 1) or (st.Requests <> N * Requests + 1) or (st.Bad <> 0) then
 @end ifnottex
+    Halt(1);
+  Halt(0);                @{ the acceptors stay parked until process exit @}
 end;
 
 var
@@ -13624,6 +13644,7 @@ begin
     WriteLn('httpd: cannot listen on port ', port);
     Halt(1);
   end;
+  TcpReserve(l, 4096);
 @iftex
   WriteLn('httpd: listening on port ', TcpPort(l), ' (GET /, /hello, /stats,
   /stats.json)');

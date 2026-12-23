@@ -9719,6 +9719,7 @@ read and write them.
 | Word | What it does |
 |---|---|
 | `TcpListenAt(host, port, backlog)` | a listener at `host` of either family (`''`, `0.0.0.0` or `::` for every address; on `::` IPv4 connections come too), `SO_REUSEADDR` and `TCP_NODELAY` set, the backlog 4096 when 0 or less; `NetAccept` and `TcpAccept` park on it |
+| `TcpReserve(fd, count)` | Ask Linux to grow the process descriptor table through slot `fd + count` before starting workers. Keep the listener open during the call. A temporary close-on-exec duplicate is closed immediately. No slot stays occupied and the open-file limit stays unchanged. Returns zero or a negative errno. On failure the server can still accept connections within its limits. |
 | `TcpConnectTo(host, port)` | a connection to a literal of either family or a name, parking while it is made as Go's `connect` waits: a spurious wake or an interrupted call waits on, a refused or unreachable one fails; -1 when it fails |
 | `TcpConnectToMs(host, port, ms)` | the same within `ms` milliseconds of the call, the name's resolution included, as Go's `Dialer.Timeout` bounds both, else -1; 0 or less is a deadline already past, as `WaitMs` takes it (Go's `Timeout` of 0 is no limit, which here is `TcpConnectTo`) (1.1.102) |
 | `TcpPeer(fd)`, `TcpLocal(fd)` | the two ends as `host:port`, `[host]:port` for IPv6; `''` on an error |
@@ -10067,7 +10068,7 @@ begin
   TcpClose(C);
 end;
 
-procedure Listen(L: Integer);
+procedure AcceptLoop(L: Integer);
 var
   c: Integer;
 begin
@@ -10078,6 +10079,18 @@ begin
       Break;
     pas Serve(c);
   end;
+end;
+
+{ Four acceptors share the runtime's poller and the same listener.
+  Reserve before starting any clients or acceptors. Failure to grow
+  the table in advance leaves ordinary descriptor allocation intact. }
+procedure Listen(L: Integer);
+var
+  i: Integer;
+begin
+  for i := 1 to 3 do
+    pas AcceptLoop(L);
+  AcceptLoop(L);
 end;
 
 function StrToIntDef(const S: string; Def: Integer): Integer;
@@ -10177,7 +10190,7 @@ end;
 
 procedure SelfTest(N: Integer);
 var
-  l, i, lim: Integer;
+  l, i, lim, port: Integer;
   st: TStats;
   e: EJsonError;
 begin
@@ -10190,23 +10203,27 @@ begin
     WriteLn('httpd: cannot listen');
     Halt(1);
   end;
+  TcpReserve(l, 4096);
+  port := TcpPort(l);
   pas Listen(l);
   done.Add(N);
   for i := 1 to N do
-    pas Client(TcpPort(l), i);
+    pas Client(port, i);
   done.Wait;
   WriteLn(N, ' clients, ', N * Requests, ' requests, ', served, ' served, ', bad, ' bad');
   if (served <> N * Requests) or (bad <> 0) then
     Halt(1);
   { the counters as JSON, read back into the record: this request is
     the last one served and its connection the last opened }
-  if not TryJsonDecode(Fetch(TcpPort(l), '/stats.json'), st, e) then
+  if not TryJsonDecode(Fetch(port, '/stats.json'), st, e) then
   begin
     WriteLn('httpd: /stats.json: ', e.Message);
     Halt(1);
   end;
   WriteLn('stats.json: ', st.Connections, ' connections, ', st.Requests, ' requests, ', st.Bad, ' bad');
-  Halt(0);                { the server routine parks for ever: end without waiting for it }
+  if (st.Connections <> N + 1) or (st.Requests <> N * Requests + 1) or (st.Bad <> 0) then
+    Halt(1);
+  Halt(0);                { the acceptors stay parked until process exit }
 end;
 
 var
@@ -10230,6 +10247,7 @@ begin
     WriteLn('httpd: cannot listen on port ', port);
     Halt(1);
   end;
+  TcpReserve(l, 4096);
   WriteLn('httpd: listening on port ', TcpPort(l), ' (GET /, /hello, /stats, /stats.json)');
   Listen(l);
 end.
