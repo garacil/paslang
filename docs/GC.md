@@ -1186,8 +1186,31 @@ at either threshold. A full-only executable keeps its ordinary goal.
 The setting can be changed while other routines allocate. Negative
 values are rejected and leave the previous setting in effect.
 
-After the first one a full collection that is due is run by a routine
-of the runtime's own, and the routine that allocated goes on. That
+A young collection counts all old objects as survivors. When a
+program replaces a large cache, the old entries can therefore raise
+the goal for the next cycle even after the program drops them. With
+the default young trigger and adaptive full collections, the sweep
+counts pointer-free objects that occupy a small span of at least two
+heap pages by themselves. When these account for at least 4 MiB and
+half the survivors, the allocator starts a cycle a quarter of the
+way from the surviving bytes to the goal, subject to the configured
+minimum heap. An increase of at least 4 MiB in retained bytes since
+the last full trace makes the next cycle a full one. The allocating
+routine starts that trace itself. The reported goal stays unchanged.
+
+On a full sweep under this pressure, dead spans of these classes in
+the low third of the used range can stay available for four sweeps.
+The range is capped at the previous count of surviving bytes in these
+classes. Other dead old spans of these classes return directly to the
+page pool. When the drop reaches both 8 MiB and half the new live
+count, the scavenger lowers its dirty page target to 1 MiB for that
+cycle. Releasing whole free runs lets a new sparse array pay for the
+pages it writes. Reusing the low range avoids repeated faults there.
+`testdata/gccache.paslang` checks the collection sequence, live bytes,
+occupied pages, eventual release and the contents of reused entries.
+
+In other workloads the runtime normally assigns a due full collection
+after the first to its own routine and the allocator goes on. That
 routine needs a thread and a processor, and the program may keep them
 all. So there is a ceiling: the goal and as much again as the goal is
 past what was alive after the last collection. A routine that allocates

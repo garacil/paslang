@@ -38,7 +38,6 @@ func compute() {
 	workers.Done()
 }
 
-//go:noinline
 func fresh() []byte { return make([]byte, entry) }
 
 func garbage(seed int) int {

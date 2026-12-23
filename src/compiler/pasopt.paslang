@@ -197,6 +197,10 @@ type
     function StringRead(E: PExpr; const N: string): Boolean;
     function ExclusiveCopies(S: PStmt; const N: string; var Sites: TStmtArray): Boolean;
     function ReadOnlyRows(S: PStmt; const N: string; Skip: PStmt = nil): Boolean;
+    function ScratchUse(E: PExpr; const N: string; T: LongInt; var Bases: TExprArray): Boolean;
+    function ScratchIndex(E: PExpr; Count: Int64): Boolean;
+    function ForwardScratch(Put, Get: PStmt; Count: Int64): Boolean;
+    procedure StackScratch(Body: PStmt);
     procedure ScopeCopies(Body: PStmt);
     function FillPrefix(S: PStmt; const Counter: string): Boolean;
     function FirstByte(E: PExpr): PExpr;
@@ -4670,6 +4674,130 @@ begin
   end;
 end;
 
+{ Only scalar accesses through an index. In particular, taking the
+  address of an element, publishing a descriptor, or observing its
+  capacity is outside the proof. Check the entire body before giving
+  the base expressions their new fixed type. }
+function TOpt.ScratchUse(E: PExpr; const N: string; T: LongInt; var Bases: TExprArray): Boolean;
+begin
+  Result := False;
+  if (E = nil) or not IsIntId(E^.Typ) or (Length(E^.Args) <> 0) then Exit;
+  case E^.Kind of
+    ekInt: Result := True;
+    ekVar: Result := not SameId(E^.Name, N);
+    ekUn: Result := ScratchUse(E^.L, N, T, Bases);
+    ekBin: Result := ScratchUse(E^.L, N, T, Bases) and ScratchUse(E^.R, N, T, Bases);
+    ekIndex:
+      begin
+        if not Named(E^.L, N) or (E^.L^.Typ <> T) or
+          (E^.Typ <> FProg^.Types[T].Elem) or not ScratchUse(E^.R, N, T, Bases) then Exit;
+        SetLength(Bases, Length(Bases) + 1);
+        Bases[High(Bases)] := E^.L;
+        Result := True;
+      end;
+  end;
+end;
+
+{ Proven in range without a check. ScratchUse has already excluded
+  calls and the caller excludes further references to the array. }
+function TOpt.ScratchIndex(E: PExpr; Count: Int64): Boolean;
+begin
+  if E^.Typ <> TyInteger then Exit(False);
+  if E^.Kind = ekInt then Exit((E^.Num >= 0) and (E^.Num < Count));
+  Result := (E^.Kind = ekBin) and (E^.Bin = boAnd) and
+    (E^.R^.Kind = ekInt) and (E^.R^.Num >= 0) and (E^.R^.Num < Count) and NoFail(E^.L);
+end;
+
+{ Go cmd/compile/internal/ssa/_gen/generic.rules forwards a load
+  through a store at the same address. For one store into a fresh
+  array, a different address also has a known value, zero. Compare
+  the two indices once, in order. Keep any potentially failing
+  operation in its original statement. }
+function TOpt.ForwardScratch(Put, Get: PStmt; Count: Int64): Boolean;
+var
+  a, b, same: PExpr;
+  value: Int64;
+begin
+  Result := False;
+  if (Put^.Dest^.Kind <> ekIndex) or (Put^.E^.Kind <> ekInt) or
+    (Get^.Dest^.Kind <> ekVar) or (Get^.Dest^.Typ <> TyInteger) then Exit;
+  a := Put^.Dest^.R;
+  b := Get^.E;
+  if (b^.Kind = ekUn) and (b^.Un = uoConv) and (b^.Typ = TyInteger) then b := b^.L;
+  if b^.Kind <> ekIndex then Exit;
+  b := b^.R;
+  if not ScratchIndex(a, Count) or not ScratchIndex(b, Count) then Exit;
+  value := WrapInt(Put^.E^.Num, Put^.Dest^.Typ);
+  same := NewUn(uoConv, NewBin(boEq, a, b));
+  if value <> 1 then same := NewBin(boMul, same, NewInt(value));
+  Get^.E := same;
+  Result := True;
+end;
+
+{ As in Go cmd/compile/internal/walk/builtin.go walkMakeSlice, give
+  a nonescaping constant-size slice a zeroed backing array in its
+  frame. Here the descriptor itself is unobservable. Only accept one
+  initial resize followed by scalar assignments in a leaf. Run after
+  inlining so the entry clear executes on every invocation. }
+procedure TOpt.StackScratch(Body: PStmt);
+var
+  st: PStmt;
+  dest, count: PExpr;
+  i, slot, t, elem, size, fixed: LongInt;
+  n: string;
+  bases: TExprArray;
+begin
+  if (FMax <= 0) or (Body = nil) or (Body^.Kind <> skBlock) or
+    (Length(Body^.Stmts) < 2) or (FProcs[FCur].Nest <> 0) or
+    (Length(FNested[FCur]) <> 0) or (Length(FProcs[FCur].Shared) <> 0) or
+    (Length(FProcs[FCur].Pins) <> 0) then Exit;
+  st := Body^.Stmts[0];
+  if (st = nil) or (st^.Kind <> skCall) or (st^.Name <> 'rt_setlength') or
+    (Length(st^.Args) <> 2) or (st^.Args[0]^.Kind <> ekAddr) then Exit;
+  dest := st^.Args[0]^.L;
+  count := st^.Args[1];
+  if (dest^.Kind <> ekVar) or (count^.Kind <> ekInt) or
+    not IsIntId(count^.Typ) or (count^.Num <= 0) then Exit;
+  t := dest^.Typ;
+  if (TypKind(t) <> tykArray) or (FProg^.Types[t].Hi >= FProg^.Types[t].Lo) then Exit;
+  elem := FProg^.Types[t].Elem;
+  if not IsIntId(elem) then Exit;
+  size := IntBits(elem) div 8;
+  if count^.Num > 32768 div size then Exit;
+  n := dest^.Name;
+  if SameId(n, 'result') or SameId(n, FProcs[FCur].Name) or Reached(n) then Exit;
+  slot := -1;
+  for i := 0 to High(FProcs[FCur].Locals) do
+  begin
+    if FProcs[FCur].Locals[i].Alias then Exit;
+    if SameId(FProcs[FCur].Locals[i].Name, n) and
+      (FProcs[FCur].Locals[i].Typ = t) and (FProcs[FCur].Locals[i].Sym = '') and
+      (FProcs[FCur].Locals[i].Init = '') then slot := i;
+  end;
+  if slot < 0 then Exit;
+  for i := 1 to High(Body^.Stmts) do
+  begin
+    st := Body^.Stmts[i];
+    if (st = nil) or (st^.Kind <> skAssign) or (st^.Track <> '') or
+      not ScratchUse(st^.Dest, n, t, bases) or not ScratchUse(st^.E, n, t, bases) then Exit;
+  end;
+  Body^.Stmts[0] := nil;
+  if (Length(bases) = 2) and (Length(Body^.Stmts) = 3) and
+    ForwardScratch(Body^.Stmts[1], Body^.Stmts[2], count^.Num) then
+  begin
+    Body^.Stmts[1] := nil;
+    Exit;
+  end;
+  fixed := Length(FProg^.Types);
+  SetLength(FProg^.Types, fixed + 1);
+  FProg^.Types[fixed].Kind := tykArray;
+  FProg^.Types[fixed].Elem := elem;
+  FProg^.Types[fixed].Hi := count^.Num - 1;
+  FProg^.Types[fixed].Size := count^.Num * size;
+  FProg^.Procs[FCur].Locals[slot].Typ := fixed;
+  for i := 0 to High(bases) do bases[i]^.Typ := fixed;
+end;
+
 { A complete ascending pass of independent Copy operations into a fresh
   dynamic array. Like Go's escape/assign.go, reason about the destination
   before moving storage out of the traced heap. No application address
@@ -5506,7 +5634,11 @@ begin
         (not HasAsmS(Prog.Procs[i].Body)) then
       begin
         FCur := LongInt(i);
-        if not Prog.CheckPtr then ScopeReads(Prog.Procs[i].Body);
+        if not Prog.CheckPtr then
+        begin
+          StackScratch(Prog.Procs[i].Body);
+          ScopeReads(Prog.Procs[i].Body);
+        end;
         Prog.Procs[i].Body := SplitS(Prog.Procs[i].Body);
       end;
     FCur := -1;

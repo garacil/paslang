@@ -968,6 +968,82 @@ look-up itself calls the map's general routine where Go has one for
 Build the programs as for `spawnargs` above and run each with a mode and
 a number of passes: `taskset -c 6 namedstores get 20000`.
 
+## Replacing a cache on Ryzen 9 (P768, 23 December 2026)
+
+The three programs build and discard a cache of 3,072 entries twenty
+times. Each entry is 16 KiB, with three short-lived buffers of the same
+size. The program writes one byte per buffer and reads a byte chosen
+by a second index. It reads all the retained entries before dropping
+the cache. A run must return the sum 61,460. A 48 MiB logical cache can occupy
+less resident memory when some of its pages have never been written.
+
+The Paslang source is unchanged. Go may now inline `fresh`, and Rust
+may optimize through the vector constructor. The earlier comparison
+used `//go:noinline` and `black_box`. Those restrictions made the Go
+time especially sensitive to the benchmark source. The earlier
+programs and the previous Paslang compiler are available at
+[f1ec3474](https://github.com/garacil/paslang/tree/f1ec34742474b6d4877bc5a2c39f480e08a2c257).
+
+All four binaries ran on CPUs 0, 2, 4 and 6 of a Ryzen 9 5950X with
+boost off, Linux 7.3.8 and transparent huge pages set to `always`.
+We used native tuning for Paslang and Rust 1.100.1, and
+`GOAMD64=v3` for Go 1.27.5. Paslang and Go used four processors.
+The busy case adds four workers that compute until the cache work
+finishes. Each series starts with an unmeasured round for each case,
+then runs all 24 orders. The second series reverses the cases,
+rounds and launch order. These medians cover 48 runs per cell.
+The timed loop excludes startup and shutdown. Linux `wait4` reports
+peak resident memory and minor faults over the entire process.
+
+| Other workers | Metric | Previous | Paslang | Go | Rust |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Time (ms) | 665.0 | **129.0** | 149.0 | 568.5 |
+| 0 | Peak MiB | 210.5 | **45.7** | 97.6 | 50.2 |
+| 0 | Minor faults | 192,508.0 | 40,763.0 | **17,324.5** | 248,913.0 |
+| 4 | Time (ms) | 1,253.5 | **180.0** | 309.0 | 774.5 |
+| 4 | Peak MiB | 212.0 | **45.5** | 99.2 | 50.4 |
+| 4 | Minor faults | 227,056.5 | 40,779.0 | **13,642.0** | 248,851.0 |
+
+Go puts the three temporary arrays on the stack and clears them.
+Rust allocates zeroed vectors and drops each after the read.
+Paslang can use a stack array for private, constant-length integer
+buffers up to 32 KiB in simple leaf routines. For one store followed
+by one read, when both indices are known to be in range, the read
+returns the stored constant if the indices agree and zero otherwise.
+This removes the three temporary buffers in this loop. It leaves all
+cache allocations and the final pass over their contents intact.
+
+With automatic pacing, the collector detects when at least 4 MiB
+and half the surviving bytes are in pointer-free single-object spans
+of two or more heap pages in the ordinary small size classes. It checks
+for turnover after a quarter of the growth allowance. After at least
+4 MiB of growth since the last full collection, the next trace can
+reclaim old entries. It keeps a bounded range at the low end available
+for reuse for up to four sweeps and coalesces cold spans for release.
+This trades some page faults for a smaller resident set. The result
+depends on how much of each buffer the program writes.
+
+[Individual measurements](https://raw.githubusercontent.com/wiki/garacil/paslang/p768-cache.csv) · [Separate series and controls](https://github.com/garacil/paslang/wiki/Cache-replacement)
+
+### Repeating the cache comparison
+
+Build the previous revision in a separate directory and point
+`OLD` at its installed compiler. To compare only the current
+languages, omit the previous build and both `--previous` options.
+That gives six orders per series. Round −1 is the warm-up.
+
+```sh
+out=$(mktemp -d)
+src=scripts/bench/gc
+cc -std=c17 -O2 -o "$out/launch" scripts/bench/stackgrow/launch.c
+paslangc -cpu native -tune native -o "$out/latefull-paslang" "$src/latefull.paslang"
+"$OLD" -cpu native -tune native -o "$out/latefull-previous" "$src/latefull.paslang"
+GOAMD64=v3 go build -trimpath -o "$out/latefull-go" "$src/latefull.go"
+rustc --edition 2021 -O -C target-cpu=native -o "$out/latefull-rust" "$src/latefull.rs"
+taskset -c 0,2,4,6 python3 "$src/cache.py" "$out" --previous "$out/latefull-previous" > "$out/first.csv"
+taskset -c 0,2,4,6 python3 "$src/cache.py" "$out" --previous "$out/latefull-previous" --reverse > "$out/second.csv"
+```
+
 ## A cache that fills beside routines that compute (P767)
 
 `latefull.paslang`, `latefull.go` and `latefull.rs` fill a cache to 48 MiB
@@ -992,8 +1068,8 @@ is due and its end (P767, `testdata/gcmajorbound`); these rounds seldom
 reach that bound and the two versions are alike here. The peak is twice
 Go's for another reason: the goal is twice what was alive after the last
 collection, and after a young one that counts the cache that was dropped,
-which only a full one frees. Every cycle of Go is a full one. P768
-tracks it.
+which only a full one frees. Every cycle of Go is a full one. See the P768 measurements above
+for the later change and the revised benchmark.
 
 ## Sharing a page queue on a busy processor (P766)
 

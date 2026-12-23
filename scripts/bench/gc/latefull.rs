@@ -5,7 +5,6 @@
 // to 48 MiB and is dropped, beside threads that compute without a pause;
 // each entry comes with three of garbage.
 // usage: latefull rounds computing-threads
-use std::hint::black_box;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
 
@@ -23,7 +22,7 @@ fn compute() {
 }
 
 fn fresh() -> Vec<u8> {
-    black_box(vec![0u8; ENTRY])
+    vec![0u8; ENTRY]
 }
 
 fn garbage(seed: usize) -> usize {

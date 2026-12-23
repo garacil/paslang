@@ -6844,6 +6844,15 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  p=$(BUILDDIR)/gcmajorbound-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcmajorbound.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 120 $$runner $$p; \
+	  : bound the retained cache through a replacement and check private buffers, P768; \
+	  p=$(BUILDDIR)/gccache-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gccache.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=1 timeout 90 $$runner $$p; \
+	  for mode in low high; do \
+	    if PASLANG_MAXPROCS=1 timeout 15 $$runner $$p $$mode > /dev/null 2> $$p.err; then exit 1; fi; \
+	    idx=-1; if [ "$$mode" = high ]; then idx=16384; fi; \
+	    grep -Fq "index $$idx out of range [0..16383]" $$p.err; \
+	  done; \
 	  : GcCollect beside others ends after a full one that began later and leaves no request, P767; \
 	  p=$(BUILDDIR)/gcforced-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcforced.paslang; \

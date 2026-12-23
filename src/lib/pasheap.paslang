@@ -405,6 +405,8 @@ const
   SNWords = 128;
   SDivMul = 136;
   SNeedZero = 144;
+  { In a free run, pages returned to the kernel. In an empty
+    small span, sweeps left before returning it to the page pool. }
   SReleased = 152;
   SGen = 160;
   SSweepStamp = 168;
@@ -610,6 +612,9 @@ var
   ProbeFirstStopGate: Boolean;
   WantDeferredSweep, ProbeSweepGate: Integer;
   SweepPending, SweepSurvivors, SweepStamp: Integer;
+  { A single-slot span is never mixed. Its sole occupant either
+    survives or gives the whole range back. }
+  SingleLive, SweepSingles, SweepDropped, SweepWarmEnd: Integer;
   TrackRoots, SubsetRoots: Boolean;
   RootList: array [0..75535] of Integer;
   RootSeen: array [0..65535] of Integer;
@@ -2478,18 +2483,31 @@ end;
 function GcGoal(Live, Percent, MinHeapBytes: Integer): Integer; forward;
 function ProbeCurrentRoutine: Integer; forward;
 
+{ A large population of pointer-free, single-slot spans is cheap
+  to trace and expensive to keep for another generation. Only use
+  this signal for ordinary adaptive pacing. }
+function PagePressure(Live: Integer): Boolean;
+var pages: Integer;
+begin
+  pages := AtomicLoad(SingleLive);
+  Result := (pages >= PasDefaultGcMinHeapBytes) and (pages >= Live shr 1);
+end;
+
 { Young reclamation is paced by newly allocated bytes. A full trace is
   paced separately by retained bytes since the last completed full trace.
   Periodically trace even a stable old generation to discover old objects
   that lost their roots, as Go bounds postponement with forcegcperiod. }
 function MajorDue(H0: Integer): Boolean;
-var last, live, headroom, target: Integer;
+var last, live, retained, headroom, target: Integer;
 begin
   if not AdaptiveMajors then Exit(AtomicLoad(GenAutoRemaining) <= 0);
   last := AtomicLoad(MajorCompletedAt);
   if (last = 0) or (Nanotime - last >= 120000000000) then Exit(True);
   live := AtomicLoad(MajorBaseline);
+  retained := AtomicLoad(PInt(H0 + HLive)^);
   headroom := AtomicLoad(GcMinHeapBytes);
+  if (AtomicLoad(YoungTriggerBytes) = 0) and PagePressure(retained) and
+    (retained - live >= PasDefaultGcMinHeapBytes) then Exit(True);
   target := GcGoal(live, AtomicLoad(PInt(H0 + HGcPercent)^), 0);
   if live < High(Integer) - headroom then
   begin
@@ -2501,7 +2519,7 @@ begin
     trace. Empty spans kept for reuse are outside the old generation. }
   if (RdW(H0 + HStressN) > 0) and
      (AtomicLoad(StressPromotedBytes) > target - live) then Exit(True);
-  Result := AtomicLoad(PInt(H0 + HLive)^) > target;
+  Result := retained > target;
 end;
 
 { The allocated count starts each cycle at the surviving bytes. A
@@ -2509,16 +2527,24 @@ end;
   from heapMarked in Go runtime/mgcpacer.go. The ordinary goal still
   admits a due major, including the first cycle on either budget. }
 function AllocationDue(H0: Integer; out Full: Boolean): Boolean;
-var allocated, live, budget: Integer;
+var allocated, live, budget, goal: Integer;
     ordinary: Boolean;
 begin
   Full := False;
   allocated := AtomicLoad(PInt(H0 + HAllocated)^);
   live := AtomicLoad(PInt(H0 + HLive)^);
   if allocated <= live then Exit(False);
-  ordinary := allocated >= AtomicLoad(PInt(H0 + HGoal)^);
+  goal := AtomicLoad(PInt(H0 + HGoal)^);
+  ordinary := allocated >= goal;
   if GenAutoInterval = 0 then Exit(ordinary);
   budget := AtomicLoad(YoungTriggerBytes);
+  { Keep the configured goal, but start before it as in Go
+    runtime/mgcpacer.go trigger. Use a quarter of the growth allowance
+    before checking for turnover, respecting the configured floor. }
+  if not ordinary and (budget = 0) and AdaptiveMajors and
+    (allocated - live >= (goal - live) shr 2) and
+    (allocated >= AtomicLoad(GcMinHeapBytes)) and PagePressure(live) then
+    ordinary := True;
   if budget = 0 then Result := ordinary
   else Result := allocated - live >= budget;
   if not (ordinary or Result) then Exit;
@@ -2591,6 +2617,10 @@ begin
     that cycle (PasGcCoordinatorDue). }
   if full then
   begin
+    { Start a page-heavy trace on the allocating P as Go does in
+      mallocgc. A busy coordinator could otherwise use up the lead. }
+    if AdaptiveMajors and (AtomicLoad(YoungTriggerBytes) = 0) and
+      PagePressure(AtomicLoad(PInt(H0 + HLive)^)) then Exit(True);
     if AtomicLoad(CoordinatorFdPlusOne) > 0 then
       Result := not RequestMajor(AtomicLoad(CoordinatorFdPlusOne) - 1) or PastCeiling(H0)
     else
@@ -4856,6 +4886,19 @@ begin
   WrW(H0 + HSpans, 0);
   WrW(H0 + HNSpans, 0);
   SweepSurvivors := OldLive;
+  SweepDropped := 0;
+  { Give the low end a chance to refill without faulting again.
+    Keep the reserve contiguous so the rest coalesces. Bound it
+    by both the previous population and a third of the used range. }
+  SweepWarmEnd := 0;
+  if not GenMinor and AdaptiveMajors and (AtomicLoad(YoungTriggerBytes) = 0) and
+    PagePressure(RdW(H0 + HLive)) then
+  begin
+    SweepWarmEnd := (RdW(H0 + HCursor) - RdW(H0 + HBase)) div 3;
+    if SweepWarmEnd > AtomicLoad(SingleLive) then SweepWarmEnd := AtomicLoad(SingleLive);
+    Inc(SweepWarmEnd, RdW(H0 + HBase));
+  end;
+  if GenMinor then SweepSingles := AtomicLoad(SingleLive) else SweepSingles := 0;
 end;
 
 { The mark bits become the allocation bits. Nonempty spans age together.
@@ -4901,12 +4944,35 @@ begin
       WrW(sp + SFreeIndex, 0);
       WrW(sp + SAllocCount, cnt);
       WrW(sp + SNeedZero, 1);
-      if (cnt = 0) and (RdW(sp + SReleased) >= 1) then
+      { Count a whole pointer-free object once. During a young
+        sweep all previous singletons are still on the old list.
+        On a full sweep coalesce dead ranges beyond the reserve. }
+      if (RdW(sp + SNElems) = 1) and (RdW(sp + SNPages) >= 2) and
+        ((RdW(sp + SClass) and 1) <> 0) and (RdW(sp + SClass) < PackedEntryStart) then
+      begin
+        if cnt <> 0 then Inc(SweepSingles, RdW(sp + SElemSize))
+        else if (RdW(sp + SGen) and GenOld) <> 0 then
+        begin
+          Inc(SweepDropped, RdW(sp + SElemSize));
+          if RdW(sp + SBase) >= SweepWarmEnd then
+          begin
+            FreeSpan(H0, sp);
+            Continue;
+          end;
+          { Allow a full growth allowance of four quarter steps.
+            TakeReadySpan cancels this countdown on reuse. }
+          WrW(sp + SReleased, 5);
+        end;
+      end;
+      if (cnt = 0) and (RdW(sp + SReleased) = 1) then
       begin
         FreeSpan(H0, sp);
         Continue;
       end;
-      WrW(sp + SReleased, Ord(cnt = 0));
+      if (cnt = 0) and (RdW(sp + SReleased) > 1) then
+        WrW(sp + SReleased, RdW(sp + SReleased) - 1)
+      else
+        WrW(sp + SReleased, Ord(cnt = 0));
       SweepSurvivors := SweepSurvivors + cnt * RdW(sp + SElemSize);
       promote := promote and (cnt > 0);
       if cnt < RdW(sp + SNElems) then
@@ -4975,6 +5041,11 @@ var
   target, t, i, b, r, len, base, stop, lo, hi: Integer;
 begin
   target := RdW(H0 + HGoal);
+  { Return large waves of dead old pages together, like the drop
+    in the retention target in Go runtime/mgcscavenge.go. A fresh
+    sparse buffer then faults only the pages that it writes. }
+  if (SweepDropped >= 2 * PasDefaultGcMinHeapBytes) and
+    (SweepDropped >= RdW(H0 + HLive) shr 1) then target := 0;
   if target >= RdW(H0 + HFreeDirty) then
     Exit;
   target := target + target div 10;
@@ -8038,6 +8109,7 @@ begin
     SweepMore(h0, High(Integer));
   MSweepNs := Nanotime - t1;
   live := SweepSurvivors;
+  AtomicStore(SingleLive, SweepSingles);
   if GenEnabled then OldLive := live;
   WrW(h0 + HLive, live);
   AtomicStore(PInt(h0 + HGoal)^, GcGoal(live, RdW(h0 + HGcPercent), GcMinHeapBytes));

@@ -1,0 +1,117 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gccache;
+uses pasheap;
+
+const
+  KiB = 1024;
+  MiB = KiB * KiB;
+  Size = 16 * KiB;
+type
+  TBlock = array of Byte;
+var
+  Cache: array of TBlock;
+  Shared: TBlock;
+  Saved: PByte;
+  I, Before, Young, Full, M, F: Integer;
+
+function Scratch(N: Integer): Integer;
+var A: TBlock;
+begin
+  SetLength(A, Size);
+  A[N] := 79;
+  Result := A[N] + A[0];
+end;
+
+function Nested(N: Integer): Integer;
+var A: array of Integer;
+begin
+  SetLength(A, 64);
+  A[1] := N;
+  A[A[1]] := -29;
+  Result := A[N] + A[2];
+end;
+
+{ The masked indices can coincide. A signed element must widen
+  with its original sign. }
+function Lookup(X, Y: Integer): Integer;
+var A: array of Int16;
+begin
+  SetLength(A, 128);
+  A[X and 127] := -135;
+  Result := A[Y and 127];
+end;
+
+procedure Escape;
+var A: TBlock;
+begin
+  SetLength(A, Size);
+  A[1] := 39;
+  Saved := @A[1];
+end;
+
+procedure Publish;
+var A: TBlock;
+begin
+  SetLength(A, Size);
+  A[1] := 57;
+  Shared := A;
+end;
+
+procedure Fill(First, Last: Integer);
+var J: Integer;
+begin
+  for J := First to Last do
+  begin
+    SetLength(Cache[J], Size);
+    if Cache[J][J] <> 0 then Halt(2);
+    Cache[J][J] := Byte(J + 1);
+  end;
+end;
+
+begin
+  if ParamStr(1) = 'low' then WriteLn(Scratch(-1));
+  if ParamStr(1) = 'high' then WriteLn(Scratch(Size));
+  if not GcConfigure(-1, 4 * MiB) then Halt(1);
+  SetLength(Cache, 1024);
+  Fill(0, 1023);
+  if GcCollect <> 1 then Halt(3);
+  GcProbeGenerationStages(Young, Full);
+  Cache := nil;
+  SetLength(Cache, 1536);
+  if not GcConfigure(100, 4 * MiB) then Halt(4);
+  { After 16 MiB of old pages, promote another 4 MiB. The old
+    generation must be examined again during this replacement. }
+  Fill(0, 1535);
+  GcProbeGenerationStages(M, F);
+  if M <= Young then Halt(5);
+  if F <= Full then Halt(6);
+  if HeapStat(1) > 25 * MiB then Halt(7);
+  for I := 0 to High(Cache) do
+    if Cache[I][I] <> Byte(I + 1) then Halt(8);
+  if not GcConfigure(-1, 4 * MiB) then Halt(9);
+  if HeapStat(5) > 26 * MiB then Halt(15);
+  Escape;
+  Publish;
+  Before := HeapStat(7);
+  for I := 0 to 99 do
+  begin
+    if Nested(2 + I mod 62) <> -29 - Ord(I mod 62 = 0) * 29 then Halt(16);
+    if Scratch(I) <> 79 + Ord(I = 0) * 79 then Halt(10);
+  end;
+  for I := -128 to 127 do
+  begin
+    if Lookup(I, I + 128) <> -135 then Halt(17);
+    if Lookup(I, I + 127) <> 0 then Halt(18);
+  end;
+  if HeapStat(7) <> Before then Halt(11);
+  if GcCollect <> 1 then Halt(12);
+  if (Shared[1] <> 57) or (Saved^ <> 39) then Halt(13);
+  Cache := nil;
+  { Unused spans must eventually leave the small span lists. }
+  for I := 1 to 6 do
+    if GcCollect <> 1 then Halt(19);
+  if HeapStat(5) > MiB then Halt(20);
+  if HeapCheck <> 0 then Halt(14);
+  WriteLn('ok gccache');
+end.
