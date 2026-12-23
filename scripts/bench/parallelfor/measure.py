@@ -8,7 +8,7 @@ from pathlib import Path
 import statistics
 import subprocess
 
-PROGRAMS = ('paslang', 'rust', 'go', 'manual', 'c')
+PROGRAMS = ('paslang', 'rust', 'go', 'manual', 'c', 'condition')
 FIELDS = ('mean', 'p50', 'p95', 'p99', 'max')
 
 

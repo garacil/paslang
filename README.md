@@ -174,10 +174,10 @@ after pooling the measured rounds from both series. Lower is better.
 In 7 comparisons the lowest two medians differed by at most 1% in
 at least one series. In 6, Paslang's interquartile range overlapped
 that of Go or Rust. Treat the two 4 KiB reads as practical ties with
-Rust. Rust also had lower mean and p99 dispatch overhead, and Go
+Rust. In that run Rust had lower mean and p99 dispatch overhead, and Go
 incurred fewer minor page faults in the stack tests. See the
-[separate series, dispatch tails and page faults](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#both-series)
-and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
+[separate series, dispatch tails and page faults](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#both-series),
+the [new dispatch results](https://github.com/garacil/paslang/wiki/Parallel-dispatch) and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
 
 [Medians and quartiles](https://raw.githubusercontent.com/wiki/garacil/paslang/ryzen9.csv) · [Individual rounds](https://raw.githubusercontent.com/wiki/garacil/paslang/ryzen9-samples.csv) · [Method and source code](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction) · [Earlier tables](https://github.com/garacil/paslang/blob/5baaddd5501bc72dbcf49a1c85acbb682a953abc/README.md#benchmarks)
 
@@ -207,6 +207,48 @@ two unbuffered channels and one Rust worker thread.
 | 2,000 tasks × 20,000 calls, 32 CPUs, ms | **27.896** | 119.199 | 150.448 |
 | 8 million closures in 64 slots, ms | **33.628** | 199.250 | 97.176 |
 | 32,768 short requests retained by closures, ms | **1.904** | 4.110 | 4.598 |
+
+#### Parallel dispatch after the scheduler change
+
+On 23 December 2026 we repeated the 16-worker test on the same Ryzen 9.
+These measurements are separate from the original 96 comparisons.
+Each body runs for 100 µs. The caller waits 200 µs between warm calls.
+At 8 and 30 ms, helpers can park after 1,500 µs of active waiting.
+All times are in µs. Lower is better.
+
+| Pause | Interval | Statistic | Paslang | Go | Rust |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 200 µs | Last start | p50 | **0.500** | 0.610 | 1.130 |
+| 200 µs | Last start | mean | **0.592** | 2.281 | 1.203 |
+| 200 µs | Last start | p99 | **1.021** | 1.940 | 1.890 |
+| 200 µs | Return minus body | p50 | **0.913** | 61.143 | 1.272 |
+| 200 µs | Return minus body | mean | **1.025** | 49.766 | 1.438 |
+| 200 µs | Return minus body | p99 | **2.292** | 73.724 | 2.862 |
+| 8 ms | Last start | p50 | **13.960** | 109.683 | 15.551 |
+| 8 ms | Last start | mean | **14.984** | 113.577 | 17.330 |
+| 8 ms | Last start | p99 | **27.521** | 148.843 | 40.681 |
+| 8 ms | Return minus body | p50 | **14.292** | 178.916 | 15.773 |
+| 8 ms | Return minus body | mean | **15.472** | 195.234 | 19.963 |
+| 8 ms | Return minus body | p99 | **28.393** | 837.170 | 44.693 |
+| 30 ms | Last start | p50 | **31.421** | 232.755 | 229.195 |
+| 30 ms | Last start | mean | **90.832** | 264.158 | 148.117 |
+| 30 ms | Last start | p99 | 717.966 | 578.383 | **388.178** |
+| 30 ms | Return minus body | p50 | **31.983** | 313.159 | 236.118 |
+| 30 ms | Return minus body | mean | **100.241** | 361.705 | 154.728 |
+| 30 ms | Return minus body | p99 | 1530.966 | 1622.918 | **398.581** |
+| 30 ms repeat | Last start | p99 | **371.138** | 569.790 | 392.466 |
+| 30 ms repeat | Return minus body | p99 | **390.538** | 894.526 | 406.939 |
+
+Each language ran 48,000 warm calls and 600 calls at each longer pause.
+The slowest calls varied widely after 30 ms, so we repeated that case
+with 1,800 more calls per language across all six program orders.
+The last two rows show this separate check.
+
+Across [all seven pauses and both body lengths](https://github.com/garacil/paslang/wiki/Parallel-dispatch),
+Paslang had the lowest median and mean in all 28 comparisons and
+the lowest p99 in 18. With a 20 µs body after 8 ms, the median return
+overheads differed by just 0.040 µs between Paslang and Rust.
+The winner changed with the order. Treat this as a practical tie.
 
 #### Files, datagrams and calls to C
 

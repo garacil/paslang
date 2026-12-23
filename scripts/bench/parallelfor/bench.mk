@@ -6,7 +6,7 @@ PC = paslangc
 endif
 OLD_PC ?= $(PC)
 .PHONY: programs
-programs: paslang manual go rust c
+programs: paslang manual condition go rust c
 
 paslang: $(src)dispatch.paslang
 	$(PC) -cpu native -tune native -o $@ $<
@@ -16,6 +16,12 @@ manual.paslang: $(src)dispatch.paslang
 
 manual: manual.paslang
 	$(OLD_PC) -cpu native -tune native -o $@ $<
+
+condition.paslang: $(src)dispatch.paslang
+	printf '%s\n' '{$$define COND_TEAM}' | cat - $< > $@
+
+condition: condition.paslang
+	$(PC) -cpu native -tune native -o $@ $<
 
 go: $(src)dispatch.go
 	GOAMD64=v3 GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go build -p $$(nproc) -trimpath -o $@ $<

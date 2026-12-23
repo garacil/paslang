@@ -9,6 +9,8 @@ the warmup and measured round counts.
 
 * Paslang uses a fixed partition with one iteration per slot.
 * Manual uses the same source with a fresh `pas` per helper and a wait group.
+* Condition uses the same Paslang body with persistent helpers, an atomic
+  epoch, a mutex, a condition broadcast and a wait group, as in Go.
 * Go keeps goroutines alive with a condition, an atomic epoch and a wait group.
 * Rust keeps scoped threads alive with a condition, an atomic epoch and
   a counter. As in Paslang, the caller can spin for up to 32 µs at join.
@@ -89,3 +91,73 @@ The count of live routines used to share a cache line with the number
 of processors read by spinning helpers. The compiler now reserves
 128 bytes for the live count in the runtime's zero-filled section.
 The benchmark programs and sampling procedure are unchanged.
+
+## Waking parked workers (P859)
+
+Run both orders above, then run the controls separately with
+`python3 -IB "$d/measure.py" controls --programs manual condition c`.
+Compare both body lengths and both intervals. A lower last entry can
+coexist with a slower join. The C program keeps the cores busy throughout
+the pause. Exclude it when comparing teams that release their processors.
+
+For the repeated 100 µs body and 200 µs pause, run the following in the
+output directory. It schedules every ordering twice per series. It gives
+24,000 measured calls per program per series. Keep the samples together
+when computing tail percentiles. Averaging the p99 of each process gives
+a different statistic.
+
+```sh
+python3 -IB - "$d" <<'PYTHON'
+import itertools
+from pathlib import Path
+import random
+import sys
+sys.path.insert(0, sys.argv[1])
+from measure import collect, summary
+
+rng = random.Random(859)
+names = ('paslang', 'go', 'rust')
+runs = []
+for _ in range(2):
+    block = list(itertools.permutations(names))
+    rng.shuffle(block)
+    runs.extend(block)
+for series in ('first', 'second'):
+    for i, order in enumerate(runs):
+        folder = Path(series, str(i))
+        folder.mkdir(parents=True)
+        for program in order:
+            collect(folder, program, 100, 200, 1500, 50, 2000)
+    for program in names:
+        pairs = [tuple(map(int, line.split()))
+                 for path in Path(series).glob('*/' + program + '-100-200.txt')
+                 for line in path.read_text().splitlines()]
+        last, total = zip(*pairs)
+        print(series, program, summary(last), summary(t - 100000 for t in total))
+    runs = [order[::-1] for order in reversed(runs)]
+PYTHON
+```
+
+For the additional 30 ms check, use one block in the order produced
+by `itertools.permutations(('paslang', 'go', 'rust'))`. For each of
+the six orders make a separate directory and run
+`collect(folder, program, 100, 30000, 1500, 50, 300)` for each program.
+Pool the 1,800 raw pairs per program separately from the two main runs.
+
+For separate diagnostics, collect process CPU time and thread migrations
+during one run with the same warmup and sample counts. Read
+`se.nr_migrations` from each thread's `/proc/PID/task/TID/sched` file
+every 25 ms and sum the last values seen for each thread. This is a
+lower bound because a thread can migrate between its last sample and
+exit. Trace a shorter run for syscall counts, including startup, ten
+warmup calls, 100 measured calls and shutdown. For example, run
+`strace -f -qq -e trace=futex,futex_waitv,tgkill -o trace ./paslang 100 8000 1500 10 100`.
+Count calls on entry, including calls that wake zero threads. Keep these
+runs out of the latency series.
+
+The runtime pairs parked helpers with idle scheduler threads under
+the scheduler lock. One wake reaches the group. Each thread also
+watches its private wake word for ordinary work and collector requests.
+On Linux without `futex_waitv`, the scheduler uses the private wait
+and readies helpers through its usual queues. The spin budget and
+the single-CPU rule stay the same.

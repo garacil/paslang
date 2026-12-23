@@ -11,6 +11,12 @@ var
   samples: array of TSample;
   work, gap, budget, warm, rounds, t0, j, i, elapsed, latest: Integer;
   done: waitgroup;
+{$ifdef COND_TEAM}
+  mu: mutex;
+  changed: cond;
+  epoch: Integer;
+  finished: waitgroup;
+{$endif}
 
 function Arg(K: Integer): Integer;
 var err: Integer;
@@ -37,6 +43,39 @@ begin
 {$endif}
 end;
 
+{$ifdef COND_TEAM}
+{ Same body and pause, a persistent team behind an ordinary condition.
+  As in dispatch.go, publish the epoch under the condition mutex. }
+procedure Helper(Slot: Integer);
+var seen, since: Integer;
+begin
+  seen := 0;
+  repeat
+    if AtomicLoad(epoch) = seen then
+    begin
+      mu.Lock;
+      while AtomicLoad(epoch) = seen do changed.Wait(mu);
+      mu.Unlock;
+    end;
+    seen := AtomicLoad(epoch);
+    if seen < 0 then Break;
+    Body(Slot);
+    done.Done;
+    since := Nanotime;
+    while (AtomicLoad(epoch) = seen) and (Nanotime - since < budget * 1000) do Pause;
+  until False;
+  finished.Done;
+end;
+
+procedure Publish(Value: Integer);
+begin
+  mu.Lock;
+  AtomicStore(epoch, Value);
+  changed.Broadcast;
+  mu.Unlock;
+end;
+{$endif}
+
 begin
   work := Arg(1) * 1000;
   gap := Arg(2) * 1000;
@@ -44,6 +83,10 @@ begin
   warm := Arg(4);
   rounds := Arg(5);
   SetLength(samples, rounds);
+{$ifdef COND_TEAM}
+  finished.Add(N-1);
+  for i := 1 to N-1 do pas Helper(i);
+{$endif}
   for j := 0 to warm + rounds - 1 do
   begin
     Busy(gap);
@@ -54,7 +97,14 @@ begin
     Body(0);
     done.Wait;
 {$else}
+{$ifdef COND_TEAM}
+    done.Add(N-1);
+    Publish(j+1);
+    Body(0);
+    done.Wait;
+{$else}
     parallel for k, slot := 0 to N-1 workers N spin budget do Body(slot);
+{$endif}
 {$endif}
     elapsed := Nanotime - t0;
     if j >= warm then
@@ -66,6 +116,10 @@ begin
       samples[j-warm].Whole := elapsed;
     end;
   end;
+{$ifdef COND_TEAM}
+  Publish(-1);
+  finished.Wait;
+{$endif}
   for i := 0 to rounds-1 do
     WriteLn(samples[i].Last, ' ', samples[i].Whole);
 end.

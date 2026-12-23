@@ -51983,6 +51983,76 @@ begin
   Line('  testq %rax, %rax');
   Line('  jnz .ml_late');
   Line('  call rt_msleepin');
+  { A team can dispatch directly only after this M has finished its
+    last search and registered its sleep. M+52 advertises that state.
+    Linux futex_waitv watches both the ordinary private word (including
+    GC wakes) and the shared broadcast key. Linux waitwake.c
+    futex_wait_multiple_setup checks and queues one address at a time.
+    Register the broadcast first, then check M+48. The other order
+    lost a broadcast between the two registrations. As in Rust's
+    condvar/futex.rs, also advance the shared generation before waking.
+    A late waiter either sees that change or observes its assignment.
+    An unrelated broadcast is harmless. Check the word on every return.
+    If vector waits are unavailable, withdraw under the dispatch lock
+    before falling back to the original wait. The private word still
+    carries any delivery won by the publisher. }
+  Line('  cmpl $0, rt_teamnote+4(%rip)');
+  Line('  je .ml_fw');
+  Line('  movl $1, 52(%r13)');
+  Line('.ml_vwait:');
+  Line('  call rt_gcwork');
+  { A publisher can be pairing the list when this M wakes. An odd
+    generation cannot be used for a wait. Look for an assignment
+    briefly, then synchronize with the end of the critical section
+    using the scheduler lock, which parks under contention. }
+  Line('  leaq rt_teamnote(%rip), %rax');
+  Line('  movl (%rax), %ecx');
+  Line('  testl $1, %ecx');
+  Line('  jz .ml_vcheck');
+  Line('  movl $128, %edx');
+  Line('.ml_vbusy:');
+  Line('  cmpl $0, 48(%r13)');
+  Line('  jne .ml_vgo');
+  Line('  testl $1, (%rax)');
+  Line('  jz .ml_vwait');
+  Line('  pause');
+  Line('  decl %edx');
+  Line('  jnz .ml_vbusy');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_lock');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_unlock');
+  Line('  jmp .ml_vwait');
+  Line('.ml_vcheck:');
+  Line('  subq $48, %rsp');
+  Line('  movq %rcx, (%rsp)');
+  Line('  movq %rax, 8(%rsp)');
+  Line('  movq $130, 16(%rsp)');
+  Line('  movq $0, 24(%rsp)');
+  Line('  leaq 48(%r13), %rax');
+  Line('  movq %rax, 32(%rsp)');
+  Line('  movq $130, 40(%rsp)');
+  Line('  movq %rsp, %rdi');
+  Line('  movl $2, %esi');
+  Line('  xorl %edx, %edx');
+  Line('  xorl %r10d, %r10d');
+  Line('  movl $1, %r8d');
+  Line('  movl $449, %eax');
+  Line('  syscall');
+  Line('  addq $48, %rsp');
+  Line('  cmpl $0, 48(%r13)');
+  Line('  jne .ml_vgo');
+  Line('  cmpq $0, %rax');
+  Line('  jge .ml_vwait');
+  Line('  cmpq $-4, %rax');
+  Line('  je .ml_vwait');
+  Line('  cmpq $-11, %rax');
+  Line('  je .ml_vwait');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_lock');
+  Line('  movl $0, 52(%r13)');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_unlock');
   Line('.ml_fw:');
   Line('  call rt_gcwork');
   Line('  leaq 48(%r13), %rdi');
@@ -51993,10 +52063,18 @@ begin
   Line('  syscall');
   Line('  cmpl $0, 48(%r13)');
   Line('  je .ml_fw');
+  Line('.ml_vgo:');
+  Line('  movl $0, 52(%r13)');
+  Line('  cmpl $2, 48(%r13)');
+  Line('  je .ml_delivered');
   Line('  call rt_msleepout');
   Line('  call rt_gcidle');
   Line('  lock decq rt_nidle(%rip)');
   Line('  jmp rt_mloop');
+  Line('.ml_delivered:');
+  Line('  call rt_gcidle');
+  Line('  movq 64(%r13), %rax');
+  Line('  jmp .ml_go');
   Line('.ml_late:');
   Line('  pushq %rax');
   Line('  call rt_gcidle');
@@ -52218,6 +52296,69 @@ begin
     For each further job claim only an existing idle M under glock.
     Charge its spin before publishing its wake, exactly once. }
   Line('.pushsection .text.rt_teamwake,"ax",@progbits');
+  { Go runtime/proc.go injectglist starts idle processors for a list.
+    Use the shared wake of Rust std/sys/sync/condvar/futex.rs for a
+    batch. The private word selects the recipients. Under glock pair
+    each already parked G with an M committed to sleep. A failed CAS
+    (including GC scan ownership and incomplete parking) leaves that
+    G and the rest of the list to rt_ready. After unlinking the M,
+    reuse its list link for the assigned G. Account for the wake before
+    releasing M+48 so the caller can park at the join without a false
+    deadlock. No spinning claim is needed for an assigned job. }
+  Line('rt_deliver:');
+  Line('  movl $1, rt_teamnote+4(%rip)');
+  Line('  pushq %rbx');
+  Line('  movq %rdi, %rbx');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_lock');
+  { Begin the broadcast under glock as Rust notifies under its mutex.
+    Overlap thread scheduling with the list walk. The sole publisher
+    changes even to odd before the wake and back to even after the
+    final assignment. No waiter can commit a sleep in between. }
+  Line('  movq rt_midle(%rip), %r8');
+  Line('  testq %r8, %r8');
+  Line('  jz .del_unlock');
+  Line('  cmpl $1, 52(%r8)');
+  Line('  jne .del_unlock');
+  Line('  leaq rt_teamnote(%rip), %rdi');
+  Line('  incl (%rdi)');
+  Line('  movl $129, %esi');
+  Line('  movl $2147483647, %edx');
+  Line('  movl $202, %eax');
+  Line('  syscall');
+  Line('.del_more:');
+  Line('  movq rt_midle(%rip), %r8');
+  Line('  testq %r8, %r8');
+  Line('  jz .del_end');
+  Line('  cmpl $1, 52(%r8)');
+  Line('  jne .del_end');
+  Line('  movq %rbx, %rdi');
+  if FStoreBarriers then Line('  call rt_gcrootnote');
+  Line('  movl $2, %eax');
+  Line('  movl $3, %edx');
+  Line('  lock cmpxchgl %edx, 152(%rbx)');
+  Line('  jne .del_end');
+  Line('  movq 64(%r8), %rax');
+  Line('  movq %rax, rt_midle(%rip)');
+  Line('  movq %rbx, 64(%r8)');
+  Line('  movq 232(%rbx), %rax');
+  Line('  movq $0, 232(%rbx)');
+  Line('  movq %rax, %rbx');
+  Line('  call rt_msleepout');
+  { As in Go proc.go pidleget, debit idle capacity on removal.
+    Assigned workers need not contend on that count at entry. }
+  Line('  lock decq rt_nidle(%rip)');
+  Line('  movl $2, 48(%r8)');
+  Line('  testq %rbx, %rbx');
+  Line('  jnz .del_more');
+  Line('.del_end:');
+  Line('  incl rt_teamnote(%rip)');
+  Line('.del_unlock:');
+  Line('  leaq rt_glock(%rip), %rdi');
+  Line('  call rt_unlock');
+  Line('  movq %rbx, %rax');
+  Line('  popq %rbx');
+  Line('  ret');
   Line('rt_teamwake:');
   Line('  cmpq $0, rt_midle(%rip)');
   Line('  je .wp_done');
@@ -53915,6 +54056,34 @@ begin
   Line('.sm_wake:');
   Line('  call rt_wakep');
   Line('.sm_scan0:');
+  { A periodic time slice makes room for queued work (Go proc.go
+    retake). When a processor is idle and every queue and timer heap
+    is empty there is nothing to rotate. Avoid interrupting the entire
+    team at once in that case. This is a hint for this tick only.
+    Keep the syscall scans, the netpoll check and GC stops independent. }
+  Line('  cmpq $0, 40(%rsp)');
+  Line('  je .sm_normal');
+  Line('  cmpq $0, rt_nidle(%rip)');
+  Line('  je .sm_normal');
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  jne .sm_normal');
+  Line('  cmpq $0, rt_ghead(%rip)');
+  Line('  jne .sm_normal');
+  Line('  movq rt_allp(%rip), %rdx');
+  Line('  movq rt_nproc(%rip), %rcx');
+  Line('.sm_probe:');
+  Line('  cmpq $0, 2152(%rdx)');
+  Line('  jne .sm_normal');
+  Line('  cmpq $0, 24(%rdx)');
+  Line('  jne .sm_normal');
+  Line('  movl 16(%rdx), %eax');
+  Line('  cmpl 20(%rdx), %eax');
+  Line('  jne .sm_normal');
+  Line('  addq $2176, %rdx');
+  Line('  decq %rcx');
+  Line('  jnz .sm_probe');
+  Line('  movq $0, 40(%rsp)');
+  Line('.sm_normal:');
   Line('  movq rt_mstarted(%rip), %r12');
   Line('  xorq %r15, %r15');
   Line('.sm_scan:');
@@ -65134,6 +65303,10 @@ begin
     { the mark of a producer that could wake nobody (P727, rt_wakep) }
     Line('rt_needspin:');
     Line('  .quad 0');
+    { Low word is the common futex generation. The high word turns on the
+      second wait address after a parallel team needs a broadcast. }
+    Line('rt_teamnote:');
+    Line('  .quad 0');
     Line('rt_midle:');
     Line('  .quad 0');
     Line('rt_pollerm:');
@@ -65229,6 +65402,10 @@ begin
       background byte257 (P639), SysUtils errno word260 (P179), timer
       token264, exception object272 and location280 (P122). }
     Line('  .space 288');
+    { Keep each 128-byte M separate, as in Rust CachePadded and Go
+      internal/cpu/cpu_arm64.go. Without alignment the GC state at
+      M+120 can share a cache line with the next M's wake word. }
+    Line('.balign 128');
     Line('rt_allm:');
     Line('  .space ' + IntToStr(RuntimeMaxMs * 128));
     { a record for each M's own stack (P342), as Go's g0: rt_gocallm runs
@@ -71752,6 +71929,64 @@ begin
   Line('  bl rt_findrunnable');
   Line('  cbnz x0, .ml_late');
   Line('  bl rt_msleepin');
+  { See the two-address sleep in EmitScheduler. Publish eligibility
+    with release after sleep accounting, then acquire the delivery. }
+  LdS('rt_teamnote+4', 'w9');
+  Line('  cbz w9, .ml_fw');
+  Line('  add x9, x21, #52');
+  Line('  mov w10, #1');
+  Line('  stlr w10, [x9]');
+  Line('.ml_vwait:');
+  Line('  bl rt_gcwork');
+  LeaS('rt_teamnote', 'x11');
+  Line('  ldar w12, [x11]');
+  Line('  add x9, x21, #48');
+  Line('  tbz w12, #0, .ml_vcheck');
+  Line('  mov w10, #128');
+  Line('.ml_vbusy:');
+  Line('  ldar w13, [x9]');
+  Line('  cbnz w13, .ml_vready');
+  Line('  ldar w12, [x11]');
+  Line('  tbz w12, #0, .ml_vwait');
+  Line('  yield');
+  Line('  sub w10, w10, #1');
+  Line('  cbnz w10, .ml_vbusy');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_lock');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_unlock');
+  Line('  b .ml_vwait');
+  Line('.ml_vready:');
+  Line('  mov w9, w13');
+  Line('  b .ml_vgo');
+  Line('.ml_vcheck:');
+  Line('  sub sp, sp, #48');
+  Line('  mov x10, #130');
+  Line('  stp x12, x11, [sp]');
+  Line('  stp x10, xzr, [sp, #16]');
+  Line('  stp x9, x10, [sp, #32]');
+  Line('  mov x0, sp');
+  Line('  mov x1, #2');
+  Line('  mov x2, xzr');
+  Line('  mov x3, xzr');
+  Line('  mov x4, #1');
+  Line('  mov x8, #449');
+  Line('  svc #0');
+  Line('  add sp, sp, #48');
+  Line('  add x9, x21, #48');
+  Line('  ldar w9, [x9]');
+  Line('  cbnz w9, .ml_vgo');
+  Line('  cmp x0, #0');
+  Line('  b.ge .ml_vwait');
+  Line('  cmn x0, #4');
+  Line('  b.eq .ml_vwait');
+  Line('  cmn x0, #11');
+  Line('  b.eq .ml_vwait');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_lock');
+  Line('  str wzr, [x21, #52]');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_unlock');
   Line('.ml_fw:');
   Line('  bl rt_gcwork');
   Line('  add x0, x21, #48');
@@ -71765,10 +72000,18 @@ begin
   Line('  add x9, x21, #48');
   Line('  ldar w9, [x9]');
   Line('  cbz w9, .ml_fw');
+  Line('.ml_vgo:');
+  Line('  str wzr, [x21, #52]');
+  Line('  cmp w9, #2');
+  Line('  b.eq .ml_delivered');
   Line('  bl rt_msleepout');
   Line('  bl rt_gcidle');
   Line('  bl rt_idledec');
   Line('  b rt_mloop');
+  Line('.ml_delivered:');
+  Line('  bl rt_gcidle');
+  Line('  ldr x0, [x21, #64]');
+  Line('  b .ml_go');
   Line('.ml_late:');
   Line('  mov x19, x0');
   Line('  bl rt_gcidle');
@@ -71817,11 +72060,19 @@ begin
   Line('  ret');
   Line('rt_idledec:');
   LeaS('rt_nidle', 'x9');
-  Line('.id_l:');
-  Line('  ldaxr x10, [x9]');
-  Line('  sub x10, x10, #1');
-  Line('  stlxr w11, x10, [x9]');
-  Line('  cbnz w11, .id_l');
+  if HasFeat(CpuFeatBit('atomics', True)) then
+  begin
+    Line('  mov x11, #-1');
+    Line('  ldaddal x11, x10, [x9]');
+  end
+  else
+  begin
+    Line('.id_l:');
+    Line('  ldaxr x10, [x9]');
+    Line('  sub x10, x10, #1');
+    Line('  stlxr w11, x10, [x9]');
+    Line('  cbnz w11, .id_l');
+  end;
   Line('  ret');
   Line('rt_pollerclear:');
   LeaS('rt_pollerm', 'x9');
@@ -71886,11 +72137,18 @@ begin
   Line('rt_msleepout:');
   LeaS('rt_msleep', 'x9');
   Imm('x12', 4294967295);
-  Line('.mso_l:');
-  Line('  ldaxr x10, [x9]');
-  Line('  add x10, x10, x12');
-  Line('  stlxr w11, x10, [x9]');
-  Line('  cbnz w11, .mso_l');
+  if HasFeat(CpuFeatBit('atomics', True)) then
+  begin
+    Line('  ldaddal x12, x10, [x9]');
+  end
+  else
+  begin
+    Line('.mso_l:');
+    Line('  ldaxr x10, [x9]');
+    Line('  add x10, x10, x12');
+    Line('  stlxr w11, x10, [x9]');
+    Line('  cbnz w11, .mso_l');
+  end;
   { The successful store-release of the count precedes the load-acquire
     of the note (Arm ARM B2.6.10). The wake exchange is Go's Xchg. }
   Line('rt_sysmonwake:');
@@ -72007,6 +72265,71 @@ begin
     uses LDADDAL or the acquire/release exclusive pair. }
   { Keep short conditional branches inside the removable section. }
   Line('.pushsection .text.rt_teamwake,"ax",%progbits');
+  { As in EmitScheduler. Acquire the sleep registration, use the same
+    status transition as rt_ready and release the assignment on M+48. }
+  Line('rt_deliver:');
+  Line('  str x30, [sp, #-16]!');
+  Line('  stp x19, x20, [sp, #-16]!');
+  Line('  mov x19, x0');
+  Line('  mov w9, #1');
+  StS('w9', 'rt_teamnote+4');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_lock');
+  LdS('rt_midle', 'x12');
+  Line('  cbz x12, .del_unlock');
+  Line('  add x9, x12, #52');
+  Line('  ldar w9, [x9]');
+  Line('  cbz w9, .del_unlock');
+  LeaS('rt_teamnote', 'x0');
+  Line('  ldr w9, [x0]');
+  Line('  add w9, w9, #1');
+  Line('  stlr w9, [x0]');
+  Line('  mov x1, #129');
+  Line('  mov x2, #2147483647');
+  Line('  mov x8, #98');
+  Line('  svc #0');
+  Line('.del_more:');
+  LdS('rt_midle', 'x12');
+  Line('  cbz x12, .del_end');
+  Line('  add x9, x12, #52');
+  Line('  ldar w9, [x9]');
+  Line('  cbz w9, .del_end');
+  Line('  mov x0, x19');
+  if FStoreBarriers then Line('  bl rt_gcrootnote');
+  Line('  add x9, x19, #152');
+  Line('  mov w1, #2');
+  Line('  mov w2, #3');
+  ArmGStatusCas('.del_cas', '.del_miss');
+  LdS('rt_midle', 'x12');
+  Line('  ldr x9, [x12, #64]');
+  StS('x9', 'rt_midle');
+  Line('  str x19, [x12, #64]');
+  Line('  ldr x9, [x19, #232]');
+  Line('  str xzr, [x19, #232]');
+  Line('  mov x19, x9');
+  Line('  stp x12, x30, [sp, #-16]!');
+  Line('  bl rt_msleepout');
+  Line('  bl rt_idledec');
+  Line('  ldp x12, x30, [sp], #16');
+  Line('  add x9, x12, #48');
+  Line('  mov w10, #2');
+  Line('  stlr w10, [x9]');
+  Line('  cbnz x19, .del_more');
+  Line('  b .del_end');
+  Line('.del_miss:');
+  Line('  clrex');
+  Line('.del_end:');
+  LeaS('rt_teamnote', 'x0');
+  Line('  ldr w9, [x0]');
+  Line('  add w9, w9, #1');
+  Line('  stlr w9, [x0]');
+  Line('.del_unlock:');
+  LeaS('rt_glock', 'x0');
+  Line('  bl rt_unlock');
+  Line('  mov x0, x19');
+  Line('  ldp x19, x20, [sp], #16');
+  Line('  ldr x30, [sp], #16');
+  Line('  ret');
   Line('rt_teamwake:');
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
@@ -74602,6 +74925,30 @@ begin
   Line('.sm_wake:');
   Line('  bl rt_wakep');
   Line('.sm_scan0:');
+  Line('  ldr x9, [sp, #40]');
+  Line('  cbz x9, .sm_normal');
+  LdS('rt_nidle', 'x9');
+  Line('  cbz x9, .sm_normal');
+  LdS('rt_heapstate+200', 'x9');
+  Line('  cbnz x9, .sm_normal');
+  LdS('rt_ghead', 'x9');
+  Line('  cbnz x9, .sm_normal');
+  LdS('rt_allp', 'x10');
+  LdS('rt_nproc', 'x11');
+  Line('.sm_probe:');
+  Line('  ldr x9, [x10, #2152]');
+  Line('  cbnz x9, .sm_normal');
+  Line('  ldr x9, [x10, #24]');
+  Line('  cbnz x9, .sm_normal');
+  Line('  ldr w9, [x10, #16]');
+  Line('  ldr w12, [x10, #20]');
+  Line('  cmp w9, w12');
+  Line('  b.ne .sm_normal');
+  Line('  add x10, x10, #2176');
+  Line('  sub x11, x11, #1');
+  Line('  cbnz x11, .sm_probe');
+  Line('  str xzr, [sp, #40]');
+  Line('.sm_normal:');
   LdS('rt_mstarted', 'x20');
   Line('  mov x22, xzr');
   Line('.sm_scan:');
