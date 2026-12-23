@@ -46,11 +46,19 @@ type
   { the input runs out before the block ends: more is wanted, not a fault }
   EMimeNeedMore = class(EMimeError);
 
+  TMimeSpan = record
+    NameStart, NameLen, ValueStart, ValueLen: Word;
+  end;
+
   TMimeFields = class
   private
     FNames: array of string;
     FValues: array of string;
     FCount: Integer;
+    FBlock: string;
+    FSpans: array[0..15] of TMimeSpan;
+    FLengths: Integer;
+    function ReadBlock(const Input: string; var Pos0: Integer; MaxFields: Integer): Boolean;
   public
     { Name is made canonical (Go's CanonicalMIMEHeaderKey) }
     procedure Add(const Name, Value: string);
@@ -65,6 +73,8 @@ type
     function ValuesOf(const Name: string): TStringArray;
     { the lookups for a Key that is canonical already (a literal such as
       'Content-Length'), which spare the pass that makes it so }
+    { First matching index at or after First, or -1. }
+    function FindCanon(const Key: string; First: Integer): Integer;
     function GetCanon(const Key: string): string;
     function HasCanon(const Key: string): Boolean;
     function CountOfCanon(const Key: string): Integer;
@@ -224,7 +234,8 @@ begin
     a := a + 1;
   while (b >= a) and ((S[b] = ' ') or (S[b] = #9) or (S[b] = #10) or (S[b] = #13)) do
     b := b - 1;
-  Result := Copy(S, a, b - a + 1);
+  if (a = 1) and (b = Length(S)) then Result := S
+  else Result := Copy(S, a, b - a + 1);
 end;
 
 function MimeTrimOws(const S: string): string;
@@ -237,7 +248,8 @@ begin
     a := a + 1;
   while (b >= a) and ((S[b] = ' ') or (S[b] = #9)) do
     b := b - 1;
-  Result := Copy(S, a, b - a + 1);
+  if (a = 1) and (b = Length(S)) then Result := S
+  else Result := Copy(S, a, b - a + 1);
 end;
 
 { validHeaderFieldByte }
@@ -352,8 +364,164 @@ end;
 
 { ---- fields ---- }
 
-procedure TMimeFields.AddCanonical(const Key, Value: string);
+const
+  { Go net/textproto.validHeaderFieldByte, with separate bits for
+    lowercase, uppercase and dash so the same load checks case. }
+  NameClass: array[0..255] of Byte = (
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,1,0,1,1,1,1,1,0,0,1,1,0,8,1,0,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,
+    0,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,0,0,0,1,1,
+    1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0,1,0,1,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+
+{ A complete block of short unfolded lines can keep offsets into one
+  owned string, as httparse/src/lib.rs parse_headers_iter_uninit keeps
+  ranges. Unlike borrowed input, this copy can outlive Feed. Only the
+  header bytes are retained. Nothing is published until the blank line.
+  The incremental reader handles continuations, limits, errors and EOF
+  with the original position and field count. }
+function TMimeFields.ReadBlock(const Input: string; var Pos0: Integer; MaxFields: Integer): Boolean;
+var
+  spans: array[0..15] of TMimeSpan;
+  n, i, j, k, a, b, used, changed: Integer;
+  data: PByte;
+  wordBytes, mask, flags, wrongCase, lengths: Integer;
+  c: Char;
+  upper: Boolean;
+  block: string;
 begin
+  Result := False;
+  if (FCount <> 0) or (Pos0 < 1) or (Pos0 >= Length(Input)) then Exit;
+  data := @PByte(Pointer(Input))[Pos0 - 1];
+  n := Length(Input) - Pos0 + 1;
+  if n > 4096 then n := 4096;
+  i := 0;
+  used := 0;
+  changed := 0;
+  lengths := 0;
+  while i + 1 < n do
+  begin
+    if (data[i] = 13) and (data[i + 1] = 10) then
+    begin
+      if used > 0 then
+      begin
+        block := Copy(Input, Pos0, i);
+        { canonicalMIMEHeaderKey in Go net/textproto/reader.go }
+        if changed <> 0 then
+          for j := 0 to used - 1 do
+            if (changed and (1 shl j)) <> 0 then
+            begin
+              upper := True;
+              for k := spans[j].NameStart to spans[j].NameStart + spans[j].NameLen - 1 do
+              begin
+                c := block[k];
+                if upper and (c >= 'a') and (c <= 'z') then
+                  block[k] := Chr(Ord(c) - 32)
+                else if (not upper) and (c >= 'A') and (c <= 'Z') then
+                  block[k] := Chr(Ord(c) + 32);
+                upper := c = '-';
+              end;
+            end;
+        FLengths := lengths;
+        Move(spans[0], FSpans[0], used * SizeOf(TMimeSpan));
+        FBlock := block;
+        FCount := used;
+      end;
+      Pos0 := Pos0 + i + 2;
+      Exit(True);
+    end;
+    if (used = Length(spans)) or ((MaxFields > 0) and (used >= MaxFields)) then Exit;
+    a := i;
+    wrongCase := 2;
+    while i < n do
+    begin
+      flags := NameClass[data[i]];
+      if flags = 0 then Break;
+      if (flags and wrongCase) <> 0 then changed := changed or (1 shl used);
+      if flags = 8 then wrongCase := 2 else wrongCase := 4;
+      i := i + 1;
+    end;
+    if (i = a) or (i = n) or (data[i] <> 58) then Exit;
+    lengths := lengths or (1 shl ((i - a) and 63));
+    spans[used].NameStart := Word(a + 1);
+    spans[used].NameLen := Word(i - a);
+    i := i + 1;
+    while (i < n) and ((data[i] = 32) or (data[i] = 9)) do i := i + 1;
+    a := i;
+    { As in Go unicode/utf8.Valid and internal/runtime/maps/group.go,
+      skip a word of plain ASCII. Through the first byte outside
+      32..126 there is no carry or borrow from an earlier lane.
+      Tabs and obs-text are legal and use the scalar test below. }
+    while i + 8 <= n do
+    begin
+      wordBytes := PInt64(@data[i])^;
+      mask := (wordBytes or (wordBytes - $2020202020202020) or
+        (wordBytes + $0101010101010101)) and $8080808080808080;
+      if mask <> 0 then
+      begin
+        i := i + (TrailingZeros(mask) shr 3);
+        Break;
+      end;
+      i := i + 8;
+    end;
+    while i < n do
+    begin
+      b := data[i];
+      if ((b < 32) and (b <> 9)) or (b = 127) then Break;
+      i := i + 1;
+    end;
+    if (i + 1 >= n) or (data[i] <> 13) or (data[i + 1] <> 10) then Exit;
+    b := i;
+    while (b > a) and ((data[b - 1] = 32) or (data[b - 1] = 9)) do b := b - 1;
+    spans[used].ValueStart := Word(a + 1);
+    spans[used].ValueLen := Word(b - a);
+    used := used + 1;
+    i := i + 2;
+  end;
+end;
+
+function TMimeFields.FindCanon(const Key: string; First: Integer): Integer;
+var i, n: Integer;
+    a, b: PByte;
+begin
+  if First < 0 then Exit(-1);
+  if Length(FBlock) > 0 then
+  begin
+    { A negative filter only. Deletions can leave bits set. }
+    n := Length(Key);
+    if (FLengths and (1 shl (n and 63))) = 0 then Exit(-1);
+    b := PByte(Pointer(Key));
+    for i := First to FCount - 1 do
+      if FSpans[i].NameLen = n then
+      begin
+        a := @PByte(Pointer(FBlock))[FSpans[i].NameStart - 1];
+        if (a[0] = b[0]) and (CompareByte(a^, b^, n) = 0) then Exit(i);
+      end;
+  end
+  else
+    for i := First to FCount - 1 do
+      if FNames[i] = Key then Exit(i);
+  Result := -1;
+end;
+
+procedure TMimeFields.AddCanonical(const Key, Value: string);
+var i: Integer;
+begin
+  if Length(FBlock) > 0 then
+  begin
+    SetLength(FNames, FCount + 8);
+    SetLength(FValues, FCount + 8);
+    for i := 0 to FCount - 1 do
+    begin
+      FNames[i] := NameAt(i);
+      FValues[i] := ValueAt(i);
+    end;
+    FBlock := '';
+    FLengths := 0;
+  end;
   if FCount >= Length(FNames) then
   begin
     SetLength(FNames, FCount * 2 + 8);
@@ -370,17 +538,25 @@ begin
 end;
 
 procedure TMimeFields.RemoveCanon(const Key: string);
-var
-  i, j: Integer;
+var i, j, found: Integer;
 begin
-  j := 0;
-  for i := 0 to FCount - 1 do
-    if FNames[i] <> Key then
+  found := FindCanon(Key, 0);
+  if found < 0 then Exit;
+  j := found;
+  for i := found + 1 to FCount - 1 do
+  begin
+    if (found >= 0) and (found < i) then found := FindCanon(Key, i);
+    if found <> i then
     begin
-      FNames[j] := FNames[i];
-      FValues[j] := FValues[i];
+      if Length(FBlock) > 0 then FSpans[j] := FSpans[i]
+      else
+      begin
+        FNames[j] := FNames[i];
+        FValues[j] := FValues[i];
+      end;
       j := j + 1;
     end;
+  end;
   FCount := j;
 end;
 
@@ -396,16 +572,10 @@ begin
 end;
 
 function TMimeFields.GetCanon(const Key: string): string;
-var
-  i: Integer;
+var i: Integer;
 begin
-  for i := 0 to FCount - 1 do
-    if FNames[i] = Key then
-    begin
-      Result := FValues[i];
-      Exit;
-    end;
-  Result := '';
+  i := FindCanon(Key, 0);
+  if i >= 0 then Result := ValueAt(i) else Result := '';
 end;
 
 function TMimeFields.Get(const Name: string): string;
@@ -414,14 +584,8 @@ begin
 end;
 
 function TMimeFields.HasCanon(const Key: string): Boolean;
-var
-  i: Integer;
 begin
-  Result := True;
-  for i := 0 to FCount - 1 do
-    if FNames[i] = Key then
-      Exit;
-  Result := False;
+  Result := FindCanon(Key, 0) >= 0;
 end;
 
 function TMimeFields.Has(const Name: string): Boolean;
@@ -430,13 +594,15 @@ begin
 end;
 
 function TMimeFields.CountOfCanon(const Key: string): Integer;
-var
-  i: Integer;
+var i: Integer;
 begin
   Result := 0;
-  for i := 0 to FCount - 1 do
-    if FNames[i] = Key then
-      Result := Result + 1;
+  i := FindCanon(Key, 0);
+  while i >= 0 do
+  begin
+    Result := Result + 1;
+    i := FindCanon(Key, i + 1);
+  end;
 end;
 
 function TMimeFields.CountOf(const Name: string): Integer;
@@ -445,18 +611,16 @@ begin
 end;
 
 function TMimeFields.ValuesOfCanon(const Key: string): TStringArray;
-var
-  i, n: Integer;
+var i, n: Integer;
 begin
   n := CountOfCanon(Key);
   SetLength(Result, n);
-  n := 0;
-  for i := 0 to FCount - 1 do
-    if FNames[i] = Key then
-    begin
-      Result[n] := FValues[i];
-      n := n + 1;
-    end;
+  i := -1;
+  for n := 0 to Length(Result) - 1 do
+  begin
+    i := FindCanon(Key, i + 1);
+    Result[n] := ValueAt(i);
+  end;
 end;
 
 function TMimeFields.ValuesOf(const Name: string): TStringArray;
@@ -486,16 +650,15 @@ begin
 end;
 
 function TMimeFields.HasTokenCanon(const Key, Token: string): Boolean;
-var
-  i: Integer;
+var i: Integer;
 begin
+  i := FindCanon(Key, 0);
+  while i >= 0 do
+  begin
+    if MimeValueHasToken(ValueAt(i), Token) then Exit(True);
+    i := FindCanon(Key, i + 1);
+  end;
   Result := False;
-  for i := 0 to FCount - 1 do
-    if (FNames[i] = Key) and MimeValueHasToken(FValues[i], Token) then
-    begin
-      Result := True;
-      Exit;
-    end;
 end;
 
 function TMimeFields.HasToken(const Name, Token: string): Boolean;
@@ -510,12 +673,14 @@ end;
 
 function TMimeFields.NameAt(I: Integer): string;
 begin
-  Result := FNames[I];
+  if Length(FBlock) > 0 then Result := Copy(FBlock, FSpans[I].NameStart, FSpans[I].NameLen)
+  else Result := FNames[I];
 end;
 
 function TMimeFields.ValueAt(I: Integer): string;
 begin
-  Result := FValues[I];
+  if Length(FBlock) > 0 then Result := Copy(FBlock, FSpans[I].ValueStart, FSpans[I].ValueLen)
+  else Result := FValues[I];
 end;
 
 function TMimeFields.Clone: TMimeFields;
@@ -524,7 +689,7 @@ var
 begin
   Result := TMimeFields.Create;
   for i := 0 to FCount - 1 do
-    Result.Add(FNames[i], FValues[i]);
+    Result.Add(NameAt(i), ValueAt(i));
 end;
 
 function TMimeFields.Text: string;
@@ -533,7 +698,7 @@ var
 begin
   Result := '';
   for i := 0 to FCount - 1 do
-    Result := Result + FNames[i] + ': ' + FValues[i] + #13#10;
+    Result := Result + NameAt(i) + ': ' + ValueAt(i) + #13#10;
 end;
 
 { ---- lines and the MIME header ---- }
@@ -580,6 +745,11 @@ var
   c: Char;
 begin
   Result := False;
+  if (NFields = 0) and Fields.ReadBlock(Text, Pos0, MaxFields) then
+  begin
+    NFields := Fields.Count;
+    Exit(True);
+  end;
   n := Length(Text);
   if (NFields = 0) and (Pos0 <= Length(Text)) and ((Text[Pos0] = ' ') or (Text[Pos0] = #9)) then
   begin

@@ -152,6 +152,9 @@ def shape(path, arm, cpu):
             want = f'v{ins} 96(%rsi), %ymm3, %ymm3' if wide else f'{ins} %xmm4, %xmm3'
             if ('vzeroupper' in code) != wide or ('%ymm' in code) != wide:
                 raise ValueError(f'{path} {name} incorrect AVX2 selection')
+        masked = wide and bits == 64 and not down and op != 'and'
+        if code.count('vpmaskmovq ') != (4 if masked else 0):
+            raise ValueError(f'{path} {name} unexpected masked tail')
         if want not in code:
             raise ValueError(f'{path} {name} missing {want}')
         counter = routine(asm, 'c' + name)
@@ -180,7 +183,10 @@ def edge_cases(cmd, runner, binary, arm, cpu):
                 raise ValueError(f'{edge} expected {error}, got {run.stderr!r}')
         asm = edge.with_suffix('.s').read_text()
         packed = 'ext v1.16b' if arm else 'psrldq $8'
-        for name in ('readrange', 'signedor', 'cooperative', 'aliassum'):
+        guarded = routine(asm, 'pagesum')
+        if ('vpmaskmovq ' in guarded) != ('%ymm' in guarded):
+            raise ValueError(f'{edge} missing masked page boundary test')
+        for name in ('readrange', 'pagesum', 'signedor', 'cooperative', 'aliassum'):
             code = routine(asm, name)
             if (packed in code) != (not flags and name != 'aliassum'):
                 raise ValueError(f'{edge} unexpected reduction in {name}')

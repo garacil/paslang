@@ -102,14 +102,19 @@ def check_tile(compiler, cpu, runner, folder, env, fused):
         asm = (folder/'build/conv.s').read_text()
         body = asm.split('\np_f.0_6_kernel:\n', 1)[1].split('.cfi_endproc', 1)[0]
         dest = re.findall(r'vfmadd231ps .*?, .*?, (%ymm[0-9]+)', body)
-        if len(set(dest)) != 8 or body.count('vbroadcastss ') != 4:
-            raise ValueError(('expected eight accumulators and four broadcasts', dest))
-        # Two input loads, then four pairs of FMAs. No stack slots or spills.
-        start = body.index('vbroadcastss ')
-        last = body.rindex('vfmadd231ps ')
-        if 'vmov' in body[start:last] or '(%rbp)' in body[start:last]:
-            raise ValueError('unexpected memory traffic in the tile')
-    for depth, rounds in [(1, 1), (7, 17), (576, 2)]:
+        # One scalar trip and eight copies of the body. Require the
+        # original two loads, four broadcasts and eight FMAs in each.
+        if len(dest) != 72 or len(set(dest)) != 8 or 'call ' in body or '%rbp' in body:
+            raise ValueError(('expected a reduction in registers', dest))
+        ops = re.findall(r' (vmovdqu|vbroadcastss|vfmadd231ps) ', body)
+        step = ['vmovdqu'] * 2 + ['vbroadcastss', 'vfmadd231ps', 'vfmadd231ps'] * 4
+        if ops != step * 9 + ['vmovdqu'] * 8 or dest != dest[:8] * 9:
+            raise ValueError(('unexpected vector traffic in the tile', ops, dest))
+        before = asm.split('  call p_f.0_6_kernel', 1)[0].splitlines()[-17:]
+        if any('pushq' in line for line in before) or not any('jae ' in line for line in before):
+            raise ValueError(('expected register arguments and a checked output', before))
+    for depth, rounds in [(1, 1), (7, 17), (8, 4), (9, 6), (15, 2),
+                          (16, 3), (17, 7), (576, 2)]:
         out = subprocess.check_output([*runner, './conv', str(depth), str(rounds)],
                                       cwd=folder, env=dict(env, PASLANG_MAXPROCS='1'), timeout=90)
         got = int(out.split()[0])
@@ -130,6 +135,73 @@ def check_tile(compiler, cpu, runner, folder, env, fused):
             raise ValueError(('expected 12 live accumulators and four weight loads', dest))
     subprocess.run([*runner, './wide'], cwd=folder, check=True, timeout=90,
                    env=dict(env, PASLANG_MAXPROCS='1'))
+
+
+def check_empty(compiler, cpu, runner, folder, env):
+    # A value defined only inside the loop is zero at exit on zero
+    # trips. A mask spanning the array bound needs a checked call.
+    src = folder / 'empty.paslang'
+    src.write_text("""program empty;
+type PV = ^V256;
+var data: array[0..9] of V256; result: V256; i: Integer;
+procedure Dot(x, y, dst: PV; n: Integer);
+var acc, u, v: V256; j: Integer;
+begin
+  acc := VSplatF32(0);
+  for j := 0 to n - 1 do
+  begin
+    u := x[0];
+    v := y[0];
+    acc := VFmaF32(u, v, acc);
+    Inc(x);
+    Inc(y);
+  end;
+  dst[0] := acc;
+end;
+procedure Last(x, y, dst: PV; n: Integer);
+var acc, u, v: V256; j: Integer;
+begin
+  acc := VSplatF32(0);
+  for j := 0 to n - 1 do
+  begin
+    u := x[0];
+    v := y[0];
+    acc := VFmaF32(u, v, acc);
+    Inc(x);
+    Inc(y);
+  end;
+  dst[0] := u;
+end;
+begin
+  for i := 0 to 9 do data[i] := VSplatF32(2);
+  Dot(nil, nil, @result, -1);
+  if VSumF32(result) <> 0 then Halt(1);
+  Dot(nil, nil, @result, 0);
+  if VSumF32(result) <> 0 then Halt(2);
+  Dot(@data[0], @data[1], @result, 9);
+  if VSumF32(result) <> 288 then Halt(3);
+  Last(@data[0], @data[1], @result, 9);
+  if VSumF32(result) <> 16 then Halt(4);
+  Last(nil, nil, @result, 0);
+  if VSumF32(result) <> 0 then Halt(5);
+  for i := 1 to 4 + ParamCount do
+    Dot(@data[2 * (i and 7)], @data[i and 7], @result, 1);
+end.
+""")
+    subprocess.run([*compiler, 'empty', '-inline', '0', '-cpu', cpu, src],
+                   cwd=folder, env=env, check=True, timeout=90)
+    if cpu == 'zen1':
+        asm = (folder/'build/empty.s').read_text()
+        for name, count in [('3_dot', 9), ('4_last', 1)]:
+            proc = asm.split('\np_f.0_' + name + ':\n', 1)[1].split('.cfi_endproc', 1)[0]
+            if proc.count('vfmadd231ps ') != count:
+                raise ValueError(('unexpected FMA count', name, proc))
+    subprocess.run([*runner, './empty'], cwd=folder, env=env, check=True, timeout=90)
+    failure = subprocess.run([*runner, './empty', 'bounds'], cwd=folder, env=env,
+                             capture_output=True, timeout=90)
+    if failure.returncode != 1 or b'index 10 out of range [0..9]' not in failure.stderr:
+        raise ValueError(('missing array bounds diagnostic', failure))
+
 
 
 def check(compiler, units, target, qemu=None):
@@ -175,6 +247,7 @@ def check(compiler, units, target, qemu=None):
                     print('compile only vfma', target, cpu)
                     continue
             runner = [Path(qemu).resolve(), '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
+            check_empty(cmd[:-1], cpu, runner, folder, env)
             check_tile(cmd[:-1], cpu, runner, folder, env, fused)
             for procs in ('1', '4'):
                 dest = folder/f'output-{cpu}-{procs}'

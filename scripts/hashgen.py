@@ -2173,30 +2173,51 @@ end;
 const
   CrcK1 = 168;
   CrcK2 = 1344;
+  { Like rust-crc32c's LONG, amortize the shift over a longer chain.
+    Sixteen Go groups still fit in one 64 KiB preemption interval. }
+  CrcK3 = 16 * CrcK2;
 
 var
   { CRC(i000, O), CRC(0i00, O), CRC(00i0, O), CRC(000i, O) for O of K
-    zero bytes, K1 and K2: the CRC of a piece carried over the pieces
+    zero bytes, K1 through K3: the CRC of a piece carried over the pieces
     after it (Go's castagnoliShift). Built at first use. }
   CrcShiftK1: array[0..3] of array[0..255] of UInt32;
   CrcShiftK2: array[0..3] of array[0..255] of UInt32;
+  CrcShiftK3: array[0..3] of array[0..255] of UInt32;
   CrcShiftReady: Integer;
 
 procedure BuildCrcShift;
 var
-  zeros: array[0..1343] of Byte;
-  b, i: Integer;
+  zeros: array[0..CrcK2-1] of Byte;
+  b, bit, i: Integer;
+  x, y, z: UInt32;
 begin
   if not BeginCrcTable(CrcShiftReady) then
     Exit;
   for i := 0 to High(zeros) do
     zeros[i] := 0;
+  { The raw CRC shift is linear, as in Go crc32_amd64.go. Shift
+    each bit once and combine the entries already filled. Keep the
+    same small stack buffer for all three lengths. }
   for b := 0 to 3 do
-    for i := 0 to 255 do
+  begin
+    bit := 1;
+    while bit < 256 do
     begin
-      CrcShiftK1[b][i] := Crc32cCpu(UInt32(i) shl (b * 8), @zeros[0], CrcK1);
-      CrcShiftK2[b][i] := Crc32cCpu(UInt32(i) shl (b * 8), @zeros[0], CrcK2);
+      x := Crc32cCpu(UInt32(bit) shl (b * 8), @zeros[0], CrcK1);
+      y := Crc32cCpu(UInt32(bit) shl (b * 8), @zeros[0], CrcK2);
+      z := y;
+      for i := 2 to CrcK3 div CrcK2 do
+        z := Crc32cCpu(z, @zeros[0], CrcK2);
+      for i := 0 to bit - 1 do
+      begin
+        CrcShiftK1[b][bit + i] := CrcShiftK1[b][i] xor x;
+        CrcShiftK2[b][bit + i] := CrcShiftK2[b][i] xor y;
+        CrcShiftK3[b][bit + i] := CrcShiftK3[b][i] xor z;
+      end;
+      bit := bit * 2;
     end;
+  end;
   AtomicStore(CrcShiftReady, 1);
 end;
 
@@ -2212,7 +2233,13 @@ begin
     CrcShiftK2[1][(Crc shr 8) and 255] xor CrcShiftK2[0][Crc and 255];
 end;
 
-{ Go's updateCastagnoli: the buffer in three pieces of K2 (then K1)
+function CrcShift3(Crc: UInt32): UInt32;
+begin
+  Result := CrcShiftK3[3][Crc shr 24] xor CrcShiftK3[2][(Crc shr 16) and 255] xor
+    CrcShiftK3[1][(Crc shr 8) and 255] xor CrcShiftK3[0][Crc and 255];
+end;
+
+{ Go's updateCastagnoli: the buffer in three pieces of K3, K2 or K1
   bytes summed together, the CRC of the first two carried over the
   bytes after them by the tables, the rest by one chain. }
 function Crc32cFast(Crc: UInt32; P: Pointer; N: Integer): UInt32;
@@ -2234,6 +2261,16 @@ begin
       N := N - delta;
     end;
     BuildCrcShift;
+  end;
+  while N >= CrcK3 * 3 do
+  begin
+    a := Result;
+    b := 0;
+    c := 0;
+    Crc32cTriple(a, b, c, q, Pointer(q + CrcK3), Pointer(q + 2 * CrcK3), CrcK3 div 24);
+    Result := CrcShift3(CrcShift3(a) xor b) xor c;
+    q := q + 3 * CrcK3;
+    N := N - 3 * CrcK3;
   end;
   while N >= CrcK2 * 3 do
   begin
@@ -2425,23 +2462,25 @@ end;
 function PasCrc32cBytesCpu(P: Pointer; N, Crc: Integer): Integer;
 {$ifndef CPUAARCH64}
 var
-  line: Integer;
+  line, stride: Integer;
   q: PByte;
 {$endif}
 begin
   CheckHashRange(P, N);
 {$ifndef CPUAARCH64}
-  { Request the first complete group in the order the three chains
+  { Request up to 21 lines of each chain in the order the three chains
     read it. Each hint lies inside the supplied range. Restrict this
     to the raw buffer path so a hot string pays no prefetch cost. }
   if N >= 3 * CrcK2 then
   begin
     q := PByte(P);
+    stride := CrcK2;
+    if N >= 3 * CrcK3 then stride := CrcK3;
     for line := 0 to CrcK2 div 64 - 1 do
     begin
       Prefetch(q + line * 64);
-      Prefetch(q + CrcK2 + line * 64);
-      Prefetch(q + 2 * CrcK2 + line * 64);
+      Prefetch(q + stride + line * 64);
+      Prefetch(q + 2 * stride + line * 64);
     end;
   end;
 {$endif}

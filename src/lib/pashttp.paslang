@@ -104,7 +104,9 @@ type
     FPartial: THttpHead;
     FHdrPos: Integer;
     FHdrN: Integer;
+    function GetTrailers: THttpFields;
     function TakeLine(out Line: string; Limit: Integer): Integer;
+    function StartLine(Eof: Boolean; var P: Integer): THttpHead;
     function TryHead(Eof: Boolean): Boolean;
     procedure AdvanceDirectBody(N: Integer);
     procedure RunBody;
@@ -133,7 +135,7 @@ type
     { the body decoded since the last call }
     function TakeBody: string;
     { the trailer of a chunked body, when it is msDone }
-    property Trailers: THttpFields read FTrailers;
+    property Trailers: THttpFields read GetTrailers;
     { the bytes after the message, once it is msDone }
     function Unused: string;
     { bytes fed and not yet part of a head or a body }
@@ -283,19 +285,12 @@ begin
   Result := True;
 end;
 
-{ net/http's parseContentLength of the values of the field: -1 when there is none }
-function ParseContentLength(F: THttpFields): Int64;
+{ net/http's parseContentLength after resolving duplicates }
+function ParseContentLength(const Value: string): Int64;
 var
   cl: string;
-  vals: TStringArray;
 begin
-  vals := F.ValuesOfCanon('Content-Length');
-  if Length(vals) = 0 then
-  begin
-    Result := -1;
-    Exit;
-  end;
-  cl := MimeTrimSpace(vals[0]);
+  cl := MimeTrimSpace(Value);
   if cl = '' then
     raise EHttpMsgError.Create(BadString('invalid empty Content-Length', cl));
   if not ParseUint63(cl, Result) then
@@ -334,10 +329,7 @@ var
   keys: array of string;
   dup: Boolean;
 begin
-  SetLength(H.TrailerKeys, 0);
   if not H.Fields.HasCanon('Trailer') then
-    Exit;
-  if not H.Chunked then
     Exit;
   vals := H.Fields.ValuesOfCanon('Trailer');
   H.Fields.RemoveCanon('Trailer');
@@ -401,9 +393,9 @@ var
   cls: TStringArray;
   i: Integer;
   first, ct: string;
-  realLen: Int64;
+  realLen, parsedLen: Int64;
   isResponse: Boolean;
-  nt, maj, min1: Integer;
+  nt, maj, min1, idx: Integer;
 begin
   isResponse := not H.IsRequest;
   maj := H.Major;
@@ -420,14 +412,14 @@ begin
     H.Fields.Add('Cache-Control', 'no-cache');
   { Transfer-Encoding: only chunked, only on HTTP/1.1 }
   H.Chunked := False;
-  if H.Fields.HasCanon('Transfer-Encoding') then
+  idx := H.Fields.FindCanon('Transfer-Encoding', 0);
+  if idx >= 0 then
   begin
-    te := H.Fields.ValuesOfCanon('Transfer-Encoding');
-    H.Fields.RemoveCanon('Transfer-Encoding');
     if (maj > 1) or ((maj = 1) and (min1 >= 1)) then
     begin
-      if Length(te) <> 1 then
+      if H.Fields.FindCanon('Transfer-Encoding', idx + 1) >= 0 then
       begin
+        te := H.Fields.ValuesOfCanon('Transfer-Encoding');
         ct := '[';
         for i := 0 to Length(te) - 1 do
         begin
@@ -437,15 +429,18 @@ begin
         end;
         raise EHttpMsgError.Create('too many transfer encodings: ' + ct + ']');
       end;
-      if not HttpEqualFold(te[0], 'chunked') then
-        raise EHttpMsgError.Create('unsupported transfer encoding: ' + HttpQuote(te[0]));
+      first := H.Fields.ValueAt(idx);
+      if not HttpEqualFold(first, 'chunked') then
+        raise EHttpMsgError.Create('unsupported transfer encoding: ' + HttpQuote(first));
       H.Chunked := True;
     end;
+    H.Fields.RemoveCanon('Transfer-Encoding');
   end;
   { fixLength }
-  cls := H.Fields.ValuesOfCanon('Content-Length');
-  if Length(cls) > 1 then
+  idx := H.Fields.FindCanon('Content-Length', 0);
+  if (idx >= 0) and (H.Fields.FindCanon('Content-Length', idx + 1) >= 0) then
   begin
+    cls := H.Fields.ValuesOfCanon('Content-Length');
     first := MimeTrimSpace(cls[0]);
     for i := 1 to Length(cls) - 1 do
       if MimeTrimSpace(cls[i]) <> first then
@@ -461,10 +456,13 @@ begin
       end;
     H.Fields.RemoveCanon('Content-Length');
     H.Fields.Add('Content-Length', first);
+    idx := H.Fields.Count - 1;
   end;
-  realLen := -1;
-  if H.Fields.HasCanon('Content-Length') then
-    realLen := ParseContentLength(H.Fields);
+  { Go net/http/transfer.go determineBodyLength parses the first
+    value once, after checking every duplicate for agreement. }
+  parsedLen := -1;
+  if idx >= 0 then parsedLen := ParseContentLength(H.Fields.ValueAt(idx));
+  realLen := parsedLen;
   if isResponse and (ReqMethod = 'HEAD') then
     realLen := 0
   else if (H.Status div 100 = 1) and isResponse then
@@ -484,7 +482,6 @@ begin
   end
   else
   begin
-    H.Fields.RemoveCanon('Content-Length');
     if not isResponse then
       realLen := 0
     else
@@ -492,15 +489,10 @@ begin
   end;
   { a request is status 200 as far as the rules for 1xx, 204 and 304 go }
   if isResponse and (ReqMethod = 'HEAD') then
-  begin
-    if H.Fields.HasCanon('Content-Length') then
-      H.ContentLength := ParseContentLength(H.Fields)
-    else
-      H.ContentLength := -1;
-  end
+    H.ContentLength := parsedLen
   else
     H.ContentLength := realLen;
-  FixTrailer(H, MaxFields);
+  if H.Chunked then FixTrailer(H, MaxFields);
   { the HTTP/2 connection preface looks like a request: net/http hands it over with no length and the connection to be closed }
   if H.IsRequest and (H.Method = 'PRI') and (H.Fields.Count = 0) and (H.Url.Path = '*') and (H.Proto = 'HTTP/2.0') then
   begin
@@ -534,10 +526,15 @@ constructor THttpMessageReader.Create(IsRequest: Boolean; const ReqMethod: strin
 begin
   inherited Create;
   FIsRequest := IsRequest;
-  FReqMethod := ReqMethod;
+  if Length(ReqMethod) <> 0 then FReqMethod := ReqMethod;
   FPos := 1;
   MaxHeaderBytes := 1048576;
-  FTrailers := THttpFields.Create;
+end;
+
+function THttpMessageReader.GetTrailers: THttpFields;
+begin
+  if FTrailers = nil then FTrailers := THttpFields.Create;
+  Result := FTrailers;
 end;
 
 function THttpMessageReader.DirectBodySize(MaxN: Integer): Integer;
@@ -577,11 +574,11 @@ end;
 
 procedure THttpMessageReader.Feed(const S: string);
 var
-  hadLf: Boolean;
+  atLineStart: Boolean;
 begin
   if Length(S) = 0 then
     Exit;
-  if DirectBodySize(Length(S)) = Length(S) then
+  if (FState = msBody) and (DirectBodySize(Length(S)) = Length(S)) then
   begin
     { The whole fragment is body data. Keep it as received. }
     if FOut = '' then
@@ -596,13 +593,14 @@ begin
     FBuf := Copy(FBuf, FPos, Length(FBuf) - FPos + 1);
     FPos := 1;
   end;
-  hadLf := (FBuf <> '') and (FBuf[Length(FBuf)] = #10);
-  FBuf := FBuf + S;
+  atLineStart := (Length(FBuf) = 0) or (FBuf[Length(FBuf)] = #10);
+  if Length(FBuf) = 0 then FBuf := S
+  else FBuf := FBuf + S;
   if FState = msHead then
   begin
-    { bytes with no line feed, after a byte that was not one, finish no line: nothing is parsed
-      until a line is complete (or the byte after one has come) }
-    if (not hadLf) and (Pos(#10, S) = 0) then
+    { Only a fragment continuing an incomplete line needs this test.
+      The first fragment goes straight to the start-line scanner. }
+    if (not atLineStart) and (Pos(#10, S) = 0) then
     begin
       if (MaxHeaderBytes > 0) and (Length(FBuf) - FPos + 1 > MaxHeaderBytes) then
         raise EHttpMsgError.CreateTooLarge('message too large');
@@ -628,7 +626,7 @@ end;
 function THttpMessageReader.TakeBody: string;
 begin
   Result := FOut;
-  FOut := '';
+  if Length(FOut) > 0 then FOut := '';
 end;
 
 { a line from the buffer: 1 got it, 0 needs more input, -1 too long }
@@ -654,22 +652,89 @@ begin
     Result := 0;
 end;
 
-{ the head, when all of it is in the buffer (or, with Eof, as much of it
-  as there is); False when more input is wanted }
-function THttpMessageReader.TryHead(Eof: Boolean): Boolean;
+{ httparse/src/lib.rs parse_method and parse_version read common
+  tokens as words, after checking the available length. For origin
+  form with an unreserved path, net/url.parse and setPath leave the
+  path as sent, even if it starts with //. Check the whole query for
+  controls. Escapes, other targets, versions and diagnostics go to the
+  ordinary parser with the input untouched. }
+function PlainRequest(const S: string; var P: Integer): THttpHead;
 var
-  p: Integer;
-  line, rest, a, b, c: string;
+  data: PByte;
+  n, first, last, query, v, methodEnd: Integer;
   h: THttpHead;
-  sp, code: Integer;
-  ok: Boolean;
+  verb: string;
 begin
-  Result := False;
-  p := FPos;
-  if FPartial <> nil then
-    h := FPartial
+  Result := nil;
+  n := Length(S) - P + 1;
+  if n < 14 then Exit;
+  data := @PByte(Pointer(S))[P - 1];
+  if PUInt32(data)^ = $20544547 then
+  begin
+    verb := 'GET';
+    methodEnd := 3;
+  end
+  else if (PUInt32(data)^ = $54534F50) and (data[4] = 32) then
+  begin
+    verb := 'POST';
+    methodEnd := 4;
+  end
   else
   begin
+    methodEnd := 0;
+    while (methodEnd < n) and (data[methodEnd] <> 32) do
+    begin
+      if not MimeFieldByte(Chr(data[methodEnd])) then Exit;
+      methodEnd := methodEnd + 1;
+    end;
+    if (methodEnd = 0) or (methodEnd >= n - 1) then Exit;
+    verb := Copy(S, P, methodEnd);
+  end;
+  first := methodEnd + 1;
+  if data[first] <> 47 then Exit;
+  last := first + 1;
+  while (last < n) and
+    (Chr(data[last]) in ['a'..'z', 'A'..'Z', '0'..'9', '/', '-', '_', '.', '~']) do last := last + 1;
+  query := last;
+  if (last < n) and (data[last] = 63) then
+  begin
+    last := last + 1;
+    while (last < n) and (data[last] > 32) and (data[last] <> 127) do last := last + 1;
+  end;
+  if (last > n - 11) or (data[last] <> 32) or
+    (data[last + 9] <> 13) or (data[last + 10] <> 10) then Exit;
+  v := PInt64(@data[last + 1])^;
+  if (v <> $312E312F50545448) and (v <> $302E312F50545448) then Exit;
+  h := THttpHead.Create;
+  h.IsRequest := True;
+  h.Method := verb;
+  h.Major := 1;
+  if v = $312E312F50545448 then
+  begin
+    h.Minor := 1;
+    h.Proto := 'HTTP/1.1';
+  end
+  else h.Proto := 'HTTP/1.0';
+  h.Target := Copy(S, P + first, last - first);
+  if query = last then h.Url.Path := h.Target
+  else
+  begin
+    h.Url.Path := Copy(S, P + first, query - first);
+    h.Url.RawQuery := Copy(S, P + query + 1, last - query - 1);
+    h.Url.ForceQuery := last = query + 1;
+  end;
+  P := P + last + 11;
+  Result := h;
+end;
+
+function THttpMessageReader.StartLine(Eof: Boolean; var P: Integer): THttpHead;
+var
+  line, rest, a, b, c: string;
+  h: THttpHead;
+  sp, sp2, code: Integer;
+  ok: Boolean;
+begin
+  Result := nil;
   if not MimeCutLine(FBuf, p, line, Eof) then
   begin
     if (MaxHeaderBytes > 0) and (Length(FBuf) - FPos + 1 > MaxHeaderBytes) then
@@ -691,12 +756,11 @@ begin
     if sp = 0 then
       raise EHttpMsgError.Create(BadString('malformed HTTP request', line));
     a := Copy(line, 1, sp - 1);
-    rest := Copy(line, sp + 1, Length(line) - sp);
-    sp := Pos(' ', rest);
-    if sp = 0 then
+    sp2 := Pos(' ', line, sp + 1);
+    if sp2 = 0 then
       raise EHttpMsgError.Create(BadString('malformed HTTP request', line));
-    b := Copy(rest, 1, sp - 1);
-    c := Copy(rest, sp + 1, Length(rest) - sp);
+    b := Copy(line, sp + 1, sp2 - sp - 1);
+    c := Copy(line, sp2 + 1, Length(line) - sp2);
     h.Method := a;
     h.Target := b;
     h.Proto := c;
@@ -739,28 +803,45 @@ begin
     if not HttpParseVersion(h.Proto, h.Major, h.Minor) then
       raise EHttpMsgError.Create(BadString('malformed HTTP version', h.Proto));
   end;
-  FPartial := h;
-  FHdrPos := p;
-  FHdrN := 0;
+  Result := h;
+end;
+
+{ Keep the parsed line only while waiting for more header bytes. }
+function THttpMessageReader.TryHead(Eof: Boolean): Boolean;
+var
+  p, hostIndex: Integer;
+  h: THttpHead;
+begin
+  Result := False;
+  h := FPartial;
+  if h = nil then
+  begin
+    p := FPos;
+    if FIsRequest then h := PlainRequest(FBuf, p);
+    if h = nil then h := StartLine(Eof, p);
+    if h = nil then Exit;
+    FHdrPos := p;
+    FHdrN := 0;
   end;
   if not MimeReadHeaderStep(FBuf, FHdrPos, h.Fields, MaxHeaders, Eof, FHdrN) then
   begin
+    FPartial := h;
     if (MaxHeaderBytes > 0) and (Length(FBuf) - FPos + 1 > MaxHeaderBytes) then
       raise EHttpMsgError.CreateTooLarge('message too large');
     Exit;
   end;
   p := FHdrPos;
-  FPartial := nil;
+  if FPartial <> nil then FPartial := nil;
   if (MaxHeaderBytes > 0) and (p - FPos > MaxHeaderBytes) then
     raise EHttpMsgError.CreateTooLarge('message too large');
   FPos := p;
   if FIsRequest then
   begin
-    if h.Fields.CountOfCanon('Host') > 1 then
+    hostIndex := h.Fields.FindCanon('Host', 0);
+    if (hostIndex >= 0) and (h.Fields.FindCanon('Host', hostIndex + 1) >= 0) then
       raise EHttpMsgError.Create('too many Host headers');
-    h.Host := h.Url.Host;
-    if h.Host = '' then
-      h.Host := h.Fields.GetCanon('Host');
+    if Length(h.Url.Host) > 0 then h.Host := h.Url.Host
+    else if hostIndex >= 0 then h.Host := h.Fields.ValueAt(hostIndex);
     h.ConnClose := ShouldClose(h.Major, h.Minor, h.Fields, False);
   end;
   if FIsRequest then
@@ -945,7 +1026,7 @@ begin
             Exit;
           end;
           save := FPos;
-          MimeReadHeader(FBuf, save, FTrailers, MaxHeaders, False);
+          MimeReadHeader(FBuf, save, GetTrailers, MaxHeaders, False);
           FPos := save;
           FState := msDone;
         end;

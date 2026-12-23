@@ -84,6 +84,25 @@ type
   PStr = ^string;
   PInt = ^Integer;
 
+  { Typed views of the counters, the root and a pointer-free leaf
+    slot. Node links are pointers even when the descriptor rules out
+    pointers in the keys and values. }
+  TTreeHeader = record
+    Count: Integer;
+    Root: Pointer;
+    HasRoot, Writing: Integer;
+  end;
+  PTreeHeader = ^TTreeHeader;
+  TNodeHeader = record
+    Parent, Next, Prev: Pointer;
+    Count, Leaf, Total: Integer;
+  end;
+  PNodeHeader = ^TNodeHeader;
+  TSlotWord = record
+    Value: Integer;
+  end;
+  PSlotWord = ^TSlotWord;
+
 { A failure the unit reports itself: a tree, a heap or a store that is nil, an empty one asked
   for its first, a key or an index that is not there, as Go panics on an
   index out of range; two writers at once, the tree's own state and the
@@ -905,108 +924,199 @@ begin
   PInt(tr + 24)^ := 0;
 end;
 
-{ t[k] and t[k] := v of a tree whose key compares as an integer (not a
-  string, not a real) and whose value takes one 8-byte slot, the key by
-  value (1.1.1): the compiler calls these instead of PasTreeGet and
-  PasTreePut, and the key no longer goes through memory nor the
-  descriptor through a dozen reads and tests on the way; the descriptor
-  is for the split alone. A node's children are at Hdr + MaxK * 8, a
-  leaf's values at the same offset. }
+{ Rust core/src/slice/mod.rs partition_point / binary_search_by.
+  The window shrinks independently of the comparison. }
+function WordBoundBase(Node, K: Integer): Integer;
+var
+  base, lo, size, mid, step: Integer;
+begin
+  base := Node + Hdr;
+  lo := 0;
+  size := PInt(Node + OffCount)^;
+  while size > 1 do
+  begin
+    step := size shr 1;
+    mid := lo + step;
+    if PInt(base + (mid shl 3))^ < K then lo := mid;
+    size := size - step;
+  end;
+  if (size <> 0) and (PInt(base + (lo shl 3))^ < K) then lo := lo + 1;
+  Result := lo;
+end;
+
+{ Go internal/bytealg/indexbyte_amd64.s compares a whole vector and
+  scans the bit mask for the first match. MakeNode allocates all 32
+  keys. A stale key after Count cannot change a preceding bit, and
+  the returned index is capped at Count. }
+{$if defined(CPUAARCH64) or (defined(CPU_AVX2) and defined(CPU_BMI1))}
+function WordBoundCpu(Node, K: Integer): Integer;
+begin
+  { As in Go internal/bytealg/indexbyte_arm64.s, SHRN forms one
+    nibble per comparison. UZP1 first keeps one byte per key. }
+  {$noescape} asm amd64 (Node: in rdi; K: in rsi; Result: out rax)
+    vmovq %rsi, %xmm0
+    vpbroadcastq %xmm0, %ymm0
+    vpcmpgtq 48(%rdi), %ymm0, %ymm1
+    vpcmpgtq 80(%rdi), %ymm0, %ymm2
+    vpcmpgtq 112(%rdi), %ymm0, %ymm3
+    vpcmpgtq 144(%rdi), %ymm0, %ymm4
+    vpcmpgtq 176(%rdi), %ymm0, %ymm5
+    vpcmpgtq 208(%rdi), %ymm0, %ymm6
+    vpcmpgtq 240(%rdi), %ymm0, %ymm7
+    vpcmpgtq 272(%rdi), %ymm0, %ymm8
+    vmovmskpd %ymm1, %eax
+    vmovmskpd %ymm2, %ecx
+    vmovmskpd %ymm3, %edx
+    vmovmskpd %ymm4, %r8d
+    vmovmskpd %ymm5, %r9d
+    vmovmskpd %ymm6, %r10d
+    vmovmskpd %ymm7, %r11d
+    vmovmskpd %ymm8, %esi
+    shll $4, %ecx
+    orl %ecx, %eax
+    shll $4, %r8d
+    orl %r8d, %edx
+    shll $4, %r10d
+    orl %r10d, %r9d
+    shll $4, %esi
+    orl %esi, %r11d
+    shll $8, %edx
+    orl %edx, %eax
+    shll $8, %r11d
+    orl %r11d, %r9d
+    shll $16, %r9d
+    orl %r9d, %eax
+    notl %eax
+    tzcntl %eax, %eax
+    movl 24(%rdi), %edx
+    cmpl %edx, %eax
+    cmoval %edx, %eax
+    vzeroupper
+  end;
+  asm arm64 (Node: in x1; K: in x2; Result: out x0)
+    dup v24.2d, x2
+    ldr x4, [x1, #24]
+    ldp q0, q1, [x1, #48]
+    ldp q2, q3, [x1, #80]
+    ldp q4, q5, [x1, #112]
+    ldp q6, q7, [x1, #144]
+    cmge v0.2d, v0.2d, v24.2d
+    cmge v1.2d, v1.2d, v24.2d
+    cmge v2.2d, v2.2d, v24.2d
+    cmge v3.2d, v3.2d, v24.2d
+    cmge v4.2d, v4.2d, v24.2d
+    cmge v5.2d, v5.2d, v24.2d
+    cmge v6.2d, v6.2d, v24.2d
+    cmge v7.2d, v7.2d, v24.2d
+    uzp1 v0.4s, v0.4s, v1.4s
+    uzp1 v2.4s, v2.4s, v3.4s
+    uzp1 v4.4s, v4.4s, v5.4s
+    uzp1 v6.4s, v6.4s, v7.4s
+    uzp1 v0.8h, v0.8h, v2.8h
+    uzp1 v4.8h, v4.8h, v6.8h
+    uzp1 v0.16b, v0.16b, v4.16b
+    shrn v0.8b, v0.8h, #4
+    fmov x2, d0
+    ldp q16, q17, [x1, #176]
+    ldp q18, q19, [x1, #208]
+    ldp q20, q21, [x1, #240]
+    ldp q22, q23, [x1, #272]
+    cmge v16.2d, v16.2d, v24.2d
+    cmge v17.2d, v17.2d, v24.2d
+    cmge v18.2d, v18.2d, v24.2d
+    cmge v19.2d, v19.2d, v24.2d
+    cmge v20.2d, v20.2d, v24.2d
+    cmge v21.2d, v21.2d, v24.2d
+    cmge v22.2d, v22.2d, v24.2d
+    cmge v23.2d, v23.2d, v24.2d
+    uzp1 v16.4s, v16.4s, v17.4s
+    uzp1 v18.4s, v18.4s, v19.4s
+    uzp1 v20.4s, v20.4s, v21.4s
+    uzp1 v22.4s, v22.4s, v23.4s
+    uzp1 v16.8h, v16.8h, v18.8h
+    uzp1 v20.8h, v20.8h, v22.8h
+    uzp1 v16.16b, v16.16b, v20.16b
+    shrn v16.8b, v16.8h, #4
+    fmov x3, d16
+    cmp x2, #0
+    rbit x2, x2
+    rbit x3, x3
+    clz x2, x2
+    clz x3, x3
+    add x3, x3, #64
+    csel x0, x3, x2, eq
+    lsr x0, x0, #2
+    cmp x0, x4
+    csel x0, x4, x0, hi
+  end;
+end;
+{$endif}
+
+{ In an inner node, descend past equal separators. For the greatest
+  integer there is no successor and all separators qualify. In the
+  leaf, find the first key greater than or equal to K. }
+function WordLeaf(Node, K: Integer; out Slot: Integer): Integer;
+var
+  lo: Integer;
+begin
+  while PInt(Node + OffLeaf)^ = 0 do
+  begin
+    if K = High(Integer) then lo := PInt(Node + OffCount)^
+{$if defined(CPUAARCH64) or (defined(CPU_AVX2) and defined(CPU_BMI1))}
+    else lo := WordBoundCpu(Node, K + 1);
+{$else}
+    else lo := WordBoundBase(Node, K + 1);
+{$endif}
+    Node := PInt(Node + Hdr + MaxK * 8 + (lo shl 3))^;
+  end;
+{$if defined(CPUAARCH64) or (defined(CPU_AVX2) and defined(CPU_BMI1))}
+  Slot := WordBoundCpu(Node, K);
+{$else}
+  Slot := WordBoundBase(Node, K);
+{$endif}
+  Result := Node;
+end;
+
+{ Integer comparisons, with a value that takes one 8-byte slot. }
 function PasTreeGetI(T: Pointer; K: Integer; Desc: Pointer): Pointer;
 var
-  node, lo, hi, mid, c, base: Integer;
+  node, lo, base: Integer;
 begin
   Result := nil;
-  if (T = nil) or (PInt(T)^ = 0) then
-    Exit;
-  node := PInt(Integer(T) + 8)^;
-  while PInt(node + OffLeaf)^ = 0 do
-  begin
-    lo := 0;
-    hi := PInt(node + OffCount)^;
-    base := node + Hdr;
-    while lo < hi do
-    begin
-      mid := (lo + hi) shr 1;
-      if PInt(base + (mid shl 3))^ <= K then
-        lo := mid + 1
-      else
-        hi := mid;
-    end;
-    node := PInt(base + MaxK * 8 + (lo shl 3))^;
-  end;
-  c := PInt(node + OffCount)^;
+  if (T = nil) or (PInt(T)^ = 0) then Exit;
+  node := WordLeaf(PInt(Integer(T) + 8)^, K, lo);
   base := node + Hdr;
-  lo := 0;
-  hi := c;
-  while lo < hi do
-  begin
-    mid := (lo + hi) shr 1;
-    if PInt(base + (mid shl 3))^ < K then
-      lo := mid + 1
-    else
-      hi := mid;
-  end;
-  if (lo < c) and (PInt(base + (lo shl 3))^ = K) then
+  if (lo < PInt(node + OffCount)^) and (PInt(base + (lo shl 3))^ = K) then
     Result := Pointer(base + MaxK * 8 + (lo shl 3));
 end;
 
 function PasTreePutI(T: Pointer; K: Integer; Desc: Pointer): Pointer;
 var
   root: Pointer;
-  tr, node, lo, hi, mid, c, base, p, i, vb, n: Integer;
+  node, c, base, p, i, vb, n: Integer;
+  treeHead: PTreeHeader;
 begin
-  if (T = nil) or (PInt(Integer(T) + 8)^ = 0) then
-  begin
-    { a nil tree dies there, and the first key makes the root }
-    Result := PasTreePut(T, @K, Desc);
-    Exit;
-  end;
-  tr := Integer(T);
-  if PInt(tr + 24)^ <> 0 then
-    Die(0, 'paslang: concurrent tree writes');
-  PInt(tr + 24)^ := 1;
-  node := PInt(tr + 8)^;
-  while PInt(node + OffLeaf)^ = 0 do
-  begin
-    lo := 0;
-    hi := PInt(node + OffCount)^;
-    base := node + Hdr;
-    while lo < hi do
-    begin
-      mid := (lo + hi) shr 1;
-      if PInt(base + (mid shl 3))^ <= K then
-        lo := mid + 1
-      else
-        hi := mid;
-    end;
-    node := PInt(base + MaxK * 8 + (lo shl 3))^;
-  end;
+  treeHead := PTreeHeader(T);
+  { Go runtime/mbarrier.go typedmemmove tests typ.Pointers(). Keep
+    all the barriers in the general insertion for either pointer. }
+  if (T = nil) or (treeHead^.Root = nil) or (PDesc(Desc)^.SlotPtr <> 0) then
+    Exit(PasTreePut(T, @K, Desc));
+  if treeHead^.Writing <> 0 then Die(0, 'paslang: concurrent tree writes');
+  treeHead^.Writing := 1;
+  node := WordLeaf(Integer(treeHead^.Root), K, p);
   c := PInt(node + OffCount)^;
   base := node + Hdr;
-  lo := 0;
-  hi := c;
-  while lo < hi do
+  if (p < c) and (PInt(base + (p shl 3))^ = K) then
   begin
-    mid := (lo + hi) shr 1;
-    if PInt(base + (mid shl 3))^ < K then
-      lo := mid + 1
-    else
-      hi := mid;
+    treeHead^.Writing := 0;
+    Exit(Pointer(base + MaxK * 8 + (p shl 3)));
   end;
-  if (lo < c) and (PInt(base + (lo shl 3))^ = K) then
-  begin
-    PInt(tr + 24)^ := 0;
-    Result := Pointer(base + MaxK * 8 + (lo shl 3));
-    Exit;
-  end;
-  p := lo;
   if c >= MaxK then
   begin
     { as PasTreePut: the half the key belongs to, no second descent }
-    root := Pointer(PInt(tr + 8)^);
+    root := treeHead^.Root;
     SplitLeaf(root, Pointer(node), PDesc(Desc));
-    PInt(tr + 8)^ := Integer(root);
+    treeHead^.Root := root;
     if p > 16 then
     begin
       node := PInt(node + OffNext)^;
@@ -1018,21 +1128,21 @@ begin
   vb := base + MaxK * 8;
   for i := c - 1 downto p do
   begin
-    PInt(base + (i shl 3) + 8)^ := PInt(base + (i shl 3))^;
-    PInt(vb + (i shl 3) + 8)^ := PInt(vb + (i shl 3))^;
+    PSlotWord(base + (i shl 3) + 8)^.Value := PInt(base + (i shl 3))^;
+    PSlotWord(vb + (i shl 3) + 8)^.Value := PInt(vb + (i shl 3))^;
   end;
-  PInt(base + (p shl 3))^ := K;
+  PSlotWord(base + (p shl 3))^.Value := K;
   Result := Pointer(vb + (p shl 3));
-  PInt(vb + (p shl 3))^ := 0;
-  PInt(node + OffCount)^ := c + 1;
-  PInt(tr)^ := PInt(tr)^ + 1;
+  PSlotWord(vb + (p shl 3))^.Value := 0;
+  PNodeHeader(node)^.Count := c + 1;
+  treeHead^.Count := treeHead^.Count + 1;
   n := node;
   while n <> 0 do
   begin
-    PInt(n + OffTotal)^ := PInt(n + OffTotal)^ + 1;
+    PNodeHeader(n)^.Total := PNodeHeader(n)^.Total + 1;
     n := PInt(n + OffParent)^;
   end;
-  PInt(tr + 24)^ := 0;
+  treeHead^.Writing := 0;
 end;
 
 procedure DropChild(var Root: Pointer; Parent: Pointer; Idx, Ksz: Integer);

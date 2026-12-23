@@ -113,6 +113,21 @@ type
   end;
   PMapDesc = ^TMapDesc;
 
+  { An unscanned two-word slot and its control byte. Only use these
+    views when the descriptor rules out pointers in both words. }
+  TPlainPair = record
+    Key, Value: Integer;
+  end;
+  PPlainPair = ^TPlainPair;
+  TControl = record
+    Tag: Byte;
+  end;
+  PControl = ^TControl;
+  TTags = record
+    AllTags: Integer;
+  end;
+  PTags = ^TTags;
+
   { A table's header, at the start of the block that holds its groups
     (they start TableHdr bytes further; Mask + 1 of them, 8 slots each),
     and its local depth: the lowest LocalDepth bits of the upper half of
@@ -416,24 +431,30 @@ begin
   Result := D^.KeySize + ((D^.ValSize + 7) and (-8));
 end;
 
+procedure InitTable(T: PTable; Slots, Stride, Depth: Integer);
+var
+  i, a: Integer;
+begin
+  T^.Mask := Int32(Slots div 8 - 1);
+  T^.Used := 0;
+  T^.GrowthLeft := Int32(MaxGrowth(Slots));
+  T^.LocalDepth := Int32(Depth);
+  a := Integer(T) + TableHdr;
+  { Controls are metadata, disjoint from every key and value. The
+    table has not been used and the empty word holds no pointer. }
+  for i := 0 to Slots div 8 - 1 do
+    PTags(a + i * Stride)^.AllTags := WordEmpty;
+end;
+
 function NewTable(Slots: Integer; D: PMapDesc): PTable;
 var
-  t: PTable;
-  n, i, gs, a: Integer;
+  stride: Integer;
   p: Pointer;
 begin
-  gs := (SlotBytes(D) + 1) shl 3;
-  n := Slots div 8;
-  GetMem(p, TableHdr + n * gs, D^.SlotPtr);
-  t := PTable(p);
-  t^.Mask := Int32(n - 1);
-  t^.Used := Int32(0);
-  t^.GrowthLeft := Int32(MaxGrowth(Slots));
-  t^.LocalDepth := Int32(0);
-  a := Integer(p) + TableHdr;
-  for i := 0 to n - 1 do
-    PInt(a + i * gs)^ := WordEmpty;
-  Result := t;
+  stride := (SlotBytes(D) + 1) shl 3;
+  GetMem(p, TableHdr + (Slots div 8) * stride, D^.SlotPtr);
+  InitTable(PTable(p), Slots, stride, 0);
+  Result := PTable(p);
 end;
 
 { Eight-byte keys (KeyKind 0) have their own paths, as Go's
@@ -821,12 +842,13 @@ end;
 { A map for about Hint entries: a small map up to eight, with no group
   until its first key, as Go's (NewMap allocates nothing for those);
   one table while they fit in one, else 2^k tables of MaxTableCap, each
-  half full. }
+  sized for the average load as in Go internal/runtime/maps/map.go
+  mapCapacityFor. An uneven table can still split independently. }
 function PasMapNew(Desc: Pointer; Hint: Integer): Pointer;
 var
   mp: PMap;
-  slots, k, i: Integer;
-  t: PTable;
+  slots, k, i, stride: Integer;
+  p: Pointer;
 begin
   New(mp);
   mp^.Used := 0;
@@ -839,6 +861,9 @@ begin
 {$if PASLANG_FULLVERSION < 1001139}
   mp^.GroupSize := (mp^.SlotSize + 1) shl 3;
 {$endif}
+  { Like Go mapCapacityFor, ignore a hint whose requested storage
+    cannot be addressed. The doubling search must never wrap. }
+  if Hint > High(Integer) div (mp^.SlotSize + 1) then Hint := 0;
   if SmallOn and (Hint <= SmallMax) then
   begin
     mp^.Dir := @EmptyGroup;
@@ -855,14 +880,25 @@ begin
   else
   begin
     k := 1;
-    while (1 shl k) * (MaxGrowth(MaxTableCap) div 2) < Hint do
+    while (1 shl k) * MaxGrowth(MaxTableCap) < Hint do
       k := k + 1;
     NewDir(mp, k, nil, 0);
+    { Populate the directory before touching the groups. This lets
+      AllocPages advise a complete huge page before the first write.
+      Every allocation still has its own scanner and lifetime. Keep
+      the directory's interior references visible through SetEntry's
+      usual pointer barrier. Only publish the map after initialization. }
+    stride := (mp^.SlotSize + 1) shl 3;
     for i := 0 to (1 shl k) - 1 do
     begin
-      t := NewTable(MaxTableCap, PMapDesc(Desc));
-      t^.LocalDepth := Int32(k);
-      SetEntry(mp, i, t);
+      GetMem(p, TableHdr + (MaxTableCap div 8) * stride, PMapDesc(Desc)^.SlotPtr);
+      PPointer(Integer(mp^.Dir) + DirEnt + i * 8)^ := Pointer(Integer(p) + TableHdr);
+    end;
+    mp^.TabMask := MaxTableCap div 8 - 1;
+    for i := 0 to (1 shl k) - 1 do
+    begin
+      p := PPointer(Integer(mp^.Dir) + DirEnt + i * 8)^;
+      InitTable(PTable(Integer(p) - TableHdr), MaxTableCap, stride, k);
     end;
   end;
   Result := mp;
@@ -872,6 +908,8 @@ end;
   The compiler calls it with the key in a register. After the checks
   nothing here calls, so the hash and the probe run in registers; few
   variables live across the loop, so they all fit (P96). }
+{ Go internal/runtime/maps/group.go bitsetFirst: for a nonzero
+  control mask the low set bit gives the slot in units of bytes. }
 function PasMapGetInt(M: Pointer; Key: Integer): Pointer;
 var
   h, probe, g, bits, k, step, base: Integer;
@@ -907,7 +945,7 @@ begin
     bits := (bits - LSB) and (bits xor (-1)) and MSB;
     while bits <> 0 do
     begin
-      k := g + 8 + ((((bits and (-bits)) shr 7) * SlotIndex) shr 56) * PMap(M)^.SlotSize;
+      k := g + 8 + (TrailingZeros(bits) shr 3) * PMap(M)^.SlotSize;
       if PInt(k)^ = Key then
         bits := 0
       else
@@ -933,22 +971,11 @@ end;
   Go's mapassign_fast64. The probe calls nothing; a full table is
   rehashed and the probe runs again. Few variables live across the
   probe, so they fit in registers (P96). }
-function PasMapPutInt(M: Pointer; Key: Integer; Desc: Pointer): Pointer;
+function PutIntProbed(M: Pointer; Key: Integer; Desc: Pointer; H: Integer): Pointer;
 var
   t: PTable;
-  h, probe, g, bits, k, step, dg, j, base: Integer;
+  probe, g, bits, k, step, dg, j, base: Integer;
 begin
-  if M = nil then
-    Fatal(16, 'paslang: nil map');
-  if PMap(M)^.Writing <> 0 then
-    Fatal(0, 'paslang: concurrent map writes');
-  h := (Key rol 32) xor PMap(M)^.Seed;
-  h := h xor (h rol 49) xor (h rol 24);
-  h := h * X3Mul;
-  h := h xor ((h shr 35) + 8);
-  h := h * X3Mul;
-  h := h xor (h shr 28);
-  PMap(M)^.Writing := PMap(M)^.Writing xor 1;
   Result := nil;
   while Result = nil do
   begin
@@ -970,7 +997,7 @@ begin
       bits := (bits - LSB) and (bits xor (-1)) and MSB;
       while bits <> 0 do
       begin
-        k := g + 8 + ((((bits and (-bits)) shr 7) * SlotIndex) shr 56) * PMap(M)^.SlotSize;
+        k := g + 8 + (TrailingZeros(bits) shr 3) * PMap(M)^.SlotSize;
         if PInt(k)^ = Key then
           bits := 0
         else
@@ -989,7 +1016,7 @@ begin
       begin
         bits := PInt(g)^ and MSB;
         if bits <> 0 then
-          dg := g + ((((bits and (-bits)) shr 7) * SlotIndex) shr 56);
+          dg := g + (TrailingZeros(bits) shr 3);
       end;
       if (PMap(M)^.TabMask = 0) or ((PInt(g)^ and ((PInt(g)^ shl 6) xor (-1)) and MSB) <> 0) then
         Break;
@@ -1018,19 +1045,31 @@ begin
         if (PMap(M)^.TabMask <> 0) and (j <> CtrlDeleted) then
           t^.GrowthLeft := Int32(t^.GrowthLeft - 1);
         k := (dg and (-8)) + 8 + (dg and 7) * PMap(M)^.SlotSize;
-        { Older map descriptors combine key and value pointer information.
-          Use the scanner's conservative slot classification on insert. }
-        if (PMapDesc(Desc)^.KeyKind = 0) and (PMapDesc(Desc)^.SlotPtr <> 0) then
-          PPointer(k)^ := Pointer(Key)
-        else
-          PInt(k)^ := Key;
-        j := 8;
-        while j < PMap(M)^.SlotSize do
+        { As in Go runtime_fast64.go, scalar slots need no pointer
+          barrier. Keep the zero value even for a reused tombstone:
+          the caller may be writing just one field of a record. }
+        if (PMapDesc(Desc)^.SlotPtr = 0) and (PMap(M)^.SlotSize = 16) then
         begin
-          PInt(k + j)^ := 0;
-          j := j + 8;
+          PPlainPair(k)^.Key := Key;
+          PPlainPair(k)^.Value := 0;
+          PControl(dg)^.Tag := Byte(h and 127);
+        end
+        else
+        begin
+          { Older map descriptors combine key and value pointer information.
+            Use the scanner's conservative slot classification on insert. }
+          if (PMapDesc(Desc)^.KeyKind = 0) and (PMapDesc(Desc)^.SlotPtr <> 0) then
+            PPointer(k)^ := Pointer(Key)
+          else
+            PInt(k)^ := Key;
+          j := 8;
+          while j < PMap(M)^.SlotSize do
+          begin
+            PInt(k + j)^ := 0;
+            j := j + 8;
+          end;
+          PChar(dg)^ := Char(h and 127);
         end;
-        PChar(dg)^ := Char(h and 127);
         if PMap(M)^.TabMask <> 0 then
           t^.Used := Int32(t^.Used + 1);
         PMap(M)^.Used := PMap(M)^.Used + 1;
@@ -1038,6 +1077,54 @@ begin
       end;
     end;
   end;
+end;
+
+function PasMapPutInt(M: Pointer; Key: Integer; Desc: Pointer): Pointer;
+var
+  t: PTable;
+  h, g, bits, k, j, base: Integer;
+begin
+  if M = nil then
+    Fatal(16, 'paslang: nil map');
+  if PMap(M)^.Writing <> 0 then
+    Fatal(0, 'paslang: concurrent map writes');
+  h := (Key rol 32) xor PMap(M)^.Seed;
+  h := h xor (h rol 49) xor (h rol 24);
+  h := h * X3Mul;
+  h := h xor ((h shr 35) + 8);
+  h := h * X3Mul;
+  h := h xor (h shr 28);
+  PMap(M)^.Writing := PMap(M)^.Writing xor 1;
+  { Fast insertion in the first group. An empty control byte ends
+    the lookup. If there are no candidate tags the key is new.
+    Spend one unit of growth only for a genuinely empty slot. }
+  if (PMap(M)^.TabMask <> 0) and (PMapDesc(Desc)^.SlotPtr = 0) and
+     (PMap(M)^.SlotSize = 16) then
+  begin
+    base := PInt(Integer(PMap(M)^.Dir) + DirEnt +
+      ((h shr 32) and PInt(Integer(PMap(M)^.Dir) + DirMaskOff)^) * 8)^;
+    g := base + ((h shr 7) and PMap(M)^.TabMask) * (8 * (SizeOf(TPlainPair) + 1));
+    t := PTable(base - TableHdr);
+    bits := PInt(g)^ xor ((h and 127) * LSB);
+    if ((bits - LSB) and (bits xor (-1)) and MSB) = 0 then
+    begin
+      bits := PInt(g)^ and ((PInt(g)^ shl 6) xor (-1)) and MSB;
+      if (bits <> 0) and (t^.GrowthLeft > 0) then
+      begin
+        j := TrailingZeros(bits) shr 3;
+        k := g + 8 + j * 16;
+        PPlainPair(k)^.Key := Key;
+        PPlainPair(k)^.Value := 0;
+        PControl(g + j)^.Tag := Byte(h and 127);
+        t^.GrowthLeft := Int32(t^.GrowthLeft - 1);
+        t^.Used := Int32(t^.Used + 1);
+        PMap(M)^.Used := PMap(M)^.Used + 1;
+        PMap(M)^.Writing := PMap(M)^.Writing xor 1;
+        Exit(Pointer(k + 8));
+      end;
+    end;
+  end;
+  Result := PutIntProbed(M, Key, Desc, h);
   PMap(M)^.Writing := PMap(M)^.Writing xor 1;
 end;
 
@@ -1076,7 +1163,7 @@ begin
     bits := (bits - LSB) and (bits xor (-1)) and MSB;
     while bits <> 0 do
     begin
-      k := g + 8 + ((((bits and (-bits)) shr 7) * SlotIndex) shr 56) * PMap(M)^.SlotSize;
+      k := g + 8 + (TrailingZeros(bits) shr 3) * PMap(M)^.SlotSize;
       if PInt(k + 8)^ = kn then
         if (PInt(k)^ = kp) or (PStr(Pointer(k))^ = PStr(Key)^) then
         begin
@@ -1130,7 +1217,7 @@ begin
       bits := (bits - LSB) and (bits xor (-1)) and MSB;
       while bits <> 0 do
       begin
-        k := g + 8 + ((((bits and (-bits)) shr 7) * SlotIndex) shr 56) * PMap(M)^.SlotSize;
+        k := g + 8 + (TrailingZeros(bits) shr 3) * PMap(M)^.SlotSize;
         if (PInt(k + 8)^ = kn) and ((PInt(k)^ = kp) or
           (PStr(Pointer(k))^ = PStr(Key)^)) then
           bits := 0
@@ -1146,7 +1233,7 @@ begin
       begin
         bits := PInt(g)^ and MSB;
         if bits <> 0 then
-          dg := g + ((((bits and (-bits)) shr 7) * SlotIndex) shr 56);
+          dg := g + (TrailingZeros(bits) shr 3);
       end;
       if (PMap(M)^.TabMask = 0) or ((PInt(g)^ and ((PInt(g)^ shl 6) xor (-1)) and MSB) <> 0) then
         Break;

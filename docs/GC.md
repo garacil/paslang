@@ -271,15 +271,18 @@ conservatively, word by word, and does not move what it finds that way.
    The [whole-process measurements](../scripts/bench/readplace/lifetime/README.md)
    include that cost.
 
-   **Fixed arrays with explicit buffer reuse (P865).** A complete
-   ascending pass can build a private, zero-based array of strings
-   with `StringOfChar`. A later pass may pair a conditional `SetLength`
-   with `Move` into another private array. The compiler checks both
-   arrays across the procedure. Only lengths and character values
-   can leave the pair of loops. A published address, capture, early
-   loop continuation or mutable case selector prevents the rewrite.
-   An invariant case selects the same arm at construction and during
-   every fill. Other arms keep their usual allocation policy.
+   **Private string arrays (P865, P874).** A complete ascending pass
+   can build a private, zero-based array of strings with `StringOfChar`.
+   A later pass may assign these strings to slots of a second private
+   array by reference or pair a conditional `SetLength` with `Move`.
+   The compiler checks both arrays across the procedure. Only lengths
+   and character values can leave the pair of loops. A published
+   address, capture, early loop continuation or mutable case selector
+   prevents the rewrite. An invariant case selects the same arm at
+   construction and during every fill. For an arm that retains
+   references, the assignment still shares each string and checks both
+   indices. The mapping holds the templates until the last use of both
+   arrays. Unproven arms keep their usual allocation policy.
 
    `ScopeBuffers` records the character and signed count for each
    input in order, then materializes every input before the first
@@ -308,8 +311,13 @@ conservatively, word by word, and does not move what it finds that way.
    read. A program-private pointer may identify the array, provided
    every use of its holder only stores, clears or compares the address.
    The array itself keeps its original address and heap placement.
-   Reading through the pointer or publishing a character disqualifies
-   the transfer from using a private mapping.
+   Reading through the array pointer or publishing a character before
+   transfer disqualifies the private mapping. After transfer, assigning
+   a writable address of a character in the current row to a pointer
+   variable first detaches that row onto the ordinary heap. Further
+   addresses in the same row refer to that copy. The retained string
+   keeps its original bytes. The pointer can survive collection, stack
+   growth and release of the mapping.
 
    **Retaining several batches (P836).** At the end of template
    construction, `ScopeBuffers` passes the length of the retained
@@ -997,8 +1005,10 @@ machine's store and `memmove`, as before: Go's `typedmemmove` asks
 `typ.Pointers()` the same question. A pointer written as a number is
 tracked only where the compiler sees it, the place of a pointer under an
 integer type or a pointer made a number in the value; the manual states
-the contract. `pasmap` and `pastree` keep pointers in untyped words and
-track every word they store.
+the contract. `pasmap` and `pastree` track untyped words that may hold
+pointers. Typed counters and control bytes need no barrier. A descriptor
+with `SlotPtr = 0` also permits plain stores to typed integer slots.
+Links between nodes and the tree root remain tracked in either case.
 
 A store into the storing routine's own frame, a field of a local record
 or an element of a local array, is the machine's store as well. Every

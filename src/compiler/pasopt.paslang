@@ -200,10 +200,12 @@ type
     procedure ScopeCopies(Body: PStmt);
     function FillPrefix(S: PStmt; const Counter: string): Boolean;
     function FirstByte(E: PExpr): PExpr;
+    function BatchReference(S: PStmt; const Templates: string): PStmt;
     function BatchPair(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
     function BatchConsumer(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
     procedure ScopeBuffers(Body: PStmt);
     procedure ReuseCopies(Body: PStmt);
+    procedure ReusePrefixedInt(Body, S: PStmt);
     function NameUses(E: PExpr; const N: string): LongInt;
     function SafeArg(E: PExpr): Boolean;
     function ExprBody(Idx: LongInt; out B: PExpr): Boolean;
@@ -212,6 +214,7 @@ type
     function FindProc(const Sym: string): LongInt;
     procedure IndexProcs;
     function FoldExpr(E: PExpr): PExpr;
+    procedure MapHint(Previous, S, Following: PStmt);
     function NoStmt(S: PStmt): Boolean;
     function NoBodyFor(S: PStmt): PStmt;
     function JoinedRecv(S, Following: PStmt): PStmt;
@@ -816,6 +819,65 @@ begin
   end;
 end;
 
+{ New followed immediately by one insertion per counter value.
+  An odd multiplier is a permutation modulo 2^64. Give the ordinary
+  map constructor the known cardinality, as with HashMap::with_capacity
+  in Rust std/collections/hash/map.rs. Keep every insertion, including
+  its randomized hash, and leave an explicit nonzero hint alone. }
+procedure TOpt.MapHint(Previous, S, Following: PStmt);
+var
+  loop, put, fill: PStmt;
+  dest, key, init, producer: PExpr;
+  lo, hi, first, last: Int64;
+begin
+  init := S^.E;
+  if (S^.Kind <> skAssign) or (init = nil) or (init^.Kind <> ekCall) or
+    (init^.Name <> 'rt_mapnew') or (Length(init^.Args) <> 1) or
+    (init^.Args[0]^.Kind <> ekInt) or (init^.Args[0]^.Num <> 0) or
+    (S^.Dest = nil) or (S^.Dest^.Kind <> ekVar) or
+    (TypKind(init^.Typ) <> tykMap) or
+    ((FProg^.Types[init^.Typ].Elem <> TyInteger) and (FProg^.Types[init^.Typ].Elem <> TyString)) or
+    (FProg^.Types[init^.Typ].Elem2 <> TyInteger) then Exit;
+  loop := CountedPass(Following, lo, hi, skAssign);
+  if (loop = nil) or (lo > hi) or (lo < -2147483648) or (hi > 2147483647) or
+     (hi - lo < 8) or (hi - lo >= 16777216) then Exit;
+  put := loop^.Body;
+  if (put^.Kind = skBlock) and (Length(put^.Stmts) = 1) then put := put^.Stmts[0];
+  if (put = nil) or (put^.Kind <> skAssign) or not SafeArg(put^.E) then Exit;
+  dest := put^.Dest;
+  if (dest = nil) or (dest^.Kind <> ekCall) or (dest^.Name <> 'rt_mapget') or
+     (Length(dest^.Args) <> 2) or not Named(dest^.Args[0], S^.Dest^.Name) or
+     (dest^.Args[0]^.Typ <> init^.Typ) then Exit;
+  key := dest^.Args[1];
+  if FProg^.Types[init^.Typ].Elem = TyString then
+  begin
+    { A preceding pass may have materialized the distinct decimal
+      keys. Require the same index range and literal prefix throughout. }
+    if (key^.Kind <> ekIndex) or (key^.L^.Kind <> ekVar) or
+      not Named(key^.R, loop^.Name) or (key^.R^.Typ <> TyInteger) then Exit;
+    fill := CountedPass(Previous, first, last, skAssign);
+    if (fill = nil) or (first <> lo) or (last <> hi) then Exit;
+    put := fill^.Body;
+    if (put^.Kind = skBlock) and (Length(put^.Stmts) = 1) then put := put^.Stmts[0];
+    if (put = nil) or (put^.Kind <> skAssign) or (put^.Dest = nil) or
+      (put^.Dest^.Kind <> ekIndex) or not Named(put^.Dest^.L, key^.L^.Name) or
+      not Named(put^.Dest^.R, fill^.Name) or (put^.Dest^.R^.Typ <> TyInteger) then Exit;
+    producer := put^.E;
+    if (producer = nil) or (producer^.Kind <> ekCall) then Exit;
+    if (producer^.Name = 'p_f.6_paslib18_inttostrwithprefix') and
+       (Length(producer^.Args) = 2) and (producer^.Args[0]^.Kind = ekStr) then
+      key := producer^.Args[1]
+    else if (producer^.Name = 'p_f.6_paslib8_inttostr') and (Length(producer^.Args) = 1) then
+      key := producer^.Args[0]
+    else Exit;
+    loop := fill;
+  end;
+  if (key^.Kind = ekBin) and (key^.Bin = boMul) and (key^.Typ = TyInteger) and
+    (key^.R^.Kind = ekInt) and ((key^.R^.Num and 1) <> 0) then key := key^.L;
+  if Named(key, loop^.Name) and (key^.Typ = TyInteger) then
+    init^.Args[0] := NewInt(hi - lo + 1);
+end;
+
 function TOpt.FoldStmt(S: PStmt; Following: PStmt): PStmt;
 var
   i: SizeInt;
@@ -849,6 +911,14 @@ begin
     if (not FProg^.Debug) and NoStmt(S^.Sels[i].Body) then
       S^.Sels[i].Body := nil;
   end;
+  if not FProg^.Debug and (S^.Kind = skBlock) then
+    for i := 0 to High(S^.Stmts) - 1 do
+      if (S^.Stmts[i] <> nil) and (S^.Stmts[i]^.Kind = skAssign) then
+      begin
+        nst := nil;
+        if i > 0 then nst := S^.Stmts[i - 1];
+        MapHint(nst, S^.Stmts[i], S^.Stmts[i + 1]);
+      end;
   if S^.Kind = skSelect then
     Exit(JoinedRecv(S, Following));
   { a for whose body folded to nothing is no loop (P753) }
@@ -3934,6 +4004,7 @@ var
   p: TOwnerPass;
   lo, hi, lo2, hi2: Int64;
   spill, at, src, dest, n: PExpr;
+  detached: Boolean;
   t, i: LongInt;
 begin
   a := CountedPass(Producer, lo, hi);
@@ -3987,11 +4058,18 @@ begin
     transfer. More than one byte excludes interned single characters. }
   RewriteCopy(p.Produce, dest, src, 1, n);
 
-  { P835. ClosedArrays and FindDrain prove that only these two arrays
-    can hold the transferred owners. Exclude every publication of a
-    character, even one that only happens on an exceptional path. }
-  if (p.Choice = nil) and (Length(p.BeforeStore) = 0) and
-    (Length(p.AfterStore) = 0) and
+  { A publication before the transfer can still point into the
+    retained storage. Afterwards TransferRow shares the descriptor
+    before the first writable address. RowAddress requires ekAddr
+    with Num = 0, so EmitAddr detaches the row onto the ordinary
+    heap before the pointer escapes. Subsequent addresses of that
+    row see the same detached owner. Keep calls and indirect writes
+    outside the private mapping proof. }
+  detached := True;
+  for i := 0 to High(p.AfterStore) do
+    if (p.AfterStore[i]^.Kind <> skAssign) or
+      (p.AfterStore[i]^.Dest^.Kind <> ekVar) then detached := False;
+  if (p.Choice = nil) and (Length(p.BeforeStore) = 0) and detached and
     ((Length(FProcs[FCur].Shared) = 0) or ((p.Identity.Slot <> nil) and
       (Length(FProcs[FCur].Shared) = 1) and SameId(FProcs[FCur].Shared[0], p.Rows))) then
   begin
@@ -4768,11 +4846,28 @@ begin
   Result := True;
 end;
 
+{ As with the borrowed arm of Rust alloc/borrow.rs Cow, a descriptor
+  may refer to a template for the whole lifetime of its consumer.
+  Retain the assignment with its bounds checks and sharing barrier.
+  ReadOnlyRows must close both arrays over the same activation. }
+function TOpt.BatchReference(S: PStmt; const Templates: string): PStmt;
+var dst: PExpr;
+begin
+  Result := nil;
+  if (S <> nil) and (S^.Kind = skBlock) and (Length(S^.Stmts) = 1) then S := S^.Stmts[0];
+  if (S = nil) or (S^.Kind <> skAssign) or not StringSlot(S^.E, Templates, '') or
+    not PrivateInteger(S^.E^.R) then Exit;
+  dst := S^.Dest;
+  if (dst <> nil) and (dst^.Kind = ekIndex) and (dst^.Typ = TyString) and
+    PrivateArray(dst^.L, True) and not SameId(dst^.L^.Name, Templates) and
+    PrivateInteger(dst^.R) then Result := S;
+end;
+
 { An optional case selector must be a value parameter with no other
   mention. Its value at template construction therefore selects the same
   arm throughout the procedure. }
 function TOpt.BatchConsumer(S: PStmt; const Templates: string; var P: TOwnerPass): Boolean;
-var i, j: SizeInt; selector: PExpr; ok: Boolean;
+var i, j: SizeInt; selector: PExpr; ok: Boolean; borrow: PStmt;
 begin
   Result := False;
   if S = nil then Exit;
@@ -4785,6 +4880,14 @@ begin
     Exit(True);
   end;
   if BatchPair(S, Templates, P) then Exit(True);
+  borrow := BatchReference(S, Templates);
+  if borrow <> nil then
+  begin
+    P.Rows := borrow^.Dest^.L^.Name;
+    P.Choice := borrow;
+    P.Produce := borrow;
+    Exit(True);
+  end;
   if S^.Kind = skCase then
   begin
     selector := S^.E;
@@ -4793,18 +4896,31 @@ begin
     for j := 0 to High(FProcs[FCur].Params) do
       if SameId(FProcs[FCur].Params[j].Name, selector^.Name) then ok := True;
     if not ok then Exit;
+    S^.E := nil;
+    ok := not NamesS(FProcs[FCur].Body, selector^.Name);
+    S^.E := selector;
+    if not ok then Exit;
+    { Prefer a resize site. A second arm may retain references to
+      the same templates in the same private destination array. }
     for i := 0 to High(S^.Arms) do
       if (Length(S^.Arms[i].Vals) = 1) and (Length(S^.Arms[i].His) = 1) and
-        (S^.Arms[i].Vals[0] = S^.Arms[i].His[0]) and
-        BatchPair(S^.Arms[i].Body, Templates, P) then
+        (S^.Arms[i].Vals[0] = S^.Arms[i].His[0]) then
       begin
-        S^.E := nil;
-        ok := not NamesS(FProcs[FCur].Body, selector^.Name);
-        S^.E := selector;
-        if not ok then Exit;
-        P.Choice := S;
-        P.Tag := S^.Arms[i].Vals[0];
-        Exit(True);
+        if BatchPair(S^.Arms[i].Body, Templates, P) then
+        begin
+          P.Choice := S;
+          P.Tag := S^.Arms[i].Vals[0];
+          Exit(True);
+        end;
+        borrow := BatchReference(S^.Arms[i].Body, Templates);
+        if borrow <> nil then
+        begin
+          P.Rows := borrow^.Dest^.L^.Name;
+          P.Choice := S;
+          P.Produce := borrow;
+          P.Tag := S^.Arms[i].Vals[0];
+          Result := True;
+        end;
       end;
     Exit;
   end;
@@ -4823,7 +4939,7 @@ procedure TOpt.ScopeBuffers(Body: PStmt);
 var
   i, j, k, t, count, rows: LongInt;
   lo, hi: Int64;
-  pass, put, note, branch, fill, region, releaseSt, site: PStmt;
+  pass, put, note, branch, fill, region, releaseSt, site, borrow: PStmt;
   p: TOwnerPass;
   templates, plan, call, active, addr: PExpr;
   ok, transfer: Boolean;
@@ -4879,7 +4995,7 @@ begin
     if not ok then Continue;
     count := hi + 1;
     site := p.Produce;
-    if transfer then t := site^.Dest^.L^.Typ
+    if site^.Kind = skAssign then t := site^.Dest^.L^.Typ
     else t := site^.Args[0]^.L^.L^.Typ;
     rows := FProg^.Types[t].Hi - FProg^.Types[t].Lo + 1;
     Inc(FN);
@@ -4908,7 +5024,19 @@ begin
       fill^.Args[4] := NewCall('rt_length', [CloneE(FRetained)], TyInteger);
     end
     else if p.Choice^.Kind = skCase then
+    begin
       active := NewBin(boEq, CloneE(p.Choice^.E), NewInt(p.Tag));
+      for j := 0 to High(p.Choice^.Arms) do
+        if (Length(p.Choice^.Arms[j].Vals) = 1) and (Length(p.Choice^.Arms[j].His) = 1) and
+          (p.Choice^.Arms[j].Vals[0] = p.Choice^.Arms[j].His[0]) and
+          (p.Choice^.Arms[j].Vals[0] <> p.Tag) then
+        begin
+          borrow := BatchReference(p.Choice^.Arms[j].Body, templates^.Name);
+          if (borrow <> nil) and SameId(borrow^.Dest^.L^.Name, p.Rows) then
+            active := NewBin(boOr, active,
+              NewBin(boEq, CloneE(p.Choice^.E), NewInt(p.Choice^.Arms[j].Vals[0])));
+        end;
+    end;
     if active <> nil then
     begin
       branch := NewStmt(skIf);
@@ -4935,7 +5063,7 @@ begin
       site^.E := NewCall(ProcSym('pasheap', 'BatchCopy'),
         [NewAddr(CloneE(plan)), CloneE(call^.Args[0]), CloneE(call^.Args[2])], TyString);
     end
-    else
+    else if site^.Kind = skCall then
     begin
       site^.Name := ProcSym('pasheap', 'BatchResize');
       site^.Args := [NewAddr(CloneE(plan)), site^.Args[0], site^.Args[1]];
@@ -4952,6 +5080,60 @@ begin
     SetLength(Body^.Stmts, i + 2);
     Exit;
   end;
+end;
+
+{ Go runtime/string.go gives a nonescaping concatenation a temporary
+  buffer. Here we retain the owned string. Its sole assignment may
+  overwrite the bytes on subsequent iterations if only the length
+  can be observed. Keep the original assignment and its global barrier
+  for size changes. The retry must not evaluate an argument twice
+  when that evaluation can have side effects. }
+procedure TOpt.ReusePrefixedInt(Body, S: PStmt);
+var
+  i: SizeInt;
+  dst, e, call: PExpr;
+  fallback, branch: PStmt;
+  sym: string;
+begin
+  if S = nil then Exit;
+  if S^.Kind = skBlock then
+  begin
+    for i := 0 to High(S^.Stmts) do ReusePrefixedInt(Body, S^.Stmts[i]);
+    Exit;
+  end;
+  if S^.Kind in [skFor, skWhile, skRepeat] then
+  begin
+    ReusePrefixedInt(Body, S^.Body);
+    Exit;
+  end;
+  if S^.Kind <> skAssign then Exit;
+  dst := S^.Dest;
+  e := S^.E;
+  if (dst = nil) or (dst^.Kind <> ekVar) or (dst^.Typ <> TyString) or
+     (e = nil) or (e^.Kind <> ekCall) or
+     (e^.Name <> 'p_f.6_paslib18_inttostrwithprefix') or (Length(e^.Args) <> 2) or
+     (e^.Args[0]^.Kind <> ekStr) or (e^.Args[0]^.Txt = '') or
+     (e^.Args[1]^.Kind <> ekVar) or (e^.Args[1]^.Typ <> TyInteger) then Exit;
+  sym := ProcSym('paslib', 'TryRewritePrefixedInt');
+  if (FindProc(sym) < 0) or not MainOwned(dst^.Name) or
+     not ReadOnlyRows(Body, dst^.Name, S) then Exit;
+  for i := 0 to High(FProg^.Vars) do
+    if SameId(dst^.Name, FProg^.Vars[i].Name) then
+    begin
+      if FProg^.Vars[i].Ext or FProg^.Vars[i].Alias or
+        (FProg^.Vars[i].Init <> '') or (FProg^.Vars[i].Typ <> TyString) then Exit;
+      fallback := NewStmt(skAssign);
+      fallback^ := S^;
+      call := NewCall(sym, [CloneE(e^.Args[0]), CloneE(e^.Args[1]), NewAddr(CloneE(dst))], TyBoolean);
+      branch := NewStmt(skIf);
+      branch^.Line := S^.Line;
+      branch^.Col := S^.Col;
+      branch^.E := NewUn(uoNot, call);
+      branch^.E^.Typ := TyBoolean;
+      branch^.ThenSt := fallback;
+      S^ := branch^;
+      Exit;
+    end;
 end;
 
 procedure TOpt.ReuseCopies(Body: PStmt);
@@ -5330,6 +5512,11 @@ begin
     FCur := -1;
     FProcs := Prog.Procs;
   end;
+  if not Prog.IsUnit and not Prog.Debug and not Prog.CheckPtr and
+    (FMax > 0) and (Prog.Body <> nil) and (Prog.Body^.Kind = skBlock) then
+    for i := 0 to High(Prog.Body^.Stmts) do
+      if (Prog.Body^.Stmts[i] <> nil) and (Prog.Body^.Stmts[i]^.Kind in [skFor, skWhile, skRepeat]) then
+        ReusePrefixedInt(Prog.Body, Prog.Body^.Stmts[i]);
   { P345: the main block's own globals let their values go after their
     last use }
   if (not Prog.IsUnit) and (not Prog.Debug) and (not FAnyAsm) then

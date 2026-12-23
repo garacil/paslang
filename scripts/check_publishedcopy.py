@@ -24,8 +24,9 @@ for target, cpu in profiles:
     units = arm_units if arm else native_units
     runner = [qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
     # P835. Force a dense template pass in the unchecked build. Only
-    # address comparisons can coexist with a scoped mapping. A reference
-    # to the actual data must survive heap collection and stack growth.
+    # address comparisons and writable byte addresses detached after
+    # transfer can coexist with a scoped mapping. A reference to actual
+    # data must survive heap collection and stack growth.
     for size, flags in ((1024, ['-checkptr']), (65539, [])):
         expected_sum = sum(size + 65 + i % 26 for i in range(count))
         for case, symbol in cases.items():
@@ -37,7 +38,7 @@ for target, cpu in profiles:
             subprocess.run([compiler, '-target', target, '-cpu', cpu, *flags, '-Fu', units,
                             '-o', executable, source], cwd=out, check=True)
             symbols = subprocess.check_output(['nm', executable], text=True)
-            scoped = not flags and case in ('identity', 'reverse')
+            scoped = not flags and case in ('identity', 'reverse', 'interior')
             if ('p_f.7_pasheap9_batchcopy' in symbols) != scoped:
                 raise ValueError(f'{executable} chose the wrong copy path')
             for hold in ('all', 'ring'):
@@ -53,6 +54,10 @@ for target, cpu in profiles:
                         if hold == 'ring' and case in ('identity', 'reverse', 'interior'):
                             if not 0 < charged < count * size // 4:
                                 raise ValueError(f'{executable}: ring charged {charged} bytes')
+                        elif hold == 'all' and scoped and case == 'interior':
+                            # The exposed row must detach onto the ordinary heap.
+                            if not size <= charged < 2 * size:
+                                raise ValueError(f'{executable}: detached row charged {charged} bytes')
                         elif hold == 'all' and scoped:
                             # P836. These 192 owners fit in one private region.
                             # The final walk in the program checks every value.

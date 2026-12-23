@@ -1633,6 +1633,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_write_place.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" amd64
 	@python3 -I scripts/check_output_names.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_int_prefix.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
+	@python3 -IB scripts/check_growth.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_httpunixproxy.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_routine_shadow.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
 	@python3 -I scripts/check_main_globals.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" "$(BUILDDIR)/qemu-aarch64"
@@ -3859,15 +3860,14 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	grep -q 'index 10 out of range \[0..9\] at line 81' $(BUILDDIR)/descoob.err; \
 	echo ok descparts
 	@set -e; \
-	: P558: a for loop of a routine with a var or const open array parameter that takes the array at its counter plus a constant checks the indexes once for each run of 1024 when the region keeps the length in a register, testdata/descproof checks the loops of each element size and offset over lengths round the runs and the loops that must keep their checks, the shortest loop of four of its routines in the linked program has five instructions, testdata/descproofoob checks the messages of an index past the end where the proof at the head of a run failed or none was made; \
+	: P558 index proofs on open arrays, checked fallbacks and masked AVX2 sum tails; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/descproof testdata/descproof.paslang; \
 	$(BUILDDIR)/descproof | diff -u testdata/descproof.out -; \
 	PASLANG_GCVERIFY=1 PASLANG_GCSTRESS=1 PASLANG_GCPOISON=1 $(BUILDDIR)/descproof | diff -u testdata/descproof.out -; \
-	for f in sum prefix copy2 sumb; do \
-		objdump -d --no-show-raw-insn $(BUILDDIR)/descproof | awk -v f="<p_f.0_$${#f}_$$f>:" '/^[0-9a-f]+ <[^>]*>:/{ on = ($$2 == f); n = 0 } on && /^ +[0-9a-f]+:/ { a = $$1; sub(":", "", a); if ($$2 ~ /^(nop|data16|cs|xchg)/) next; n++; idx[a] = n; if ($$2 ~ /^j/ && $$2 != "jmp" && ($$3 in idx)) { w = n - idx[$$3] + 1; if (m == 0 || w < m) m = w } } END { print m }' > $(BUILDDIR)/descproof.loop; \
-		m=$$(cat $(BUILDDIR)/descproof.loop); \
-		[ "$$m" -le 5 ] || { echo "descproof: the shortest loop of $$f has $$m instructions"; exit 1; }; \
-	done; \
+	$(OUTDIR)/paslangc -cpu base -o $(BUILDDIR)/descproof-base testdata/descproof.paslang; \
+	$(BUILDDIR)/descproof-base | diff -u testdata/descproof.out -; \
+	$(OUTDIR)/paslangc -cpu v3 -o $(BUILDDIR)/descproof-v3 testdata/descproof.paslang; \
+	python3 -IB scripts/check_descproof.py $(BUILDDIR)/descproof $(BUILDDIR)/descproof-base $(BUILDDIR)/descproof-v3; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/descproofoob testdata/descproofoob.paslang; \
 	if $(BUILDDIR)/descproofoob 1 > /dev/null 2> $(BUILDDIR)/descproofoob.err; then echo "descproofoob 1 ran past the end of a first run"; exit 1; fi; \
 	grep -q 'index 3000 out of range \[0..2999\] at line 20' $(BUILDDIR)/descproofoob.err; \
@@ -6474,6 +6474,11 @@ check-routine-ids: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	  PASLANG_MAXPROCS=8 timeout 60 $$runner $$p > $$p.got; \
 	  diff -u testdata/routineids.out $$p.got; \
 	  echo "ok routineids $$profile"; \
+	  p=$(BUILDDIR)/spawnburst-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/spawnburst.paslang; \
+	  PASLANG_MAXPROCS=1 timeout 60 $$runner $$p > $$p.got; \
+	  diff -u testdata/spawnburst.out $$p.got; \
+	  echo "ok spawnburst $$profile"; \
 	done
 
 # P751: a statement that folds to nothing, in every place a statement

@@ -160,22 +160,24 @@ servers, each with a self-test of thousands of clients in one process.
 
 ### Ryzen 9 5950X results
 
-On **22 December 2026**, we reran the workloads from all five README tables on one
-**AMD Ryzen 9 5950X** with Linux 7.3.8, Go 1.27.5 and Rust 1.100.1.
-[Paslang at `5baaddd5`](https://github.com/garacil/paslang/commit/5baaddd5501bc72dbcf49a1c85acbb682a953abc)
-recorded the lowest median in **82 of 96 measurements**.
-Rust led in **11** and Go in **3**.
+On **23 December 2026**, Paslang had the lowest median in **96 of 96
+comparisons** in each of two series on an AMD Ryzen 9 5950X.
+We ran Paslang, Go 1.27.5 and Rust 1.100.1 on Linux 7.3.8.
 
-The 118 original rows covered 94 distinct measurements. We counted
-repeated workloads once and added two cases previously described in
-the text, a global address and the vector loop at depth 576.
-The tables include 92 timings and four peak memory readings. A lower
-value is better. **Bold** marks the lowest median. In 4 rows the
-two lowest medians differ by at most 1%. Small leads can reverse on
-another run. The 192 MiB rotations and the oversized line changed
-leaders between series. Both series count toward the reported medians.
+The tables cover 92 timings and four peak memory readings. The original
+118 rows covered 94 distinct measurements. We also included two cases
+from the text, forwarding a global address and the vector loop at
+depth 576. Each series used all six execution orders equally often.
+The second reversed the sequence. **Bold** marks the lowest median
+after pooling the measured rounds from both series. Lower is better.
 
-[The 14 cases where Go or Rust led](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#remaining-performance-gaps)
+In 7 comparisons the lowest two medians differed by at most 1% in
+at least one series. In 6, Paslang's interquartile range overlapped
+that of Go or Rust. Treat the two 4 KiB reads as practical ties with
+Rust. Rust also had lower mean and p99 dispatch overhead, and Go
+incurred fewer minor page faults in the stack tests. See the
+[separate series, dispatch tails and page faults](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#both-series)
+and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
 
 [Medians and quartiles](https://raw.githubusercontent.com/wiki/garacil/paslang/ryzen9.csv) · [Individual rounds](https://raw.githubusercontent.com/wiki/garacil/paslang/ryzen9-samples.csv) · [Method and source code](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction) · [Earlier tables](https://github.com/garacil/paslang/blob/5baaddd5501bc72dbcf49a1c85acbb682a953abc/README.md#benchmarks)
 
@@ -188,23 +190,23 @@ two unbuffered channels and one Rust worker thread.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| 128,000 socket echoes, 4 CPUs, ms | 316.416 | **290.710** | 368.733 |
-| 400,128 requests to 16 parked handlers, 4 CPUs, ms | **361.626** | 373.047 | 3,093.131 |
-| 250,000 channel receives into record fields, ms | **7.421** | 19.199 | 10.385 |
-| b4chan, one million round trips, ms | **84.751** | 298.652 | 15,033.016 |
-| b3spawn, one million tasks, ms | 1,053.992 | 535.887 | **315.904** |
-| Launch, compute and join, fresh Rust thread, ns/task | **301.652** | 421.220 | 38,507.680 |
-| Last of 16 workers to start, µs | **0.5950** | 0.6300 | 1.085 |
-| Dispatch through return minus one body, µs | **0.9720** | 61.243 | 1.237 |
-| Four page readers, 1 CPU, scheduler limit 4, ms | **49.211** | 54.468 | 83.234 |
-| Four page readers, 1 CPU, scheduler limit 1, ms | **41.501** | 48.116 | 83.157 |
-| Four page readers, 4 CPUs, scheduler limit 4, ms | **24.262** | 36.945 | 26.637 |
-| 20 descents to a million calls, 1 CPU, ms | **80.221** | 178.609 | 195.151 |
-| 2,000 tasks × 20,000 calls, 1 CPU, ms | **163.288** | 1,815.087 | 814.050 |
-| 20 descents to a million calls, 32 CPUs, ms | **82.829** | 177.031 | 191.488 |
-| 2,000 tasks × 20,000 calls, 32 CPUs, ms | **30.918** | 120.451 | 150.536 |
-| 8 million closures in 64 slots, ms | **34.153** | 198.799 | 97.074 |
-| 32,768 short requests retained by closures, ms | **1.890** | 4.137 | 4.603 |
+| 128,000 socket echoes, 4 CPUs, ms | **252.373** | 292.772 | 368.489 |
+| 400,128 requests to 16 parked handlers, 4 CPUs, ms | **366.238** | 371.054 | 3,078.987 |
+| 250,000 channel receives into record fields, ms | **7.699** | 19.191 | 10.519 |
+| b4chan, one million round trips, ms | **83.215** | 303.128 | 14,132.120 |
+| b3spawn, one million tasks, ms | **42.643** | 529.074 | 317.814 |
+| Launch, compute and join, fresh Rust thread, ns/task | **302.235** | 419.604 | 38,463.667 |
+| Last of 16 workers to start, µs | **0.4900** | 0.6150 | 1.100 |
+| Dispatch through return minus one body, µs | **0.8925** | 61.199 | 1.252 |
+| Four page readers, 1 CPU, scheduler limit 4, ms | **49.132** | 54.514 | 82.528 |
+| Four page readers, 1 CPU, scheduler limit 1, ms | **41.620** | 48.084 | 82.519 |
+| Four page readers, 4 CPUs, scheduler limit 4, ms | **24.459** | 37.337 | 26.610 |
+| 20 descents to a million calls, 1 CPU, ms | **81.649** | 181.325 | 192.331 |
+| 2,000 tasks × 20,000 calls, 1 CPU, ms | **164.085** | 1,737.003 | 816.094 |
+| 20 descents to a million calls, 32 CPUs, ms | **84.030** | 180.540 | 192.883 |
+| 2,000 tasks × 20,000 calls, 32 CPUs, ms | **27.896** | 119.199 | 150.448 |
+| 8 million closures in 64 slots, ms | **33.628** | 199.250 | 97.176 |
+| 32,768 short requests retained by closures, ms | **1.904** | 4.110 | 4.598 |
 
 #### Files, datagrams and calls to C
 
@@ -215,19 +217,19 @@ measure time and peak resident memory (RSS) in separate runs.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| Cached 4 KiB positional read, ns/read | **776.615** | 913.846 | 787.789 |
-| Direct 4 KiB positional read, µs/read | **15.258** | 15.961 | 15.322 |
-| 8,192 UDP datagrams of 4 KiB, 1 CPU, ms | **34.020** | 42.754 | 34.666 |
-| 8,192 UDP datagrams of 4 KiB, 2 SMT siblings, ms | **34.138** | 42.175 | 34.735 |
-| 256 in-memory SQLite queries, ms | **89.770** | 91.916 | 91.422 |
-| Optional C call, compare 16 bytes, ns/call | **2.795** | 69.770 | 2.982 |
-| 64 request lines read into record fields, ms | **0.4002** | 0.9903 | 0.7280 |
-| One line over 1 MiB and 63 short lines, 64 record fields, ms | **1.475** | 1.602 | 1.484 |
-| 32,768 short requests from a regular file, 64 fields per batch, ms | **1.874** | 3.596 | 3.230 |
-| Short file, peak RSS, KiB | **1,692** | 5,734 | 2,284 |
-| 4,096 long lines from a regular file, 64 fields per batch, ms | **7.715** | 30.496 | 16.332 |
+| Cached 4 KiB positional read, ns/read | **787.748** | 905.751 | 788.704 |
+| Direct 4 KiB positional read, µs/read | **15.296** | 15.946 | 15.313 |
+| 8,192 UDP datagrams of 4 KiB, 1 CPU, ms | **33.978** | 42.994 | 34.616 |
+| 8,192 UDP datagrams of 4 KiB, 2 SMT siblings, ms | **33.967** | 42.172 | 34.673 |
+| 256 in-memory SQLite queries, ms | **90.215** | 91.735 | 90.748 |
+| Optional C call, compare 16 bytes, ns/call | **2.797** | 70.149 | 2.982 |
+| 64 request lines read into record fields, ms | **0.4233** | 0.9770 | 0.7471 |
+| One line over 1 MiB and 63 short lines, 64 record fields, ms | **1.403** | 1.570 | 1.517 |
+| 32,768 short requests from a regular file, 64 fields per batch, ms | **1.908** | 3.582 | 3.230 |
+| Short file, peak RSS, KiB | **1,692** | 5,732 | 2,284 |
+| 4,096 long lines from a regular file, 64 fields per batch, ms | **7.340** | 30.276 | 15.950 |
 | Long file, peak RSS, KiB | **1,692** | 8,308 | 3,816 |
-| 4,096 long lines from a pipe, 64 fields per batch, ms | **9.312** | 34.633 | 19.097 |
+| 4,096 long lines from a pipe, 64 fields per batch, ms | **8.950** | 34.141 | 18.660 |
 
 #### JSON, HTTP and embedded text
 
@@ -238,14 +240,14 @@ measure the loop and the complete process separately.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| Write 200,000 flat JSON objects, ms | **54.913** | 264.983 | 86.155 |
-| Write 200,000 nested JSON objects, ms | **72.862** | 278.741 | 85.048 |
-| Write 200,000 flat JSON objects, KiB | **486** | 2,180 | 2,444 |
-| Write 200,000 nested JSON objects, KiB | **486** | 2,190 | 2,440 |
-| Parse seven JSON files and count values, 10 passes, ms | **258.358** | 508.251 | 326.480 |
-| Parse 200,000 HTTP/1.1 requests with bodies, ms | 536.210 | 450.673 | **165.083** |
-| Embedded text checksum, 125 KiB × 256, loop, ms | **13.380** | 39.193 | 38.818 |
-| Embedded text checksum, 125 KiB × 256, whole process, ms | **13.737** | 40.117 | 39.505 |
+| Write 200,000 flat JSON objects, ms | **54.973** | 265.048 | 86.456 |
+| Write 200,000 nested JSON objects, ms | **73.601** | 279.311 | 85.050 |
+| Write 200,000 flat JSON objects, KiB | **484** | 2,180 | 2,450 |
+| Write 200,000 nested JSON objects, KiB | **484** | 2,188 | 2,440 |
+| Parse seven JSON files and count values, 10 passes, ms | **247.718** | 504.798 | 325.743 |
+| Parse 200,000 HTTP/1.1 requests with bodies, ms | **150.937** | 451.262 | 164.974 |
+| Embedded text checksum, 125 KiB × 256, loop, ms | **13.389** | 39.206 | 38.831 |
+| Embedded text checksum, 125 KiB × 256, whole process, ms | **13.766** | 40.118 | 39.518 |
 
 #### Maps, trees and strings
 
@@ -256,23 +258,23 @@ THP means Linux transparent huge pages.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| b5map, integer keys, ms | 330.854 | 130.038 | **91.003** |
-| b6smap, string keys, ms | 564.400 | 403.943 | **343.415** |
-| b11tree, B+ tree with one million keys, ms | 781.249 | 320.887 | **308.432** |
-| Append 20 million integers and sum them, ms | 908.753 | 99.640 | **36.110** |
-| b8ptr, 32 MiB buffer and linked list, ms | **69.948** | 100.218 | 85.627 |
-| b2str, string construction, ms | 160.923 | **102.838** | 127.613 |
-| 4,096 fresh 69-byte strings, ms | **0.4197** | 1.078 | 0.7879 |
-| 4,096 long strings retained by reference, ms | **1.201** | 1.228 | 1.392 |
-| 4,096 owned copies of long strings, 64 live, ms | **3.112** | 5.480 | 3.472 |
-| 4,096 long copies into 64 reusable buffers, ms | **1.988** | 2.686 | 3.137 |
-| 4,096 private string copies, last 64 retained, ms | **2.701** | 5.591 | 3.762 |
-| 4,096 private string copies, all retained, host THP, ms | **7.010** | 9.818 | 31.193 |
-| 4,096 private string copies, all retained, THP off, ms | **29.924** | 34.823 | 30.455 |
-| 4,096 copies, last 64 and an older character pointer, ms | **3.764** | 5.646 | 3.852 |
-| All 4,096 strings and one character pointer, ms | 13.418 | **9.922** | 30.930 |
-| 4,096 string copies, published array pointer, last 64 retained, ms | **2.708** | 5.535 | 3.738 |
-| 4,096 string copies, published array pointer, all retained, ms | **7.094** | 9.801 | 30.903 |
+| b5map, integer keys, ms | **81.623** | 127.535 | 88.816 |
+| b6smap, string keys, ms | **313.353** | 394.848 | 346.763 |
+| b11tree, B+ tree with one million keys, ms | **238.802** | 319.580 | 306.364 |
+| Append 20 million integers and sum them, ms | **31.472** | 163.364 | 35.594 |
+| b8ptr, 32 MiB buffer and linked list, ms | **69.730** | 100.157 | 85.379 |
+| b2str, string construction, ms | **57.335** | 102.805 | 124.661 |
+| 4,096 fresh 69-byte strings, ms | **0.4539** | 1.053 | 0.7960 |
+| 4,096 long strings retained by reference, ms | **0.5651** | 1.184 | 1.383 |
+| 4,096 owned copies of long strings, 64 live, ms | **3.140** | 5.481 | 3.532 |
+| 4,096 long copies into 64 reusable buffers, ms | **2.006** | 2.624 | 3.150 |
+| 4,096 private string copies, last 64 retained, ms | **2.651** | 5.446 | 3.785 |
+| 4,096 private string copies, all retained, host THP, ms | **7.045** | 9.740 | 30.492 |
+| 4,096 private string copies, all retained, THP off, ms | **29.950** | 34.728 | 30.512 |
+| 4,096 copies, last 64 and an older character pointer, ms | **2.635** | 5.578 | 3.872 |
+| All 4,096 strings and one character pointer, ms | **7.062** | 9.806 | 30.854 |
+| 4,096 string copies, published array pointer, last 64 retained, ms | **2.669** | 5.532 | 3.794 |
+| 4,096 string copies, published array pointer, all retained, ms | **7.135** | 9.752 | 30.642 |
 
 #### Retained strings across workers
 
@@ -282,14 +284,14 @@ to the measured processes.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| 65,539 bytes, 4 workers, host THP, ms | **4.049** | 9.047 | 6.081 |
-| 65,539 bytes, 4 workers, THP off, ms | **5.906** | 10.913 | 6.201 |
-| 65,539 bytes, 1 worker, THP host, ms | **5.184** | 5.950 | 18.582 |
-| 65,539 bytes, 1 worker, THP off, ms | **17.498** | 20.437 | 18.394 |
-| 65,535 bytes, 4 workers, THP host, ms | **3.982** | 8.447 | 6.311 |
-| 65,535 bytes, 4 workers, THP off, ms | **5.533** | 9.837 | 6.118 |
-| 65,535 bytes, 1 worker, THP host, ms | **5.146** | 5.731 | 18.437 |
-| 65,535 bytes, 1 worker, THP off, ms | **17.245** | 19.150 | 18.089 |
+| 65,539 bytes, 4 workers, host THP, ms | **3.932** | 8.986 | 6.334 |
+| 65,539 bytes, 4 workers, THP off, ms | **5.659** | 10.491 | 6.067 |
+| 65,539 bytes, 1 worker, THP host, ms | **5.210** | 5.869 | 18.769 |
+| 65,539 bytes, 1 worker, THP off, ms | **17.722** | 20.586 | 18.513 |
+| 65,535 bytes, 4 workers, THP host, ms | **3.898** | 8.335 | 6.213 |
+| 65,535 bytes, 4 workers, THP off, ms | **5.677** | 9.743 | 6.165 |
+| 65,535 bytes, 1 worker, THP host, ms | **5.191** | 5.657 | 18.801 |
+| 65,535 bytes, 1 worker, THP off, ms | **17.569** | 19.438 | 18.430 |
 
 #### Memory copies and arrays
 
@@ -300,24 +302,24 @@ each score into the next fill.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| Copy 1 byte, ns/pass | **1.936** | 4.270 | 3.881 |
-| Copy 128 bytes, ns/pass | **4.227** | 11.036 | 11.004 |
-| Copy 256 bytes, ns/pass | **5.090** | 11.135 | 10.808 |
-| 1,024 bytes, one buffer pair, ns/pass | **13.128** | 18.602 | 18.163 |
-| 64 KiB, one buffer pair, ns/pass | **1,231.571** | 1,296.858 | 1,262.832 |
-| 1 GiB through two reused 64 KiB buffers, ms | **20.181** | 20.870 | 20.573 |
-| 1 GiB through two 128 MiB buffers, streaming, ms | **49.694** | 50.201 | 51.323 |
-| Two 64 MiB rotations, ms | **15.787** | 22.095 | 16.313 |
-| Two 192 MiB rotations, ms | **44.532** | 65.894 | 49.742 |
-| Zeroed local array, ns/call | **306.092** | 343.441 | 315.048 |
-| Pass a scratch array address, ns/call | **3.272** | 343.422 | 12.791 |
-| Overwrite the entire local array, ns/call | **618.401** | 998.618 | 632.820 |
-| Forward a global address, ns/call | 1.784 | 3.595 | **1.766** |
-| Four integers per array, fill phase, ms | **0.1529** | 0.3148 | 0.1674 |
-| 64 integers per array, fill phase, ms | **0.9413** | 5.655 | 2.404 |
-| 64 integers per array, shift and XOR phase, ms | **0.6149** | 2.384 | 0.8994 |
-| 64 integers per array, local pointer, ms | **2.159** | 9.558 | 3.956 |
-| 64 integers per array, private global pointer, ms | **2.175** | 13.553 | 3.818 |
+| Copy 1 byte, ns/pass | **2.355** | 4.285 | 3.895 |
+| Copy 128 bytes, ns/pass | **4.481** | 11.044 | 11.009 |
+| Copy 256 bytes, ns/pass | **5.070** | 11.125 | 10.788 |
+| 1,024 bytes, one buffer pair, ns/pass | **13.116** | 18.555 | 18.171 |
+| 64 KiB, one buffer pair, ns/pass | **1,231.670** | 1,297.264 | 1,262.116 |
+| 1 GiB through two reused 64 KiB buffers, ms | **20.163** | 20.879 | 20.589 |
+| 1 GiB through two 128 MiB buffers, streaming, ms | **50.149** | 50.797 | 51.506 |
+| Two 64 MiB rotations, ms | **14.761** | 22.077 | 16.373 |
+| Two 192 MiB rotations, ms | **116.746** | 163.517 | 139.494 |
+| Zeroed local array, ns/call | **305.435** | 342.879 | 314.601 |
+| Pass a scratch array address, ns/call | **3.121** | 343.056 | 12.794 |
+| Overwrite the entire local array, ns/call | **617.958** | 999.226 | 632.155 |
+| Forward a global address, ns/call | **1.618** | 3.592 | 1.766 |
+| Four integers per array, fill phase, ms | **0.1543** | 0.3170 | 0.1673 |
+| 64 integers per array, fill phase, ms | **0.9385** | 5.642 | 2.398 |
+| 64 integers per array, shift and XOR phase, ms | **0.6165** | 2.400 | 0.8973 |
+| 64 integers per array, local pointer, ms | **2.164** | 9.566 | 3.951 |
+| 64 integers per array, private global pointer, ms | **2.190** | 13.507 | 3.817 |
 
 #### Startup, arguments and arithmetic
 
@@ -327,21 +329,21 @@ The single-interval XOR measurements include the cost of the timer.
 
 | Workload and unit | Paslang | Go | Rust |
 | --- | ---: | ---: | ---: |
-| Process startup and one numeric pass, ms | **0.3800** | 0.9962 | 0.7309 |
-| 33,554,432 integer conversions and additions, ms | **30.228** | 31.179 | 30.560 |
-| Scan mixed arguments by index, ms | **11.234** | 22.331 | 13.559 |
-| Scan grouped arguments by index, ms | **14.766** | 25.449 | 17.963 |
-| Scan odd arguments by index, ms | **10.562** | 20.096 | 13.899 |
-| b7narrow, narrow integers, ms | 282.160 | 358.711 | **240.523** |
-| b1loop, arithmetic loop, ms | **887.534** | 889.967 | 888.041 |
-| b10rot, 100 million xoshiro256 outputs, ms | **89.089** | 90.251 | 95.382 |
-| b9hash, SHA-256 and CRC-32C over 1 MiB, ms | 54.795 | 54.108 | **51.814** |
-| 4 × 16 FMA, depth 576, ms | 47.529 | 102.905 | **46.244** |
-| 4 × 16 FMA, depth 2,304, ms | 46.133 | 101.727 | **45.928** |
-| XOR through 2 billion, including timer, ms | **0.000640** | 592.783 | 74.144 |
-| XOR through 2 billion, global counter, including timer, ms | **0.000630** | 1,187.309 | 74.105 |
-| XOR over 20,000 varying intervals, ms | **0.0509** | 291.984 | 36.923 |
-| 100,000 array sums, 205,551,227 integers, ms | **9.404** | 123.202 | 14.970 |
+| Process startup and one numeric pass, ms | **0.3805** | 0.9714 | 0.7226 |
+| 33,554,432 integer conversions and additions, ms | **30.236** | 31.164 | 30.546 |
+| Scan mixed arguments by index, ms | **11.153** | 22.380 | 13.552 |
+| Scan grouped arguments by index, ms | **14.917** | 25.610 | 17.988 |
+| Scan odd arguments by index, ms | **10.546** | 20.105 | 13.921 |
+| b7narrow, narrow integers, ms | **200.528** | 358.290 | 240.336 |
+| b1loop, arithmetic loop, ms | **887.413** | 889.848 | 887.838 |
+| b10rot, 100 million xoshiro256 outputs, ms | **89.080** | 90.104 | 95.370 |
+| b9hash, SHA-256 and CRC-32C over 1 MiB, ms | **51.437** | 53.833 | 51.791 |
+| 4 × 16 FMA, depth 576, ms | **45.887** | 102.932 | 46.241 |
+| 4 × 16 FMA, depth 2,304, ms | **45.258** | 101.716 | 45.983 |
+| XOR through 2 billion, including timer, ms | **0.000640** | 592.872 | 74.133 |
+| XOR through 2 billion, global counter, including timer, ms | **0.000630** | 1,185.305 | 74.150 |
+| XOR over 20,000 varying intervals, ms | **0.0509** | 291.609 | 36.849 |
+| 100,000 array sums, 205,551,227 integers, ms | **8.003** | 122.764 | 8.808 |
 
 ### Reproducing the benchmarks
 

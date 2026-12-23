@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
 # GPL version 3 or later. See COPYING.
 
-"""Close and reuse a descriptor at two explicit poller scheduling boundaries."""
+"""Close and reuse a descriptor at three explicit scheduling boundaries."""
 
 import os
 from pathlib import Path
@@ -25,10 +25,22 @@ def instrument(source):
     source = insert(source, "\nimplementation\n", """
 var
   PollTestFd, PollTestLeader, PollTestQueued, PollTestPromoted, PollTestResume: Integer;
-  PollTestSetup, PollTestResumeSetup: Integer;
+  PollTestSetup, PollTestResumeSetup, PollTestTurn, PollTestResumeTurn: Integer;
 
 implementation
 """)
+    # Force just the queue hint. The descriptor checks, scheduler yield
+    # and retry are the same as in an uninstrumented build.
+    source = insert(source, "  if LocalQueueDepth = 0 then Exit;",
+                    "  if (Fd <> PollTestFd) and (LocalQueueDepth = 0) then Exit;")
+    turn = "  Goyield;\n  SpinLock(@r^.Spin);"
+    source = insert(source, turn, """  Goyield;
+  if Fd = PollTestFd then
+  begin
+    AtomicStore(PollTestTurn, 1);
+    while AtomicLoad(PollTestResumeTurn) = 0 do Sleep(1);
+  end;
+  SpinLock(@r^.Spin);""")
     lead = "      Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);"
     source = insert(source, lead,
                     "      if Fd = PollTestFd then AtomicStore(PollTestLeader, 1);\n" + lead)
@@ -81,7 +93,7 @@ def main():
                                  capture_output=True, text=True, timeout=30)
         if (outcome.returncode, outcome.stdout, outcome.stderr) != (0, "ok poll generations\n", ""):
             raise RuntimeError(f"{arch} poll generations: {outcome}")
-        print(f"{arch} poll generations: queued wait and WaitAny setup both rejected a reused number")
+        print(f"{arch} poll generations: read retry, queued wait and WaitAny setup rejected a reused number")
 
 
 if __name__ == "__main__":

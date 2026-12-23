@@ -233,6 +233,7 @@ begin
 end;
 
 type
+  TRotPart = (rpPlain, rpPrime, rpStream, rpDrain);
   TSym = record
     Name: string;
     Off: LongInt;
@@ -330,6 +331,13 @@ type
     Elem: PExpr;
     Seed: TSym;
     Multiplier, Bias, Mask: Int64;
+  end;
+
+  TBytePass = record
+    Data, Tab: PExpr;
+    Count: Boolean;
+    Seed: TSym;
+    Multiplier, Bias, Shift: Int64;
   end;
 
   { One flag per word of a type: the word holds a heap pointer (P95a). }
@@ -1063,22 +1071,27 @@ type
     function CounterReduction(S: PStmt; const Ctr: TSym): Boolean;
     function ForAcc(S: PStmt): Boolean;
     procedure ForCmp(S: PStmt; const Vs: TSym);
+    function PairCalls(S: PStmt; const Ctr: TSym): Boolean;
+    procedure AppendWordTail(S: PStmt; const Ctr: TSym; const Done: string);
     procedure ForStep(S: PStmt; const Vs: TSym; Held: Boolean = False);
     function LimitPlain(Lim: PExpr): Boolean;
     procedure ForChunk(S: PStmt; const R, CH, L, T: string);
     procedure AccCmp(S: PStmt; const R, Bound: string);
     procedure AccStep(S: PStmt; const R: string);
+    function BytePass(S: PStmt; const Ctr: TSym; out Run: TBytePass): Boolean;
+    procedure EmitBytePass(const Run: TBytePass; const Ctr: TSym; const Body, Test: string);
     function ByteRun(PutSt: PStmt; const Ctr, Ptr: TSym): Boolean;
     procedure EmitByteRun(PutSt: PStmt; const Ctr, Ptr: TSym; const Body, Test: string);
     procedure SumDWordRun(PutSt: PStmt; LoadExpr: PExpr; const Ptr, Acc, Ctr: TSym; const Slow, Test: string);
     function AffineFill(S: PStmt; const Ctr: TSym; out F: TAffineFill; FixedLeaf: Boolean): Boolean;
+    function AffineConstants(const T: TAffineTable): string;
     procedure AffineVectors(const F: TAffineFill; const T: TAffineTable; StepPower: Int64; const Cursor, Scalar, Finish: string);
     procedure EmitAffineFill(const F: TAffineFill; const Ctr: TSym; const Body, Test: string);
     function ArrayReduction(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Shift: LongInt): Boolean;
     procedure EmitShiftXor(Elem: PExpr; const Acc, Ctr: TSym; K: LongInt; const Body, Test: string);
     procedure EmitArrayReduction(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Down: Boolean; const Body, Test: string);
     procedure ReduceNeon(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size: LongInt; Down: Boolean);
-    procedure ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down: Boolean);
+    procedure ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down, Masked: Boolean);
     function ByteFold(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Factor: Int64): Boolean;
     procedure EmitByteFold(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Factor: Int64; const Body, Test: string);
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
@@ -1101,6 +1114,7 @@ type
     function StrFillStore(T: PStmt; const X, Ctr: string): Boolean;
     function StrFillLoop(S: PStmt; out X: string; out XE: PExpr): Boolean;
     function StrFilled(E: PExpr): Boolean;
+    procedure PeriodicFill(S: PStmt; X: PExpr; const Ctr: TSym);
     procedure StrOwnOnce(X: PExpr);
     procedure RealInto(T: LongInt; Sgl: Boolean; const R: string);
     procedure ArgToDouble(T: LongInt);
@@ -1268,6 +1282,7 @@ type
     procedure IsleLoad(const L: TPromoList);
     procedure IsleRanges(const E: string; K: SizeInt; Loopy: Boolean);
     procedure EmitIsle(S: PStmt; K: SizeInt);
+    function MaskedArg(E: PExpr; const R: string; Put: Boolean): Boolean;
     function CallLeaf(E: PExpr): Boolean;
     function CallIsleOK(S: PStmt; out D: TSym; out HasD: Boolean): Boolean;
     function IsleDest(K: SizeInt; const P: TPromo): Boolean;
@@ -1464,6 +1479,7 @@ type
     function StaticTail(const Pr: TProc): PStmt;
     function LeafProc(const Pr: TProc; out St: PStmt): Boolean;
     procedure LeafReg(const N, R: string; Dw: LongInt; const Proc, EndLab: string);
+    function VectorLeaf(const Pr: TProc): Boolean;
     function AffineLeaf(const Pr: TProc; out F: TAffineFill): Boolean;
     procedure EmitAffineLeaf(const Pr: TProc; const F: TAffineFill);
     procedure EmitLeaf(const Pr: TProc; St: PStmt);
@@ -1512,7 +1528,7 @@ type
     procedure EmitCopyForwardX86(const Op, LoopLabel: string);
     procedure EmitCopyStepX86(Width: LongInt; const LoadOp, StoreOp, Lo, Hi: string; Backward: Boolean = False);
     procedure EmitMediumCopyX86;
-    procedure EmitRotStepX86(Width, Count: LongInt; const Index, StoreOp: string);
+    procedure EmitRotStepX86(Width, Count: LongInt; Part: TRotPart);
     procedure EmitRotWordsX86;
     procedure EmitCopyOverlapX86;
     procedure EmitMemcpyX86;
@@ -2046,6 +2062,19 @@ begin
   Result := S;
   Drop := False;
   n := Length(S);
+  { Go cmd/compile/internal/ssa/_gen/AMD64.rules forwards a stored
+    word to a subsequent load. This includes the implicit read of a
+    frame slot by CMP. Both forms subtract the same sign-extended
+    immediate (Intel SDM CMP). Never change an explicit asm block. }
+  if not FAsmText and (n >= 17) and (Copy(S, 1, 8) = '  cmpq $') and
+     (Copy(S, n - 5, 6) = '(%rbp)') and
+     (Copy(FLastIns, 1, 13) = '  movq %rax, ') then
+  begin
+    p := Pos(', ', S);
+    if (p > 8) and (Copy(S, p + 2, n) = Copy(FLastIns, 14, Length(FLastIns))) then
+      Result := Copy(S, 1, p + 1) + '%rax';
+    Exit;
+  end;
   if (n < 12) or (Copy(S, 1, 7) <> '  movq ') then
     Exit;
   p := 0;
@@ -14644,6 +14673,75 @@ begin
   Line(ok + ':');
 end;
 
+{ A byte formed from a constant multiple of the index repeats every
+  256 iterations. After StrOwnOnce and the entry test, copy complete
+  periods with the existing short move, as in EmitByteRun. Leave the
+  last iteration to the scalar loop to preserve its final counter.
+  Only use an asynchronous region with no live vector registers. }
+procedure TEmitter.PeriodicFill(S: PStmt; X: PExpr; const Ctr: TSym);
+var
+  e: PExpr;
+  lim: TSym;
+  table, sym, top, tail: string;
+  i, factor, start: Integer;
+begin
+  if FDebug or FCheckPtr or FFlat or (not FAsyncOK) or not FPromoOn or
+    (Length(FVPromo) <> 0) or ((not FArm) and RdiLent) or
+    (Ctr.Reg = '') or (Ctr.Typ <> TyInteger) or (X^.Typ <> TyString) or
+    (S^.Body^.Kind <> skAssign) or (S^.Body^.Track <> '') or
+    not PlainOrd(S^.E2, lim) or (Copy(lim.Name, 1, 7) <> 'for.lim') then Exit;
+  e := S^.Body^.E;
+  if (e^.Typ <> TyChar) and (e^.Typ <> TyByte) then Exit;
+  while (e^.Kind = ekUn) and (e^.Un = uoConv) and
+    ((e^.Typ = TyChar) or (e^.Typ = TyByte)) do e := e^.L;
+  if (e^.Kind = ekBin) and (e^.Bin = boAnd) and
+    (e^.R^.Kind = ekInt) and (e^.R^.Num = 255) then e := e^.L;
+  if (e^.Kind <> ekBin) or (e^.Bin <> boMul) or
+    (e^.L^.Kind <> ekVar) or not SameSym(e^.L^.Name, Ctr.Name) or
+    (e^.R^.Kind <> ekInt) or (e^.Typ <> TyInteger) then Exit;
+  factor := e^.R^.Num and 255;
+  start := S^.E^.Num and 255;
+  SetLength(table, 1024);
+  for i := 1 to 1024 do table[i] := Char(((i - 1 + start) * factor) and 255);
+  sym := InternStr(table);
+  top := Lab;
+  tail := Lab;
+  Line(top + ':');
+  EmitExpr(S^.E2);
+  if FArm then
+  begin
+    Line('  sub x0, x0, ' + Ctr.Reg);
+    Line('  cmp x0, #1024');
+  end
+  else
+  begin
+    Line('  subq %' + Ctr.Reg + ', %rax');
+    Line('  cmpq $1024, %rax');
+  end;
+  JumpCC('lo', tail);
+  EmitAddr(X);
+  if FArm then
+  begin
+    Line('  ldr x0, [x0]');
+    Line('  add x0, x0, ' + Ctr.Reg);
+    Line('  sub x0, x0, #1');
+    LeaS(sym, 'x1');
+    Line('  mov x2, #1024');
+    Line('  bl rt_memcpy');
+  end
+  else
+  begin
+    Line('  movq (%rax), %rdi');
+    Line('  leaq -1(%rdi,%' + Ctr.Reg + '), %rdi');
+    Line('  leaq ' + sym + '(%rip), %rsi');
+    Line('  movl $1024, %ecx');
+    Line('  call rt_memcpy');
+  end;
+  InPlaceImm(Ctr, boAdd, 1024);
+  JumpCC('', top);
+  Line(tail + ':');
+end;
+
 { The target of a loop's back edge starts on 32 bytes (P100): a loop
   whose few instructions crossed a fetch block ran a fifth slower
   (b7narrow's histogram, 280M cycles where Go's took 198M). The padding
@@ -15041,6 +15139,23 @@ begin
   Result := True;
 end;
 
+function TEmitter.AffineConstants(const T: TAffineTable): string;
+var
+  n: SizeInt;
+begin
+  n := 0;
+  while (n < Length(FAffineTables)) and
+    ((FAffineTables[n].Multiplier <> T.Multiplier) or (FAffineTables[n].Mask <> T.Mask) or
+     (FAffineTables[n].Offset[0] <> T.Offset[0])) do
+    n := n + 1;
+  if n = Length(FAffineTables) then
+  begin
+    SetLength(FAffineTables, n + 1);
+    FAffineTables[n] := T;
+  end;
+  Result := '.Laffine' + IntToStr(n) + '+';
+end;
+
 { Compute two groups of eight 32-bit residues in parallel. As with
   MULLconst in Go's ssa/_gen/AMD64.rules, reducing the coefficients
   first preserves the low bits. Intel SDM VPMULLD and VPADDD discard
@@ -15049,19 +15164,10 @@ end;
   use the same path, with no lane extraction on the dependency chain. }
 procedure TEmitter.AffineVectors(const F: TAffineFill; const T: TAffineTable; StepPower: Int64; const Cursor, Scalar, Finish: string);
 var
-  n, j: SizeInt;
+  j: SizeInt;
   top, tab, seed: string;
 begin
-  n := 0;
-  while (n < Length(FAffineTables)) and
-    ((FAffineTables[n].Multiplier <> T.Multiplier) or (FAffineTables[n].Mask <> T.Mask)) do
-    n := n + 1;
-  if n = Length(FAffineTables) then
-  begin
-    SetLength(FAffineTables, n + 1);
-    FAffineTables[n] := T;
-  end;
-  tab := '.Laffine' + IntToStr(n) + '+';
+  tab := AffineConstants(T);
   seed := UInt32Reg(F.Seed.Reg);
   top := Lab;
   Line('  cmpq $4, %rcx');
@@ -15358,7 +15464,7 @@ end;
 
 { Pack four independent reductions as rustc does for core/slice/iter/macros.rs.
   The load group is like Go's crypto/internal/fips140/subtle/xor_arm64.s.
-  Each complete group advances the cursor, never a partial vector. The
+  Complete groups advance the cursor. A masked tail consumes the rest. The
   scalar loop keeps its original index and seed on a failed proof.
   At Test, Ctr is the last consumed element. ForRunTail steps towards
   any remaining scalar elements or the next cooperative poll. }
@@ -15366,6 +15472,7 @@ procedure TEmitter.EmitArrayReduction(Elem: PExpr; const Acc, Ctr: TSym; Op: TBi
 var
   key, cursor, top, tail, oneVec, finish, left, right: string;
   size, width, shift: LongInt;
+  masked: Boolean;
 begin
   size := TSize(Elem^.Typ);
   width := 16;
@@ -15412,17 +15519,30 @@ begin
     Line('  subq %' + right + ', %rcx');
     Line('  incq %rcx');
     Line('  movl %ecx, %edx');
-    Line('  andl $' + IntToStr((width div size) - 1) + ', %edx');
-    Line('  shrq $' + IntToStr(shift) + ', %rcx');
-    JumpCC('eq', Body);
-    Line('  movl %ecx, %eax');
-    Line('  andl $3, %eax');
-    if Down then Line('  addq $' + IntToStr(size) + ', %' + cursor);
-    Line('  shrq $2, %rcx');
-    ReduceX86(key, cursor, top, tail, oneVec, finish, size, width, Down);
+    { VPMASKMOVQ supplies zero for unused lanes. AND needs ones. }
+    masked := (width = 32) and (size = 8) and not Down and (Op <> boAnd);
+    if masked then
+    begin
+      Line('  andl $15, %edx');
+      Line('  shrq $4, %rcx');
+      Line('  movl %ecx, %eax');
+      Line('  andl $1, %eax');
+      Line('  shrq $1, %rcx');
+    end
+    else
+    begin
+      Line('  andl $' + IntToStr((width div size) - 1) + ', %edx');
+      Line('  shrq $' + IntToStr(shift) + ', %rcx');
+      JumpCC('eq', Body);
+      Line('  movl %ecx, %eax');
+      Line('  andl $3, %eax');
+      if Down then Line('  addq $' + IntToStr(size) + ', %' + cursor);
+      Line('  shrq $2, %rcx');
+    end;
+    ReduceX86(key, cursor, top, tail, oneVec, finish, size, width, Down, masked);
     Line('  movq %' + FChunkReg + ', %' + Ctr.Reg);
     if Down then Line('  addq %rdx, %' + Ctr.Reg)
-    else Line('  subq %rdx, %' + Ctr.Reg);
+    else if not masked then Line('  subq %rdx, %' + Ctr.Reg);
     if Acc.Typ <> Elem^.Typ then CanonReg('rax', Elem^.Typ);
   end;
   JoinReduction(Acc, Op);
@@ -15477,10 +15597,10 @@ end;
 { Intel SDM vol. 2, packed integer operations, MOVDQU and PSRLDQ.
   SSE2 needs an unaligned load before its two-operand operation.
   VEX arithmetic can read unaligned input directly. }
-procedure TEmitter.ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down: Boolean);
+procedure TEmitter.ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down, Masked: Boolean);
 var
   ins, init, reg, r, mem, step: string;
-  k: LongInt;
+  k, vectors: LongInt;
   wide: Boolean;
 begin
   wide := Width = 32;
@@ -15503,16 +15623,22 @@ begin
     r := reg + IntToStr(k);
     if wide then Line(init + r + ', ' + r + ', ' + r)
     else Line(init + r + ', ' + r);
-    if k = 0 then JumpCC('eq', Tail);
+    if (k = 0) and not Masked then JumpCC('eq', Tail);
   end;
-  step := '$' + IntToStr(4 * Width) + ', %' + Cursor;
+  vectors := 4;
+  if Masked then
+  begin
+    JumpCC('eq', Tail);
+    vectors := 8;
+  end;
+  step := '$' + IntToStr(vectors * Width) + ', %' + Cursor;
   AlignLoop;
   Line(Top + ':');
   if Down then Line('  subq ' + step);
-  for k := 0 to 3 do
+  for k := 0 to vectors - 1 do
   begin
     mem := IntToStr(k * Width) + '(%' + Cursor + ')';
-    r := reg + IntToStr(k);
+    r := reg + IntToStr(k mod 4);
     if wide then Line(ins + mem + ', ' + r + ', ' + r)
     else
     begin
@@ -15523,6 +15649,42 @@ begin
   if not Down then Line('  addq ' + step);
   Line('  decq %rcx');
   JumpCC('ne', Top);
+  if Masked then
+  begin
+    Line(Tail + ':');
+    Line('  testl %eax, %eax');
+    JumpCC('eq', Finish);
+    for k := 0 to 3 do
+    begin
+      r := reg + IntToStr(k);
+      Line(ins + IntToStr(k * Width) + '(%' + Cursor + '), ' + r + ', ' + r);
+    end;
+    Line('  addq $128, %' + Cursor);
+    Line(Finish + ':');
+    { Intel SDM VPMASKMOV, Rust stdarch x86/avx2.rs _mm256_maskload_epi64
+      and Go simd/archsimd/ops_amd64.go Int64x4.Add. Start n words
+      before the zeros to enable exactly the n remaining loads, even
+      at a page boundary. Share the table across the assembly unit. }
+    Line('.ifndef .Lred64mask');
+    Line('.pushsection .rodata.red64mask,"a"');
+    Line('.balign 32');
+    for k := 1 to 16 do Line('  .quad -1');
+    Line('.Lred64mask:');
+    Line('  .zero 128');
+    Line('.popsection');
+    Line('.endif');
+    Line('  leaq .Lred64mask(%rip), %rax');
+    Line('  shlq $3, %rdx');
+    Line('  subq %rdx, %rax');
+    for k := 0 to 3 do
+    begin
+      mem := IntToStr(k * Width);
+      r := reg + IntToStr(k);
+      Line('  vmovdqu ' + mem + '(%rax), %ymm4');
+      Line('  vpmaskmovq ' + mem + '(%' + Cursor + '), %ymm4, %ymm5');
+      Line(ins + '%ymm5, ' + r + ', ' + r);
+    end;
+  end;
   if wide then
   begin
     Line(ins + '%ymm1, %ymm0, %ymm0');
@@ -15535,22 +15697,25 @@ begin
     Line(ins + '%xmm3, %xmm2');
     Line(ins + '%xmm2, %xmm0');
   end;
-  Line(Tail + ':');
-  Line('  testl %eax, %eax');
-  JumpCC('eq', Finish);
-  Line(OneVec + ':');
-  step := '$' + IntToStr(Width) + ', %' + Cursor;
-  if Down then Line('  subq ' + step);
-  if wide then Line(ins + '(%' + Cursor + '), %ymm0, %ymm0')
-  else
+  if not Masked then
   begin
-    Line('  movdqu (%' + Cursor + '), %xmm4');
-    Line(ins + '%xmm4, %xmm0');
+    Line(Tail + ':');
+    Line('  testl %eax, %eax');
+    JumpCC('eq', Finish);
+    Line(OneVec + ':');
+    step := '$' + IntToStr(Width) + ', %' + Cursor;
+    if Down then Line('  subq ' + step);
+    if wide then Line(ins + '(%' + Cursor + '), %ymm0, %ymm0')
+    else
+    begin
+      Line('  movdqu (%' + Cursor + '), %xmm4');
+      Line(ins + '%xmm4, %xmm0');
+    end;
+    if not Down then Line('  addq ' + step);
+    Line('  decl %eax');
+    JumpCC('ne', OneVec);
+    Line(Finish + ':');
   end;
-  if not Down then Line('  addq ' + step);
-  Line('  decl %eax');
-  JumpCC('ne', OneVec);
-  Line(Finish + ':');
   if wide then
   begin
     Line('  vextracti128 $1, %ymm0, %xmm1');
@@ -15578,6 +15743,241 @@ begin
     Line('  vzeroupper');
   end
   else Line('  movq %xmm0, %rax');
+end;
+
+{ Byte generation, substitution or a frequency table. Go's ssacompile/prove.go
+  checks blocked indexes with one range proof. Here the inner index
+  has that proof, and a byte necessarily fits the outer table. Like
+  Rust's unrolled slice loop, amortize the branch across eight bytes.
+  Keep access order even for repeated bins and overlapping storage. }
+function TEmitter.BytePass(S: PStmt; const Ctr: TSym; out Run: TBytePass): Boolean;
+var
+  putSt, update: PStmt;
+  lhs, rhs, item, data, tab: PExpr;
+  base: TSym;
+  td: TTypeDef;
+begin
+  Result := False;
+  if S^.Down or FDebug or FCheckPtr or FFlat or (Length(FVPromo) <> 0) or
+    (Ctr.Typ <> TyInteger) or not PromoCand(Ctr) or (PoolSize < 2) or (FPool0 <> '') then Exit;
+  putSt := S^.Body;
+  Run.Tab := nil;
+  if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 2) then
+  begin
+    update := putSt^.Stmts[0];
+    putSt := putSt^.Stmts[1];
+    if (update = nil) or (update^.Kind <> skAssign) or (update^.Track <> '') or
+      not PlainOrd(update^.Dest, Run.Seed) or (Run.Seed.Reg = '') or
+      (Run.Seed.Typ <> TyInteger) or not PromoCand(Run.Seed) or
+      SamePlace(Run.Seed, Ctr) or (Length(FTryRec) <> 0) then Exit;
+    rhs := update^.E;
+    if (rhs = nil) or (rhs^.Kind <> ekBin) or (rhs^.Bin <> boAdd) or
+      (rhs^.Typ <> TyInteger) or (rhs^.R^.Kind <> ekInt) then Exit;
+    Run.Bias := rhs^.R^.Num;
+    rhs := rhs^.L;
+    if (rhs^.Kind <> ekBin) or (rhs^.Bin <> boMul) or (rhs^.Typ <> TyInteger) or
+      (rhs^.R^.Kind <> ekInt) or (rhs^.L^.Kind <> ekVar) or
+      (rhs^.L^.Typ <> TyInteger) or not SameSym(rhs^.L^.Name, Run.Seed.Name) then Exit;
+    Run.Multiplier := rhs^.R^.Num;
+    if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') or
+      (putSt^.Dest = nil) or (putSt^.Dest^.Typ <> TyByte) then Exit;
+    data := putSt^.Dest;
+    rhs := putSt^.E;
+    if (rhs = nil) or (rhs^.Typ <> TyByte) then Exit;
+    if (rhs^.Kind = ekUn) and (rhs^.Un = uoConv) then rhs := rhs^.L;
+    if (rhs^.Kind <> ekBin) or (rhs^.Bin <> boShr) or (rhs^.R^.Kind <> ekInt) or
+      (rhs^.L^.Kind <> ekVar) or (rhs^.L^.Typ <> TyInteger) or
+      not SameSym(rhs^.L^.Name, Run.Seed.Name) then Exit;
+    Run.Shift := rhs^.R^.Num;
+    if (Run.Shift < 1) or (Run.Shift > 24) then Exit;
+  end
+  else
+  begin
+    if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
+      putSt := putSt^.Stmts[0];
+    if (putSt = nil) or (putSt^.Kind <> skAssign) or (putSt^.Track <> '') then Exit;
+    lhs := putSt^.Dest;
+    rhs := putSt^.E;
+    if (lhs = nil) or (lhs^.Kind <> ekIndex) or (rhs = nil) then Exit;
+    Run.Count := rhs^.Kind = ekBin;
+    if Run.Count then
+    begin
+      if (rhs^.Bin <> boAdd) or (rhs^.Typ <> TyInteger) or (rhs^.R^.Kind <> ekInt) or
+        (rhs^.R^.Num <> 1) or not SameExpr(lhs, rhs^.L) then Exit;
+      item := lhs;
+    end
+    else
+    begin
+      if (rhs^.Kind <> ekIndex) or not SameExpr(lhs, rhs^.R) then Exit;
+      item := rhs;
+    end;
+    Tab := item^.L;
+    if (Tab^.Kind <> ekVar) or not WordBaseOK(Tab, 1) or
+      not TryFindSym(Tab^.Name, base) or (base.Typ <> Tab^.Typ) or
+      base.Boxed or base.InBox or base.ByRef then Exit;
+    td := FTypes[Tab^.Typ];
+    if (td.Kind <> tykArray) or (td.Lo <> 0) or (td.Hi < 255) or
+      (Run.Count and (td.Elem <> TyInteger)) or (not Run.Count and (td.Elem <> TyByte)) then Exit;
+    Run.Tab := Tab;
+    Data := item^.R;
+  end;
+  Run.Data := data;
+  if (Data^.Kind <> ekIndex) or (Data^.R^.Kind <> ekVar) or
+    (Data^.R^.Typ <> TyInteger) or not SameSym(Data^.R^.Name, Ctr.Name) or
+    not SliceProven(Data) or not OrdSimple(Data, 0) or
+    not TryFindSym(Data^.L^.Name, base) or (base.Typ <> Data^.L^.Typ) or
+    base.InBox or base.Boxed or (base.Up <> 0) or base.ByRef then Exit;
+  Result := (FTypes[base.Typ].Elem = TyByte) and
+    ((Data^.Typ = TyByte) or (Data^.Typ = TyInteger));
+end;
+
+{ For x' = a*x + b, the low 32 bits of x at step j are
+  a^j*x + b*(1 + ... + a^(j-1)) modulo 2^32. They contain every
+  requested byte through shift 24. Advance the live seed separately
+  at full width. As in Go ssa/_gen/AMD64.rules (MULLconst) and
+  ARM64.rules (MADD), the product keeps the low bits. Mask before
+  either unsigned pack so saturation never changes a byte. }
+procedure TEmitter.EmitBytePass(const Run: TBytePass; const Ctr: TSym; const Body, Test: string);
+var
+  cursor, base, top, addr, seed, shift, tab: string;
+  k: LongInt;
+  a, b: Int64;
+  t: TAffineTable;
+  generate, wide: Boolean;
+begin
+  EmitLoc(Run.Data^.PosLine);
+  EmitWordBase(Run.Data, 0);
+  generate := Run.Tab = nil;
+  wide := generate and not FArm and HasFeat(CpuFeatBit('avx2', False));
+  cursor := OrdPool(0);
+  base := OrdPool(1);
+  if generate then
+  begin
+    seed := Run.Seed.Reg;
+    shift := IntToStr(Run.Shift);
+  end
+  else EmitWordBase(Run.Tab, 1);
+  top := Lab;
+  if FArm then
+  begin
+    Line('  sub x1, ' + FChunkReg + ', ' + Ctr.Reg);
+    Line('  add x1, x1, #1');
+    Line('  lsr x1, x1, #3');
+    Line('  cbz x1, ' + Body);
+    if generate then
+    begin
+      Imm('x4', Run.Multiplier);
+      Imm('x5', Run.Bias);
+    end;
+    AlignLoop;
+    Line(top + ':');
+    for k := 0 to 7 do
+    begin
+      addr := '[' + cursor + ', #' + IntToStr(k) + ']';
+      if generate then
+      begin
+        Line('  madd ' + seed + ', ' + seed + ', x4, x5');
+        Line('  lsr x2, ' + seed + ', #' + shift);
+        Line('  strb w2, ' + addr);
+        Continue;
+      end;
+      Line('  ldrb w2, ' + addr);
+      if Run.Count then
+      begin
+        Line('  ldr x3, [' + base + ', x2, lsl #3]');
+        Line('  add x3, x3, #1');
+        Line('  str x3, [' + base + ', x2, lsl #3]');
+      end
+      else
+      begin
+        Line('  ldrb w2, [' + base + ', x2]');
+        Line('  strb w2, ' + addr);
+      end;
+    end;
+    Line('  add ' + cursor + ', ' + cursor + ', #8');
+    Line('  add ' + Ctr.Reg + ', ' + Ctr.Reg + ', #8');
+    Line('  subs x1, x1, #1');
+    JumpCC('ne', top);
+    Line('  sub ' + Ctr.Reg + ', ' + Ctr.Reg + ', #1');
+  end
+  else
+  begin
+    Line('  movq %' + FChunkReg + ', %rcx');
+    Line('  subq %' + Ctr.Reg + ', %rcx');
+    Line('  incq %rcx');
+    Line('  shrq $3, %rcx');
+    JumpCC('eq', Body);
+    if generate then
+    begin
+      t.Multiplier := Run.Multiplier;
+      t.Mask := -1;  { full-width recurrence, distinct from masked fills }
+      a := 1;
+      b := 0;
+      for k := 0 to 7 do
+      begin
+        a := a * Run.Multiplier;
+        b := b * Run.Multiplier + Run.Bias;
+        t.Factor[k] := a and $ffffffff;
+        t.Offset[k] := b and $ffffffff;
+        t.Factor[k + 8] := 0;
+        t.Offset[k + 8] := 0;
+      end;
+      LoadImmR(base, a);
+      LoadImmR('rdx', b);
+      if wide then
+      begin
+        tab := AffineConstants(t);
+        Line('  vmovdqu ' + VecConst(32, 255) + '(%rip), %ymm3');
+      end;
+    end;
+    AlignLoop;
+    Line(top + ':');
+    if wide then
+    begin
+      Line('  vmovd ' + UInt32Reg(seed) + ', %xmm0');
+      Line('  vpbroadcastd %xmm0, %ymm0');
+      Line('  vpmulld ' + tab + '0(%rip), %ymm0, %ymm0');
+      Line('  vpaddd ' + tab + '64(%rip), %ymm0, %ymm0');
+      Line('  vpsrld $' + shift + ', %ymm0, %ymm0');
+      Line('  vpand %ymm3, %ymm0, %ymm0');
+      Line('  vextracti128 $1, %ymm0, %xmm1');
+      Line('  vpackusdw %xmm1, %xmm0, %xmm0');
+      Line('  vpackuswb %xmm0, %xmm0, %xmm0');
+      Line('  vmovq %xmm0, (%' + cursor + ')');
+    end
+    else for k := 0 to 7 do
+    begin
+      addr := IntToStr(k) + '(%' + cursor + ')';
+      if generate then
+      begin
+        Line('  imull $' + IntToStr(t.Factor[k]) + ', ' + UInt32Reg(seed) + ', %eax');
+        Line('  addl $' + IntToStr(t.Offset[k]) + ', %eax');
+        Line('  shrl $' + shift + ', %eax');
+        Line('  movb %al, ' + addr);
+        Continue;
+      end;
+      Line('  movzbl ' + addr + ', %eax');
+      if Run.Count then
+        Line('  incq (%' + base + ',%rax,8)')
+      else
+      begin
+        Line('  movzbl (%' + base + ',%rax), %eax');
+        Line('  movb %al, ' + addr);
+      end;
+    end;
+    if generate then
+    begin
+      Line('  imulq %' + base + ', %' + seed);
+      Line('  addq %rdx, %' + seed);
+    end;
+    Line('  addq $8, %' + cursor);
+    Line('  addq $8, %' + Ctr.Reg);
+    Line('  decq %rcx');
+    JumpCC('ne', top);
+    if wide then Line('  vzeroupper');
+    Line('  decq %' + Ctr.Reg);
+  end;
+  JumpCC('', Test);
 end;
 
 { P851. An ordered fold over unsigned bytes. Use the same index proof
@@ -16363,6 +16763,179 @@ begin
   FMapOn := True;
 end;
 
+{ A private counted loop that only appends a word derived from its
+  counter. Go cmd/compile/internal/ssagen/ssa.go, append(inplace),
+  omits the pointer barrier while the backing store stays put. Like
+  Rust alloc/vec/mod.rs push_mut, keep length in a register until a
+  growth or exit. Each element still has its own capacity test.
+
+  Enter after a normal append. Only when the new length equals the
+  number of completed iterations did we start empty. An empty view
+  has zero capacity, so the first append bought a private block too.
+  Neither name can escape or be accessed by another routine. No call
+  sees a deferred length or frontier. A full span can then grow at the
+  heap cursor. If it cannot, the ordinary assignment handles the next
+  element, including the barrier for any replacement data pointer. }
+procedure TEmitter.AppendWordTail(S: PStmt; const Ctr: TSym; const Done: string);
+var
+  putSt: PStmt;
+  dst, app, arg: PExpr;
+  a: TSym;
+  i: SizeInt;
+  factor, bias: Int64;
+  more, full, save, step, reg: string;
+begin
+  if FDebug or FCheckPtr or FIsUnit or not FAsyncOK or S^.Down or
+    not FPromoOn or (Length(FVPromo) <> 0) or (Ctr.Reg = '') or
+    (S^.E = nil) or (S^.E2 = nil) or
+    (Ctr.Typ <> TyInteger) or not PromoCand(Ctr) or
+    (S^.E^.Kind <> ekInt) or (S^.E2^.Kind <> ekInt) or
+    not Fits32(S^.E^.Num) or not Fits32(S^.E2^.Num) or
+    (S^.E^.Num >= S^.E2^.Num) then Exit;
+  { The call island may have reloaded volatile registers for the
+    surrounding region. Do not borrow them while they are live. }
+  for i := 0 to High(FPromo) do
+    if not FPromo[i].Keep then Exit;
+  reg := Ctr.Reg;
+  putSt := S^.Body;
+  if (putSt <> nil) and (putSt^.Kind = skBlock) and (Length(putSt^.Stmts) = 1) then
+    putSt := putSt^.Stmts[0];
+  if (putSt = nil) or (putSt^.Kind <> skAssign) then Exit;
+  dst := putSt^.Dest;
+  app := putSt^.E;
+  if (dst = nil) or (dst^.Kind <> ekVar) or not IsDyn(dst^.Typ) or
+    (FTypes[dst^.Typ].Elem <> TyInteger) or not TryFindSym(dst^.Name, a) or
+    (a.Typ <> dst^.Typ) or a.ByRef or a.InBox or a.Boxed or (a.Up <> 0) or
+    AddrTakenSym(a) or (a.Reg <> '') or
+    (a.Global and (not FInMain or ExtGlobal(a.Name) or not GlobalOwnedByMain(a.Name))) or
+    (not a.Global and (InNames(FNestNames, ToLower(a.Name)) or
+      (FHasRes and (a.Off = FResOff)))) then Exit;
+  if (app = nil) or (app^.Kind <> ekCall) or (app^.Name <> 'rt_append') or
+    (app^.Typ <> a.Typ) or (Length(app^.Args) <> 3) or
+    (app^.Args[0]^.Kind <> ekVar) or not SameSym(app^.Args[0]^.Name, a.Name) then Exit;
+  arg := app^.Args[2];
+  factor := 1;
+  if (arg^.Kind = ekBin) and (arg^.Bin = boMul) and (arg^.Typ = TyInteger) and
+    (arg^.R^.Kind = ekInt) and Fits32(arg^.R^.Num) then
+  begin
+    factor := arg^.R^.Num;
+    arg := arg^.L;
+  end;
+  if (arg^.Kind <> ekVar) or (arg^.Typ <> TyInteger) or not SameSym(arg^.Name, Ctr.Name) then Exit;
+  bias := S^.E^.Num - 1;
+  if not Fits32(bias) then Exit;
+  full := Lab;
+  more := Lab;
+  save := Lab;
+  step := Lab;
+  EmitAddr(dst);
+  if FArm then
+  begin
+    Line('  mov x9, x0');
+    Line('  ldr x2, [x9, #8]');
+    Imm('x3', bias);
+    Line('  add x3, x2, x3');
+    Line('  cmp x3, ' + reg);
+    JumpCC('ne', Done);
+    Imm('x6', S^.E2^.Num);
+    Line('  cmp ' + reg + ', x6');
+    JumpCC('eq', Done);
+    Line('  ldr x1, [x9]');
+    Line('  ldr x3, [x9, #16]');
+    Imm('x5', factor);
+    Line('  mul x4, ' + reg + ', x5');
+    Line('  cmp x2, x3');
+    JumpCC('lo', more);
+    Line(full + ':');
+    LeaS('rt_heapstate', 'x0');
+    LeaS('p_f.7_pasheap16_pasheapgrowwords', 'x17');
+    Line('  bl rt_gocallm');
+    Line('  cbz x0, ' + Done);
+    Line('  mov x3, x0');
+    Line('  str x3, [x9, #16]');
+    Line(more + ':');
+    AlignLoop;
+    Line(step + ':');
+    AccStep(S, reg);
+    Line('  add x4, x4, x5');
+    Line('  str x4, [x1, x2, lsl #3]');
+    Line('  add x2, x2, #1');
+    Line('  cmp ' + reg + ', x6');
+    JumpCC('eq', save);
+    Line('  cmp x2, x3');
+    JumpCC('lo', step);
+    Line('  str x2, [x1, x3, lsl #3]');
+    Line('  str x2, [x9, #8]');
+    JumpCC('', full);
+    Line(save + ':');
+    Line('  str x2, [x1, x3, lsl #3]');
+    Line('  str x2, [x9, #8]');
+  end
+  else
+  begin
+    Line('  movq %rax, %r10');
+    Line('  movq 8(%r10), %rdx');
+    Line('  leaq ' + IntToStr(bias) + '(%rdx), %rcx');
+    Line('  cmpq %rcx, %' + reg);
+    JumpCC('ne', Done);
+    ForCmp(S, Ctr);
+    JumpCC('eq', Done);
+    Line('  movq (%r10), %rsi');
+    Line('  movq 16(%r10), %rcx');
+    Line('  imulq $' + IntToStr(factor) + ', %' + reg + ', %r8');
+    Line('  cmpq %rcx, %rdx');
+    JumpCC('lo', more);
+    Line(full + ':');
+    Line('  leaq rt_heapstate(%rip), %rdi');
+    Line('  leaq p_f.7_pasheap16_pasheapgrowwords(%rip), %rax');
+    Line('  call rt_gocallm');
+    Line('  testq %rax, %rax');
+    JumpCC('eq', Done);
+    Line('  movq %rax, %rcx');
+    Line('  movq %rcx, 16(%r10)');
+    Line(more + ':');
+    AlignLoop;
+    Line(step + ':');
+    AccStep(S, reg);
+    Line('  addq $' + IntToStr(factor) + ', %r8');
+    Line('  movq %r8, (%rsi,%rdx,8)');
+    Line('  incq %rdx');
+    ForCmp(S, Ctr);
+    JumpCC('eq', save);
+    Line('  cmpq %rcx, %rdx');
+    JumpCC('lo', step);
+    Line('  movq %rdx, (%rsi,%rcx,8)');
+    Line('  movq %rdx, 8(%r10)');
+    JumpCC('', full);
+    Line(save + ':');
+    Line('  movq %rdx, (%rsi,%rcx,8)');
+    Line('  movq %rdx, 8(%r10)');
+  end;
+end;
+
+{ Two calls per back edge (AMD 56665, section 2.8.1.5). Keep each
+  call out of line, with its own return PC and map. As in Go's
+  looprotate.go, test after the body. With the counter in a register
+  and a saved Pascal limit, skip the first copy on an odd trip count
+  by testing the low bits of the inclusive endpoints. Either direction
+  then stops exactly at the limit, even at the ends of the word. }
+function TEmitter.PairCalls(S: PStmt; const Ctr: TSym): Boolean;
+var
+  b: PStmt;
+begin
+  Result := False;
+  if FDebug or FCheckPtr or FFlat or (not FAsyncOK) or not FPromoOn or
+    (Ctr.Reg = '') or (Ctr.Typ <> TyInteger) or (S^.Body = nil) or
+    (Length(FTryRec) <> 0) or not LimitPlain(S^.E2) or
+    ((S^.E2^.Kind <> ekInt) and (Copy(S^.E2^.Name, 1, 7) <> 'for.lim')) or
+    WritesVar(S^.Body, S^.Name) then Exit;
+  b := S^.Body;
+  if (b^.Kind = skBlock) and (Length(b^.Stmts) = 1) then b := b^.Stmts[0];
+  if b = nil then Exit;
+  Result := (b^.Kind = skCall) and (Copy(b^.Name, 1, 4) = 'p_f.') and
+    (b^.E = nil) and (b^.E2 = nil) and (Length(b^.Args) = 0);
+end;
+
 { for S: the counter is compared with the limit before it steps, so it
   stops on the limit and never passes it: a loop up to High(Integer)
   ends, and the counter holds the limit after a loop that ran to its
@@ -16376,11 +16949,12 @@ var
   elem: PExpr;
   top, head, body, test, brk, ftop, fbody, ftest, fillx, oldfill, oldctr: string;
   bound: string;
-  strip, fact, ordered, affine, walking, packedFold, grouped: Boolean;
+  paired, strip, fact, ordered, affine, walking, packedFold, grouped: Boolean;
   foldOp: TBinOp;
   foldShift: LongInt;
   foldFactor: Int64;
-  bytes: Boolean;
+  bytes, byteRunOn: Boolean;
+  pass: TBytePass;
   walk: TPointerRun;
   recurrence: TAffineFill;
   proofs: array of TProof;
@@ -16430,6 +17004,7 @@ begin
   EmitExpr(S^.E);
   ForEnter(S, brk);
   vs := FindSym(S^.Name);
+  if FStrFill <> '' then PeriodicFill(S, fille, vs);
   { P289: limits that are constants bound the counter in the body, when
     nothing but the loop can write it: a local of this routine whose
     address nothing takes (a var argument takes it), which the body
@@ -16475,12 +17050,13 @@ begin
     bytes := (not packedFold) and ByteFold(S, vs, elem, sum, foldOp, foldFactor);
     ordered := (not packedFold) and (not bytes) and OrderedSum(S, vs, elem, sum);
     affine := AffineFill(S, vs, recurrence, False);
+    byteRunOn := BytePass(S, vs, pass);
     FProvOn := False;
     proofs := FProv;
     FProv := nil;
     FProvCtr := '';
     walking := (Length(proofs) = 0) and PointerRun(S, vs, walk);
-    grouped := packedFold or bytes or ordered or affine;
+    grouped := packedFold or bytes or ordered or affine or byteRunOn;
     strip := (not FAsyncOK) or (Length(proofs) <> 0) or grouped or walking;
     if not strip then
     begin
@@ -16502,6 +17078,22 @@ begin
   end
   else if FArm and (vs.Reg <> '') and PlainOrd(S^.E2, limit) then
     bound := limit.Reg;
+  paired := (not strip) and PairCalls(S, vs);
+  if paired then
+  begin
+    EmitExpr(S^.E2);
+    if FArm then
+    begin
+      Line('  eor x0, x0, ' + vs.Reg);
+      Line('  tbz w0, #0, ' + body);
+    end
+    else
+    begin
+      Line('  xorq %' + vs.Reg + ', %rax');
+      Line('  testb $1, %al');
+      Line('  jz ' + body);
+    end;
+  end;
   JumpCC('', head);
   AlignLoop;
   Line(top + ':');
@@ -16549,6 +17141,7 @@ begin
       if packedFold and (foldShift <> 0) then EmitShiftXor(elem, sum, vs, foldShift, body, test)
       else if packedFold then EmitArrayReduction(elem, sum, vs, foldOp, S^.Down, body, test)
       else if bytes then EmitByteFold(elem, sum, vs, foldOp, foldFactor, body, test)
+      else if byteRunOn then EmitBytePass(pass, vs, body, test)
       else if affine then EmitAffineFill(recurrence, vs, body, test)
       else EmitOrderedSum(elem, sum, vs, body, test);
       FProvOn := False;
@@ -16590,7 +17183,14 @@ begin
   begin
     Line(head + ':');
     EmitStackCheck(head, '16');
+    if paired then
+    begin
+      EmitStmt(S^.Body);
+      ForStep(S, vs);
+      Line(body + ':');
+    end;
     EmitStmt(S^.Body);
+    if bound = '' then AppendWordTail(S, vs, test);
     Line(test + ':');
     if bound <> '' then
       ForBackEdge(S, vs.Reg, bound, top)
@@ -21205,7 +21805,17 @@ begin
       place's address as a variable is }
     isf := RegLeaf(S^.E, fop, ft) and (TSize(ft) = 8);
     if not isf then
-      Exit;
+    begin
+      { An ordinary integer variable has a fixed frame or global
+        address. Evaluate the step first, then use its result directly
+        in the read-modify-write, even when the step called a routine. }
+      if FArm or (ty <> TyInteger) or not WordVar(S^.Dest, sy) or
+        (sy.Typ <> ty) or sy.Boxed or sy.InBox or (sy.Reg <> '') then Exit;
+      EmitExpr(S^.E);
+      if S^.Kind = skInc then Line('  addq %rax, ' + MemA(sy))
+      else Line('  subq %rax, ' + MemA(sy));
+      Exit(True);
+    end;
   end;
   if not (RegLeaf(S^.Dest, op, lt) and (lt = ty)) then
   begin
@@ -26288,6 +26898,7 @@ var
   b: PExpr;
   reg: string;
   vec, vz: Boolean;
+  inputs, outputs: LongInt;
 begin
   saved := nil;
   ins := nil;
@@ -26304,6 +26915,15 @@ begin
     AsmAdd(saved, 'r15');
   for i := 0 to High(saved) do
     PushK(saved[i], 2);
+  { A single scalar input or output has no other binding on its
+    side to protect. Keep it in a register across the boundary. }
+  inputs := 0;
+  outputs := 0;
+  for i := 0 to High(S^.Args) do
+  begin
+    if (S^.Args[i]^.Num and 1) <> 0 then Inc(inputs);
+    if (S^.Args[i]^.Num and 2) <> 0 then Inc(outputs);
+  end;
   { the in values: those of integer registers pushed first, so the
     vector ones come off first, through rax, before rax takes its own }
   for pass := 0 to 1 do
@@ -26315,6 +26935,12 @@ begin
       vec := (Copy(b^.Txt, 1, 3) = 'xmm') or (Copy(b^.Txt, 1, 3) = 'ymm');
       if vec <> (pass = 1) then
         Continue;
+      if (inputs = 1) and not vec and WordInt(b^.Args[0]^.Typ) then
+      begin
+        EmitExpr(b^.Args[0]);
+        if b^.Txt <> 'rax' then Line('  movq %rax, %' + b^.Txt);
+        Continue;
+      end;
       if IsBlob(b^.Args[0]^.Typ) then
       begin
         EmitArgVal(b^.Args[0]);
@@ -26362,7 +26988,9 @@ begin
       reg := b^.Txt;
       vec := (Copy(reg, 1, 3) = 'xmm') or (Copy(reg, 1, 3) = 'ymm');
       if (pass = 0) and not vec then
-        PushK(reg, 2)
+      begin
+        if (outputs <> 1) or (reg <> 'rax') then PushK(reg, 2);
+      end
       else if (pass = 1) and vec and ((b^.Args[0]^.Typ = TyReal) or (b^.Args[0]^.Typ = TySingle)) then
       begin
         if b^.Args[0]^.Typ = TySingle then
@@ -26391,7 +27019,7 @@ begin
     Line('  vzeroupper');
   for k := High(outs) downto 0 do
   begin
-    Line('  popq %rax');
+    if (outputs <> 1) or (S^.Args[outs[k]]^.Txt <> 'rax') then Line('  popq %rax');
     StoreTo(S^.Args[outs[k]]^.Args[0]);
   end;
   for i := High(saved) downto 0 do
@@ -39864,6 +40492,75 @@ end;
   values live across a call in registers or spill slots
   (cmd/compile/internal/ssa/regalloc.go). }
 
+{ A masked static array index whose entire range fits. Like the
+  shifts selected in Go's AMD64.rules, scale by the element width
+  and a power of two in one instruction. Only the argument register
+  and the usual scratch are written. A checked index still takes its
+  original place among the expressions that can fault. }
+function TEmitter.MaskedArg(E: PExpr; const R: string; Put: Boolean): Boolean;
+var
+  a, idx: PExpr;
+  arr, v: TSym;
+  td: TTypeDef;
+  scale, mask: Int64;
+  shift: LongInt;
+begin
+  Result := False;
+  if (E = nil) or (E^.Kind <> ekAddr) or (E^.L = nil) then Exit;
+  a := E^.L;
+  while (a^.Kind = ekIndex) and (a^.L <> nil) and (a^.R <> nil) and
+    (a^.R^.Kind = ekInt) and (TKind(a^.L^.Typ) = tykArray) and
+    not IsDyn(a^.L^.Typ) and (a^.R^.Num = FTypes[a^.L^.Typ].Lo) and
+    (FTypes[a^.L^.Typ].Hi >= a^.R^.Num) do a := a^.L;
+  if (a^.Kind <> ekIndex) or (a^.L = nil) or (a^.L^.Kind <> ekVar) or
+    (TKind(a^.L^.Typ) <> tykArray) or IsDyn(a^.L^.Typ) or
+    not TryFindSym(a^.L^.Name, arr) or (arr.Typ <> a^.L^.Typ) or
+    arr.ByRef or arr.Boxed or (arr.Up <> 0) or (arr.Reg <> '') then Exit;
+  td := FTypes[arr.Typ];
+  if (td.Lo <> 0) or (td.Hi < 0) or (a^.R = nil) then Exit;
+  idx := a^.R;
+  scale := 1;
+  if (idx^.Kind = ekBin) and (idx^.Bin = boMul) and (idx^.Typ = TyInteger) then
+  begin
+    if idx^.L^.Kind = ekInt then
+    begin
+      scale := idx^.L^.Num;
+      idx := idx^.R;
+    end
+    else if idx^.R^.Kind = ekInt then
+    begin
+      scale := idx^.R^.Num;
+      idx := idx^.L;
+    end;
+  end;
+  if (scale <= 0) or not Fits32(scale) or (idx^.Kind <> ekBin) or
+    (idx^.Bin <> boAnd) or (idx^.Typ <> TyInteger) or
+    (idx^.R^.Kind <> ekInt) or (idx^.L^.Kind <> ekVar) or
+    (idx^.L^.Typ <> TyInteger) or not PlainOrd(idx^.L, v) or v.Boxed or
+    (v.Typ <> TyInteger) then Exit;
+  mask := idx^.R^.Num;
+  if (mask <= 0) or not Fits32(mask) or (mask * scale > td.Hi) or
+    (FArm and not ArmLogImm(mask)) then Exit;
+  shift := Pow2Log(scale * TSize(td.Elem));
+  if (shift < 0) or (shift > 31) then Exit;
+  Result := True;
+  if not Put then Exit;
+  LoadWordVar(v, R);
+  if FArm then
+  begin
+    Line('  and ' + R + ', ' + R + ', #' + IntToStr(mask));
+    FixedTo(arr, 0, 'x17');
+    Line('  add ' + R + ', x17, ' + R + ', lsl #' + IntToStr(shift));
+  end
+  else
+  begin
+    Line('  andq $' + IntToStr(mask) + ', %' + R);
+    if shift > 0 then Line('  shlq $' + IntToStr(shift) + ', %' + R);
+    FixedTo(arr, 0, 'rax');
+    Line('  addq %rax, %' + R);
+  end;
+end;
+
 { E goes straight to an argument's register whatever holds it: a
   constant, a word variable of the routine's own or a global, in a
   register or at home, the address of a variable. }
@@ -39891,8 +40588,8 @@ begin
           (k <> tykRecord);
       end;
     ekAddr:
-      Result := (E^.L <> nil) and (E^.L^.Kind = ekVar) and TryFindSym(E^.L^.Name, sy) and
-        (sy.Up = 0) and (not sy.Boxed) and (sy.Name <> '');
+      Result := MaskedArg(E, '', False) or ((E^.L <> nil) and (E^.L^.Kind = ekVar) and TryFindSym(E^.L^.Name, sy) and
+        (sy.Up = 0) and (not sy.Boxed) and (sy.Name <> ''));
   end;
 end;
 
@@ -40018,7 +40715,7 @@ begin
         ar := ArgR(LongInt(i))
       else
         ar := ArgReg(LongInt(i));
-      if not MoveLeaf(args[i], ar, True, r) then
+      if not MaskedArg(args[i], ar, True) and not MoveLeaf(args[i], ar, True, r) then
         Refuse(ToolFormat('a call alone in a region: an argument of %1 is no leaf', [nm]));
     end;
   CallEntry(nm);
@@ -46582,6 +47279,203 @@ begin
     end;
 end;
 
+{ Keep a call-free vector reduction in registers, as in Go obj6.go's
+  frame-free leaves. Require complete definitions on every path. In
+  particular, the stores after the loop may only read locals already
+  initialized before the first iteration. The ordinary vector emitter
+  still selects every load, multiply-add and store. }
+function TEmitter.VectorLeaf(const Pr: TProc): Boolean;
+const
+  dw: array[0..5] of LongInt = (5, 4, 1, 2, 8, 9);
+var
+  stmts: TStmtArray;
+  loop, limit, st: PStmt;
+  i, j, last, atLoop, suffix, vectors, count: SizeInt;
+  init, live: TStrArray;
+  top, peel, done, finish, lengthReg: string;
+
+  function Param(E: PExpr): Boolean;
+  var k: SizeInt;
+  begin
+    Result := False;
+    if (E = nil) or (E^.Kind <> ekVar) then Exit;
+    for k := 0 to last - 1 do
+      if SameSym(Pr.Params[k].Name, E^.Name) and (Pr.Params[k].Typ = E^.Typ) then Exit(True);
+  end;
+
+  function Memory(E: PExpr): Boolean;
+  begin
+    Result := (E <> nil) and (E^.Kind = ekIndex) and Param(E^.L) and
+      (E^.Typ = FTypes[E^.L^.Typ].Elem) and (E^.R <> nil) and
+      (E^.R^.Kind = ekInt) and (E^.R^.Num >= 0) and (E^.R^.Num < 4096);
+  end;
+
+  function Local(E: PExpr): Boolean;
+  var k: SizeInt;
+  begin
+    Result := False;
+    if (E = nil) or (E^.Kind <> ekVar) or (E^.Typ <> TyV256) then Exit;
+    for k := 0 to High(Pr.Locals) do
+      if (Pr.Locals[k].Typ = TyV256) and SameSym(Pr.Locals[k].Name, E^.Name) then Exit(True);
+  end;
+
+  function Ready(E: PExpr): Boolean;
+  begin
+    Result := Local(E) and InNames(live, NormName(E^.Name));
+  end;
+
+  function Accept(S: PStmt; Inside, Output: Boolean): Boolean;
+  var e, a: PExpr;
+  begin
+    Result := False;
+    if (S = nil) or (S^.Track <> '') or (S^.Dest = nil) or (S^.E = nil) then Exit;
+    e := S^.E;
+    if Inside and (S^.Kind = skInc) then
+      Exit(Param(S^.Dest) and (e^.Kind = ekInt) and Fits32(e^.Num));
+    if (S^.Kind <> skAssign) or (e^.Typ <> TyV256) or (S^.Dest^.Typ <> TyV256) or
+      not VecPureRoot(e) or not VecDestPure(S^.Dest) then Exit;
+    if Output then Exit(Memory(S^.Dest) and Ready(e));
+    if not Local(S^.Dest) then Exit;
+    if VecOp(e) then
+    begin
+      if (e^.Name = 'rt_vfmaf32') or (e^.Name = 'rt_vfmaf64') then
+      begin
+        if not Inside or not Ready(e^.Args[0]) or not Ready(e^.Args[1]) or
+          not Ready(e^.Args[2]) or not SameSym(e^.Args[2]^.Name, S^.Dest^.Name) then Exit;
+        Inc(count);
+      end
+      else if (e^.Name = 'rt_vsplatf32') or (e^.Name = 'rt_vsplatf64') then
+      begin
+        a := e^.Args[0];
+        if not (((a^.Kind = ekInt) or (a^.Kind = ekReal)) and (a^.Num = 0)) and
+          not (Memory(a) and (TKind(a^.Typ) = tykReal)) then Exit;
+      end
+      else Exit;
+    end
+    else if not Ready(e) and not Memory(e) then Exit;
+    AddName(live, NormName(S^.Dest^.Name));
+    Result := True;
+  end;
+
+  procedure One;
+  var k: SizeInt;
+  begin
+    for k := 0 to High(loop^.Body^.Stmts) do EmitStmt(loop^.Body^.Stmts[k]);
+  end;
+
+begin
+  Result := False;
+  last := High(Pr.Params);
+  if FArm or FDebug or FCheckPtr or (not FAsyncOK) or not HasFeat(13) or not HasFeat(9) or
+    (last < 1) or (last > 5) or (Pr.Nest <> 0) or Pr.IsFunc or Pr.IsCtor or
+    Pr.RecCtor or HasSelf(Pr) or Pr.Boxing or (Length(Pr.Shared) <> 0) or
+    (Length(Pr.Pins) <> 0) or (Pr.Body = nil) or (Pr.Body^.Kind <> skBlock) or
+    (Pr.Params[last].Typ <> TyInteger) or Pr.Params[last].ByRef then Exit;
+  for i := 0 to last - 1 do
+    if Pr.Params[i].ByRef or (TKind(Pr.Params[i].Typ) <> tykPointer) then Exit;
+  vectors := 0;
+  for i := 0 to High(Pr.Locals) do
+  begin
+    if Pr.Locals[i].Init <> '' then Exit;
+    if Pr.Locals[i].Typ = TyV256 then Inc(vectors)
+    else if Pr.Locals[i].Typ <> TyInteger then Exit;
+  end;
+  if (vectors < 1) or (vectors > 11) or (Length(Pr.Locals) <> vectors + 2) or
+    HasChildren(Pr) then Exit;
+  stmts := Pr.Body^.Stmts;
+  atLoop := 0;
+  live := nil;
+  count := 0;
+  while (atLoop < Length(stmts)) and Accept(stmts[atLoop], False, False) do Inc(atLoop);
+  if atLoop >= High(stmts) then Exit;
+  st := stmts[atLoop];
+  if st = nil then Exit;
+  if (st^.Kind = skBlock) and (Length(st^.Stmts) = 2) then
+  begin
+    limit := st^.Stmts[0];
+    loop := st^.Stmts[1];
+    suffix := atLoop + 1;
+  end
+  else
+  begin
+    limit := st;
+    loop := stmts[atLoop + 1];
+    suffix := atLoop + 2;
+  end;
+  if (limit = nil) or (limit^.Kind <> skAssign) or (limit^.Track <> '') or
+    (limit^.Dest = nil) or (limit^.Dest^.Kind <> ekVar) or
+    (Copy(limit^.Dest^.Name, 1, 7) <> 'for.lim') or (limit^.E = nil) or
+    (limit^.E^.Kind <> ekBin) or (limit^.E^.Typ <> TyInteger) or
+    (limit^.E^.Bin <> boSub) or (limit^.E^.L^.Kind <> ekVar) or not SameSym(limit^.E^.L^.Name, Pr.Params[last].Name) or
+    (limit^.E^.R^.Kind <> ekInt) or (limit^.E^.R^.Num <> 1) or
+    (loop = nil) or (loop^.Kind <> skFor) or loop^.Down or (loop^.E = nil) or
+    (loop^.E^.Kind <> ekInt) or (loop^.E^.Num <> 0) or (loop^.E2 = nil) or
+    (loop^.E2^.Kind <> ekVar) or not SameSym(loop^.E2^.Name, limit^.Dest^.Name) or
+    (loop^.Body = nil) or (loop^.Body^.Kind <> skBlock) or
+    (Length(loop^.Body^.Stmts) > 24) or (suffix > High(stmts)) then Exit;
+  for i := 0 to High(Pr.Locals) do
+    if (Pr.Locals[i].Typ = TyInteger) and not SameSym(Pr.Locals[i].Name, loop^.Name) and
+      not SameSym(Pr.Locals[i].Name, limit^.Dest^.Name) then Exit;
+  init := Copy(live, 0, Length(live));
+  for i := 0 to High(loop^.Body^.Stmts) do
+    if not Accept(loop^.Body^.Stmts[i], True, False) then Exit;
+  if count = 0 then Exit;
+  live := init;
+  for i := suffix to High(stmts) do
+    if not Accept(stmts[i], False, True) then Exit;
+  VecChoose(stmts, 0, High(stmts));
+  if Length(FVPromo) = vectors then
+  begin
+    finish := Lab;
+    top := Lab;
+    peel := Lab;
+    done := Lab;
+    Line('  .cfi_startproc');
+    for j := 0 to last do LeafReg(Pr.Params[j].Name, ArgReg(j), dw[j], Pr.Sym, finish);
+    FPromoOn := True;
+    FVecCopy := 1;
+    for i := 0 to atLoop - 1 do EmitStmt(stmts[i]);
+    { Test the actual wrapped inclusive limit. A count of Low(Integer)
+      has a limit of High(Integer), with 2^63 iterations. }
+    EmitLoc(loop^.Line);
+    lengthReg := '%' + ArgReg(last);
+    Line('  leaq -1(' + lengthReg + '), %rax');
+    Line('  testq %rax, %rax');
+    Line('  js ' + done);
+    Line('  movq ' + lengthReg + ', %r10');
+    Line('  movq %r10, %r11');
+    Line('  andq $7, %r11');
+    Line('  jz ' + top);
+    Line('  subq %r11, %r10');
+    Line(peel + ':');
+    One;
+    Line('  subq $1, %r11');
+    Line('  jne ' + peel);
+    Line('  testq %r10, %r10');
+    Line('  jz ' + done);
+    AlignLoop;
+    Line(top + ':');
+    { LLVM unrolls the reduction in Rust to shorten its back edge.
+      Eight copies kept the FP units busy on Zen 3. Each copy stays
+      in source order, including pointer advances and any fault. }
+    for i := 1 to 8 do One;
+    Line('  subq $8, %r10');
+    Line('  jne ' + top);
+    Line(done + ':');
+    for i := suffix to High(stmts) do EmitStmt(stmts[i]);
+    Line('  vzeroupper');
+    Line('  ret');
+    Line(finish + ':');
+    Line('  .cfi_endproc');
+    FVecCopy := 0;
+    FPromoOn := False;
+    Result := True;
+  end;
+  FVPromo := nil;
+  FVecTop := 0;
+  FVecNeed := 0;
+end;
+
 { One complete group, no back edge. The only observable effect must be
   the four stores. The incoming seed is private and the counter dies here.
   Match both a literal limit and HoistLimit's temporary for High(array).
@@ -49103,7 +49997,7 @@ var
   savedTD: array of LongInt;
   savedTR: array of Boolean;
   loc0, loc1: SizeInt;
-  leaf, flat, shortFill, compact: Boolean;
+  leaf, flat, shortFill, registerLoop, compact: Boolean;
   step: TRecursiveStep;
   recurrence: TAffineFill;
   lst, tail: PStmt;
@@ -49395,7 +50289,10 @@ begin
   FAsyncFrom := '';
   { a routine that calls nothing, every variable in a register and no
     frame (P296) }
-  flat := shortFill or ((not compact) and (tail = nil) and (not sysw) and (not leaf) and FlatProc(Pr) and EmitFlat(Pr));
+  registerLoop := (not shortFill) and (not compact) and (tail = nil) and
+    (not sysw) and (not leaf) and VectorLeaf(Pr);
+  flat := shortFill or registerLoop or ((not compact) and (tail = nil) and
+    (not sysw) and (not leaf) and FlatProc(Pr) and EmitFlat(Pr));
   if (not sysw) and (not leaf) and (not flat) and not compact and (tail = nil) then
     EmitStackCheck(Pr.Sym, FFrameSym);
   ck1 := FLen;
@@ -49698,9 +50595,10 @@ begin
     routine nested two deep reaches its grandparent's variables through
     two links (1.0.134; it said unknown identifier) }
   for i := 0 to High(FSym) do
-    if not FSym[i].Global and (not compact or SameSym(FSym[i].Name, Pr.Params[0].Name)) then
+    if not FSym[i].Global and (not registerLoop or (FSym[i].Reg <> '')) and
+      (not compact or SameSym(FSym[i].Name, Pr.Params[0].Name)) then
     begin
-      FSym[i].RegOnly := compact;
+      FSym[i].RegOnly := compact or registerLoop;
       n := Length(FOwnSyms[own]);
       SetLength(FOwnSyms[own], n + 1);
       FOwnSyms[own][n] := FSym[i];
@@ -55779,40 +56677,60 @@ begin
   Line('  ret');
 end;
 
-procedure TEmitter.EmitRotStepX86(Width, Count: LongInt; const Index, StoreOp: string);
+procedure TEmitter.EmitRotStepX86(Width, Count: LongInt; Part: TRotPart);
 var
-  i: LongInt;
-  load, reg, src, dst: string;
+  i, offset: LongInt;
+  op, reg, src, dst, saved: string;
 begin
   if Width = 32 then
   begin
-    load := 'vmovdqu ';
+    op := 'v';
     reg := '%ymm';
   end
   else
   begin
-    load := 'movdqu ';
+    op := '';
     reg := '%xmm';
   end;
-  src := '(%rsi' + Index + '), ';
-  dst := '(%rdi' + Index + ')';
+  if Part = rpPlain then
+  begin
+    src := '(%rsi), ';
+    dst := '(%rdi)';
+  end
+  else
+  begin
+    src := '(%rsi,%rdx), ';
+    dst := '(%rdi,%rdx)';
+  end;
   for i := 0 to Count - 1 do
   begin
-    Line('  ' + load + IntToStr(i * Width) + src + reg + '2');
-    Line('  ' + load + IntToStr(i * Width + 8) + src + reg + '3');
+    offset := i * Width;
+    if Part = rpPlain then saved := reg + '2'
+    else saved := reg + IntToStr(4 + i);
+    if Part = rpStream then Inc(offset, 128);
+    if Part <> rpDrain then
+    begin
+      Line('  ' + op + 'movdqu ' + IntToStr(offset) + src + reg + '2');
+      Line('  ' + op + 'movdqu ' + IntToStr(offset + 8) + src + reg + '3');
+    end;
+    if Part in [rpStream, rpDrain] then
+      Line('  ' + op + 'movntdq ' + saved + ', ' + IntToStr(i * Width) + dst);
+    if Part = rpDrain then Continue;
     if Width = 32 then
     begin
       Line('  vpsrlq %xmm0, %ymm2, %ymm2');
       Line('  vpsllq %xmm1, %ymm3, %ymm3');
-      Line('  vpor %ymm3, %ymm2, %ymm2');
+      Line('  vpor %ymm3, %ymm2, ' + saved);
     end
     else
     begin
       Line('  psrlq %xmm0, %xmm2');
       Line('  psllq %xmm1, %xmm3');
       Line('  por %xmm3, %xmm2');
+      if Part <> rpPlain then Line('  movdqa %xmm2, ' + saved);
     end;
-    Line('  ' + StoreOp + ' ' + reg + '2, ' + IntToStr(i * Width) + dst);
+    if Part = rpPlain then
+      Line('  ' + op + 'movdqu ' + saved + ', ' + IntToStr(offset) + dst);
   end;
 end;
 
@@ -55851,7 +56769,12 @@ begin
   Line('  ' + op + 'movd %eax, %xmm1');
   { Keep short values in cache. For a large result (r8), stream the
     aligned middle of each long run as in Go runtime/memmove_amd64.s.
-    rdx indexes the first full line, r10 the last possible 128 bytes.
+    rdx indexes the first full line. Keep one block of results in
+    registers, like the vectors carried by Rust's rotation. Read the
+    next input windows before streaming the previous block. On Zen 3
+    an input lagging the output by one byte at matching page offsets
+    stalled this loop in tests (see AMD 56665, sections 2.6 and 2.12).
+    r10 bounds two blocks plus the caller's extra readable word.
     A byte offset works because every output byte has the same shift.
     After SFENCE the regular head and tail can overlap those lines.
     Finish all stores before PasRotMem can switch workers. }
@@ -55859,10 +56782,11 @@ begin
   Line('  jb .rot_vec');
   Line('  cmpq $512, %r10');
   Line('  jb .rot_vec');
-  Line('  leaq -128(,%r10,8), %r10');
+  Line('  leaq -256(,%r10,8), %r10');
   Line('  movl %edi, %edx');
   Line('  negl %edx');
   Line('  andl $63, %edx');
+  EmitRotStepX86(width, 128 div width, rpPrime);
   Line('  .p2align 5');
   Line('.rot_stream:');
   Line('  leaq 1024(%rdx), %rax');
@@ -55871,18 +56795,20 @@ begin
   Line('  prefetcht0 (%rsi,%rax)');
   Line('  prefetcht0 64(%rsi,%rax)');
   Line('.rot_store:');
-  EmitRotStepX86(width, 128 div width, ',%rdx', op + 'movntdq');
+  EmitRotStepX86(width, 128 div width, rpStream);
   Line('  addq $128, %rdx');
   Line('  cmpq %rdx, %r10');
   Line('  jae .rot_stream');
+  EmitRotStepX86(width, 128 div width, rpDrain);
+  Line('  addq $128, %r10');
   Line('  sfence');
-  EmitRotStepX86(width, 64 div width, '', op + 'movdqu');
+  EmitRotStepX86(width, 64 div width, rpPlain);
   Line('  addq %r10, %rsi');
   Line('  addq %r10, %rdi');
   Line('  movl $16, %r10d');
   Line('  .p2align 5');
   Line('.rot_vec:');
-  EmitRotStepX86(width, 4, '', op + 'movdqu');
+  EmitRotStepX86(width, 4, rpPlain);
   Line('  addq $' + IntToStr(4 * width) + ', %rsi');
   Line('  addq $' + IntToStr(4 * width) + ', %rdi');
   Line('  subq $' + words + ', %r10');
@@ -79299,8 +80225,15 @@ begin
     Line('  call rt_gcrootnote');
     Line('  movq %rdi, %rax');
   end;
-  { A new routine goes to this P's runnext, as Go's newproc does; the
-    spawner keeps running and the M that parks next takes it (P90). }
+  { As in Go runtime/proc.go newproc, publish to runnext and wake
+    another worker first. In a long burst also let the children run
+    before exhausting the local free list. With 62 queued and one in
+    runnext, all 63 can finish without spilling at 64 (rt_goexit,
+    Go's gfput). Put the producer at the local tail via goyield_m's
+    path. This is a scheduling hint only. A steal can shorten the
+    queue and children can park or outlive the producer. Do not wait
+    for them, switch with a runtime lock held or yield from rt_passys.
+    The tail branch keeps the caller's stack map and saved registers. }
   Line('  movq %rax, %rsi');
   Line('  movq 32(%r14), %rcx');
   Line('  movq 8(%rcx), %rdi');
@@ -79308,6 +80241,18 @@ begin
   Line('  jz ' + Glob);
   Line('  call rt_runqput');
   Line('  call rt_wakep');
+  if not sys then
+  begin
+    Line('  movq 32(%r14), %rax');
+    Line('  movq 8(%rax), %rax');
+    Line('  movl 20(%rax), %ecx');
+    Line('  subl 16(%rax), %ecx');
+    Line('  cmpl $62, %ecx');
+    Line('  jb ' + Glob + '_ret');
+    Line('  cmpl $0, 184(%r14)');
+    Line('  je rt_goyield');
+    Line(Glob + '_ret:');
+  end;
   Line('  ret');
   Line(Glob + ':');
   Line('  movq %rsi, %rdi');
@@ -79444,6 +80389,23 @@ begin
   Line('  bl rt_runqput');
   Line('  bl rt_wakep');
   Line('  ldr x30, [sp], #16');
+  { As in EmitPasEntry. Only stealers can advance the head here.
+    Use Go's atomic_arm64.s LoadAcq on it. The tail belongs to us. }
+  if not sys then
+  begin
+    Line('  ldr x9, [x28, #32]');
+    Line('  ldr x9, [x9, #8]');
+    Line('  add x10, x9, #16');
+    Line('  ldar w10, [x10]');
+    Line('  ldr w11, [x9, #20]');
+    Line('  sub w11, w11, w10');
+    Line('  cmp w11, #62');
+    Line('  b.lo .pas_ret' + Sfx);
+    Line('  ldr w10, [x28, #184]');
+    Line('  cbnz w10, .pas_ret' + Sfx);
+    Line('  b rt_goyield');
+    Line('.pas_ret' + Sfx + ':');
+  end;
   Line('  ret');
   Line('.pas_glob' + Sfx + ':');
   Line('  mov x0, x1');

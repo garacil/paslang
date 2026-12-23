@@ -141,7 +141,8 @@ function PasEof: Boolean;
   a Nanotime, passes (0 is no deadline). A failed wait puts its -errno
   in Answer, a deadline that passed -110 (ETIMEDOUT). PasIoDeadline is
   the deadline Ms milliseconds from now. PasIoRead and PasIoWrite are
-  one transfer each through it; NetRead and NetWrite are PasNetRead and
+  one transfer each through it. A read without a deadline can give
+  local work one turn before the first wait. NetRead and NetWrite are PasNetRead and
   PasNetWrite. PasConnect makes a connection on a socket that does not
   block, waiting as Go's netFD.connect does (P216); NetConnect is
   PasNetConnect. }
@@ -1033,9 +1034,12 @@ begin
     that checks the old generation under Gate must enqueue before we
     can detach the list. One that takes Gate after our unlock observes
     the new generation. As in Go runtime/sema.go notifyListNotifyAll,
-    ready the detached list outside the lock. }
-  AtomicStore(T^.Epoch[0].Value, Token);
+    ready the detached list outside the lock.
+    PasParallelFor reads word zero to choose the next token. Publish
+    the other line first. This reduced the delay for odd slots on
+    Ryzen, including slot one, the only helper in a team of two. }
   AtomicStore(T^.Epoch[1].Value, Token);
+  AtomicStore(T^.Epoch[0].Value, Token);
   SpinLock(@T^.Gate);
   head := T^.Sleepers;
   T^.Sleepers := 0;
@@ -1544,11 +1548,15 @@ begin
   Result := Nanotime + Ms * 1000000;
 end;
 
+{$if PASLANG_FULLVERSION >= 1003055}
+function PollReadTurn(Fd: Integer): Integer; forward;
+{$endif}
+
 { One read: the count, 0 at the end of the stream or for N of 0 or
   less (Go's Read returns at once for an empty buffer), or -errno. }
 function PasIoRead(Fd: Integer; Buf: Pointer; N, Deadline: Integer): Integer;
 var
-  nr: Integer;
+  nr, turn: Integer;
 begin
   Result := 0;
   if N <= 0 then
@@ -1559,9 +1567,17 @@ begin
     nr := 0
   else
     nr := 63;
-  repeat
+  Result := Syscall(nr, Fd, Buf, N);
+{$if PASLANG_FULLVERSION >= 1003055}
+  if (Result = -11) and (Deadline = 0) then
+  begin
+    turn := PollReadTurn(Fd);
+    if turn < 0 then Exit(turn);
+    if turn > 0 then Result := Syscall(nr, Fd, Buf, N);
+  end;
+{$endif}
+  while PasIoRetry(Result, Fd, 1, Deadline) do
     Result := Syscall(nr, Fd, Buf, N);
-  until not PasIoRetry(Result, Fd, 1, Deadline);
 end;
 
 { One write: the count, which may be short, 0 for N of 0 or less, or
@@ -2012,6 +2028,74 @@ begin
   if p = 0 then
     Exit;
   Result := PPollRec(Pointer(p + (Fd and 31) * PollRecSize));
+end;
+
+{ A hint, like the local queue check in rt_canspin. The running G
+  owns this P's tail. A thief can empty the queue at any point, so
+  an inaccurate answer must cost at most one yield and one read.
+  No handoff or publication here. Stay off the scheduler under a
+  runtime lock. }
+function LocalQueueDepth: Integer;
+begin
+  asm amd64 (Result: out rax)
+    xorl %eax, %eax
+    testq %r14, %r14
+    jz 1f
+    cmpl $0, 184(%r14)
+    jne 1f
+    movq 32(%r14), %rcx
+    movq 8(%rcx), %rcx
+    testq %rcx, %rcx
+    jz 1f
+    movl 20(%rcx), %eax
+    subl 16(%rcx), %eax
+    1:
+  end;
+  asm arm64 (Result: out x0)
+    mov x0, xzr
+    cbz x28, 1f
+    ldr w9, [x28, #184]
+    cbnz w9, 1f
+    ldr x9, [x28, #32]
+    ldr x9, [x9, #8]
+    cbz x9, 1f
+    ldr w10, [x9, #16]
+    ldr w11, [x9, #20]
+    sub w0, w11, w10
+    1:
+  end;
+end;
+
+{ Go runtime/netpoll.go netpollblock consumes an already pending
+  notification before parking. Our one-shot registration would need
+  epoll_ctl to find out. On the first EAGAIN without a deadline,
+  give queued work one turn instead (Go runtime/proc.go goyield).
+  Check the generation across the yield and defer to an existing
+  lead reader. Another EAGAIN goes straight to the normal wait. }
+function PollReadTurn(Fd: Integer): Integer;
+var
+  r: PPollRec;
+  gen: Integer;
+begin
+  Result := 0;
+  if LocalQueueDepth = 0 then Exit;
+  Fd := PollFd(Fd);
+  if Fd < 0 then Exit;
+  r := PollRec(Fd);
+  if r = nil then Exit;
+  SpinLock(@r^.Spin);
+  if (r^.Lead[0] <> 0) or (r^.Closing <> 0) then
+  begin
+    SpinUnlock(@r^.Spin);
+    Exit;
+  end;
+  gen := r^.Gen;
+  SpinUnlock(@r^.Spin);
+  Goyield;
+  SpinLock(@r^.Spin);
+  if r^.Gen <> gen then Result := -9
+  else if r^.Lead[0] = 0 then Result := 1;
+  SpinUnlock(@r^.Spin);
 end;
 
 { A routine that finds a close of its descriptor under way, or its turn

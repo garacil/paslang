@@ -136,6 +136,7 @@ function PasHeapRefill(H, MC: Pointer; SC: Integer): Integer;
 function PasHeapLarge(H: Pointer; Size, Typ: Integer): Integer;
 procedure PasHeapLargeTyped(H: Pointer; Base, Typ: Integer);
 function PasHeapGrowLarge(H: Pointer; Base, Bytes: Integer): Integer;
+function PasHeapGrowWords(H: Pointer; Base, Count: Integer): Integer;
 function PasHeapCheck(H: Pointer): Integer;
 function PasHeapMask(H: Pointer; Addr: Integer): Integer;
 function PasMemBase(H: Pointer; Addr: Integer): Integer;
@@ -192,6 +193,7 @@ const
   AdviseDontNeed = 4;
   AdviseHugePage = 14;
   AdviseNoHugePage = 15;
+  AdvisePopulateWrite = 23;
   { Span records are carved from mappings of this much, bitmaps from
     mappings of BitsStep. }
   PoolStep = 1048576;
@@ -655,6 +657,7 @@ var
   GenTop: array [0..GenTopWords - 1] of Integer;
   { Mask for the PMD page size discovered when the heap is initialized. }
   MHugePageMask: Integer;
+  MHugeByDefault: Boolean;
   { Bytes assigned to fully overwritten packed spans in the last
     chunk entered by the cursor. Protected by the heap lock. }
   MPackedBytes, MPackedCache: Integer;
@@ -1174,6 +1177,28 @@ begin
   if (cursor = n - 1) and (bytes >= PageSize) and
      ((bytes and (bytes - 1)) = 0) and (bytes <= TableReserve) then
     Result := -bytes;
+end;
+
+{ Linux admin-guide/mm/transhuge.rst. With defrag=madvise an
+  explicit request can force direct compaction. Only rely on the
+  system default if sysfs actually reports the always policy. }
+function BootHugeByDefault: Boolean;
+const
+  path = '/sys/kernel/mm/transparent_hugepage/enabled' + #0;
+  active = '[always] ';
+var
+  fd, n, i: Integer;
+  data: array[0..63] of Char;
+begin
+  Result := False;
+  fd := BootOpen(PChar(@path[1]));
+  if fd < 0 then Exit;
+  n := BootRead(fd, @data[0], SizeOf(data));
+  BootClose(fd);
+  if n < Length(active) then Exit;
+  for i := 1 to Length(active) do
+    if data[i - 1] <> active[i] then Exit;
+  Result := True;
 end;
 
 function BootReadQuota(var Path: TBootPath; PathLen: Integer;
@@ -1756,6 +1781,7 @@ begin
   if base = 0 then
     Exit;
   MHugePageMask := BootHugePageMask;
+  MHugeByDefault := BootHugeByDefault;
   MPackedBytes := 0;
   MPackedCache := 0;
   MNextHuge := base;
@@ -1789,7 +1815,7 @@ end;
   the cap is reached or the kernel refuses. }
 function MapMore(H0, Need: Integer): Boolean;
 var
-  start, len, r, tlo, thi: Integer;
+  start, len, dense, r, tlo, thi: Integer;
 begin
   Result := False;
   start := RdW(H0 + HMapEnd);
@@ -1821,7 +1847,23 @@ begin
       Exit;
     end;
   end;
-  SysMadvise(start, len, AdviseNoHugePage);
+  { Go runtime/mem_linux.go sysMapOS leaves new mappings under the
+    system policy. For growth spanning several complete map steps,
+    allow the kernel to fall back immediately to base pages instead
+    of requesting synchronous compaction for every PMD. The old
+    prefix still needs its previous no-huge-page advice undone. }
+  dense := (RdW(H0 + HCursor) + Need) and MHugePageMask;
+  if MHugeByDefault and (dense - start >= 2 * MapStep) and
+     (MHugePageMask >= -MapStep) and (MNextHuge <= start) then
+  begin
+    if MNextHuge < start then
+      SysMadvise(MNextHuge, start - MNextHuge, AdviseHugePage);
+    MNextHuge := dense;
+    if dense < start + len then
+      SysMadvise(dense, start + len - dense, AdviseNoHugePage);
+  end
+  else
+    SysMadvise(start, len, AdviseNoHugePage);
   WrW(H0 + HMapEnd, start + len);
   AtomicAdd(PInt(H0 + HMapped), len);
   Result := True;
@@ -2083,7 +2125,7 @@ end;
   run), else fresh pages. Dirty is 1 when they held something. }
 function AllocRun(H0, NP: Integer; PackedCopy: Boolean; var Dirty: Integer): Integer;
 var
-  t, i, r, best, m: Integer;
+  t, i, r, best, m, chunk, cursor, gap, saved: Integer;
 begin
   Result := 0;
   Dirty := 0;
@@ -2110,6 +2152,42 @@ begin
   end;
   if r = 0 then
   begin
+    { As in Go runtime/mheap.go, align a fresh large allocation by
+      leaving the prefix available to other requests. Align whole
+      PMDs and large spans that gain a complete chunk. A span of
+      k chunks plus r bytes loses a chunk exactly when the distance
+      to the next boundary exceeds r. Do not disturb packed spans
+      or a tail with advice already set (including released holes).
+      Bound the gap, never touch it and retry without it at the cap. }
+    chunk := -MHugePageMask;
+    cursor := RdW(H0 + HCursor);
+    if not PackedCopy and (chunk <= MapStep div 2) and
+       (MNextHuge <= cursor) and ((NP * PageSize >= 2 * MapStep) or
+       ((NP * PageSize and (chunk - 1)) = 0)) then
+    begin
+      gap := (-cursor and (chunk - 1)) shr PageShift;
+      if gap * PageSize > (NP * PageSize and (chunk - 1)) then
+      begin
+        r := NewSpanRec(H0);
+        if r <> 0 then
+        begin
+          saved := MNextHuge;
+          MNextHuge := cursor + gap * PageSize;
+          Result := AllocPages(H0, NP + gap, False);
+          if Result <> 0 then
+          begin
+            WrW(r + SState, StRun);
+            WrW(r + SBase, cursor);
+            WrW(r + SNPages, gap);
+            AddRun(H0, r);
+            Result := cursor + gap * PageSize;
+            Exit;
+          end;
+          MNextHuge := saved;
+          FreeSpanRec(H0, r);
+        end;
+      end;
+    end;
     Result := AllocPages(H0, NP, PackedCopy);
     Exit;
   end;
@@ -2739,7 +2817,7 @@ end;
   (CheckGc). Go never grows a block, growslice copies: a string built
   by appends past 32 KiB copied itself at each step and faulted in the
   pages of every copy. }
-function PasHeapGrowLarge(H: Pointer; Base, Bytes: Integer): Integer;
+function GrowLarge(H: Pointer; Base, Bytes, OldBytes: Integer): Integer;
 var
   h0, sp, np, k, add, e, q, m, t, i: Integer;
   gc: Boolean;
@@ -2754,6 +2832,7 @@ begin
   if (Base >= RdW(h0 + HBase)) and (Base < RdW(h0 + HCursor)) then
     sp := RdW(PageSlot(h0, Base));
   if (sp <> 0) and (RdW(sp + SState) = StLarge) and (RdW(sp + SBase) = Base) and
+    ((OldBytes = 0) or (OldBytes = RdW(sp + SNPages) * PageSize)) and
     (np > RdW(sp + SNPages)) and
     ((AtomicLoad(ProbeMarking) = 0) or (RdW(sp + SGen) = GenNew)) and
     ((SweepBusy = 0) or ((RdW(sp + SSweepStamp) = SweepStamp) and (RdW(sp + SGen) <> GenOld))) then
@@ -2766,7 +2845,7 @@ begin
       if AllocPages(h0, k, False) = e then
         Result := 1;
     end
-    else if gc then
+    else if gc and (OldBytes = 0) then
     begin
       q := RdW(PageSlot(h0, e));
       if (q <> 0) and (RdW(q + SState) = StRun) and (RdW(q + SBase) = e) and
@@ -2813,6 +2892,27 @@ begin
   SpinUnlock(PInt(h0 + HLock));
   if (Result = 1) and gc then
     AtomicAdd(PInt(h0 + HAllocated), add);
+end;
+
+function PasHeapGrowLarge(H: Pointer; Base, Bytes: Integer): Integer;
+begin
+  Result := GrowLarge(H, Base, Bytes, 0);
+end;
+
+{ A private full slice of pointer-free words. As in rt_setlength,
+  round twice its length to pages and leave the last word for the
+  frontier. Require an exact old span and fresh pages at the cursor.
+  A string may reuse dirty pages, a slice must leave zeroes for a
+  later SetLength. The next append overwrites the old frontier. }
+function PasHeapGrowWords(H: Pointer; Base, Count: Integer): Integer;
+var
+  bytes: Integer;
+begin
+  Result := 0;
+  if (Count < 4096) or (Count >= HeapReserve div 16) then Exit;
+  bytes := (Count * 16 + PageSize - 1) and (-PageSize);
+  if GrowLarge(H, Base, bytes, (Count + 1) * 8) <> 0 then
+    Result := bytes div 8 - 1;
 end;
 
 { ---- stopping the world ---- }
@@ -8632,6 +8732,8 @@ function PasRotMem(Dst, Src, Src2, Bytes, KindC, N: Integer): Integer;
 var
   kind, c, nb, k, m, w, i, v, u, oa, ob, ring, fill: Integer;
   a, b, qa, ra, qb, rb, q, lo, hi, loB, hiB, nw, pd, pa, shift: Integer;
+  front, last, step, chunk: Integer;
+  resident: Byte;
 begin
   kind := KindC and 255;
   c := (KindC shr 8) and 1;
@@ -8768,9 +8870,39 @@ begin
   hiB := Bytes - 16 - qb;
   if Bytes - 8 < hiB then
     hiB := Bytes - 8;
+  { For large streamed output, first let a normal store fault the
+    chunk. Probe two runs into it with mincore, as in Go runtime/os_linux.go.
+    A resident page needs no work. Otherwise populate at most a chunk
+    of complete destination pages through the scheduler before the
+    streaming stores. The snapshot is only a hint. Either syscall
+    can fail without changing the result or the 64 KiB kernel limit. }
+  front := 0;
+  last := 0;
+  chunk := -MHugePageMask;
+  if (Amd64 = 1) and (Bytes >= 2 * MapStep) and (chunk >= 262144) and
+     (chunk <= MapStep) and (GcHeapState <> 0) and
+     (Dst >= RdW(GcHeapState + HBase)) and
+     (Dst + Bytes <= RdW(GcHeapState + HLimit)) then
+  begin
+    front := ((Dst + chunk - 1) and MHugePageMask) + 131072;
+    last := (Dst + Bytes) and (-4096);
+  end;
   w := 0;
   while w < Bytes do
   begin
+    if (front < last) and (front < Dst + w + 65536) then
+    begin
+      resident := 0;
+      if Syscall(27, front, 1, @resident) <> 0 then front := last
+      else if (resident and 1) <> 0 then Inc(front, chunk)
+      else
+      begin
+        step := last - front;
+        if step > chunk then step := chunk;
+        if SysMadvise(front, step, AdvisePopulateWrite) <> 0 then front := last
+        else Inc(front, step);
+      end;
+    end;
     nw := 0;
     if (w >= lo) and (w <= hi) then
     begin

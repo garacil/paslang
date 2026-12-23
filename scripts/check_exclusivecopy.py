@@ -131,6 +131,30 @@ def check_target(target, units, runner):
             if execute(batch, mode, "64", shape) != [checksum]:
                 raise ValueError(f"{target} {mode}/{shape}: changing backing altered the checksum")
     batch_program("checked", copies, False, checked=True)
+    # A read-only second array may borrow the templates, even without
+    # a resize arm. Keep the references valid across GC. Let a saved
+    # descriptor or byte escape only through ordinary heap allocation.
+    alias = copies[:begin] + "      rows[i] := templates[current];\n" + copies[end:]
+    alias = replace(alias, score_loop, "    if batch = 1 then GcCollect;\n" + score_loop)
+    selected = copies[:copies.index("        Reuse:")] + "      end;\n" + copies[end:]
+    for name, source in (("reference", alias), ("case-reference", selected)):
+        exe = batch_program(name, source)
+        if execute(exe, "alias", "64", "long") != ["4096 1559740608"]:
+            raise ValueError(f"{target}: borrowed string lifetime")
+    batch_program("reference-checked", alias, False, checked=True)
+    visible = replace(alias, "function Run", "var shared: string;\nfunction Run")
+    visible = replace(visible, "      Inc(current);", "      shared := rows[i];\n      Inc(current);")
+    visible = replace(visible, "end.\n", """  GcCollect;
+  if (Length(shared) <> 197) or (shared[197] <> 'N') then Halt(73);
+end.
+""")
+    # The final index is 4095 mod 104 = 39, and 39 mod 26 = 13.
+    if execute(batch_program("reference-escape", visible, False), "alias", "64", "long") != ["4096 1559740608"]:
+        raise ValueError(f"{target}: escaped reference")
+    published = replace(alias, "function Run", "var ref: ^Char;\nfunction Run")
+    published = replace(published, "      Inc(current);", "      ref := @rows[i][1];\n      Inc(current);")
+    batch_program("reference-address", published, False)
+
     batch_program("changed", switched, False)
     batch_program("address", keep, False)
     saved = replace(copies, "function Run", "var keep: string;\nfunction Run")
@@ -294,6 +318,41 @@ end.
     keep_text = replace(ring, "procedure Work", "var saved: string;\nprocedure Work")
     keep_text = replace(keep_text, "  sum := 0;", "  saved := texts[0];\n  sum := 0;")
     batch_program("saved-template", keep_text, False)
+
+    # A writable address taken after the transfer detaches the row.
+    # Both pointers into it must outlive the private mapping. A pointer
+    # published before the store may still name the retained bytes.
+    batch_program("before-transfer", escaped(fixture), False)
+    escape = Path("scripts/bench/readplace/lifetime/escape/escape.paslang").read_text()
+    batch_program("checked-address", escape, False, checked=True)
+    persistent = replace(escape, "var saved: ^Char;", """var saved, next, other: ^Char;
+procedure Grow(n: Integer);
+var bytes: array[0..8191] of Byte;
+begin
+  bytes[n] := Byte(n);
+  if n > 0 then Grow(n-1) else GcCollect;
+  if bytes[n] <> n then Halt(80);
+end;""")
+    persistent = replace(persistent, "      score :=", """      if (batch = 0) and (i = 0) then next := @rows[i][2 + n div 2];
+      if (batch = 1) and (i = 5) then other := @rows[i][n];
+      score :=""")
+    persistent = replace(persistent, "  if saved^ <> 'A'", """  Grow(7);
+  if (next^ <> 'A') or (other^ <> 'R') then Halt(81);
+  next^ := '?';
+  if (Integer(next) <> Integer(saved) + 1) or (next^ <> '?') then Halt(82);
+  if KeepAll and (retained[0][2049] <> 'A') then Halt(83);
+  if saved^ <> 'A'""")
+    persistent = replace(persistent, " = 'all'));", """ = 'all'));
+  Grow(7);
+  if (saved^ <> 'A') or (next^ <> '?') or (other^ <> 'R') then Halt(84);
+  saved^ := '!';
+  if saved^ <> '!' then Halt(85);""")
+    for name, text in [('address-after', escape), ('surviving-addresses', persistent)]:
+        exe = batch_program(name, text)
+        for mode, value in [('ring', '4096 125195137'), ('all', '4096 1868705985')]:
+            if execute(exe, mode) != [value]:
+                raise ValueError(f"{target}: {name} lost an interior pointer in {mode}")
+
 
     measured = program("measured", interval(fixture))
     pointers = [program(name, escaped(interval(fixture), after))

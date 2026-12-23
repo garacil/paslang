@@ -19,6 +19,8 @@ begin
   bytes := 16384;
   if ParamCount > 0 then
     bytes := PMD_BYTES * 3 + 16384;
+  if ParamCount > 1 then
+    bytes := PMD_BYTES * 10 + 16384;
   SetLength(b, bytes);
   i := 1;
   while i <= bytes do
@@ -30,6 +32,17 @@ begin
   WriteLn(Integer(@b[1]), ' ', Integer(@b[bytes]), ' ', Integer(@userpages[65536]), ' ',
           MemBase(@userpages[65536]), ' ', MemEnd(@userpages[65536]), ' ', HeapStat(68));
   ReadLn(stop);
+  if ParamCount > 1 then
+  begin
+    { Check the first-touch path with and without large pages.
+      Older kernels can reject the process-local request. }
+    if RotateRight(RotateLeft(b, 3), 3) <> b then Halt(2);
+    if Amd64 = 1 then
+    begin
+      if Syscall(157, 41, 1, 0, 0, 0) = 0 then
+        if RotateRight(RotateLeft(b, 11), 11) <> b then Halt(3);
+    end;
+  end;
   if b[1] <> 'x' then
     Halt(1);
 end.
@@ -97,6 +110,36 @@ begin
   ReadLn(reply);
   if growth[High(growth)] <> 29 then Halt(9);
   if (sparse[High(sparse)] <> 17) or (HeapCheck <> 0) then Halt(8);
+end.
+"""
+
+ALIGN_PROGRAM = """program alignspan;
+uses pasheap;
+const Chunk = 2097152;
+var prefix, whole, next: array of Byte;
+    first, base, tail, available: Integer;
+begin
+  if not GcConfigure(-1, 1048576) then Halt(1);
+  SetLength(prefix, 131072);
+  first := Integer(@prefix[0]);
+  prefix[0] := 72;
+  if ParamCount = 0 then SetLength(whole, Chunk * 2)
+  else SetLength(whole, Chunk * 5 + 8192);
+  base := Integer(@whole[0]);
+  if base mod Chunk <> 0 then Halt(2);
+  whole[0] := 56;
+  whole[High(whole)] := 23;
+  available := HeapStat(6);
+  SetLength(next, 262144);
+  tail := Integer(@next[0]);
+  if (tail < first + Length(prefix)) or (tail + Length(next) > base) then Halt(3);
+  if HeapStat(6) + Length(next) <> available then Halt(4);
+  if (next[0] <> 0) or (next[High(next)] <> 0) then Halt(5);
+  next[0] := 19;
+  if (GcCollect <> 1) or (HeapCheck <> 0) then Halt(6);
+  if (prefix[0] <> 72) or (whole[0] <> 56) or (whole[High(whole)] <> 23)
+      or (next[0] <> 19) then Halt(7);
+  WriteLn('ok');
 end.
 """
 
@@ -196,8 +239,10 @@ def check_global_range(pid, base, user, limit):
     raise RuntimeError(f'unreadable global address {cursor:#x} in {base:#x}..{limit:#x}')
 
 
-def check_image(argv, large, sparse=None):
+def check_image(argv, large, sparse=None, bulk=False):
     args = ['large'] if large else []
+    if bulk:
+        args.append('bulk')
     env = dict(os.environ, PASLANG_MAXPROCS='1')
     with subprocess.Popen(argv + args, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
@@ -209,6 +254,15 @@ def check_image(argv, large, sparse=None):
             if sparse:
                 first, last, user, base, limit, stack_entries = addresses
                 check_global_range(p.pid, base, user, limit)
+                if bulk:
+                    policy = Path('/sys/kernel/mm/transparent_hugepage/enabled')
+                    try:
+                        default = policy.read_text().startswith('[always] ')
+                    except OSError:
+                        default = False
+                    flags, _ = vm_pages(p.pid, [first + (12 << 20)])[0]
+                    if 'nh' in flags or ('hg' in flags) == default:
+                        raise RuntimeError(f'{argv!r}: default={default}, bulk advice {flags}')
                 addresses = [first, last, user, *(base + 65536 for base in sparse.values())]
             (head, _), (tail, _), *static = vm_pages(p.pid, addresses)
             if ('hg' if large else 'nh') not in head or 'nh' not in tail:
@@ -365,6 +419,18 @@ def check(compiler, sdk, work, qemu, pmd):
     for target, units, launch in (('amd64', sdk, []), ('arm64', sdk / 'a64', [str(qemu)])):
         check_private(compiler, units, launch, work, target)
         for cpu in ('base', 'native' if target == 'amd64' else 'max'):
+            if pmd == 2097152:
+                aligned = work / f'{target}-aligned-{cpu}'
+                probe = work / 'alignspan.paslang'
+                probe.write_text(ALIGN_PROGRAM)
+                subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
+                                '-o', aligned, probe], check=True, timeout=90)
+                for args in ([], ['partial']):
+                    result = subprocess.run([*launch, aligned, *args], timeout=30, capture_output=True,
+                                            env=dict(os.environ, PASLANG_MAXPROCS='1',
+                                                     PASLANG_GCVERIFY='1'))
+                    if (result.returncode, result.stdout, result.stderr) != (0, b'ok\n', b''):
+                        raise RuntimeError(f'{aligned}: allocation or reuse failed, {result}')
             parallel = work / f'{target}-parallel-{cpu}'
             subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
                             '-o', parallel, 'testdata/parallelpages.paslang'], check=True, timeout=90)
@@ -395,6 +461,7 @@ def check(compiler, sdk, work, qemu, pmd):
         for large in (False, True):
             check_image(launch + [str(image)], large, sparse)
         if pmd == 2097152:
+            check_image(launch + [str(image)], True, sparse, bulk=True)
             dense = work / f'{target}-growth'
             subprocess.run([compiler, '-target', target, '-cpu', 'base', '-Fu', units,
                             '-o', dense, growth], check=True, timeout=90)

@@ -26,6 +26,13 @@ def cases():
         for side, kind, count in ((0, 11, 0), (1, 12, 3), (2, 11, -7), (3, 20, 513)):
             yield n, side, kind, count
 
+    # The streaming loop holds one 128-byte block across iterations.
+    # End the run on either side of a block boundary, with matching
+    # source and destination offsets and a one-byte carry window.
+    for n in (2097152, 2097152 + 4096, 2097152 + 4215, 2097152 + 4233):
+        for side in (0, 3):
+            yield n, side, 11, 3
+
 
 def write_model(path):
     model = runpy.run_path('scripts/rotmodel.py')
@@ -66,6 +73,10 @@ def check(compiler, units, target, qemu=None):
                 loop = asm.split('\nrt_rotwords:\n', 1)[1].split('\n.popsection', 1)[0]
                 if not all(s in loop for s in ('psrlq ', 'psllq ', 'movntdq ', 'sfence', 'shrdq ')):
                     raise RuntimeError('missing rotation path')
+                bulk = loop.split('.rot_store:', 1)[1].split('jae .rot_stream', 1)[0]
+                first = bulk.index('movntdq ')
+                if '128(%rsi,%rdx)' not in bulk[:first] or '136(%rsi,%rdx)' not in bulk[:first]:
+                    raise RuntimeError('rotation must read the next block before streaming')
                 if cpu == 'base' and '%ymm' in loop:
                     raise RuntimeError('AVX2 on the base processor')
             r = subprocess.run([*runner, './probe', 'model'], cwd=folder, env=env,

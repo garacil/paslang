@@ -9613,7 +9613,7 @@ routines are there for the compiler, and a program may call them too:
 | `pasroutines` | `PasCondWait(c, m)`, `PasCondSignal(c)`, `PasCondBroadcast(c)` | those of a `cond` (`TPasCond`) |
 | `pasroutines` | `PasOnceBegin(o): Boolean`, `PasOnceEnd(o)`, `PasOnceDone(o): Boolean` | `once o do stmt` is `if PasOnceBegin(o) then` the statement, then `PasOnceEnd(o)`; `PasOnceDone` is `o.Done` (`TPasOnce`) |
 | `pasroutines` | `PasReadLn(Dest: Pointer)`, `PasReadLnFed(line, fed)`, `PasEof: Boolean` | `ReadLn(s)`: one line of standard input into the string at `Dest`; `ReadLn(s, fed)`; `Eof` |
-| `pasroutines` | `PasIoRetry(answer, fd, ev, deadline): Boolean`, `PasIoDeadline(ms)`, `PasIoRead(fd, buf, n, deadline)`, `PasIoWrite(fd, buf, n, deadline)` | the one loop of I/O that parks: whether to make a system call again after its answer (EINTR at once, EAGAIN after parking until `fd` is ready or the deadline passes), a deadline `ms` from now, one read and one write through it |
+| `pasroutines` | `PasIoRetry(answer, fd, ev, deadline): Boolean`, `PasIoDeadline(ms)`, `PasIoRead(fd, buf, n, deadline)`, `PasIoWrite(fd, buf, n, deadline)` | the one loop of I/O that parks: whether to make a system call again after its answer (EINTR at once, EAGAIN after parking until `fd` is ready or the deadline passes), a deadline `ms` from now, one read and one write through it. On the first EAGAIN a read without a deadline may give queued work one turn and try once more before parking. |
 | `pasroutines` | `PasNetRead(fd, max, dest)`, `PasNetWrite(fd, p, n)` | `NetRead(fd, max, s)` and `NetWrite(fd, s)` |
 | `pasfmt` | `PasFmtReal(x, w, d): string` | `x:w:d` as text, `d` decimals padded to `w` columns; a `d` below 0 is `WriteLn`'s own form, up to 6 decimals |
 | `pasfmt` | `PasFmtInt(v, w): string`, `PasFmtStr(s, w): string` | an integer, a string, padded to `w` columns |
@@ -13124,7 +13124,8 @@ it belongs to gives that as its error (`NetRead` and `UdpRecvFrom` an
 empty string, `NetAccept`, `NetWrite` and `PasIoRead` -9), and the
 routine does not follow a descriptor number into a later open file.
 A routine that receives its turn after queueing retains the original
-generation. `WaitAny` arms each member's close watcher when it adds
+generation. A reader also checks the generation after yielding to local work
+before its first wait. `WaitAny` arms each member's close watcher when it adds
 that member to its epoll set, so a close during setup also ends the wait. Go's close does the same
 to the routines blocked on a file (`internal/poll`: "use of closed
 file"). So a server ends by closing its listeners and its connections:
@@ -16600,6 +16601,19 @@ The main routine starts with a 1 MiB moving stack on both targets.
 
 The heap starts with base pages. The allocator normally asks Linux to
 use transparent huge pages once it has assigned a whole chunk to spans.
+For chunks up to 2 MiB, the allocator can align a fresh span that
+occupies a whole number of chunks. For spans of at least 8 MiB it also
+aligns a request with a partial last chunk if this lets one more full
+chunk fit. The unused prefix stays on base pages and is available to
+smaller requests. If alignment would exceed the mapping limit, the
+allocator retries without it.
+
+If Linux already enables transparent huge pages by default, a new
+mapping with at least 8 MiB of fully assigned chunks can keep that
+policy. This avoids requesting synchronous compaction on systems
+configured to compact only on explicit advice. The unused tail
+retains base pages.
+
 For dense string copies it can ask earlier. When packed spans from one
 processor's cache cover at least half the preceding chunk, the allocator
 makes the next chunk eligible as soon as a packed span enters it, before
