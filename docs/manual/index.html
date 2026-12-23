@@ -5463,6 +5463,7 @@ UdpBind  UdpPort  UdpSend  UdpRecv  UdpClose</code></pre>
 <tr><td><code>TcpTuneKeepAlive(fd, idleSec, intervalSec, count)</code></td><td>set idle time and interval (1 to 32767 seconds each), probe count (1 to 127), then enable keepalive on this socket. Returns 0 or a negative errno. Earlier options can remain set on failure</td></tr>
 <tr><td><code>TcpOutQueue(fd)</code></td><td>Linux SIOCOUTQ on an established TCP socket, in bytes, or a negative errno</td></tr>
 <tr><td><code>SockBuffers(fd, recv, send)</code></td><td>the kernel's buffers of a socket, TCP or UDP, 0 leaves one alone; a datagram server under load wants megabytes</td></tr>
+<tr><td><code>TcpReadLineDeadline(fd, ms, buf, line)</code></td><td>Read a line as below with one deadline for all waits. Zero or negative milliseconds allow only immediately available input. A timeout returns False, moves any partial line into <code>line</code> and clears <code>buf</code>. Subsequent reads have their own deadlines.</td></tr>
 <tr><td><code>TcpReadLine(fd, buf, line)</code></td><td>a line without its LF and a CR before it, from the string <code>buf</code> the caller keeps for the connection, reading more into it as needed; False at the end of the stream with what was left in <code>line</code></td></tr>
 <tr><td><code>TcpReadN(fd, n, buf, data)</code></td><td>exactly <code>n</code> bytes, from <code>buf</code> first; False at the end of the stream</td></tr>
 <tr><td><code>UdpBindAt(host, port)</code></td><td>a datagram socket at <code>host</code> of either family</td></tr>
@@ -5536,7 +5537,7 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
 <p>The send is a socket with no name, three system calls and no wait, as libsystemd's is; the kernel gives systemd the process behind it, so <code>NotifyAccess=main</code> (the default of <code>Type=notify</code>) takes it from the main process. The environment is read once, at the start, so there is no <code>unset_environment</code>; file descriptors (<code>FDSTORE=1</code>) and <code>sd_notify_barrier</code> are not here. <code>testdata/sdnotify</code> sends to an abstract name and to a path it listens at, and <code>make check</code> runs it with chosen <code>NOTIFY_SOCKET</code>, <code>WATCHDOG_USEC</code> and <code>WATCHDOG_PID</code> on both machines.</p>
 <h3 id="testing-network-servers">Testing network servers</h3>
 <p>The following eight servers each have a <code>-selftest n</code> that runs <code>n</code> client routines in the same process and checks every answer (<code>make check</code> runs them with 2000 on amd64 and 300 under qemu): <code>examples/httpd</code> (HTTP/1.1 with keep-alive, a routine per connection), <code>examples/dnsd</code> (A records from a table over UDP), <code>examples/termd</code> (a line protocol with sessions that talk to each other, and its client), and after them <code>examples/ftpd</code>, <code>examples/ntpd</code>, <code>examples/wsd</code>, <code>examples/chat</code> and <code>examples/proxy</code>. A routine per connection costs a few kilobytes of stack and nothing else: ten thousand clients make thirty thousand requests of <code>httpd</code> in about a second, in one process with the clients.</p>
-<p>A burst of connections larger than the kernel's SYN backlog (<code>net.ipv4.tcp_max_syn_backlog</code>, 2048 by default) is answered with SYN cookies, and a connection whose last ACK meets a full accept queue is dropped with nothing kept to retry it: the client believes it is connected and the server never heard of it. Where the client speaks first, as in HTTP, its first bytes bring the connection back. Where the server speaks first, with a greeting, as <code>termd</code>, <code>ftpd</code> and <code>chat</code> do, a client reads the greeting with a deadline (<code>TcpReadDeadline</code>) and connects again when it does not come, as their self-tests do; a server that expects such bursts can also raise the backlog. A write to a peer that has gone away fails (<code>TcpWrite</code> below 0) and the program goes on: socket writes never raise <code>SIGPIPE</code>.</p>
+<p>A burst of connections larger than the kernel's SYN backlog (<code>net.ipv4.tcp_max_syn_backlog</code>, 2048 by default) is answered with SYN cookies, and a connection whose last ACK meets a full accept queue is dropped with nothing kept to retry it: the client believes it is connected and the server never heard of it. Where the client speaks first, as in HTTP, its first bytes bring the connection back. Where the server speaks first, with a greeting, as <code>termd</code>, <code>ftpd</code> and <code>chat</code> do, a client reads the greeting with a deadline and connects again when it does not come, as their self-tests do; a server that expects such bursts can also raise the backlog. A write to a peer that has gone away fails (<code>TcpWrite</code> below 0) and the program goes on: socket writes never raise <code>SIGPIPE</code>.</p>
 <p>Any write to a pipe or a socket whose other end has gone away answers <code>EPIPE</code> (-32) and the program goes on (1.1.236): every paslang program has a handler for <code>SIGPIPE</code> that does nothing, as a Go program has, so the kernel's signal ends nothing, and a program it starts gets the default action back at <code>exec</code>, which ignoring the signal would not give. The standard output and error are the exception, as <code>os.Stdout</code> and <code>os.Stderr</code> are in Go: <code>Write</code> and <code>WriteLn</code> to a pipe whose reader has gone end the program by <code>SIGPIPE</code> (141 in the shell), as <code>cat</code> ends, so <code>prog | head</code> stops <code>prog</code> (<code>testdata/brokenpipe</code>).</p>
 <h3 id="http-server-example">HTTP server example</h3>
 <p><code>examples/httpd.paslang</code>:</p>
@@ -6147,11 +6148,18 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
   buf := <span class="str">''</span>;
   <span class="kw">while</span> TcpReadLine(Fd, buf, line) <span class="kw">do</span>
   <span class="kw">begin</span>
-    i := <span class="num">1</span>;
-    <span class="kw">while</span> (i &lt;= Length(line)) <span class="kw">and</span> (line[i] &lt;&gt; <span class="str">' '</span>) <span class="kw">do</span>
-      i := i + <span class="num">1</span>;
-    cmd := Copy(line, <span class="num">1</span>, i - <span class="num">1</span>);
-    arg := Copy(line, i + <span class="num">1</span>, Length(line) - i);
+    <span class="cmt">{ Split at the first space as in Go strings.Cut. }</span>
+    i := Pos(<span class="str">' '</span>, line);
+    <span class="kw">if</span> i = <span class="num">0</span> <span class="kw">then</span>
+    <span class="kw">begin</span>
+      cmd := line;
+      arg := <span class="str">''</span>;
+    <span class="kw">end</span>
+    <span class="kw">else</span>
+    <span class="kw">begin</span>
+      cmd := Copy(line, <span class="num">1</span>, i - <span class="num">1</span>);
+      arg := Copy(line, i + <span class="num">1</span>, Length(line) - i);
+    <span class="kw">end</span>;
     <span class="kw">if</span> cmd = <span class="str">'help'</span> <span class="kw">then</span>
       <span class="kw">Send</span>(s^.<span class="kw">Out</span>, <span class="str">'help name who echo say count quit'</span>)
     <span class="kw">else</span> <span class="kw">if</span> cmd = <span class="str">'name'</span> <span class="kw">then</span>
@@ -6176,8 +6184,9 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     <span class="kw">else</span> <span class="kw">if</span> cmd = <span class="str">'count'</span> <span class="kw">then</span>
     <span class="kw">begin</span>
       guard.<span class="kw">Lock</span>;
-      <span class="kw">Send</span>(s^.<span class="kw">Out</span>, IntToStr(Length(sessions)));
+      i := Length(sessions);
       guard.Unlock;
+      <span class="kw">Send</span>(s^.<span class="kw">Out</span>, IntToStr(i));
     <span class="kw">end</span>
     <span class="kw">else</span> <span class="kw">if</span> cmd = <span class="str">'quit'</span> <span class="kw">then</span>
     <span class="kw">begin</span>
@@ -6214,6 +6223,17 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
   <span class="kw">end</span>;
 <span class="kw">end</span>;
 
+<span class="cmt">{ The TCP listener and the runtime poller are shared. Unix sockets
+  still use a single acceptor. }</span>
+<span class="kw">procedure</span> ListenTcp(L: <span class="kw">Integer</span>);
+<span class="kw">var</span>
+  i: <span class="kw">Integer</span>;
+<span class="kw">begin</span>
+  <span class="kw">for</span> i := <span class="num">1</span> <span class="kw">to</span> <span class="num">3</span> <span class="kw">do</span>
+    <span class="kw">pas</span> Listen(L);
+  Listen(L);
+<span class="kw">end</span>;
+
 <span class="kw">function</span> Expect(C: <span class="kw">Integer</span>; <span class="kw">var</span> Buf: <span class="kw">string</span>; <span class="kw">const</span> Cmd, Want: <span class="kw">string</span>): <span class="kw">Boolean</span>;
 <span class="kw">var</span>
   line: <span class="kw">string</span>;
@@ -6244,8 +6264,8 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     c := TcpConnectTo(<span class="str">'127.0.0.1'</span>, Port);
     <span class="kw">if</span> c &gt;= <span class="num">0</span> <span class="kw">then</span>
     <span class="kw">begin</span>
-      Buf := TcpReadDeadline(c, <span class="num">512</span>, <span class="num">3000</span>);
-      <span class="kw">if</span> (Buf &lt;&gt; <span class="str">''</span>) <span class="kw">and</span> TcpReadLine(c, Buf, line) <span class="kw">and</span> (Copy(line, <span class="num">1</span>, <span class="num">8</span>) = <span class="str">'welcome '</span>) <span class="kw">then</span>
+      Buf := <span class="str">''</span>;
+      <span class="kw">if</span> TcpReadLineDeadline(c, <span class="num">3000</span>, Buf, line) <span class="kw">and</span> (Copy(line, <span class="num">1</span>, <span class="num">8</span>) = <span class="str">'welcome '</span>) <span class="kw">then</span>
       <span class="kw">begin</span>
         <span class="kw">Result</span> := c;
         <span class="kw">Exit</span>;
@@ -6282,7 +6302,7 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
 
 <span class="kw">procedure</span> SelfTest(N: <span class="kw">Integer</span>);
 <span class="kw">var</span>
-  l, i: <span class="kw">Integer</span>;
+  l, i, port: <span class="kw">Integer</span>;
 <span class="kw">begin</span>
   RaiseFdLimit;
   <span class="kw">New</span>(sessions);
@@ -6292,10 +6312,12 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     <span class="kw">WriteLn</span>(<span class="str">'termd: cannot listen'</span>);
     <span class="kw">Halt</span>(<span class="num">1</span>);
   <span class="kw">end</span>;
-  <span class="kw">pas</span> Listen(l);
+  TcpReserve(l, <span class="num">4096</span>);
+  port := TcpPort(l);
+  <span class="kw">pas</span> ListenTcp(l);
   done.Add(N);
   <span class="kw">for</span> i := <span class="num">1</span> <span class="kw">to</span> N <span class="kw">do</span>
-    <span class="kw">pas</span> Client(TcpPort(l), i);
+    <span class="kw">pas</span> Client(port, i);
   done.Wait;
   <span class="kw">WriteLn</span>(N, <span class="str">' sessions, '</span>, quitCount, <span class="str">' quit, '</span>, bad, <span class="str">' bad'</span>);
   <span class="kw">if</span> (quitCount &lt;&gt; N) <span class="kw">or</span> (bad &lt;&gt; <span class="num">0</span>) <span class="kw">then</span>
@@ -6411,8 +6433,10 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     <span class="kw">WriteLn</span>(<span class="str">'termd: cannot listen on port '</span>, port);
     <span class="kw">Halt</span>(<span class="num">1</span>);
   <span class="kw">end</span>;
-  <span class="kw">WriteLn</span>(<span class="str">'termd: listening on port '</span>, TcpPort(l), <span class="str">'; termd -connect 127.0.0.1 '</span>, TcpPort(l));
-  Listen(l);
+  TcpReserve(l, <span class="num">4096</span>);
+  port := TcpPort(l);
+  <span class="kw">WriteLn</span>(<span class="str">'termd: listening on port '</span>, port, <span class="str">'; termd -connect 127.0.0.1 '</span>, port);
+  ListenTcp(l);
 <span class="kw">end</span>.</code></pre>
 <h3 id="ftp-server-example">FTP server example</h3>
 <p>An FTP server, RFC 959, with its client in the same program: the control connection is a line protocol, and each listing or transfer opens a passive data connection (<code>PASV</code>, or <code>EPSV</code> for either family) from a listener on a port the kernel picks, accepted by the command that follows. The files are under the directory the server is given and a path never leaves it. <code>ftpd -client host port user pass ls</code> lists, <code>cat name</code> prints a file, <code>get name</code> fetches it, <code>put name</code> sends one; a real client (<code>lftp</code>, <code>curl ftp://...</code>) works the same. The self-test's sessions each make a directory of their own, store a file, list it, fetch it back and remove both.</p>

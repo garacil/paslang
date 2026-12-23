@@ -11447,6 +11447,13 @@ Word - ‘SockBuffers(fd, recv, send)’
      _What it does_ - the kernel's buffers of a socket, TCP or UDP, 0
      leaves one alone; a datagram server under load wants megabytes
 
+Word - ‘TcpReadLineDeadline(fd, ms, buf, line)’
+     _What it does_ - Read a line as below with one deadline for all
+     waits.  Zero or negative milliseconds allow only immediately
+     available input.  A timeout returns False, moves any partial line
+     into ‘line’ and clears ‘buf’.  Subsequent reads have their own
+     deadlines.
+
 Word - ‘TcpReadLine(fd, buf, line)’
      _What it does_ - a line without its LF and a CR before it, from the
      string ‘buf’ the caller keeps for the connection, reading more into
@@ -11732,11 +11739,11 @@ dropped with nothing kept to retry it: the client believes it is
 connected and the server never heard of it.  Where the client speaks
 first, as in HTTP, its first bytes bring the connection back.  Where the
 server speaks first, with a greeting, as ‘termd’, ‘ftpd’ and ‘chat’ do,
-a client reads the greeting with a deadline (‘TcpReadDeadline’) and
-connects again when it does not come, as their self-tests do; a server
-that expects such bursts can also raise the backlog.  A write to a peer
-that has gone away fails (‘TcpWrite’ below 0) and the program goes on:
-socket writes never raise ‘SIGPIPE’.
+a client reads the greeting with a deadline and connects again when it
+does not come, as their self-tests do; a server that expects such bursts
+can also raise the backlog.  A write to a peer that has gone away fails
+(‘TcpWrite’ below 0) and the program goes on: socket writes never raise
+‘SIGPIPE’.
 
 Any write to a pipe or a socket whose other end has gone away answers
 ‘EPIPE’ (-32) and the program goes on (1.1.236): every paslang program
@@ -12377,11 +12384,18 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
        buf := '';
        while TcpReadLine(Fd, buf, line) do
        begin
-         i := 1;
-         while (i <= Length(line)) and (line[i] <> ' ') do
-           i := i + 1;
-         cmd := Copy(line, 1, i - 1);
-         arg := Copy(line, i + 1, Length(line) - i);
+         { Split at the first space as in Go strings.Cut. }
+         i := Pos(' ', line);
+         if i = 0 then
+         begin
+           cmd := line;
+           arg := '';
+         end
+         else
+         begin
+           cmd := Copy(line, 1, i - 1);
+           arg := Copy(line, i + 1, Length(line) - i);
+         end;
          if cmd = 'help' then
            Send(s^.Out, 'help name who echo say count quit')
          else if cmd = 'name' then
@@ -12406,8 +12420,9 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
          else if cmd = 'count' then
          begin
            guard.Lock;
-           Send(s^.Out, IntToStr(Length(sessions)));
+           i := Length(sessions);
            guard.Unlock;
+           Send(s^.Out, IntToStr(i));
          end
          else if cmd = 'quit' then
          begin
@@ -12444,6 +12459,17 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
        end;
      end;
 
+     { The TCP listener and the runtime poller are shared. Unix sockets
+       still use a single acceptor. }
+     procedure ListenTcp(L: Integer);
+     var
+       i: Integer;
+     begin
+       for i := 1 to 3 do
+         pas Listen(L);
+       Listen(L);
+     end;
+
      function Expect(C: Integer; var Buf: string; const Cmd, Want: string): Boolean;
      var
        line: string;
@@ -12474,8 +12500,8 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
          c := TcpConnectTo('127.0.0.1', Port);
          if c >= 0 then
          begin
-           Buf := TcpReadDeadline(c, 512, 3000);
-           if (Buf <> '') and TcpReadLine(c, Buf, line) and (Copy(line, 1, 8) = 'welcome ') then
+           Buf := '';
+           if TcpReadLineDeadline(c, 3000, Buf, line) and (Copy(line, 1, 8) = 'welcome ') then
            begin
              Result := c;
              Exit;
@@ -12512,7 +12538,7 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
 
      procedure SelfTest(N: Integer);
      var
-       l, i: Integer;
+       l, i, port: Integer;
      begin
        RaiseFdLimit;
        New(sessions);
@@ -12522,10 +12548,12 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
          WriteLn('termd: cannot listen');
          Halt(1);
        end;
-       pas Listen(l);
+       TcpReserve(l, 4096);
+       port := TcpPort(l);
+       pas ListenTcp(l);
        done.Add(N);
        for i := 1 to N do
-         pas Client(TcpPort(l), i);
+         pas Client(port, i);
        done.Wait;
        WriteLn(N, ' sessions, ', quitCount, ' quit, ', bad, ' bad');
        if (quitCount <> N) or (bad <> 0) then
@@ -12641,8 +12669,10 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
          WriteLn('termd: cannot listen on port ', port);
          Halt(1);
        end;
-       WriteLn('termd: listening on port ', TcpPort(l), '; termd -connect 127.0.0.1 ', TcpPort(l));
-       Listen(l);
+       TcpReserve(l, 4096);
+       port := TcpPort(l);
+       WriteLn('termd: listening on port ', port, '; termd -connect 127.0.0.1 ', port);
+       ListenTcp(l);
      end.
 
 
@@ -21566,11 +21596,11 @@ Subject index
                                                               (line   6)
 * DivMod128:                             Wide arithmetic.     (line  24)
 * DNS server example:                    DNS server example.  (line   6)
-* DnsAnswerA:                            Sockets with pasnet. (line 144)
-* DnsQueryA:                             Sockets with pasnet. (line 144)
-* DnsQuestionName:                       Sockets with pasnet. (line 148)
-* DnsReplyA:                             Sockets with pasnet. (line 148)
-* DnsReplyNx:                            Sockets with pasnet. (line 148)
+* DnsAnswerA:                            Sockets with pasnet. (line 151)
+* DnsQueryA:                             Sockets with pasnet. (line 151)
+* DnsQuestionName:                       Sockets with pasnet. (line 155)
+* DnsReplyA:                             Sockets with pasnet. (line 155)
+* DnsReplyNx:                            Sockets with pasnet. (line 155)
 * Double:                                Types.               (line 164)
 * Double <1>:                            JsonEncode.          (line  98)
 * Double <2>:                            JsonDecode.          (line  27)
@@ -21927,7 +21957,7 @@ Subject index
 * r.Skip:                                Streams.             (line  55)
 * r.Token:                               Streams.             (line  51)
 * r.Value:                               Streams.             (line  55)
-* RaiseFdLimit:                          Sockets with pasnet. (line 139)
+* RaiseFdLimit:                          Sockets with pasnet. (line 146)
 * Reading:                               Reading.             (line   6)
 * Reading and writing XML:               Reading and writing XML.
                                                               (line   6)
@@ -22067,8 +22097,9 @@ Subject index
 * TcpLocal:                              Sockets with pasnet. (line  72)
 * TcpOutQueue:                           Sockets with pasnet. (line  89)
 * TcpPeer:                               Sockets with pasnet. (line  72)
-* TcpReadLine:                           Sockets with pasnet. (line  97)
-* TcpReadN:                              Sockets with pasnet. (line 103)
+* TcpReadLine:                           Sockets with pasnet. (line 104)
+* TcpReadLineDeadline:                   Sockets with pasnet. (line  97)
+* TcpReadN:                              Sockets with pasnet. (line 110)
 * TcpReserve:                            Sockets with pasnet. (line  51)
 * TcpShutdown:                           Sockets with pasnet. (line  76)
 * TcpTuneKeepAlive:                      Sockets with pasnet. (line  83)
@@ -22104,29 +22135,29 @@ Subject index
                                                               (line  69)
 * TryStrToCurr:                          Exact decimal Currency.
                                                               (line  39)
-* UdpBindAt:                             Sockets with pasnet. (line 107)
-* UdpDestination:                        Sockets with pasnet. (line 114)
-* UdpRecvFrom:                           Sockets with pasnet. (line 128)
-* UdpRecvFromMs:                         Sockets with pasnet. (line 134)
-* UdpRecvInto:                           Sockets with pasnet. (line 122)
-* UdpSendPacket:                         Sockets with pasnet. (line 118)
-* UdpSendTo:                             Sockets with pasnet. (line 110)
+* UdpBindAt:                             Sockets with pasnet. (line 114)
+* UdpDestination:                        Sockets with pasnet. (line 121)
+* UdpRecvFrom:                           Sockets with pasnet. (line 135)
+* UdpRecvFromMs:                         Sockets with pasnet. (line 141)
+* UdpRecvInto:                           Sockets with pasnet. (line 129)
+* UdpSendPacket:                         Sockets with pasnet. (line 125)
+* UdpSendTo:                             Sockets with pasnet. (line 117)
 * UInt16:                                Types.               (line 130)
 * UInt32:                                Types.               (line 130)
 * UInt64:                                Types.               (line 125)
 * UInt8:                                 Types.               (line 130)
-* UnixBind:                              Sockets with pasnet. (line 172)
-* UnixClose:                             Sockets with pasnet. (line 189)
-* UnixConnect:                           Sockets with pasnet. (line 163)
-* UnixConnectMs:                         Sockets with pasnet. (line 168)
-* UnixListen:                            Sockets with pasnet. (line 158)
-* UnixPair:                              Sockets with pasnet. (line 177)
-* UnixPeer:                              Sockets with pasnet. (line 181)
-* UnixRecvFd:                            Sockets with pasnet. (line 185)
-* UnixRecvFrom:                          Sockets with pasnet. (line 172)
-* UnixSendFd:                            Sockets with pasnet. (line 185)
-* UnixSendTo:                            Sockets with pasnet. (line 172)
-* UnixUnlink:                            Sockets with pasnet. (line 189)
+* UnixBind:                              Sockets with pasnet. (line 179)
+* UnixClose:                             Sockets with pasnet. (line 196)
+* UnixConnect:                           Sockets with pasnet. (line 170)
+* UnixConnectMs:                         Sockets with pasnet. (line 175)
+* UnixListen:                            Sockets with pasnet. (line 165)
+* UnixPair:                              Sockets with pasnet. (line 184)
+* UnixPeer:                              Sockets with pasnet. (line 188)
+* UnixRecvFd:                            Sockets with pasnet. (line 192)
+* UnixRecvFrom:                          Sockets with pasnet. (line 179)
+* UnixSendFd:                            Sockets with pasnet. (line 192)
+* UnixSendTo:                            Sockets with pasnet. (line 179)
+* UnixUnlink:                            Sockets with pasnet. (line 196)
 * unknown:                               JsonEncode.          (line  61)
 * VAdd16:                                Vectors.             (line  30)
 * VAdd32:                                Vectors.             (line  30)
@@ -22220,7 +22251,7 @@ Subject index
 * w.TakeText:                            Streams.             (line  92)
 * w.Token:                               Streams.             (line  75)
 * wait:                                  Debugger console.    (line  93)
-* WaitAny:                               Sockets with pasnet. (line 193)
+* WaitAny:                               Sockets with pasnet. (line 200)
 * WaitFd:                                Network waits.       (line  43)
 * WaitFront:                             Runtime words.       (line  65)
 * waitgroup:                             Synchronization.     (line 125)
@@ -22327,50 +22358,50 @@ Node: How the words are made456457
 Node: Real numbers457792
 Node: Core library472157
 Node: Sockets with pasnet490167
-Node: Shared memory with passhm501172
-Node: Service notifications504362
-Node: Testing network servers507883
-Node: HTTP server example510311
-Node: DNS server example520666
-Node: Terminal server example526141
-Node: FTP server example536734
-Node: NTP server example562366
-Node: WebSocket server example570820
-Node: Chat server example585998
-Node: TCP proxy example598259
-Node: Network waits606315
-Node: Files and processes with paslib614298
-Node: Signals and file notifications617614
-Node: Routing HTTP requests622922
-Node: Password hashing with Argon2638902
-Node: Ciphers and certificates641500
-Node: TLS clients and servers658591
-Node: HTTP2 streams667365
-Node: Text codecs and time zones678392
-Node: Reading and writing XML683358
-Node: Compression and archives695652
-Node: Spreadsheets705050
-Node: PDF documents and forms713120
-Node: HTTP clients734620
-Node: Reading HTML744828
-Node: Mail749637
-Node: PostgreSQL with paspostgres760814
-Node: SQLite764988
-Node: Time and ordering773329
-Node: SysUtils785173
-Node: API design inventory785371
-Node: Exact decimal Currency838281
-Node: Dates and times843544
-Node: Runtime848741
-Node: Runtime words886076
-Node: Debugging890612
-Node: Debugger console901631
-Node: Differences907230
-Node: Reserved words928730
-Node: Commands940223
-Node: Reproducible builds951470
-Node: GNU Free Documentation License955891
-Node: Index980899
+Node: Shared memory with passhm501523
+Node: Service notifications504713
+Node: Testing network servers508234
+Node: HTTP server example510638
+Node: DNS server example520993
+Node: Terminal server example526468
+Node: FTP server example537556
+Node: NTP server example563188
+Node: WebSocket server example571642
+Node: Chat server example586820
+Node: TCP proxy example599081
+Node: Network waits607137
+Node: Files and processes with paslib615120
+Node: Signals and file notifications618436
+Node: Routing HTTP requests623744
+Node: Password hashing with Argon2639724
+Node: Ciphers and certificates642322
+Node: TLS clients and servers659413
+Node: HTTP2 streams668187
+Node: Text codecs and time zones679214
+Node: Reading and writing XML684180
+Node: Compression and archives696474
+Node: Spreadsheets705872
+Node: PDF documents and forms713942
+Node: HTTP clients735442
+Node: Reading HTML745650
+Node: Mail750459
+Node: PostgreSQL with paspostgres761636
+Node: SQLite765810
+Node: Time and ordering774151
+Node: SysUtils785995
+Node: API design inventory786193
+Node: Exact decimal Currency839103
+Node: Dates and times844366
+Node: Runtime849563
+Node: Runtime words886898
+Node: Debugging891434
+Node: Debugger console902453
+Node: Differences908052
+Node: Reserved words929552
+Node: Commands941045
+Node: Reproducible builds952292
+Node: GNU Free Documentation License956713
+Node: Index981721
 
 End Tag Table
 

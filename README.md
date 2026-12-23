@@ -179,6 +179,8 @@ incurred fewer minor page faults in the stack tests. See the
 [separate series, dispatch tails and page faults](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#both-series),
 the [new dispatch results](https://github.com/garacil/paslang/wiki/Parallel-dispatch) and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
 
+[Terminal session timings and peak memory](https://github.com/garacil/paslang/wiki/Terminal-sessions)
+
 [Plain HTTP timings and peak memory](https://github.com/garacil/paslang/wiki/Plain-HTTP)
 
 [JSON API timings and peak memory](https://github.com/garacil/paslang/wiki/Json-API)
@@ -217,6 +219,37 @@ two unbuffered channels and one Rust worker thread.
 | 2,000 tasks × 20,000 calls, 32 CPUs, ms | **27.896** | 119.199 | 150.448 |
 | 8 million closures in 64 slots, ms | **33.628** | 199.250 | 97.176 |
 | 32,768 short requests retained by closures, ms | **1.904** | 4.110 | 4.598 |
+
+#### Terminal sessions on loopback
+
+Each client read the greeting, set its name, echoed its ID, checked
+an unknown command and quit. Times include both clients and server
+on the Ryzen 9 5950X, from launch through exit. On 23 December 2026
+we ran all 24 orders of the four programs. Cells show medians of
+24 runs.
+
+| Profile | Sessions | Measure | Previous Paslang | Paslang | Go | Rust |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| native | 2,000 | Time (ms) | 132.66 | **67.06** | 114.50 | 101.38 |
+| native | 2,000 | Peak (MiB) | 32.94 | 32.14 | 51.41 | **4.99** |
+| native | 10,000 | Time (ms) | 1,173.12 | **309.14** | 4,134.74 | 4,155.51 |
+| native | 10,000 | Peak (MiB) | 120.95 | 98.09 | 146.43 | **12.96** |
+| base | 2,000 | Time (ms) | 136.71 | **72.81** | 122.87 | 100.21 |
+| base | 2,000 | Peak (MiB) | 31.13 | 35.33 | 52.28 | **4.95** |
+| base | 10,000 | Time (ms) | 1,187.89 | **302.54** | 2,141.86 | 4,145.63 |
+| base | 10,000 | Peak (MiB) | 126.60 | 95.57 | 143.29 | **13.23** |
+
+Paslang had the lowest elapsed medians. Rust used the least memory.
+At 2,000 sessions on the base profile, Paslang used 4.20 MiB more
+than the prior build. The 10,000-session burst can fill the TCP
+accept queue. Elapsed times include retransmissions and greeting
+retries. Peak memory includes the clients.
+
+The separate Go server check passed all 16 combinations of server,
+profile and load for both time and peak memory. These results are
+separate from the 96 comparisons above.
+
+[Reproduce the comparison](scripts/bench/servers/termd-rust/README.md) · [Raw samples and Go budget](https://github.com/garacil/paslang/wiki/Terminal-sessions)
 
 #### Plain HTTP on loopback
 

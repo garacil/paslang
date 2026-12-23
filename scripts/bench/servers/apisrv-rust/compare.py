@@ -43,11 +43,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="directory with launch and the eight builds")
     parser.add_argument("csv", type=Path, help="new sample file")
-    parser.add_argument("--server", choices=("apisrv", "httpd"), default="apisrv")
+    parser.add_argument("--server", choices=("apisrv", "httpd", "termd"), default="apisrv")
     args = parser.parse_args()
     programs = ("previous", "paslang", "go", "rust")
     orders = list(itertools.permutations(programs))
-    random.Random(444 if args.server == "apisrv" else 880).shuffle(orders)
+    seeds = {"apisrv": 444, "httpd": 880, "termd": 238}
+    random.Random(seeds[args.server]).shuffle(orders)
     with args.csv.open("x", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
         writer.writerow(["profile", "clients", "round", "position", "program", "ns",

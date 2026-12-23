@@ -9728,6 +9728,7 @@ read and write them.
 | `TcpTuneKeepAlive(fd, idleSec, intervalSec, count)` | set idle time and interval (1 to 32767 seconds each), probe count (1 to 127), then enable keepalive on this socket. Returns 0 or a negative errno. Earlier options can remain set on failure |
 | `TcpOutQueue(fd)` | Linux SIOCOUTQ on an established TCP socket, in bytes, or a negative errno |
 | `SockBuffers(fd, recv, send)` | the kernel's buffers of a socket, TCP or UDP, 0 leaves one alone; a datagram server under load wants megabytes |
+| `TcpReadLineDeadline(fd, ms, buf, line)` | Read a line as below with one deadline for all waits. Zero or negative milliseconds allow only immediately available input. A timeout returns False, moves any partial line into `line` and clears `buf`. Subsequent reads have their own deadlines. |
 | `TcpReadLine(fd, buf, line)` | a line without its LF and a CR before it, from the string `buf` the caller keeps for the connection, reading more into it as needed; False at the end of the stream with what was left in `line` |
 | `TcpReadN(fd, n, buf, data)` | exactly `n` bytes, from `buf` first; False at the end of the stream |
 | `UdpBindAt(host, port)` | a datagram socket at `host` of either family |
@@ -9906,7 +9907,7 @@ dropped with nothing kept to retry it: the client believes it is
 connected and the server never heard of it. Where the client speaks
 first, as in HTTP, its first bytes bring the connection back. Where the
 server speaks first, with a greeting, as `termd`, `ftpd` and `chat` do,
-a client reads the greeting with a deadline (`TcpReadDeadline`) and
+a client reads the greeting with a deadline and
 connects again when it does not come, as their self-tests do; a server
 that expects such bursts can also raise the backlog. A write to a peer
 that has gone away fails (`TcpWrite` below 0) and the program goes on:
@@ -10544,11 +10545,18 @@ begin
   buf := '';
   while TcpReadLine(Fd, buf, line) do
   begin
-    i := 1;
-    while (i <= Length(line)) and (line[i] <> ' ') do
-      i := i + 1;
-    cmd := Copy(line, 1, i - 1);
-    arg := Copy(line, i + 1, Length(line) - i);
+    { Split at the first space as in Go strings.Cut. }
+    i := Pos(' ', line);
+    if i = 0 then
+    begin
+      cmd := line;
+      arg := '';
+    end
+    else
+    begin
+      cmd := Copy(line, 1, i - 1);
+      arg := Copy(line, i + 1, Length(line) - i);
+    end;
     if cmd = 'help' then
       Send(s^.Out, 'help name who echo say count quit')
     else if cmd = 'name' then
@@ -10573,8 +10581,9 @@ begin
     else if cmd = 'count' then
     begin
       guard.Lock;
-      Send(s^.Out, IntToStr(Length(sessions)));
+      i := Length(sessions);
       guard.Unlock;
+      Send(s^.Out, IntToStr(i));
     end
     else if cmd = 'quit' then
     begin
@@ -10611,6 +10620,17 @@ begin
   end;
 end;
 
+{ The TCP listener and the runtime poller are shared. Unix sockets
+  still use a single acceptor. }
+procedure ListenTcp(L: Integer);
+var
+  i: Integer;
+begin
+  for i := 1 to 3 do
+    pas Listen(L);
+  Listen(L);
+end;
+
 function Expect(C: Integer; var Buf: string; const Cmd, Want: string): Boolean;
 var
   line: string;
@@ -10641,8 +10661,8 @@ begin
     c := TcpConnectTo('127.0.0.1', Port);
     if c >= 0 then
     begin
-      Buf := TcpReadDeadline(c, 512, 3000);
-      if (Buf <> '') and TcpReadLine(c, Buf, line) and (Copy(line, 1, 8) = 'welcome ') then
+      Buf := '';
+      if TcpReadLineDeadline(c, 3000, Buf, line) and (Copy(line, 1, 8) = 'welcome ') then
       begin
         Result := c;
         Exit;
@@ -10679,7 +10699,7 @@ end;
 
 procedure SelfTest(N: Integer);
 var
-  l, i: Integer;
+  l, i, port: Integer;
 begin
   RaiseFdLimit;
   New(sessions);
@@ -10689,10 +10709,12 @@ begin
     WriteLn('termd: cannot listen');
     Halt(1);
   end;
-  pas Listen(l);
+  TcpReserve(l, 4096);
+  port := TcpPort(l);
+  pas ListenTcp(l);
   done.Add(N);
   for i := 1 to N do
-    pas Client(TcpPort(l), i);
+    pas Client(port, i);
   done.Wait;
   WriteLn(N, ' sessions, ', quitCount, ' quit, ', bad, ' bad');
   if (quitCount <> N) or (bad <> 0) then
@@ -10808,8 +10830,10 @@ begin
     WriteLn('termd: cannot listen on port ', port);
     Halt(1);
   end;
-  WriteLn('termd: listening on port ', TcpPort(l), '; termd -connect 127.0.0.1 ', TcpPort(l));
-  Listen(l);
+  TcpReserve(l, 4096);
+  port := TcpPort(l);
+  WriteLn('termd: listening on port ', port, '; termd -connect 127.0.0.1 ', port);
+  ListenTcp(l);
 end.
 ```
 

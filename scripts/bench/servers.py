@@ -57,16 +57,11 @@ FORMAT = "paslang-server-bench-v2"
 # two-second retry, some runs and not others.
 PAIRS = [("httpd", [2000, 10000]), ("dnsd", [2000, 5000]),
          ("termd", [2000, 10000]), ("apisrv", [2000, 10000])]
-# paslang / Go, per pair, the median of the runs' ratios (each run of a
-# pair alternates which side goes first): below 1.00 for time and memory
-# (P223, Regla 12). From P115 to P223 it was 1.10 for time and nothing for
-# memory. All three are held at 0.99. httpd wins (2026-10-12, 1.1.106:
-# 0.86 and 0.97 native, 0.92 and 0.99 base), but a burst of 10,000
-# connections passes the kernel's SYN backlog on both sides some runs and
-# not others, and one such run (a 3 s retry) moves a median of three: a
-# budget under 0.99 would fail at random. dnsd (0.93, 1.12; 0.98, 0.96)
-# and termd (1.01, 0.30; 1.09, 0.57, its memory 0.98 and 1.01 at 10,000)
-# go under with their hitos.
+# P223, P444, P880, P238. Every server has the same 0.99 limits.
+# Time uses the median of alternating paired ratios. Memory uses the
+# ratio of separate traced medians. A burst can fill the accept queue,
+# especially when the server speaks first (termd). Keep the retries.
+# Use rounds.py --server termd for forty rounds at each load.
 BUDGET = {"httpd": 0.99, "dnsd": 0.99, "termd": 0.99, "apisrv": 0.99}
 MEM_BUDGET = 0.99
 
@@ -187,21 +182,29 @@ def median_text(values, places):
     return "-"
 
 
-def main():
+def main(*, default_runs=3):
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-n", type=int, default=3)
+    parser.add_argument("-n", type=int, default=default_runs)
+    parser.add_argument("--server", choices=[name for name, _ in PAIRS],
+                        help="run only this server at both loads")
     parser.add_argument("--json", type=Path)
     parser.add_argument("--cpu", default="native,base")
     options = parser.parse_args()
+    pairs = [p for p in PAIRS if options.server is None or p[0] == options.server]
     cpus = options.cpu.split(",")
     if options.n < 1 or not all(cpus) or len(cpus) != len(set(cpus)):
         parser.error("pass a positive round count and distinct CPU names")
     paslangc = shutil.which("paslangc") or ROOT / "bin" / "paslangc"
     record = {"format": FORMAT, "date": time.strftime("%Y-%m-%d %H:%M:%S"),
               "machine": platform.platform(), "runs": options.n, "cpus": cpus, "pairs": [],
-              "requested_pairs": len(cpus) * sum(len(loads) for _, loads in PAIRS),
+              "requested_pairs": len(cpus) * sum(len(loads) for _, loads in pairs),
               "completed_pairs": 0, "ok": False}
+
+    if options.server:
+        # A selected run cannot certify the full set in report.py.
+        record["format"] = "paslang-server-selection-v1"
+        record["server"] = options.server
 
     def publish():
         record["conntrack_wait_s"] = round(WAITED[0], 1)
@@ -221,7 +224,7 @@ def main():
         print("pair     cpu        n    go s  paslang s  ratio  go MB  pl MB   mem  verdict")
         with metadata_scope.signal_scope():
             for cpu in cpus:
-                for name, loads in PAIRS:
+                for name, loads in pairs:
                     metadata_scope.check_stop()
                     paslang = OUT / (name + ("" if cpu == "native" else "." + cpu) + ".pl")
                     go = OUT / (name + ".go.bin")

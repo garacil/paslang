@@ -29,6 +29,13 @@ built in build/bench, so `make bench` (or run.py) comes first.
 
   scripts/bench/rounds.py --reference go,rust --pairs b1loop,b6smap --go-native-level v3
 
+  PATH=bin:$PATH scripts/bench/rounds.py --server termd [-n 40] [--json path]
+
+The --server selector uses servers.py for both loads, with forty rounds
+by default. Each timed observation has a separate traced memory run.
+This mode uses the server time and memory limits and checks the exact
+expected output of every process. Its JSON covers the named server only.
+
 Selected references share run.py's driver, retain the quartile requirement
 and reuse only executables whose source, tool, flags and identity match.
 Use the same selectors/CPU settings as the selected run.py build. The
@@ -62,6 +69,9 @@ def main():
     if sys.argv[1:] in (["--help"], ["-h"]):
         print(__doc__)
         return 0
+    if any(option.split("=", 1)[0] == "--server" for option in sys.argv[1:]):
+        import servers
+        return servers.main(default_runs=40)
     if any(option.split("=", 1)[0] in
            ("--reference", "--pairs", "--memory-runs", "--go-native-level", "--no-build", "--timeout",
             "--rust-target", "--rust-sysroot", "--rust-provider", "--rust-capability-proof")

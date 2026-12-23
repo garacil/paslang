@@ -11153,6 +11153,13 @@ Word - ‘SockBuffers(fd, recv, send)’
      _What it does_ - the kernel's buffers of a socket, TCP or UDP, 0
      leaves one alone; a datagram server under load wants megabytes
 
+Word - ‘TcpReadLineDeadline(fd, ms, buf, line)’
+     _What it does_ - Read a line as below with one deadline for all
+     waits.  Zero or negative milliseconds allow only immediately
+     available input.  A timeout returns False, moves any partial line
+     into ‘line’ and clears ‘buf’.  Subsequent reads have their own
+     deadlines.
+
 Word - ‘TcpReadLine(fd, buf, line)’
      _What it does_ - a line without its LF and a CR before it, from the
      string ‘buf’ the caller keeps for the connection, reading more into
@@ -11429,11 +11436,11 @@ dropped with nothing kept to retry it: the client believes it is
 connected and the server never heard of it.  Where the client speaks
 first, as in HTTP, its first bytes bring the connection back.  Where the
 server speaks first, with a greeting, as ‘termd’, ‘ftpd’ and ‘chat’ do,
-a client reads the greeting with a deadline (‘TcpReadDeadline’) and
-connects again when it does not come, as their self-tests do; a server
-that expects such bursts can also raise the backlog.  A write to a peer
-that has gone away fails (‘TcpWrite’ below 0) and the program goes on:
-socket writes never raise ‘SIGPIPE’.
+a client reads the greeting with a deadline and connects again when it
+does not come, as their self-tests do; a server that expects such bursts
+can also raise the backlog.  A write to a peer that has gone away fails
+(‘TcpWrite’ below 0) and the program goes on: socket writes never raise
+‘SIGPIPE’.
 
 Any write to a pipe or a socket whose other end has gone away answers
 ‘EPIPE’ (-32) and the program goes on (1.1.236): every paslang program
@@ -12065,11 +12072,18 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
        buf := '';
        while TcpReadLine(Fd, buf, line) do
        begin
-         i := 1;
-         while (i <= Length(line)) and (line[i] <> ' ') do
-           i := i + 1;
-         cmd := Copy(line, 1, i - 1);
-         arg := Copy(line, i + 1, Length(line) - i);
+         { Split at the first space as in Go strings.Cut. }
+         i := Pos(' ', line);
+         if i = 0 then
+         begin
+           cmd := line;
+           arg := '';
+         end
+         else
+         begin
+           cmd := Copy(line, 1, i - 1);
+           arg := Copy(line, i + 1, Length(line) - i);
+         end;
          if cmd = 'help' then
            Send(s^.Out, 'help name who echo say count quit')
          else if cmd = 'name' then
@@ -12094,8 +12108,9 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
          else if cmd = 'count' then
          begin
            guard.Lock;
-           Send(s^.Out, IntToStr(Length(sessions)));
+           i := Length(sessions);
            guard.Unlock;
+           Send(s^.Out, IntToStr(i));
          end
          else if cmd = 'quit' then
          begin
@@ -12132,6 +12147,17 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
        end;
      end;
 
+     { The TCP listener and the runtime poller are shared. Unix sockets
+       still use a single acceptor. }
+     procedure ListenTcp(L: Integer);
+     var
+       i: Integer;
+     begin
+       for i := 1 to 3 do
+         pas Listen(L);
+       Listen(L);
+     end;
+
      function Expect(C: Integer; var Buf: string; const Cmd, Want: string): Boolean;
      var
        line: string;
@@ -12162,8 +12188,8 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
          c := TcpConnectTo('127.0.0.1', Port);
          if c >= 0 then
          begin
-           Buf := TcpReadDeadline(c, 512, 3000);
-           if (Buf <> '') and TcpReadLine(c, Buf, line) and (Copy(line, 1, 8) = 'welcome ') then
+           Buf := '';
+           if TcpReadLineDeadline(c, 3000, Buf, line) and (Copy(line, 1, 8) = 'welcome ') then
            begin
              Result := c;
              Exit;
@@ -12200,7 +12226,7 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
 
      procedure SelfTest(N: Integer);
      var
-       l, i: Integer;
+       l, i, port: Integer;
      begin
        RaiseFdLimit;
        New(sessions);
@@ -12210,10 +12236,12 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
          WriteLn('termd: cannot listen');
          Halt(1);
        end;
-       pas Listen(l);
+       TcpReserve(l, 4096);
+       port := TcpPort(l);
+       pas ListenTcp(l);
        done.Add(N);
        for i := 1 to N do
-         pas Client(TcpPort(l), i);
+         pas Client(port, i);
        done.Wait;
        WriteLn(N, ' sessions, ', quitCount, ' quit, ', bad, ' bad');
        if (quitCount <> N) or (bad <> 0) then
@@ -12329,8 +12357,10 @@ gone end the program by ‘SIGPIPE’ (141 in the shell), as ‘cat’ ends, so
          WriteLn('termd: cannot listen on port ', port);
          Halt(1);
        end;
-       WriteLn('termd: listening on port ', TcpPort(l), '; termd -connect 127.0.0.1 ', TcpPort(l));
-       Listen(l);
+       TcpReserve(l, 4096);
+       port := TcpPort(l);
+       WriteLn('termd: listening on port ', port, '; termd -connect 127.0.0.1 ', port);
+       ListenTcp(l);
      end.
 
 16.8 FTP server example
@@ -20979,30 +21009,30 @@ Subject index
 
 * Menu:
 
-* --debug-attach:                        Debugger console.  (line 19590)
-* --debug-listen:                        Debugger console.  (line 19586)
-* --debug-mode:                          Debugger console.  (line 19582)
-* --help:                                Commands.          (line 20388)
-* --lex:                                 Commands.          (line 20380)
-* --version:                             Commands.          (line 20394)
-* -build-inputs:                         Commands.          (line 20270)
-* -c:                                    Commands.          (line 20263)
-* -checkptr:                             Commands.          (line 20285)
-* -cpu:                                  Commands.          (line 20328)
-* -debug:                                Commands.          (line 20300)
-* -Fl:                                   Commands.          (line 20307)
-* -Fu:                                   Commands.          (line 20311)
-* -h:                                    Commands.          (line 20384)
-* -inline:                               Commands.          (line 20289)
-* -inline-trace:                         Commands.          (line 20296)
-* -install:                              Commands.          (line 20320)
-* -o:                                    Commands.          (line 20259)
-* -target:                               Commands.          (line 20323)
-* -trimpath:                             Commands.          (line 20266)
-* -tune:                                 Commands.          (line 20364)
-* -v:                                    Commands.          (line 20394)
-* -warn-case-shadow:                     Commands.          (line 20281)
-* -warn-import-shadow:                   Commands.          (line 20274)
+* --debug-attach:                        Debugger console.  (line 19620)
+* --debug-listen:                        Debugger console.  (line 19616)
+* --debug-mode:                          Debugger console.  (line 19612)
+* --help:                                Commands.          (line 20418)
+* --lex:                                 Commands.          (line 20410)
+* --version:                             Commands.          (line 20424)
+* -build-inputs:                         Commands.          (line 20300)
+* -c:                                    Commands.          (line 20293)
+* -checkptr:                             Commands.          (line 20315)
+* -cpu:                                  Commands.          (line 20358)
+* -debug:                                Commands.          (line 20330)
+* -Fl:                                   Commands.          (line 20337)
+* -Fu:                                   Commands.          (line 20341)
+* -h:                                    Commands.          (line 20414)
+* -inline:                               Commands.          (line 20319)
+* -inline-trace:                         Commands.          (line 20326)
+* -install:                              Commands.          (line 20350)
+* -o:                                    Commands.          (line 20289)
+* -target:                               Commands.          (line 20353)
+* -trimpath:                             Commands.          (line 20296)
+* -tune:                                 Commands.          (line 20394)
+* -v:                                    Commands.          (line 20424)
+* -warn-case-shadow:                     Commands.          (line 20311)
+* -warn-import-shadow:                   Commands.          (line 20304)
 * A JSON-RPC service:                    A JSON-RPC service.
                                                             (line  8760)
 * A map and routines together:           A map and routines together.
@@ -21016,7 +21046,7 @@ Subject index
 * Adler32:                               The algorithms.    (line 10093)
 * AnsiChar:                              Types.             (line   950)
 * API design inventory:                  API design inventory.
-                                                            (line 17422)
+                                                            (line 17452)
 * ArcCos:                                Real numbers.      (line 10455)
 * ArcCosh:                               Real numbers.      (line 10493)
 * ArcCot:                                Real numbers.      (line 10472)
@@ -21031,9 +21061,9 @@ Subject index
 * array <1>:                             JsonEncode.        (line  8103)
 * array <2>:                             JsonDecode.        (line  8281)
 * array of const:                        array of const.    (line  4246)
-* AtomicAdd:                             Runtime words.     (line 19117)
+* AtomicAdd:                             Runtime words.     (line 19147)
 * AtomicAnd:                             Memory words.      (line  2493)
-* AtomicCas:                             Runtime words.     (line 19121)
+* AtomicCas:                             Runtime words.     (line 19151)
 * AtomicExchange:                        Memory words.      (line  2486)
 * AtomicLoad:                            Memory words.      (line  2479)
 * AtomicOr:                              Memory words.      (line  2493)
@@ -21043,23 +21073,23 @@ Subject index
 * Boolean:                               Types.             (line   937)
 * Boolean <1>:                           JsonEncode.        (line  8073)
 * Boolean <2>:                           JsonDecode.        (line  8256)
-* break:                                 Debugger console.  (line 19626)
-* BreakCount:                            Runtime.           (line 18853)
-* BreakPC:                               Runtime.           (line 18853)
-* Breakpoint:                            Runtime.           (line 18849)
-* breaks:                                Debugger console.  (line 19631)
+* break:                                 Debugger console.  (line 19656)
+* BreakCount:                            Runtime.           (line 18883)
+* BreakPC:                               Runtime.           (line 18883)
+* Breakpoint:                            Runtime.           (line 18879)
+* breaks:                                Debugger console.  (line 19661)
 * Building and transforming:             Building and transforming.
                                                             (line  8427)
 * Byte:                                  Types.             (line   927)
 * ByteSwap:                              Bit words.         (line  1638)
 * c.ToString:                            Exact decimal Currency.
-                                                            (line 18373)
+                                                            (line 18403)
 * CacheLine:                             Memory words.      (line  2464)
 * Calling C libraries:                   Calling C libraries.
                                                             (line  3189)
 * CallProp:                              Published properties.
                                                             (line  5787)
-* CanSpin:                               Runtime words.     (line 19186)
+* CanSpin:                               Runtime words.     (line 19216)
 * Cardinal:                              Types.             (line   922)
 * Carry:                                 Rotations.         (line  1771)
 * Carry, rotations and shifts:           Rotations.         (line  1766)
@@ -21071,25 +21101,25 @@ Subject index
 * Char <1>:                              JsonEncode.        (line  8076)
 * Char <2>:                              JsonDecode.        (line  8259)
 * Chat server example:                   Chat server example.
-                                                            (line 13919)
+                                                            (line 13949)
 * Checking pointers:                     Checking pointers. (line  5120)
 * Ciphers and certificates:              Ciphers and certificates.
-                                                            (line 15189)
+                                                            (line 15219)
 * Class methods, class references and class variables: Class methods.
                                                             (line  5439)
 * Classes and exceptions together:       Classes and exceptions together.
                                                             (line  6290)
 * Classes and interfaces:                Classes.           (line  5155)
 * Closures:                              Closures.          (line  4390)
-* Command reference:                     Commands.          (line 20247)
+* Command reference:                     Commands.          (line 20277)
 * Compression and archives:              Compression and archives.
-                                                            (line 16047)
+                                                            (line 16077)
 * cond:                                  Synchronization.   (line  9425)
 * Conditional compilation:               Conditional compilation.
                                                             (line   735)
 * Constants:                             Constants.         (line  9150)
-* continue:                              Debugger console.  (line 19641)
-* ContinueBreak:                         Runtime.           (line 18857)
+* continue:                              Debugger console.  (line 19671)
+* ContinueBreak:                         Runtime.           (line 18887)
 * Control flow:                          Control flow.      (line  3642)
 * Cos:                                   Real numbers.      (line 10443)
 * Cosh:                                  Real numbers.      (line 10483)
@@ -21103,34 +21133,34 @@ Subject index
 * Currency <1>:                          JsonEncode.        (line  8088)
 * Currency <2>:                          JsonDecode.        (line  8252)
 * Currency.Parse:                        Exact decimal Currency.
-                                                            (line 18373)
+                                                            (line 18403)
 * CurrToStr:                             Exact decimal Currency.
-                                                            (line 18354)
+                                                            (line 18384)
 * CurrToStrF:                            Exact decimal Currency.
-                                                            (line 18359)
+                                                            (line 18389)
 * CycleCount:                            Machine words.     (line  3023)
 * CycleFreq:                             Machine words.     (line  3031)
-* Dates and times:                       Dates and times.   (line 18403)
-* delete:                                Debugger console.  (line 19636)
+* Dates and times:                       Dates and times.   (line 18433)
+* delete:                                Debugger console.  (line 19666)
 * Distributing a compiled program:       Distributing a compiled program.
                                                             (line   448)
 * DivMod128:                             Wide arithmetic.   (line  2289)
 * DNS server example:                    DNS server example.
-                                                            (line 11780)
+                                                            (line 11787)
 * DnsAnswerA:                            Sockets with pasnet.
-                                                            (line 11202)
+                                                            (line 11209)
 * DnsQueryA:                             Sockets with pasnet.
-                                                            (line 11202)
+                                                            (line 11209)
 * DnsQuestionName:                       Sockets with pasnet.
-                                                            (line 11206)
+                                                            (line 11213)
 * DnsReplyA:                             Sockets with pasnet.
-                                                            (line 11206)
+                                                            (line 11213)
 * DnsReplyNx:                            Sockets with pasnet.
-                                                            (line 11206)
+                                                            (line 11213)
 * Double:                                Types.             (line   961)
 * Double <1>:                            JsonEncode.        (line  8084)
 * Double <2>:                            JsonDecode.        (line  8244)
-* DumpLocals:                            Runtime.           (line 18841)
+* DumpLocals:                            Runtime.           (line 18871)
 * DWord:                                 Types.             (line   927)
 * embed:                                 JsonEncode.        (line  8041)
 * Embedding a file in a string:          Embedding a file in a string.
@@ -21138,43 +21168,43 @@ Subject index
 * Errors:                                Errors.            (line  7786)
 * Errors, raise, try, finally:           Exceptions.        (line  5947)
 * Exact decimal Currency:                Exact decimal Currency.
-                                                            (line 18310)
+                                                            (line 18340)
 * Exception objects:                     Exception objects. (line  6168)
 * Exp:                                   Real numbers.      (line 10519)
 * F64:                                   Vectors.           (line  2762)
 * Fan-in with select:                    Fan-in with select.
                                                             (line  6845)
 * Files and processes with paslib:       Files and processes with paslib.
-                                                            (line 14766)
+                                                            (line 14796)
 * FloatToCurr:                           Exact decimal Currency.
-                                                            (line 18349)
+                                                            (line 18379)
 * FloatToDecimal:                        Exact decimal Currency.
-                                                            (line 18364)
+                                                            (line 18394)
 * FloatToStr:                            Exact decimal Currency.
-                                                            (line 18364)
+                                                            (line 18394)
 * FloatToStrF:                           Exact decimal Currency.
-                                                            (line 18364)
+                                                            (line 18394)
 * Floor:                                 Real numbers.      (line 10566)
 * Fma:                                   Real numbers.      (line 10537)
 * FmtStr:                                Exact decimal Currency.
-                                                            (line 18369)
+                                                            (line 18399)
 * Fnv1a32:                               The algorithms.    (line 10105)
 * Fnv1a64:                               The algorithms.    (line 10105)
 * Format:                                Exact decimal Currency.
-                                                            (line 18369)
+                                                            (line 18399)
 * FormatCurr:                            Exact decimal Currency.
-                                                            (line 18364)
+                                                            (line 18394)
 * FormatFloat:                           Exact decimal Currency.
-                                                            (line 18364)
+                                                            (line 18394)
 * Frac:                                  Real numbers.      (line 10560)
-* frame:                                 Debugger console.  (line 19674)
+* frame:                                 Debugger console.  (line 19704)
 * FromScaled:                            Exact decimal Currency.
-                                                            (line 18373)
+                                                            (line 18403)
 * FTP server example:                    FTP server example.
-                                                            (line 12338)
+                                                            (line 12368)
 * FullFence:                             Memory words.      (line  2427)
 * function:                              Types.             (line  1010)
-* functions:                             Debugger console.  (line 19710)
+* functions:                             Debugger console.  (line 19740)
 * FunnelLeft:                            Rotations.         (line  1841)
 * FunnelRight:                           Rotations.         (line  1848)
 * Generating a binding with pasbind:     Generating a binding with pasbind.
@@ -21186,15 +21216,15 @@ Subject index
 * GetPropStr:                            Published properties.
                                                             (line  5777)
 * Getting started:                       Installation.      (line   148)
-* globals:                               Debugger console.  (line 19684)
-* Goyield:                               Runtime words.     (line 19182)
+* globals:                               Debugger console.  (line 19714)
+* Goyield:                               Runtime words.     (line 19212)
 * Hashing a byte range:                  Hashing a byte range.
                                                             (line  9938)
 * Hashing anything:                      Hashing anything.  (line 10218)
-* HeapCheck:                             Runtime.           (line 18861)
-* HeapMaskOf:                            Runtime.           (line 18867)
+* HeapCheck:                             Runtime.           (line 18891)
+* HeapMaskOf:                            Runtime.           (line 18897)
 * Heaps:                                 Heaps.             (line  7425)
-* help:                                  Debugger console.  (line 19727)
+* help:                                  Debugger console.  (line 19757)
 * Helpers:                               Helpers.           (line  5590)
 * Hex:                                   The algorithms.    (line 10162)
 * HmacMd5:                               The algorithms.    (line 10043)
@@ -21205,14 +21235,14 @@ Subject index
 * HmacSha512:                            The algorithms.    (line 10043)
 * How the words are made:                How the words are made.
                                                             (line 10337)
-* HTTP clients:                          HTTP clients.      (line 16604)
+* HTTP clients:                          HTTP clients.      (line 16634)
 * HTTP server example:                   HTTP server example.
-                                                            (line 11450)
+                                                            (line 11457)
 * Hypot:                                 Real numbers.      (line 10532)
 * ignore:                                JsonEncode.        (line  8036)
 * Import migration and call ownership:   Import migration and call ownership.
                                                             (line   608)
-* info:                                  Debugger console.  (line 19631)
+* info:                                  Debugger console.  (line 19661)
 * Inline assembly:                       Inline assembly.   (line  3439)
 * Int:                                   Real numbers.      (line 10560)
 * Int16:                                 Types.             (line   927)
@@ -21255,8 +21285,8 @@ Subject index
 * Ldexp:                                 Real numbers.      (line 10549)
 * LeadingZeros:                          Bit words.         (line  1634)
 * Length:                                Reading.           (line  7693)
-* Limits and differences from other Pascals: Differences.   (line 19758)
-* list:                                  Debugger console.  (line 19694)
+* Limits and differences from other Pascals: Differences.   (line 19788)
+* list:                                  Debugger console.  (line 19724)
 * Ln:                                    Real numbers.      (line 10503)
 * LnXP1:                                 Real numbers.      (line 10514)
 * LoadBE16:                              Memory words.      (line  2501)
@@ -21266,7 +21296,7 @@ Subject index
 * LoadLE16:                              Memory words.      (line  2501)
 * Local scratch arrays:                  Local scratch arrays.
                                                             (line  4950)
-* locals:                                Debugger console.  (line 19679)
+* locals:                                Debugger console.  (line 19709)
 * Log10:                                 Real numbers.      (line 10503)
 * Log2:                                  Real numbers.      (line 10503)
 * Logic on whole blocks:                 Logic on whole blocks.
@@ -21274,7 +21304,7 @@ Subject index
 * LogN:                                  Real numbers.      (line 10508)
 * LongInt:                               Types.             (line   922)
 * LongWord:                              Types.             (line   927)
-* Mail:                                  Mail.              (line 16811)
+* Mail:                                  Mail.              (line 16841)
 * Maps:                                  Maps.              (line  7167)
 * Max:                                   Real numbers.      (line 10573)
 * Md5:                                   The algorithms.    (line  9980)
@@ -21290,18 +21320,18 @@ Subject index
 * MulOverflow:                           Wide arithmetic.   (line  2310)
 * Murmur3:                               The algorithms.    (line 10116)
 * mutex:                                 Synchronization.   (line  9404)
-* Nanotime:                              Runtime words.     (line 19191)
+* Nanotime:                              Runtime words.     (line 19221)
 * NativeInt:                             Types.             (line   922)
-* NetAccept:                             Network waits.     (line 14636)
-* NetClose:                              Network waits.     (line 14658)
-* NetConnect:                            Network waits.     (line 14643)
-* NetListen:                             Network waits.     (line 14628)
-* NetPort:                               Network waits.     (line 14633)
-* NetRead:                               Network waits.     (line 14649)
-* NetWrite:                              Network waits.     (line 14654)
-* next:                                  Debugger console.  (line 19652)
+* NetAccept:                             Network waits.     (line 14666)
+* NetClose:                              Network waits.     (line 14688)
+* NetConnect:                            Network waits.     (line 14673)
+* NetListen:                             Network waits.     (line 14658)
+* NetPort:                               Network waits.     (line 14663)
+* NetRead:                               Network waits.     (line 14679)
+* NetWrite:                              Network waits.     (line 14684)
+* next:                                  Debugger console.  (line 19682)
 * NTP server example:                    NTP server example.
-                                                            (line 13166)
+                                                            (line 13196)
 * Odd:                                   Real numbers.      (line 10579)
 * omitempty:                             JsonEncode.        (line  8019)
 * omitzero:                              JsonEncode.        (line  8012)
@@ -21311,8 +21341,8 @@ Subject index
                                                             (line  3282)
 * Packages:                              Packages.          (line   669)
 * Parallel loops:                        Parallel loops.    (line  6752)
-* ParkMarked:                            Runtime words.     (line 19178)
-* ParkUnlock:                            Runtime words.     (line 19138)
+* ParkMarked:                            Runtime words.     (line 19208)
+* ParkUnlock:                            Runtime words.     (line 19168)
 * PasAdler32:                            Core library.      (line 10991)
 * PasCompareByteBase:                    Core library.      (line 10911)
 * PasCompareByteCpu:                     Core library.      (line 10911)
@@ -21409,7 +21439,7 @@ Subject index
 * passtr:                                Core library.      (line 10905)
 * PasStrView:                            Core library.      (line 10905)
 * Password hashing with Argon2:          Password hashing with Argon2.
-                                                            (line 15149)
+                                                            (line 15179)
 * Password-based derived keys:           Password-based derived keys.
                                                             (line 10187)
 * pastree:                               Core library.      (line 11014)
@@ -21435,23 +21465,23 @@ Subject index
 * PasWaitGroupAdd:                       Core library.      (line 10790)
 * PasWaitGroupDone:                      Core library.      (line 10790)
 * PasWaitGroupWait:                      Core library.      (line 10790)
-* Pause:                                 Runtime words.     (line 19125)
+* Pause:                                 Runtime words.     (line 19155)
 * Pbkdf2HmacSha1:                        The algorithms.    (line 10054)
 * Pbkdf2HmacSha256:                      The algorithms.    (line 10054)
 * PDF documents and forms:               PDF documents and forms.
-                                                            (line 16296)
+                                                            (line 16326)
 * Pi:                                    Real numbers.      (line 10590)
 * Pointers and views:                    Pointers and views.
                                                             (line  4990)
 * Poly:                                  Real numbers.      (line 10554)
 * PopCount:                              Bit words.         (line  1631)
 * PostgreSQL with paspostgres:           PostgreSQL with paspostgres.
-                                                            (line 16968)
+                                                            (line 16998)
 * Power:                                 Real numbers.      (line 10524)
 * Prefetch:                              Memory words.      (line  2435)
 * PrefetchNTA:                           Memory words.      (line  2443)
 * PrefetchWrite:                         Memory words.      (line  2435)
-* print:                                 Debugger console.  (line 19689)
+* print:                                 Debugger console.  (line 19719)
 * procedure:                             Types.             (line  1010)
 * Programs and units:                    Programs and units.
                                                             (line   471)
@@ -21460,18 +21490,18 @@ Subject index
 * PtrInt:                                Types.             (line   922)
 * Published properties:                  Published properties.
                                                             (line  5759)
-* QSplice:                               Runtime words.     (line 19159)
+* QSplice:                               Runtime words.     (line 19189)
 * Quad:                                  Types.             (line   972)
 * Quad <1>:                              JsonEncode.        (line  8084)
 * Quad <2>:                              JsonDecode.        (line  8249)
-* quit:                                  Debugger console.  (line 19721)
+* quit:                                  Debugger console.  (line 19751)
 * quoted:                                JsonEncode.        (line  8025)
 * quoted <1>:                            JsonDecode.        (line  8240)
-* QWait:                                 Runtime words.     (line 19134)
-* QWaitBack:                             Runtime words.     (line 19151)
-* QWaitFront:                            Runtime words.     (line 19151)
-* QWake1:                                Runtime words.     (line 19143)
-* QWakeFirst:                            Runtime words.     (line 19155)
+* QWait:                                 Runtime words.     (line 19164)
+* QWaitBack:                             Runtime words.     (line 19181)
+* QWaitFront:                            Runtime words.     (line 19181)
+* QWake1:                                Runtime words.     (line 19173)
+* QWakeFirst:                            Runtime words.     (line 19185)
 * QWord:                                 Types.             (line   922)
 * r.AsNumber:                            Streams.           (line  8545)
 * r.AsString:                            Streams.           (line  8545)
@@ -21491,23 +21521,23 @@ Subject index
 * r.Token:                               Streams.           (line  8545)
 * r.Value:                               Streams.           (line  8549)
 * RaiseFdLimit:                          Sockets with pasnet.
-                                                            (line 11197)
+                                                            (line 11204)
 * Reading:                               Reading.           (line  7596)
 * Reading and writing XML:               Reading and writing XML.
-                                                            (line 15875)
-* Reading HTML:                          Reading HTML.      (line 16744)
+                                                            (line 15905)
+* Reading HTML:                          Reading HTML.      (line 16774)
 * Reading records, classes and any value, JsonDecode: JsonDecode.
                                                             (line  8223)
-* ReadyG:                                Runtime words.     (line 19147)
+* ReadyG:                                Runtime words.     (line 19177)
 * Real:                                  Types.             (line   961)
 * Reals and the calculation set:         Real numbers.      (line 10357)
 * Records, classes and any value, JsonEncode: JsonEncode.   (line  7992)
 * Records, pointers, arrays and slices:  Records and slices.
                                                             (line  4541)
 * Reproducible builds:                   Reproducible builds.
-                                                            (line 20453)
+                                                            (line 20483)
 * required:                              JsonEncode.        (line  8030)
-* Reserved words:                        Reserved words.    (line 20074)
+* Reserved words:                        Reserved words.    (line 20104)
 * ReverseBits:                           Bit words.         (line  1638)
 * rfc3339:                               JsonEncode.        (line  8053)
 * rfc3339 <1>:                           JsonDecode.        (line  8300)
@@ -21520,33 +21550,33 @@ Subject index
 * RotateRightThroughCarry:               Rotations.         (line  1806)
 * RotateRightToCarry:                    Rotations.         (line  1799)
 * Round:                                 Real numbers.      (line 10566)
-* routine:                               Debugger console.  (line 19705)
+* routine:                               Debugger console.  (line 19735)
 * Routines:                              Routines.          (line  3925)
-* routines:                              Debugger console.  (line 19700)
+* routines:                              Debugger console.  (line 19730)
 * Routines that run concurrently, pas, channels, select: Channels.
                                                             (line  6499)
 * Routing HTTP requests:                 Routing HTTP requests.
-                                                            (line 14892)
-* run:                                   Debugger console.  (line 19715)
+                                                            (line 14922)
+* run:                                   Debugger console.  (line 19745)
 * Rune:                                  Types.             (line   922)
-* Runtime words:                         Runtime words.     (line 19110)
+* Runtime words:                         Runtime words.     (line 19140)
 * rwmutex:                               Synchronization.   (line  9411)
 * ScaledValue:                           Exact decimal Currency.
-                                                            (line 18373)
+                                                            (line 18403)
 * SdJournalStderr:                       Service notifications.
-                                                            (line 11378)
+                                                            (line 11385)
 * SdNotify:                              Service notifications.
-                                                            (line 11356)
+                                                            (line 11363)
 * SdNotifyTo:                            Service notifications.
-                                                            (line 11365)
+                                                            (line 11372)
 * SdWatchdogOf:                          Service notifications.
-                                                            (line 11374)
+                                                            (line 11381)
 * SdWatchdogUsec:                        Service notifications.
-                                                            (line 11368)
+                                                            (line 11375)
 * Sec:                                   Real numbers.      (line 10449)
 * Security:                              Security.          (line   311)
 * Service notifications:                 Service notifications.
-                                                            (line 11343)
+                                                            (line 11350)
 * set:                                   Types.             (line  1005)
 * SetBit:                                Bit words.         (line  1616)
 * SetBits:                               Bit words.         (line  1627)
@@ -21568,7 +21598,7 @@ Subject index
 * Sha512:                                The algorithms.    (line 10018)
 * Sha512 <1>:                            Core library.      (line 10999)
 * Shared memory with passhm:             Shared memory with passhm.
-                                                            (line 11285)
+                                                            (line 11292)
 * Sharing:                               Sharing.           (line  7886)
 * ShiftLeft:                             Rotations.         (line  1813)
 * ShiftLeftToCarry:                      Rotations.         (line  1827)
@@ -21578,7 +21608,7 @@ Subject index
 * ShiftRightToCarry:                     Rotations.         (line  1827)
 * ShortInt:                              Types.             (line   927)
 * Signals and file notifications:        Signals and file notifications.
-                                                            (line 14813)
+                                                            (line 14843)
 * Sin:                                   Real numbers.      (line 10443)
 * Single:                                Types.             (line   966)
 * Single <1>:                            JsonEncode.        (line  8084)
@@ -21592,43 +21622,43 @@ Subject index
 * Sockets with pasnet:                   Sockets with pasnet.
                                                             (line 11064)
 * Speed:                                 Speed.             (line  9182)
-* SpinLock:                              Runtime words.     (line 19128)
-* SpinUnlock:                            Runtime words.     (line 19128)
-* Spreadsheets:                          Spreadsheets.      (line 16182)
-* SQLite:                                SQLite.            (line 17047)
+* SpinLock:                              Runtime words.     (line 19158)
+* SpinUnlock:                            Runtime words.     (line 19158)
+* Spreadsheets:                          Spreadsheets.      (line 16212)
+* SQLite:                                SQLite.            (line 17077)
 * Sqr:                                   Real numbers.      (line 10431)
 * Sqrt:                                  Real numbers.      (line 10438)
-* SrcLine:                               Runtime.           (line 18845)
-* step:                                  Debugger console.  (line 19647)
-* stop:                                  Debugger console.  (line 19658)
+* SrcLine:                               Runtime.           (line 18875)
+* step:                                  Debugger console.  (line 19677)
+* stop:                                  Debugger console.  (line 19688)
 * StoreBE16:                             Memory words.      (line  2509)
 * StoreFence:                            Memory words.      (line  2427)
 * StoreLE64:                             Memory words.      (line  2509)
 * StoreNT:                               Memory words.      (line  2472)
 * Str:                                   Exact decimal Currency.
-                                                            (line 18369)
+                                                            (line 18399)
 * Streaming copies and vector stores:    Streaming copies and vector stores.
                                                             (line  2609)
 * Streams:                               Streams.           (line  8500)
-* Streams and HTTP/2:                    HTTP2 streams.     (line 15622)
+* Streams and HTTP/2:                    HTTP2 streams.     (line 15652)
 * string:                                Types.             (line   955)
 * string <1>:                            JsonEncode.        (line  8080)
 * string <2>:                            JsonDecode.        (line  8262)
 * Strings and hashing:                   Strings and hashes.
                                                             (line  9665)
 * StrToCurr:                             Exact decimal Currency.
-                                                            (line 18343)
+                                                            (line 18373)
 * StrToCurrDef:                          Exact decimal Currency.
-                                                            (line 18343)
+                                                            (line 18373)
 * SubBorrow:                             Wide arithmetic.   (line  2303)
 * SubOverflow:                           Wide arithmetic.   (line  2310)
 * SubSat:                                Wide arithmetic.   (line  2318)
 * Sync, mutex, rwmutex, waitgroup, cond, once: Synchronization.
                                                             (line  9303)
-* SysUtils:                              SysUtils.          (line 17418)
+* SysUtils:                              SysUtils.          (line 17448)
 * Tan:                                   Real numbers.      (line 10443)
 * Tanh:                                  Real numbers.      (line 10483)
-* TCP proxy example:                     TCP proxy example. (line 14349)
+* TCP proxy example:                     TCP proxy example. (line 14379)
 * TcpConnectTo:                          Sockets with pasnet.
                                                             (line 11117)
 * TcpConnectToMs:                        Sockets with pasnet.
@@ -21644,9 +21674,11 @@ Subject index
 * TcpPeer:                               Sockets with pasnet.
                                                             (line 11130)
 * TcpReadLine:                           Sockets with pasnet.
+                                                            (line 11162)
+* TcpReadLineDeadline:                   Sockets with pasnet.
                                                             (line 11155)
 * TcpReadN:                              Sockets with pasnet.
-                                                            (line 11161)
+                                                            (line 11168)
 * TcpReserve:                            Sockets with pasnet.
                                                             (line 11109)
 * TcpShutdown:                           Sockets with pasnet.
@@ -21655,78 +21687,78 @@ Subject index
                                                             (line 11141)
 * TDateTime:                             JsonDecode.        (line  8300)
 * Terminal server example:               Terminal server example.
-                                                            (line 11970)
+                                                            (line 11977)
 * Testing network servers:               Testing network servers.
-                                                            (line 11412)
+                                                            (line 11419)
 * Text codecs and time zones:            Text codecs and time zones.
-                                                            (line 15806)
+                                                            (line 15836)
 * The algorithms:                        The algorithms.    (line  9974)
-* The clock, chance and order:           Time and ordering. (line 17174)
-* The console:                           Debugger console.  (line 19577)
+* The clock, chance and order:           Time and ordering. (line 17204)
+* The console:                           Debugger console.  (line 19607)
 * The core library and pasnet:           Core library.      (line 10717)
-* The debugger inside the executable:    Debugging.         (line 19235)
+* The debugger inside the executable:    Debugging.         (line 19265)
 * The machine's words:                   Machine words.     (line  3023)
-* The runtime model:                     Runtime.           (line 18487)
+* The runtime model:                     Runtime.           (line 18517)
 * The store:                             The store.         (line  7450)
 * TLS clients and servers:               TLS clients and servers.
-                                                            (line 15447)
+                                                            (line 15477)
 * TObject, the root of every class:      TObject.           (line  5377)
 * ToggleBit:                             Bit words.         (line  1620)
 * ToScaled:                              Exact decimal Currency.
-                                                            (line 18373)
+                                                            (line 18403)
 * TrailingZeros:                         Bit words.         (line  1634)
 * Trees, the ordered map and set:        Trees.             (line  7305)
 * Trunc:                                 Real numbers.      (line 10566)
 * TryFloatToCurr:                        Exact decimal Currency.
-                                                            (line 18349)
+                                                            (line 18379)
 * TryGet:                                Reading.           (line  7689)
 * TryJsonRead:                           Streams.           (line  8521)
 * TryParse:                              Exact decimal Currency.
-                                                            (line 18373)
+                                                            (line 18403)
 * TryStrToCurr:                          Exact decimal Currency.
-                                                            (line 18343)
+                                                            (line 18373)
 * UdpBindAt:                             Sockets with pasnet.
-                                                            (line 11165)
-* UdpDestination:                        Sockets with pasnet.
                                                             (line 11172)
+* UdpDestination:                        Sockets with pasnet.
+                                                            (line 11179)
 * UdpRecvFrom:                           Sockets with pasnet.
-                                                            (line 11186)
+                                                            (line 11193)
 * UdpRecvFromMs:                         Sockets with pasnet.
-                                                            (line 11192)
+                                                            (line 11199)
 * UdpRecvInto:                           Sockets with pasnet.
-                                                            (line 11180)
+                                                            (line 11187)
 * UdpSendPacket:                         Sockets with pasnet.
-                                                            (line 11176)
+                                                            (line 11183)
 * UdpSendTo:                             Sockets with pasnet.
-                                                            (line 11168)
+                                                            (line 11175)
 * UInt16:                                Types.             (line   927)
 * UInt32:                                Types.             (line   927)
 * UInt64:                                Types.             (line   922)
 * UInt8:                                 Types.             (line   927)
 * UnixBind:                              Sockets with pasnet.
-                                                            (line 11230)
+                                                            (line 11237)
 * UnixClose:                             Sockets with pasnet.
-                                                            (line 11247)
+                                                            (line 11254)
 * UnixConnect:                           Sockets with pasnet.
-                                                            (line 11221)
+                                                            (line 11228)
 * UnixConnectMs:                         Sockets with pasnet.
-                                                            (line 11226)
+                                                            (line 11233)
 * UnixListen:                            Sockets with pasnet.
-                                                            (line 11216)
+                                                            (line 11223)
 * UnixPair:                              Sockets with pasnet.
-                                                            (line 11235)
+                                                            (line 11242)
 * UnixPeer:                              Sockets with pasnet.
-                                                            (line 11239)
+                                                            (line 11246)
 * UnixRecvFd:                            Sockets with pasnet.
-                                                            (line 11243)
+                                                            (line 11250)
 * UnixRecvFrom:                          Sockets with pasnet.
-                                                            (line 11230)
+                                                            (line 11237)
 * UnixSendFd:                            Sockets with pasnet.
-                                                            (line 11243)
+                                                            (line 11250)
 * UnixSendTo:                            Sockets with pasnet.
-                                                            (line 11230)
+                                                            (line 11237)
 * UnixUnlink:                            Sockets with pasnet.
-                                                            (line 11247)
+                                                            (line 11254)
 * unknown:                               JsonEncode.        (line  8047)
 * VAdd16:                                Vectors.           (line  2683)
 * VAdd32:                                Vectors.           (line  2683)
@@ -21738,11 +21770,11 @@ Subject index
 * VAddSatU16:                            Vectors.           (line  2688)
 * VAddSatU8:                             Vectors.           (line  2688)
 * Val:                                   Exact decimal Currency.
-                                                            (line 18369)
+                                                            (line 18399)
 * Values and types:                      Types.             (line   820)
 * VAnd:                                  Vectors.           (line  2715)
 * VAndNot:                               Vectors.           (line  2715)
-* vars:                                  Debugger console.  (line 19679)
+* vars:                                  Debugger console.  (line 19709)
 * VAvgU16:                               Vectors.           (line  2699)
 * VAvgU8:                                Vectors.           (line  2699)
 * VCmpEq64:                              Vectors.           (line  2709)
@@ -21819,33 +21851,33 @@ Subject index
 * w.Options:                             Streams.           (line  8590)
 * w.TakeText:                            Streams.           (line  8586)
 * w.Token:                               Streams.           (line  8569)
-* wait:                                  Debugger console.  (line 19664)
+* wait:                                  Debugger console.  (line 19694)
 * WaitAny:                               Sockets with pasnet.
-                                                            (line 11251)
-* WaitFd:                                Network waits.     (line 14662)
-* WaitFront:                             Runtime words.     (line 19169)
+                                                            (line 11258)
+* WaitFd:                                Network waits.     (line 14692)
+* WaitFront:                             Runtime words.     (line 19199)
 * waitgroup:                             Synchronization.   (line  9418)
-* Waiting for network I/O:               Network waits.     (line 14625)
+* Waiting for network I/O:               Network waits.     (line 14655)
 * Waiting for results and failures:      Waiting for results and failures.
                                                             (line  6676)
-* WaitIo:                                Network waits.     (line 14667)
-* WaitMs:                                Network waits.     (line 14672)
-* WaitPush:                              Runtime words.     (line 19163)
-* WaitTake:                              Runtime words.     (line 19173)
+* WaitIo:                                Network waits.     (line 14697)
+* WaitMs:                                Network waits.     (line 14702)
+* WaitPush:                              Runtime words.     (line 19193)
+* WaitTake:                              Runtime words.     (line 19203)
 * WebSocket server example:              WebSocket server example.
-                                                            (line 13424)
+                                                            (line 13454)
 * What a parse takes:                    What a parse takes.
                                                             (line  7756)
-* where:                                 Debugger console.  (line 19669)
+* where:                                 Debugger console.  (line 19699)
 * Wide arithmetic:                       Wide arithmetic.   (line  2271)
 * With the rest of the language:         With the rest of the language.
                                                             (line  7897)
 * Word:                                  Types.             (line   927)
 * Write:                                 Reading.           (line  7732)
 * Write <1>:                             Exact decimal Currency.
-                                                            (line 18369)
+                                                            (line 18399)
 * WriteLn:                               Exact decimal Currency.
-                                                            (line 18369)
+                                                            (line 18399)
 * Writing:                               Writing.           (line  7814)
 * XxHash3:                               The algorithms.    (line 10138)
 * XxHash32:                              The algorithms.    (line 10138)
