@@ -16734,7 +16734,10 @@ bytes alive after the last one, 2 the next goal, 3 bytes mapped, 4 given
 back to the kernel, 5 in use, 6 free, 7 handed out, 8 and 9 the total
 and the last pause in nanoseconds, 14 the workers that marked the last
 cycle, 15 how many may mark one, and 16, 17 and 18 the last cycle's
-stop, mark and sweep in nanoseconds. Scheduler observations 20, 21 and
+stop, mark and sweep in nanoseconds. `HeapStat(19)` gives the longest
+cycle pause since startup. Figures 75, 76 and 77 give the p50, p95 and
+p99 over the last 256 completed cycles or all cycles so far if fewer.
+Each is zero before the first cycle. Scheduler observations 20, 21 and
 22 report allocated M slots (including initial not-yet-started slots),
 syscall Ms whose P was retaken, and Ps. They work with GC off and are
 live observations, not one atomic snapshot. The marking is shared: the threads
@@ -16747,11 +16750,11 @@ sets another limit, never
 above the number of Ps, 0 one for each P, 1 the cycle's thread alone.
 From 1.3.107 the heap has two generations (`docs/GC.md`, part 3). A
 young collection reads the stacks, the globals and the old objects
-the program wrote in since the last one, and sweeps what is young. A
-full collection, after the first, marks beside the program: it stops
-it for the roots in short pieces and once more to finish, and the
-threads with nothing to run help it mark and leave when a routine
-wants them; `HeapStat(14)` is then the most workers that marked at
+the program wrote in since the last one, and sweeps what is young. With multiple Ps,
+both generations mark beside the program from the first collection.
+The collector stops the program to capture roots and finish the mark.
+Idle threads help and leave when a routine needs them.
+`HeapStat(14)` then gives the most workers that marked at
 once. A program linked with a unit that does not report its pointer
 stores collects the whole heap with the world stopped. Diagnostic modes
 use the same generations and concurrent marking as an ordinary build.
@@ -16801,9 +16804,11 @@ is the capacity reported by `HeapStat(5)`. Read either generation on its
 own with `HeapStat(72)` (old) or `HeapStat(73)` (young). `PauseTotalNs`,
 `PauseLastNs`, `PauseMaxNs`, `MarkLastNs` and `MarkMaxNs` report
 nanoseconds. Both maxima cover all completed cycles since startup.
-A mark made with the world stopped is part of its cycle's pause; the
-mark of a full collection that runs beside the program is not, and
-`MarkLastNs` is then longer than `PauseLastNs`.
+A cycle pause adds the time of all its global stops, including the
+wait for threads to stop. Marking can continue while the program runs,
+so `MarkLastNs` can exceed `PauseLastNs`. For a window of N pauses in
+ascending order, percentile P uses the zero-based index
+`N * P div 100`. Each `HeapStat` call observes the heap separately.
 
 A young collection distributes remembered old pages among its mark
 workers. `GcProbeCardWork(Workers, Busiest)` reads two integers from

@@ -13,6 +13,42 @@ contains the total time the runtime reports the world stopped during that
 cycle and the elapsed time of the collection call. Each program checks the
 cycle counter and joins every routine before exit.
 
+## Cycle pauses
+
+`make -j$(nproc) bench-gc-pauses BENCH_GO_NATIVE_LEVEL=v3` runs the
+pause pair on a Linux amd64 host with x86-64-v3 support. Choose the
+highest Go level your machine supports. The same pair runs with
+`make bench` when the Go selection includes b30gc. Allow at least
+two CPUs and run on an otherwise idle machine.
+
+The trees workload follows b30gc at depth 18. The heap workload
+retains 32 depth-18 trees, about 256 MiB of two-pointer nodes. It
+counts every node before replacing each tree and counts all their
+replacements. The checksums are 68,332,206 and 33,554,368 respectively.
+Both collectors use their default growth policy. Each fresh process
+reports completed cycles, total, maximum, p50, p95 and p99 in ns.
+The mean is total divided by cycles. Each sample sums the stops in
+one cycle. The runner rejects empty or truncated histories.
+
+Both Paslang builds (native and base) compete against the same
+host-optimized Go build with normal runtime dispatch. This measures
+pauses separately from the instruction-set controls of the ordinary
+time and space suite. For each workload and build, the median paired
+ratio and the ratio of the two medians must both be at most 0.99 for
+each of the mean and maximum. The eight rounds alternate the order.
+Raw samples and verdicts go to `build/bench/pauses/pauses.json`.
+
+For an additional elapsed-time comparison from the build directory,
+put the new compiler on PATH and run the following command using the
+script's path in the source tree.
+
+```sh
+python3 -I scripts/bench/gc/pauses.py build/bench/three --go-native-level v3 --rust
+```
+
+This runs each order twice. Rust drops its boxes and has no tracing
+collector pause to report. Its process time includes destruction.
+
 ## Running on GNU/Linux amd64 with x86-64-v3 support
 
 Run from the repository root with the Paslang SDK, Go, Rust and Python 3

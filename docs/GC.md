@@ -1249,9 +1249,10 @@ The runtime's routine asks again once it has claimed the cycle, as
 `gcStart` does under its lock, and makes none when the collection has
 been made meanwhile.
 
-The first full collection is the one of section 2. After it, on a
-machine with more than one processor, both kinds of collection stop
-the world to start and then mark with the program running. A young
+When all units report pointer stores and more than one P is available,
+even the first full collection can mark beside the program. The
+allocator that requested this cycle still runs it. The barrier and the
+span index are ready before the first collection. A young
 collection detaches the dirty pages and the changed stack list. The
 collector claims the selected parked stacks one at a time. Idle workers
 and the collector share the page jobs. A write that erases or installs
@@ -1471,6 +1472,45 @@ requires one pointer barrier for each transfer.
 
 `testdata/boxconst` holds the value of a kept `const` parameter against
 the caller's later writes.
+
+#### Pause accounting and bounded work at a stop
+
+`HeapStat(19)` records the lifetime maximum in nanoseconds. As in Go's
+`runtime/mgc.go`, one sample sums all global stops of a completed
+cycle. It includes the wait for the other threads and the intermediate
+restarts. The final stop is timed before the last restart. Time spent
+tracing beside the application and sweeping after restart is outside
+this figure. The maximum of individual stops from `GcProbeStops` can
+therefore be smaller than the cycle pause.
+
+The last 256 durations form a ring. `HeapStat(75)`, `HeapStat(76)` and
+`HeapStat(77)` copy that ring under the heap lock and select the p50,
+p95 and p99 on the reader's stack after releasing the lock. The rank
+is the one from Go's `runtime/debug.ReadGCStats`. Each call reads a
+fresh window. See [the pause workloads](../scripts/bench/gc/README.md#cycle-pauses).
+
+The first refill links each active P cache under the heap lock. A
+stop flushes only linked caches, including the tiny allocation cursor.
+When a helper becomes idle without waking the collector, a short
+retry loop lets the collector take that idle thread before sleeping.
+For up to 256 root notes the collector clears their hint slots as it
+consumes them. A larger cut clears every hint. The count resets only
+after all reserved slots have been published and read.
+
+Up to 16 global records with at most 1,024 words of typed storage
+fit in a private snapshot. The collector copies those words during
+the first stop, follows their descriptors after restart and rechecks
+changed words at termination. Larger global sets retain the batched
+visits. The caller suspended by `rt_gccollect` keeps its stack until
+the collector returns, so the marker can read it alongside the
+claimed parked stacks. A small pending list uses private storage.
+
+Spans allocated during marking form a separate list. Each starts
+empty and takes consecutive allocations until the final cache flush.
+Its used prefix survives the cycle. The last stop joins the lists
+through the saved tail. The sweeper fills the prefix bits under its
+existing lock before consuming those bits. Diagnostic checks that
+read the bits earlier still get them before the check.
 
 ### 3.4 What it gave, and what is open
 

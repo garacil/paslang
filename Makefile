@@ -1475,18 +1475,29 @@ hello: $(OUTDIR)/paslangc $(if $(AMD64),core,core-arm64) testdata/hello.paslang 
 	$(OUTDIR)/paslangc -o $(OUTDIR)/hello testdata/hello.paslang
 	$(OUTDIR)/hello
 
+# P260 compares both Paslang targets with native Go. Run serially
+# after the other measurements even under a parallel make.
+GC_PAUSE_COMMAND = PATH="$(abspath $(OUTDIR)):$$PATH" python3 -I scripts/bench/gc/pauses.py $(BUILDDIR)/bench/pauses --units $(BUILDDIR) $(if $(BENCH_CPU),--cpu "$(BENCH_CPU)") --go-native-level "$(BENCH_GO_NATIVE_LEVEL)"
+bench_comma := ,
+GC_PAUSE_PAIR = $(and $(filter go,$(subst $(bench_comma), ,$(BENCH_REFERENCE))),$(if $(BENCH_PAIRS),$(filter b30gc b30gc:trees,$(subst $(bench_comma), ,$(BENCH_PAIRS))),yes))
+
+.PHONY: bench-gc-pauses
+bench-gc-pauses: $(OUTDIR)/paslangc core libs
+	@$(GC_PAUSE_COMMAND)
+
 # P89: paslang against Go (scripts/bench/run.py): every pair built with
 # this tree's compiler for -cpu native and -cpu base and with go, seven
 # alternating rounds, time and memory against the budgets in run.py (all
 # below 1.00 since P223; exit 1 when one passes it or an output differs),
 # then the robustness probes; then paslangc against go build on one
-# generated program (scripts/bench/build.py, P223). Both run, and the
-# target fails if either does. Go is not a dependency of the compiler:
-# make check does not run this.
+# generated program (scripts/bench/build.py, P223). P260 adds the pause budget when
+# comparing b30gc with Go. Any failure fails the target.
+# Go remains optional for make check.
 bench: $(OUTDIR)/paslangc core libs
 	@mkdir -p $(BUILDDIR)/bench; rc=0; \
 	PATH="$(abspath $(OUTDIR)):$$PATH" python3 scripts/bench/run.py $(BENCH_REF_ARGS) $(BENCH_PAIR_ARGS) -n 7 --json $(BUILDDIR)/bench/last.json || rc=1; \
 	PATH="$(abspath $(OUTDIR)):$$PATH" python3 scripts/bench/build.py $(BENCH_REF_ARGS) -n 8 --json $(BUILDDIR)/bench/build.json || rc=1; \
+	$(if $(GC_PAUSE_PAIR),$(GC_PAUSE_COMMAND) || rc=1;) \
 	exit $$rc
 
 # Rust has twelve audited twins, covering all twenty-nine sections of
@@ -6830,6 +6841,16 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY PASLANG_MAXPROCS=1 timeout 60 $$runner $$p; \
 	  for percent in 50 off; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY PASLANG_MAXPROCS=4 PASLANG_GC=$$percent timeout 60 $$runner $$p $$percent; \
+	  done; \
+	  p=$(BUILDDIR)/gcnoquery-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/hello.paslang; \
+	  nm $$p > $$p.nm; \
+	  if grep -Eq '( rt_heapstat|_pasheapstat|_pausequantile)$$' $$p.nm; then echo "$$profile links unused HeapStat code"; exit 1; fi; \
+	  p=$(BUILDDIR)/gcpauses-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcpauses.paslang; \
+	  nm $$p | grep -q ' rt_heapstat$$' || { echo "$$profile lost HeapStat"; exit 1; }; \
+	  for procs in 1 4; do \
+	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=$$procs timeout 60 $$runner $$p; \
 	  done; \
 	  p=$(BUILDDIR)/gcheapcheck-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcheapcheck.paslang; \

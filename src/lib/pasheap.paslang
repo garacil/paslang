@@ -544,6 +544,7 @@ var
   MStopNs, MMarkNs, MSweepNs: Integer;
   GcMinHeapBytes, YoungTriggerBytes: Integer;
   MPauseMaxNs, MMarkMaxNs: Integer;
+  PauseHistory: array[0..255] of Integer;
   GenWantMinor, GenMinor: Boolean;
   GenAutoInterval, GenAutoRemaining, GenAutoMinors, GenAutoMajors, GenAutoForce: Integer;
   { How many young collections had ended when the last full one began. }
@@ -586,6 +587,8 @@ var
   MajorBaseline, StressPromotedBytes, MajorCompletedAt, DebtWaits: Integer;
   ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
   ProbeBatchLimit, ProbeStopCount, ProbeLongest: Integer;
+  SmallPending: array[0..255] of Integer;
+  NewSpanTail, ActiveCaches: Integer;
   { Of the last young mark that ran beside the program: the stops of its
     last loop, and the stacks read again there, of routines that did not
     run then and of routines that did (GcProbeLateStacks). }
@@ -2336,6 +2339,7 @@ begin
   t := PageSlot(H0, base);
   for i := 0 to NPages - 1 do
     WrW(t + i * 8, sp);
+  if (RdW(H0 + HSpans) = 0) and (RdW(sp + SGen) = GenNew) then NewSpanTail := sp;
   WrW(sp + SAll, RdW(H0 + HSpans));
   WrW(H0 + HSpans, sp);
   WrW(H0 + HNSpans, RdW(H0 + HNSpans) + 1);
@@ -2722,6 +2726,15 @@ begin
     size := RdW(RdW(h0 + HClass2Size) + cls * 8);
     npages := RdW(RdW(h0 + HClass2Pages) + cls * 8);
     ProbeAllocLock(h0);
+    { The first refill since a flush links the cache under HLock.
+      Both tiny and ordinary allocations need such a refill. Use the
+      two spare words before entry zero. }
+    if gc and (RdW(Integer(MC) + 24) = 0) then
+    begin
+      WrW(Integer(MC) + 16, ActiveCaches);
+      WrW(Integer(MC) + 24, 1);
+      ActiveCaches := Integer(MC);
+    end;
     { Each P refills its own cache, as in Go runtime/mcache.go. Count
       dense growth across Ps only for classes whose full refills can
       share the initial fault in AllocPages. }
@@ -2976,7 +2989,7 @@ end;
   Waits until none is left. }
 procedure StopTheWorld(H0: Integer);
 var
-  me, allm, n, i, m, s, g, left, turn: Integer;
+  me, allm, n, i, m, s, g, left, turn, spin: Integer;
 begin
   me := RdW(RdW(H0 + HGcG) + GM);
   allm := RdW(H0 + HAllM);
@@ -2996,6 +3009,7 @@ begin
     FutexWake(H0 + HMTableLock);
   end;
   turn := 0;
+  spin := 0;
   while True do
   begin
     for i := 0 to n - 1 do
@@ -3038,7 +3052,22 @@ begin
     left := RdW(H0 + HStopWait);
     if left = 0 then
       Break;
-    FutexWait(H0 + HStopWait, left, 50000);
+    { An M leaving its helper loop can become idle after our
+      scan without waking HStopWait. Use Go runtime/lock_spinbit.go
+      batches of 30 pauses for the first retry interval. As in Go
+      runtime/proc.go stopTheWorldWithSema, retry preemption on
+      timeout, then sleep between retries. }
+    if spin = 0 then spin := Nanotime + 50000;
+    if (turn = 0) and (Nanotime < spin) then
+    begin
+      for i := 1 to 30 do
+      begin
+        if AtomicLoad(PInt(H0 + HStopWait)^) = 0 then Exit;
+        Pause;
+      end;
+      Continue;
+    end;
+    if turn > 0 then FutexWait(H0 + HStopWait, left, 50000);
     turn := turn + 1;
   end;
 end;
@@ -3115,18 +3144,20 @@ begin
 end;
 
 procedure FlushCaches(H0: Integer);
-var mc, p, stride: Integer;
+var mc, stride: Integer;
 begin
-  mc := PInt(H0 + HMCaches)^;
   stride := PInt(H0 + HMCacheSize)^;
-  for p := 0 to PInt(H0 + HNProc)^ - 1 do
+  while ActiveCaches <> 0 do
   begin
+    mc := ActiveCaches;
+    ActiveCaches := PInt(mc + 16)^;
     PInt(mc)^ := 0;
     PInt(mc + 8)^ := 0;
+    PInt(mc + 16)^ := 0;
+    PInt(mc + 24)^ := 0;
     FlushCacheEntries(mc + 32, mc + 32 + StandardEntries * 32);
     if stride > LegacyMCacheSize then
       FlushCacheEntries(mc + 32 + PackedEntryStart * 32, mc + 32 + MCacheEntries * 32);
-    mc := mc + stride;
   end;
 end;
 
@@ -4901,6 +4932,21 @@ begin
   if GenMinor then SweepSingles := AtomicLoad(SingleLive) else SweepSingles := 0;
 end;
 
+{ Allocations during a mark are black (Go runtime/mgcmark.go,
+  gcmarknewobject). Each GenNew span starts empty and has a contiguous
+  allocated prefix after FlushCaches. Materialize its bits under sweep
+  ownership just before they become allocation bits (runtime/mgcsweep.go). }
+procedure MarkNewPrefix(Span: Integer);
+var used, marks, index: Integer;
+begin
+  used := RdW(Span + SFreeIndex);
+  marks := RdW(Span + SMarkBits);
+  for index := 0 to used div 64 - 1 do
+    WrW(marks + index * 8, -1);
+  if (used and 63) <> 0 then
+    WrW(marks + (used div 64) * 8, (1 shl (used and 63)) - 1);
+end;
+
 { The mark bits become the allocation bits. Nonempty spans age together.
   Vacant slots in an old span can take another cohort of young objects. }
 procedure SweepMore(H0, Limit: Integer);
@@ -4920,7 +4966,10 @@ begin
     st := RdW(sp + SState);
     mb := RdW(sp + SMarkBits);
     if (RdW(sp + SGen) and GenNew) <> 0 then
+    begin
+      MarkNewPrefix(sp);
       IndexPages(H0, RdW(sp + SBase), RdW(sp + SNPages), sp);
+    end;
     promote := GenEnabled;
     if st = StSmall then
     begin
@@ -6674,6 +6723,7 @@ begin
         g := PInt(at)^;
         if g = 0 then g := RootLogAwait(at);
         PInt(at)^ := 0;
+        if top <= 256 then GcRootNoted[RootHintSlot(g)] := 0;
         if How = 1 then PInt(at + into)^ := g
         else if How = 2 then PushRoot(g);
         at := at + 8;
@@ -6682,6 +6732,7 @@ begin
     end;
     taken := top;
   until AtomicCas(@GcRootN, noted, 0);
+  if noted > 256 then ZeroMem(Integer(@GcRootNoted[0]), SizeOf(GcRootNoted));
   Result := noted;
 end;
 
@@ -6749,8 +6800,10 @@ begin
   end;
   { What is noted while the list is taken is part of this cut. A list
     that filled meanwhile is not whole: every routine is visited. The
-    hints go after the count, so that one set for a place of this cut
-    is cleared with it. }
+    hint precedes reservation. Clear each consumed hint on small cuts,
+    including every extension before the successful CAS. A concurrent
+    replacement can lose a hint and append twice. Its log entry stays.
+    Large cuts and overflow clear all hints after the count resets. }
   if (RootLogTake(how) > Length(GcRootLog)) and (noted <= Length(GcRootLog)) then
   begin
     ProbeRootOverflow := 1;
@@ -6758,7 +6811,6 @@ begin
     haveChanges := False;
     RootListN := 0;
   end;
-  ZeroMem(Integer(@GcRootNoted[0]), SizeOf(GcRootNoted));
   m := RdW(H0 + HAllM);
   n := MCount(H0);
   for i := 0 to n - 1 do
@@ -6900,30 +6952,24 @@ begin
     Drain(W);
 end;
 
-{ Every object allocated during tracing is black, as in Go. This is a
-  separate span list from the original snapshot, and its spans have not
-  been reused since the first stop. Mark the used prefix of each new
-  span for the existing sweep and put both lists back together. }
+{ RunProbeMark detaches the snapshot. Only NewSpan can prepend while
+  marking, since TakeSmallSpan leaves OldPartial alone. Join once.
+  Diagnostic checks that inspect the bits before sweep need them now. }
 procedure MergeProbeSpans(H0, Snapshot, OriginalCount: Integer);
-var span, next, marks, index, used, body: Integer;
+var span: Integer;
 begin
-  span := RdW(H0 + HSpans);
-  WrW(H0 + HNSpans, RdW(H0 + HNSpans) + OriginalCount);
-  body := Snapshot;
-  while span <> 0 do
+  if (AuditMinors and GenMinor) or (MVerify <> 0) then
   begin
-    used := RdW(span + SFreeIndex);
-    marks := RdW(span + SMarkBits);
-    for index := 0 to used div 64 - 1 do
-      WrW(marks + index * 8, -1);
-    if (used and 63) <> 0 then
-      WrW(marks + (used div 64) * 8, (1 shl (used and 63)) - 1);
-    next := RdW(span + SAll);
-    WrW(span + SAll, body);
-    body := span;
-    span := next;
+    span := RdW(H0 + HSpans);
+    while span <> 0 do
+    begin
+      MarkNewPrefix(span);
+      span := RdW(span + SAll);
+    end;
   end;
-  WrW(H0 + HSpans, body);
+  if NewSpanTail = 0 then WrW(H0 + HSpans, Snapshot)
+  else WrW(NewSpanTail + SAll, Snapshot);
+  WrW(H0 + HNSpans, RdW(H0 + HNSpans) + OriginalCount);
 end;
 
 { Capture roots during the first stop. Trace while the test mutator
@@ -6933,6 +6979,58 @@ procedure ProbePause(Elapsed: Integer);
 begin
   ProbeStopCount := ProbeStopCount + 1;
   if Elapsed > ProbeLongest then ProbeLongest := Elapsed;
+end;
+
+{ Like Go runtime/mgcmark.go markroot, trace globals beside the
+  program. Small root sets fit in a single bounded snapshot. Capture
+  the words before stores resume, then scan through the same immutable
+  descriptors. At termination only a changed word can add work. Larger
+  sets keep the incremental scan and complete final visit. }
+var GlobalCut: array[0..1023] of Integer;
+
+function CaptureGlobals(Root, Last: Integer): Boolean;
+var n, words, i, base: Integer;
+begin
+  Result := False;
+  if Last - Root > 16 * 24 then Exit;
+  n := 0;
+  while Root < Last do
+  begin
+    if RdW(Root + 16) <> 0 then
+    begin
+      words := RdW(Root + 8) div 8;
+      if words > Length(GlobalCut) - n then Exit;
+      base := RdW(Root);
+      for i := 0 to words - 1 do GlobalCut[n + i] := RdW(base + i * 8);
+      Inc(n, words);
+    end;
+    Inc(Root, 24);
+  end;
+  Result := True;
+end;
+
+procedure ScanGlobalCut(W, Root, Last: Integer; Changes: Boolean);
+var n, words, i, base, typ: Integer;
+begin
+  n := 0;
+  while Root < Last do
+  begin
+    typ := RdW(Root + 16);
+    if typ <> 0 then
+    begin
+      words := RdW(Root + 8) div 8;
+      if Changes then
+      begin
+        base := RdW(Root);
+        for i := 0 to words - 1 do
+          if GlobalCut[n + i] <> RdW(base + i * 8) then
+            ScanTiled(W, base + i * 8, 1, typ, i);
+      end
+      else if words > 0 then ScanTiled(W, Integer(@GlobalCut[n]), words, typ, 0);
+      Inc(n, words);
+    end;
+    Inc(Root, 24);
+  end;
 end;
 
 { Keep the data and BSS jobs bounded as in Go's runtime/mgcmark.go.
@@ -6973,9 +7071,13 @@ end;
 procedure ProbeMarkParked(H0, W, List, Total, Pending: Integer; IndexDuringMark: Boolean;
   var Entries, Claimed, Remaining: Integer);
 var
-  base, first, count, i, g, status, owned, untilNs: Integer;
+  base, first, count, i, g, status, owned, untilNs, caller: Integer;
   gs: array [0..31] of Integer;
 begin
+  { Go runtime/mgcmark.go markroot scans its suspended user G from
+    the system stack. rt_gccollect saves our caller on its own stack
+    before switching to HGcG. It cannot run until this cycle returns. }
+  caller := RdW(RdW(RdW(H0 + HGcG) + GM) + MCurG);
   first := 0;
   while first < Total do
   begin
@@ -7012,6 +7114,11 @@ begin
         if not AtomicCas(PInt(g + GStatus), owned, status) then
           Die('probe: parked stack ownership lost');
         Inc(Claimed);
+      end
+      else if (g = caller) and ((status and 4294967295) <> GDead) and (RdW(g + GLocks) > 0) then
+      begin
+        MarkG(W, g);
+        if IndexDuringMark then IndexStack(g, Entries);
       end
       else if (status and 4294967295) <> GDead then
       begin
@@ -7597,7 +7704,7 @@ var
   globalRoot, globalEnd, globalWord, scanned, parkedTotal, pending: Integer;
   entries, g, cardJobs: Integer;
   late: TLateStacks;
-  more, parked, visitedParked: Boolean;
+  more, parked, visitedParked, captured: Boolean;
 begin
   allm := RdW(H0 + HAllM);
   me := (RdW(RdW(H0 + HGcG) + GM) - allm) div MRecSize;
@@ -7636,6 +7743,7 @@ begin
   if GenMinor and ProbeForceCards then CheckOldCards(H0, w, False);
   snapshot := RdW(H0 + HSpans);
   originalCount := RdW(H0 + HNSpans);
+  NewSpanTail := 0;
   WrW(H0 + HSpans, 0);
   WrW(H0 + HNSpans, 0);
   tables := RdW(H0 + HTables);
@@ -7659,6 +7767,9 @@ begin
   globalRoot := RdW(H0 + HRootsStart);
   globalEnd := RdW(H0 + HRootsEnd);
   globalWord := 0;
+  captured := SnapshotActive and (ProbeBatchLimit > 0) and not SubsetGlobals and
+    (AuditSaved = 0) and CaptureGlobals(globalRoot, globalEnd);
+  if captured then j := 1;
   repeat
     limit := jobs;
     if (ProbeBatchLimit > 0) and (j + ProbeBatchLimit < limit) then
@@ -7693,10 +7804,10 @@ begin
       if (ProbeBatchLimit > 0) and ((j and 15) = 0) and (Nanotime - Start >= ProbeBudgetNs) then
         Break;
     end;
+    StartTheWorld(H0);
     piece := Nanotime - Start;
     FirstPause := FirstPause + piece;
     ProbePause(piece);
-    StartTheWorld(H0);
     if (ProbeStopCount = 1) and ((ProbeBatchLimit = 0) or ProbeFirstStopGate) then
     begin
       ProbeFirstStopGate := False;
@@ -7708,6 +7819,12 @@ begin
       end;
     end;
     started := Nanotime;
+    if captured and (ProbeStopCount = 1) then
+    begin
+      scanned := RdW(w + WScan);
+      ScanGlobalCut(w, globalRoot, globalEnd, False);
+      ProbeGlobalBytes := RdW(w + WScan) - scanned;
+    end;
     if parked and (j = 4) and not visitedParked then
     begin
       if IndexDuringMark and SubsetRoots then
@@ -7717,7 +7834,8 @@ begin
         for g := 0 to parkedTotal - 1 do PushRoot(RootList[g]);
         parkedTotal := RootListN;
       end;
-      if parkedTotal > 0 then
+      if parkedTotal <= Length(SmallPending) then pending := Integer(@SmallPending[0])
+      else
       begin
         pending := SysMmap(0, parkedTotal * 8, 3, 34);
         if MapFailed(pending) then Die('probe: no storage for active roots');
@@ -7760,7 +7878,7 @@ begin
     ProbeIndexEntries := entries;
     StackIndexReady := entries < Length(StackPageIndex) * 3 div 4;
   end;
-  if pending <> 0 then SysMunmap(pending, parkedTotal * 8);
+  if parkedTotal > Length(SmallPending) then SysMunmap(pending, parkedTotal * 8);
   { Stop exposes any writes that arrived after the last empty queue.
     Move the resulting graph work outside the stop before retrying. }
   channelRead := 0;
@@ -7775,7 +7893,8 @@ begin
       this cycle marked beside the program took no barrier, and nothing
       else may know of the object. What it finds is traced like any
       other late work, and the stop is tried again. }
-    if not SubsetGlobals then MarkJob(H0, w, 0);
+    if captured then ScanGlobalCut(w, globalRoot, globalEnd, True)
+    else if not SubsetGlobals then MarkJob(H0, w, 0);
     more := False;
     if GenMinor then more := VisitLateStacks(H0, w, Start, late);
     for j := 0 to 15 do DrainBuffer(j);
@@ -7794,10 +7913,10 @@ begin
     if more then
     begin
       if GenMinor then NoteRunningStacks(H0);
+      StartTheWorld(H0);
       piece := Nanotime - Start;
       FirstPause := FirstPause + piece;
       ProbePause(piece);
-      StartTheWorld(H0);
       started := Nanotime;
       ClaimLateStacks(H0, w, late);
       TraceProbeShared(H0, w, 0);
@@ -7993,6 +8112,14 @@ begin
   if CoordinatorLate(h0) then Exit;
   oldMark := MMarkNs;
   firstPause := 0;
+  { Prepare the marker's private work buffer before stopping other
+    threads, as Go gcStart does before gcResetMarkState. }
+  slot := MWorkers + ((RdW(RdW(h0 + HGcG) + GM) - RdW(h0 + HAllM)) div MRecSize) * WorkerSize;
+  if RdW(slot + WGrey) = 0 then
+  begin
+    GreyGrow(slot);
+    WrW(RdW(slot + WGrey), 0);
+  end;
   t0 := Nanotime;
   StopTheWorld(h0);
   CheckStopped(h0);
@@ -8014,9 +8141,12 @@ begin
   end
   else
     GenMinor := GenWantMinor and (OldCapacity <> 0);
-  steady := ProbeSteady and (((GenAutoMajors > 0) and (GenAutoInterval > 0)) or
-    (GenMinor and BackgroundPolicy)) and
-    (RdW(h0 + HNProc) > 1);
+  { PasGcStart installs the barrier and snapshot index before the
+    first automatic cycle. Manual probes can still select a stopped
+    full collection. A lone P has no parallel mutator. }
+  steady := ProbeSteady and (RdW(h0 + HNProc) > 1) and
+    ((BackgroundPolicy and (GenMinor or (GenAutoInterval > 0))) or
+     ((GenAutoMajors > 0) and (GenAutoInterval > 0)));
   { As in Go runtime/mgc.go, check the completed mark while all stacks
     are stopped. Keep the world stopped through poisoning and AskMoves. }
   deferred := not ProbeForceSweepStop and ((WantDeferredSweep <> 0) or steady) and (MVerify = 0) and
@@ -8030,13 +8160,14 @@ begin
   end;
   { Only slots published since the prior cut can point to young spans.
     Unknown destinations and a full log retain the ordinary root scan. }
-  for bucket := 0 to 15 do
-  begin
-    if ShadeBuffer[bucket].GlobalCount > 256 then UnknownGlobalWrite := True
-    else for slot := 0 to ShadeBuffer[bucket].GlobalCount - 1 do
-      RememberGlobalAddress(ShadeBuffer[bucket].Globals[slot]);
-    ShadeBuffer[bucket].GlobalCount := 0;
-  end;
+  if TrackGlobals then
+    for bucket := 0 to 15 do
+    begin
+      if ShadeBuffer[bucket].GlobalCount > 256 then UnknownGlobalWrite := True
+      else for slot := 0 to ShadeBuffer[bucket].GlobalCount - 1 do
+        RememberGlobalAddress(ShadeBuffer[bucket].Globals[slot]);
+      ShadeBuffer[bucket].GlobalCount := 0;
+    end;
   SubsetGlobals := TrackGlobals and GenMinor and not UnknownGlobalWrite;
   { Mutators append to the other bank while the marker owns this cut. }
   RootWriteBank := 1 - RootWriteBank;
@@ -8137,6 +8268,9 @@ begin
   if not deferred then dt := Nanotime - t0;
   if firstPause > 0 then ProbePause(dt);
   dt := firstPause + dt;
+  { Go runtime/mgc.go records the sum of stops for each completed
+    cycle. Keep the lifetime maximum even as the ring wraps. }
+  PauseHistory[(RdW(h0 + HNumGC) - 1) and 255] := dt;
   WrW(h0 + HPauseLast, dt);
   WrW(h0 + HPauseTotal, RdW(h0 + HPauseTotal) + dt);
   if dt > MPauseMaxNs then
@@ -8635,6 +8769,50 @@ begin
   SpinUnlock(PInt(h0 + HLock));
 end;
 
+{ Match runtime/debug.ReadGCStats. Copy the completed window under
+  the same lock as GcReadStats, then select on the caller's stack.
+  Pop only the largest entries through the requested rank, using
+  the max heap of Go slices/zsortordered.go, heapSortOrdered. }
+function PauseQuantile(H0, Percent: Integer): Integer;
+var
+  values: array[0..255] of Integer;
+  n, i, root, child, value, target: Integer;
+begin
+  SpinLock(PInt(H0 + HLock));
+  n := RdW(H0 + HNumGC);
+  if n > Length(PauseHistory) then n := Length(PauseHistory);
+  for i := 0 to n - 1 do values[i] := PauseHistory[i];
+  SpinUnlock(PInt(H0 + HLock));
+  if n = 0 then Exit(0);
+  target := n * Percent div 100;
+  i := n div 2;
+  while True do
+  begin
+    if i > 0 then
+    begin
+      Dec(i);
+      root := i;
+      value := values[root];
+    end
+    else
+    begin
+      Dec(n);
+      if n = target then Exit(values[0]);
+      value := values[n];
+      root := 0;
+    end;
+    while root * 2 + 1 < n do
+    begin
+      child := root * 2 + 1;
+      if (child + 1 < n) and (values[child] < values[child + 1]) then Inc(child);
+      if value >= values[child] then Break;
+      values[root] := values[child];
+      root := child;
+    end;
+    values[root] := value;
+  end;
+end;
+
 { HeapStat(K) for programs and tests: 0 cycles run, 1 bytes alive after
   the last, 2 the goal, 3 bytes mapped, 4 bytes given back to the
   kernel, 5 bytes in spans in use, 6 bytes in free runs, 7 bytes handed
@@ -8642,7 +8820,9 @@ end;
   last cycle, 10 1 when the runtime has the collector, 11-13 the checks
   of PASLANG_GCVERIFY, 14 the workers that marked in the last cycle, 15
   how many may mark one (the Ps, PASLANG_GCWORKERS or PasDefaultGcWorkers), 16
-  to 18 the last cycle's stop, mark and sweep in nanoseconds; 20 allocated
+  to 18 the last cycle's stop, mark and sweep in nanoseconds, 19 the
+  longest cycle pause, 75 to 77 the p50, p95 and p99 cycle pauses
+  over the last 256 collections, all in nanoseconds. 20 allocated
   M slots, 21 syscall Ms whose P was retaken, 22 Ps; 74 the searches of
   the table of frame maps the stack walks made (MapOf). Scheduler figures
   work with GC off too and are live observations, not a joint snapshot. }
@@ -8697,10 +8877,14 @@ begin
     Result := RdW(h0 + HGoal)
   else if K = 4 then
     Result := RdW(h0 + HReleased)
-  else if (K = 72) or (K = 73) then
+  else if K = 75 then Result := PauseQuantile(h0, 50)
+  else if K = 76 then Result := PauseQuantile(h0, 95)
+  else if K = 77 then Result := PauseQuantile(h0, 99)
+  else if (K = 19) or (K = 72) or (K = 73) then
   begin
     SpinLock(PInt(h0 + HLock));
-    if K = 72 then Result := OldCapacity
+    if K = 19 then Result := MPauseMaxNs
+    else if K = 72 then Result := OldCapacity
     else Result := RdW(h0 + HInUse) - OldCapacity;
     SpinUnlock(PInt(h0 + HLock));
   end

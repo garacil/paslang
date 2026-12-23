@@ -1,0 +1,104 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcpauses;
+uses pasheap;
+
+type
+  PLink = ^TLink;
+  TLink = record
+    Next: PLink;
+    Number: Integer;
+  end;
+const Count = 8195;
+var
+  Head: PLink;
+  Finished: waitgroup;
+  Samples: array[0..272] of Integer;
+  Cycle, Stops, Longest, Peak, Total: Integer;
+
+{ Keep a chain spanning several full runs and one partial run across
+  the first concurrent mark. Its tail was present at the cut. }
+procedure BuildChain;
+var i: Integer; p: PLink;
+begin
+  while not GcProbeMarkActive do Yield;
+  for i := 1 to Count do
+  begin
+    New(p);
+    p^.Next := Head;
+    p^.Number := i;
+    Head := p;
+  end;
+  GcProbeReleaseMarker;
+  Finished.Done;
+end;
+
+procedure CheckChain;
+var p: PLink; i: Integer;
+begin
+  p := Head;
+  for i := Count downto 0 do
+  begin
+    if (p = nil) or (p^.Number <> i) then Halt(8);
+    p := p^.Next;
+  end;
+  if p <> nil then Halt(9);
+end;
+
+{ Sort a chronological slice independently of the runtime's ring. }
+procedure CheckWindow(N: Integer);
+var sorted: array[0..255] of Integer;
+    i, j, size, value: Integer;
+begin
+  size := N;
+  if size > 256 then size := 256;
+  for i := 0 to size - 1 do
+  begin
+    value := Samples[N - size + i];
+    j := i;
+    while (j > 0) and (sorted[j - 1] > value) do
+    begin
+      sorted[j] := sorted[j - 1];
+      Dec(j);
+    end;
+    sorted[j] := value;
+  end;
+  if HeapStat(75) <> sorted[size div 2] then Halt(5);
+  if HeapStat(76) <> sorted[size * 95 div 100] then Halt(6);
+  if HeapStat(77) <> sorted[size * 99 div 100] then Halt(7);
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  if (HeapStat(0) <> 0) or (HeapStat(19) <> 0) or (HeapStat(75) <> 0) or
+     (HeapStat(76) <> 0) or (HeapStat(77) <> 0) then Halt(2);
+  New(Head);
+  Head^.Next := nil;
+  Head^.Number := 0;
+  if HeapStat(22) > 1 then
+  begin
+    Finished.Add(1);
+    GcProbeGateFirstStop;
+    pas BuildChain;
+  end;
+  for Cycle := 0 to High(Samples) do
+  begin
+    if GcCollect <> 1 then Halt(3);
+    Samples[Cycle] := HeapStat(9);
+    Inc(Total, Samples[Cycle]);
+    if Samples[Cycle] > Peak then Peak := Samples[Cycle];
+    if (HeapStat(0) <> Cycle + 1) or (Peak <= 0) or (HeapStat(19) <> Peak) or
+       (HeapStat(8) <> Total) then Halt(4);
+    if (Cycle = 0) and (HeapStat(22) > 1) then
+    begin
+      GcProbeStops(Stops, Longest);
+      if (Stops < 2) or (Longest <= 0) or (Longest > Peak) then Halt(10);
+      Finished.Wait;
+      CheckChain;
+    end;
+    if (Cycle < 3) or (Cycle = 99) or (Cycle >= 254) then CheckWindow(Cycle + 1);
+  end;
+  if HeapStat(22) > 1 then CheckChain;
+  if HeapCheck <> 0 then Halt(11);
+  WriteLn('ok gcpauses');
+end.
