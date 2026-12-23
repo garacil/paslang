@@ -4338,6 +4338,12 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	$(OUTDIR)/paslangc -cpu base -inline 0 -o $(BUILDDIR)/httpsrv0 testdata/httpsrv.paslang; \
 	timeout 300 $(BUILDDIR)/httpsrv0 > $(BUILDDIR)/httpsrv0.got; \
 	diff -u testdata/httpsrv.out $(BUILDDIR)/httpsrv0.got; \
+	for cpu in base native; do \
+	  burst=$(BUILDDIR)/httpburst-amd64-$$cpu; \
+	  $(OUTDIR)/paslangc -cpu $$cpu -o $$burst testdata/httpburst.paslang; \
+	  timeout 120 $$burst > $$burst.got; \
+	  diff -u testdata/httpburst.out $$burst.got; \
+	done; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/httplogs-amd64 testdata/httplogs.paslang; \
 	timeout 120 $(BUILDDIR)/httplogs-amd64 > $(BUILDDIR)/httplogs-amd64.got 2> $(BUILDDIR)/httplogs-amd64.err; \
 	sed -E 's/[0-9]+ms$$/<ms>/' $(BUILDDIR)/httplogs-amd64.got > $(BUILDDIR)/httplogs-amd64.normalized; \
@@ -8725,6 +8731,12 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	$(OUTDIR)/paslangc -target arm64 -cpu base -inline 0 -Fu $(A64DIR) -o $(BUILDDIR)/httpsrv0-arm testdata/httpsrv.paslang; \
 	timeout 600 $(QEMU_A64) $(BUILDDIR)/httpsrv0-arm > $(BUILDDIR)/httpsrv0-arm.got; \
 	diff -u testdata/httpsrv.out $(BUILDDIR)/httpsrv0-arm.got; \
+	for cpu in base max; do \
+	  burst=$(BUILDDIR)/httpburst-arm64-$$cpu; \
+	  $(OUTDIR)/paslangc -target arm64 -Fu $(A64DIR) -cpu $$cpu -o $$burst testdata/httpburst.paslang; \
+	  timeout 120 $(QEMU_A64) $$burst > $$burst.got; \
+	  diff -u testdata/httpburst.out $$burst.got; \
+	done; \
 	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/httplogs-arm64 testdata/httplogs.paslang; \
 	timeout 120 $(QEMU_A64) $(BUILDDIR)/httplogs-arm64 > $(BUILDDIR)/httplogs-arm64.got 2> $(BUILDDIR)/httplogs-arm64.err; \
 	sed -E 's/[0-9]+ms$$/<ms>/' $(BUILDDIR)/httplogs-arm64.got > $(BUILDDIR)/httplogs-arm64.normalized; \

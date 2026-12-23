@@ -1,0 +1,126 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later, see COPYING. }
+program httpburst;
+
+{ P444. Queue a burst before Serve, then reuse one connection. Keep a
+  header through buffer reuse, listener shutdown and collection. }
+uses
+  sysutils, pasnet, httpserver;
+
+const
+  CrLf = #13#10;
+  Count = 48;
+var
+  saved: THttpHeaders;
+  finished: waitgroup;
+
+procedure Check(Ok: Boolean);
+begin
+  if not Ok then Halt(1);
+end;
+
+procedure Handle(Req: THttpRequest; Resp: THttpResponse);
+begin
+  if Req.Header.Has('X-Save') then saved := Req.Header;
+  Resp.ReplyText(200, 'ok');
+end;
+
+procedure Serve(S: THttpServer);
+begin
+  S.Serve;
+  finished.Done;
+end;
+
+procedure Answer(Fd: Integer);
+var
+  buf, line: string;
+begin
+  buf := '';
+  Check(TcpReadLine(Fd, buf, line));
+  Check(line = 'HTTP/1.1 200 OK');
+  repeat
+    Check(TcpReadLine(Fd, buf, line));
+  until line = '';
+  Check(TcpReadN(Fd, 2, buf, line));
+  Check(line = 'ok');
+end;
+
+procedure Run;
+var
+  r: THttpRouter;
+  s: THttpServer;
+  fd: array[1..Count] of Integer;
+  i, nr, probe, highFd: Integer;
+  request: string;
+begin
+  r := THttpRouter.Create;
+  r.Handle('GET', '/test', @Handle);
+  s := THttpServer.Create(r);
+  s.AccessLog := False;
+  if Amd64 = 1 then nr := 72 else nr := 25;
+  { Occupy the slot ListenTcp would request. On a low descriptor
+    limit both duplications can fail and the listener must still work. }
+  probe := TcpListenAt('127.0.0.1', 0, 1);
+  Check(probe >= 0);
+  highFd := Syscall(nr, probe, 1030, probe + 4096);
+  TcpClose(probe);
+  Check(s.ListenTcp('127.0.0.1', 0));
+  if highFd >= 0 then
+  begin
+    Check(Syscall(nr, highFd, 1, 0) = 1);
+    Check(Syscall(nr, highFd + 1, 1, 0) = -9);
+    TcpClose(highFd);
+  end;
+  request := 'GET /test HTTP/1.1' + CrLf + 'Host: local' + CrLf;
+  for i := 1 to Count do
+  begin
+    fd[i] := TcpConnectTo('127.0.0.1', s.Port);
+    Check(fd[i] >= 0);
+    if i = 1 then
+      TcpWrite(fd[i], 'GET hTtP://local/test HTTP/1.1' + CrLf + 'Host: local' + CrLf +
+        'X-Save: one' + CrLf + 'X-Empty:' + CrLf + 'X-Long: ' + StringOfChar('L', 900) + CrLf +
+        'x-save: two' + CrLf + 'X-Last:  last  ' + CrLf + CrLf)
+    else
+      TcpWrite(fd[i], request + CrLf);
+  end;
+  finished.Add(1);
+  pas Serve(s);
+  for i := 1 to Count do
+  begin
+    Answer(fd[i]);
+    if i = 1 then
+    begin
+      TcpWrite(fd[i], request + 'X-Long: ' + StringOfChar('M', 1000) + CrLf + CrLf);
+      Answer(fd[i]);
+    end;
+    TcpClose(fd[i]);
+  end;
+  s.Shutdown;
+  finished.Wait;
+end;
+
+var
+  values: TStringArray;
+  name, value: string;
+begin
+  Run;
+  GcCollect;
+  Check(saved.Count = 6);
+  Check(saved.Has('x-empty') and (saved.Get('X-Empty') = ''));
+  Check(saved.Get('X-Long') = StringOfChar('L', 900));
+  values := saved.Values('X-SAVE');
+  Check((Length(values) = 2) and (values[0] = 'one') and (values[1] = 'two'));
+  name := saved.NameAt(5);
+  value := saved.ValueAt(5);
+  saved.Remove('X-Save');
+  Check((saved.Count = 4) and (saved.NameAt(1) = 'X-Empty'));
+  saved.Put('x-last', 'changed');
+  Check((saved.Count = 4) and (saved.Get('X-Last') = 'changed'));
+  saved := nil;
+  GcCollect;
+  Check((name = 'X-Last') and (value = 'last'));
+  value[1] := 'p';
+  Check((name = 'X-Last') and (value = 'past'));
+  WriteLn('HTTP burst, retained fields and shutdown OK');
+end.

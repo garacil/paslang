@@ -13405,6 +13405,13 @@ abstract `@name`): the file there is removed first, then given `mode`
 (`432` is 0660) and `group` (a name of `/etc/group` or a number). Go's
 `UnixListener` removes it again when it stops. `ListenTcp(host, port)`
 listens on TCP, port 0 asking the kernel for one (`Port`).
+On Linux it asks for descriptor table space for one backlog by briefly
+duplicating the listening socket into a free close-on-exec slot. It
+leaves the process limit unchanged. A failed reservation has no effect
+on the listener. Under a burst of TCP connections up to three extra
+routines help accept them. Each returns as soon as the queue runs dry.
+Only the owner waits on the listener and closes it after all helpers
+have returned.
 `ListenSystemd` takes the sockets systemd passes for socket activation
 (`LISTEN_PID`, `LISTEN_FDS`, from descriptor 3). `Serve` serves until
 `Shutdown`, which:
@@ -13458,7 +13465,10 @@ the connection is kept; past that it is closed.
 - `Method`, `Target` (as sent), `RawPath` and `Path` (percent-decoded),
   `RawQuery` and `Proto`;
 - `Header` (a `THttpHeaders`: `Get`, `Values`, `Has`, `Count`, `NameAt`,
-  `ValueAt`, names compared without case);
+  `ValueAt`, names compared without case). The first two fields live
+  in the header object. Each validated name and its value share one owned
+  block of bytes. A saved string remains valid when another request
+  reuses the connection buffer or the connection closes;
 - `ContentLength` (-1 when chunked), `RemoteAddr` (the socket peer),
   and `RealIP` (the accepted `X-Real-IP` from a trusted proxy, or an
   empty string);
@@ -13536,15 +13546,19 @@ on their length alone, as Go's `crypto/subtle`, for tokens and MACs.
 `HttpStatusText`, `HttpDate`, `HttpEscape` and `HttpUnescape` are the
 helpers it uses.
 
-There is no HTTP/2, no TLS, no compression and no `Range`: the proxy in
-front gives them (a proxy that buffers answers, as nginx does by
-default, holds a stream back unless it is told not to:
-`X-Accel-Buffering: no` from the handler, or `proxy_buffering off`). `testdata/httpsrv` checks every limit, deadline,
+The server speaks HTTP/1.1 with optional TLS. A front proxy can
+provide HTTP/2, compression and range requests. To let nginx forward
+a stream immediately, send `X-Accel-Buffering: no` from the handler
+or configure `proxy_buffering off`.
+
+`testdata/httpsrv` checks every limit, deadline,
 error and feature above on both machines, the sockets systemd passes
 included (`scripts/check_httpsystemd.py`).
-`examples/apisrv` is a JSON API with a self-test, and
-`scripts/bench/servers.py` measures it against its Go twin
-(`scripts/bench/servers/apisrv.go`).
+`testdata/httpburst` checks queued connections, retained header
+fields, a reused input buffer and shutdown. `examples/apisrv` is a
+JSON API with a loopback self-test. `scripts/bench/servers.py` compares
+it with Go's `net/http`. The Rust implementation and the three-language
+comparison are in `scripts/bench/servers/apisrv-rust/`.
 
 ```
 procedure GetItem(Req: THttpRequest; Resp: THttpResponse);
