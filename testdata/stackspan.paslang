@@ -1,0 +1,72 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program stackspan;
+uses pasheap;
+
+{ Check the reservation on a real growth. A kernel may decline a huge
+  page, so check the bytes mapped by the runtime, independent of RSS. }
+function Mapped: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq rt_stacktot(%rip), %rax
+  end;
+  asm arm64 (Result: out x0)
+    adrp x0, rt_stacktot
+    ldr x0, [x0, :lo12:rt_stacktot]
+  end;
+end;
+
+function Capacity: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq 8(%r14), %rax
+    subq (%r14), %rax
+  end;
+  asm arm64 (Result: out x0)
+    ldr x0, [x28, #8]
+    ldr x9, [x28]
+    sub x0, x0, x9
+  end;
+end;
+
+function Down(N: Integer): Integer;
+begin
+  if N = 0 then Result := 0
+  else Result := Down(N - 1) + (N and 3);
+end;
+
+var
+  initial, grown: Integer;
+  joined: waitgroup;
+
+{ The driver gives this process one P. No other user routine can
+  displace this hint between dispatch and the load. }
+procedure CheckHint;
+var g, slot: Integer;
+begin
+  asm amd64 (g: out rax)
+    movq %r14, %rax
+  end;
+  asm arm64 (g: out x0)
+    mov x0, x28
+  end;
+  slot := ((QWord(g) shr 10) xor (QWord(g) shr 26)) and 65535;
+  if AtomicLoad(GcRootNoted[slot]) <> g then Halt(5);
+  joined.Done;
+end;
+
+begin
+  { With a 16-byte recursive frame the first descent grows to 256 KiB
+    and the second 1 MiB. Both must fit in the original reservation. }
+  initial := Mapped;
+  if (Down(6000) <> 9000) or (Capacity <> 262144) then Halt(1);
+  grown := Mapped;
+  if grown - initial <> 2097152 then Halt(2);
+  if (Down(20000) <> 30000) or (Capacity <> 1048576) then Halt(3);
+  if Mapped <> grown then Halt(4);
+  joined.Add(1);
+  pas CheckHint;
+  joined.Wait;
+  WriteLn('ok stack spans');
+end.

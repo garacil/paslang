@@ -118,9 +118,10 @@ const
   SysmonBackoffScans = 50;
   SysmonPreemptInterval = 10000000;
   RuntimePBytes = 2176;
-  { Main has the same moving stack on both targets. An 8 MiB initial
-    mapping can fault a huge page for its first few stack words. }
-  RuntimeMainStackBytes = 1048576;
+  { Keep the initial stack and the first slab of each P small. Deeper
+    stacks can share the next mapping with other growths. }
+  RuntimeMainStackBytes = 65536;
+  RuntimeGSlabBytes = 65536;
   RuntimeTimerHeapBytes = 67108864;
   RuntimeNoHugePage = 15;  { MADV_NOHUGEPAGE, Linux madvise(2) }
   MsgAtPc = ' at pc 0x';
@@ -1546,6 +1547,7 @@ type
     procedure EmitMapGetStrX86;
     procedure EmitXxh3Arm;
     procedure EmitMapGetStrArm;
+    procedure EmitStackSpan;
     procedure EmitMStack;
     procedure EmitScheduler;
     procedure BranchPollReady(Ready: Boolean; const Target: string);
@@ -50270,7 +50272,12 @@ begin
     for the common single-address case (AMD 56665 section 2.9). }
   tail := StaticTail(Pr);
   compact := (not sysw) and (not leaf) and RecursiveStep(Pr, step);
-  if FArm or shortFill or compact or (tail <> nil) then
+  { A compact recursive frame can put its call across the end of a
+    64-byte fetch region at the second 32-byte boundary (AMD 56665
+    section 2.9). Keep the guard and call in the same region. }
+  if compact and (not FArm) then
+    Line('  .p2align 6')
+  else if FArm or shortFill or (tail <> nil) then
     Line('  .p2align 5');
   FOwnSec := Pr.Sym;
   FDbgFn := Pr.Sym;
@@ -52503,10 +52510,10 @@ begin
   Line('  cmpq %rcx, %rdx');
   Line('  jbe .ng_ptake');
   Line('.ng_pmap:');
-  Line('  movq $524288, %rdi');
-  Line('  call rt_mmap');
+  Line('  movq $' + IntToStr(RuntimeGSlabBytes) + ', %rdi');
+  Line('  call rt_stackspan');
   Line('  movq %rax, 2104(%rbx)');
-  Line('  leaq 524288(%rax), %rcx');
+  Line('  leaq ' + IntToStr(RuntimeGSlabBytes) + '(%rax), %rcx');
   Line('  movq %rcx, 2112(%rbx)');
   Line('.ng_ptake:');
   Line('  movq 2104(%rbx), %rax');
@@ -55146,8 +55153,9 @@ begin
         writer needs no barrier after its store: a plain one. }
       Line('  movq %rdi, %rax');
       Line('  movq %rdi, %rcx');
-      Line('  shrq $4, %rax');
-      Line('  shrq $17, %rcx');
+      { Keep the scheduler and pasheap.RootHintSlot in sync. }
+      Line('  shrq $10, %rax');
+      Line('  shrq $26, %rcx');
       Line('  xorq %rcx, %rax');
       Line('  andl $65535, %eax');
       Line('  leaq v_pasheap.gcrootnoted(%rip), %rcx');
@@ -57440,6 +57448,161 @@ begin
   Line('.popsection');
 end;
 
+{ P545. Like Go's runtime/stack.go stackalloc and mheap.allocManual,
+  serve a miss from a larger mapping. Only rt_newstack and the private
+  slabs of rt_newg come here. The first 128 KiB of small requests can
+  use individual mappings, so shallow programs need no large page.
+
+  Search for the smallest remaining half that fits. Every slot from
+  the requested size up to the one found was empty, so splitting it
+  leaves at most one unused half of each size. Hold the arena lock
+  through refill and the first store, before exposing any halves.
+  Freed stacks keep their own guards and use the separate exact-size
+  cache. A full cache can unmap one span without touching its siblings.
+
+  A guard PTE prevents Linux from faulting a whole 2 MiB page. Write
+  the first usable word of a fresh mapping while it is still private.
+  rt_newstack installs the guard before the copy. This works unchanged
+  on base pages. rt_mmap charges the whole mapping exactly once.
+  In and out as for rt_mmap. }
+procedure TEmitter.EmitStackSpan;
+begin
+  if FArm then
+  begin
+    Line('rt_stackspan:');
+    Line('  cmp x0, #2, lsl #12');
+    Line('  b.lo rt_mmap');
+    Line('  sub x9, x0, #1');
+    Line('  tst x0, x9');
+    Line('  b.ne rt_mmap');
+    Line('  cmp x0, #512, lsl #12');
+    Line('  b.hs .ss_large');
+    Line('  stp x19, x30, [sp, #-16]!');
+    Line('  mov x19, x0');
+    LeaS('rt_stackarena', 'x0');
+    Line('  bl rt_lock');
+    Line('  ldr x9, [x0, #8]');
+    Line('  cmp x9, #32, lsl #12');
+    Line('  b.hs .ss_start');
+    Line('  cmp x19, #32, lsl #12');
+    Line('  b.hs .ss_start');
+    Line('  add x9, x9, x19');
+    Line('  str x9, [x0, #8]');
+    Line('  bl rt_unlock');
+    Line('  mov x0, x19');
+    Line('  ldp x19, x30, [sp], #16');
+    Line('  b rt_mmap');
+    Line('.ss_start:');
+    Line('  add x1, x0, #16');
+    Line('  mov x2, #8192');
+    Line('.ss_find:');
+    Line('  cmp x2, x19');
+    Line('  b.lo .ss_next');
+    Line('  ldr x3, [x1]');
+    Line('  cbnz x3, .ss_take');
+    Line('.ss_next:');
+    Line('  add x1, x1, #8');
+    Line('  add x2, x2, x2');
+    Line('  cmp x2, #512, lsl #12');
+    Line('  b.lo .ss_find');
+    Line('  mov x0, x2');
+    Line('  bl rt_mmap');
+    Line('  str xzr, [x0, #4096]');
+    Line('  mov x3, x0');
+    LeaS('rt_stackarena', 'x0');
+    Line('  add x1, x0, #80');
+    Line('  mov x2, #2097152');
+    Line('  b .ss_split');
+    Line('.ss_take:');
+    Line('  str xzr, [x1]');
+    Line('.ss_split:');
+    Line('  cmp x2, x19');
+    Line('  b.eq .ss_done');
+    Line('  lsr x2, x2, #1');
+    Line('  sub x1, x1, #8');
+    Line('  add x9, x3, x2');
+    Line('  str x9, [x1]');
+    Line('  b .ss_split');
+    Line('.ss_done:');
+    Line('  mov x19, x3');
+    Line('  bl rt_unlock');
+    Line('  mov x0, x19');
+    Line('  ldp x19, x30, [sp], #16');
+    Line('  ret');
+    Line('.ss_large:');
+    Line('  str x30, [sp, #-16]!');
+    Line('  bl rt_mmap');
+    Line('  str xzr, [x0, #4096]');
+    Line('  ldr x30, [sp], #16');
+    Line('  ret');
+  end
+  else
+  begin
+    Line('rt_stackspan:');
+    Line('  cmpq $8192, %rdi');
+    Line('  jb rt_mmap');
+    Line('  leaq -1(%rdi), %rax');
+    Line('  testq %rdi, %rax');
+    Line('  jnz rt_mmap');
+    Line('  cmpq $2097152, %rdi');
+    Line('  jae .ss_large');
+    Line('  pushq %rbx');
+    Line('  movq %rdi, %rbx');
+    Line('  leaq rt_stackarena(%rip), %rdi');
+    Line('  call rt_lock');
+    Line('  cmpq $131072, 8(%rdi)');
+    Line('  jae .ss_start');
+    Line('  cmpq $131072, %rbx');
+    Line('  jae .ss_start');
+    Line('  addq %rbx, 8(%rdi)');
+    Line('  call rt_unlock');
+    Line('  movq %rbx, %rdi');
+    Line('  popq %rbx');
+    Line('  jmp rt_mmap');
+    Line('.ss_start:');
+    Line('  leaq 16(%rdi), %rcx');
+    Line('  movl $8192, %edx');
+    Line('.ss_find:');
+    Line('  cmpq %rbx, %rdx');
+    Line('  jb .ss_next');
+    Line('  movq (%rcx), %rax');
+    Line('  testq %rax, %rax');
+    Line('  jnz .ss_take');
+    Line('.ss_next:');
+    Line('  addq $8, %rcx');
+    Line('  addq %rdx, %rdx');
+    Line('  cmpq $2097152, %rdx');
+    Line('  jb .ss_find');
+    Line('  movl $2097152, %edi');
+    Line('  call rt_mmap');
+    Line('  movq $0, 4096(%rax)');
+    Line('  leaq rt_stackarena(%rip), %rdi');
+    Line('  leaq 80(%rdi), %rcx');
+    Line('  movl $2097152, %edx');
+    Line('  jmp .ss_split');
+    Line('.ss_take:');
+    Line('  movq $0, (%rcx)');
+    Line('.ss_split:');
+    Line('  cmpq %rbx, %rdx');
+    Line('  je .ss_done');
+    Line('  shrq $1, %rdx');
+    Line('  subq $8, %rcx');
+    Line('  leaq (%rax,%rdx), %rsi');
+    Line('  movq %rsi, (%rcx)');
+    Line('  jmp .ss_split');
+    Line('.ss_done:');
+    Line('  movq %rax, %rbx');
+    Line('  call rt_unlock');
+    Line('  movq %rbx, %rax');
+    Line('  popq %rbx');
+    Line('  ret');
+    Line('.ss_large:');
+    Line('  call rt_mmap');
+    Line('  movq $0, 4096(%rax)');
+    Line('  ret');
+  end;
+end;
+
 procedure TEmitter.EmitRuntime;
 begin
   Line('');
@@ -57467,6 +57630,7 @@ begin
   Line('  lock addq %rsi, rt_stacktot(%rip)');
   Line('  ret');
   Line('');
+  EmitStackSpan;
   Line('rt_guard:');
   Line('  movq $4096, %rsi');
   Line('  movq $102, %rdx');
@@ -59978,7 +60142,17 @@ begin
   Line('  subq %r12, %rdi');
   Line('  cmpq $0, (%rsp)');
   Line('  jne .ns_same');
+  { Like Go's runtime/stack.go newstack, skip intermediate copies
+    and leave a forced move at its old size. Here we grow by two
+    orders when the doubled size is between 64 KiB and the cache
+    limit. This saves one copy and one frame walk per two growths.
+    Keep doubling small stacks and the largest reservations. }
   Line('  shlq $1, %rdi');
+  Line('  cmpq $65536, %rdi');
+  Line('  jb .ns_same');
+  Line('  cmpq $8388608, %rdi');
+  Line('  ja .ns_same');
+  Line('  addq %rdi, %rdi');
   Line('.ns_same:');
   Line('  cmpq $8192, %rdi');
   Line('  jae .ns_sz');
@@ -60011,7 +60185,7 @@ begin
   Line('  jmp .ns_have');
   Line('.ns_fresh:');
   Line('  pushq %rdi');
-  Line('  call rt_mmap');
+  Line('  call rt_stackspan');
   Line('  popq %rsi');
   Line('  movq %rax, %rbx');
   Line('  movq %rax, %rdi');
@@ -65177,6 +65351,10 @@ begin
     Line('.balign 8');
     Line('rt_spare:');
     Line('  .space 131584');
+    { Lock, small mapping budget used, eight free halves from 8 KiB
+      through 1 MiB. Only rt_stackspan owns these unsplit ranges. }
+    Line('rt_stackarena:');
+    Line('  .space 80');
     Line('.balign 8');
     Line('rt_heapp:');
     Line('  .quad 0');
@@ -69202,6 +69380,7 @@ begin
   Line('  stlxr w10, x9, [x16]');
   Line('  cbnz w10, .mm_add');
   Line('  ret');
+  EmitStackSpan;
   Line('rt_guard:');
   Line('  str x30, [sp, #-16]!');
   Line('  mov x1, #4096');
@@ -72501,10 +72680,10 @@ begin
   Line('  cmp x2, x1');
   Line('  b.ls .ng_ptake');
   Line('.ng_pmap:');
-  Imm('x0', 524288);
-  Line('  bl rt_mmap');
+  Imm('x0', RuntimeGSlabBytes);
+  Line('  bl rt_stackspan');
   Line('  str x0, [x19, #2104]');
-  AddImmArmT('x1', 'x0', 524288, 'x1');
+  AddImmArmT('x1', 'x0', RuntimeGSlabBytes, 'x1');
   Line('  str x1, [x19, #2112]');
   Line('.ng_ptake:');
   Line('  ldr x0, [x19, #2104]');
@@ -74096,8 +74275,9 @@ begin
     begin
       { The aligned lookup is a hint; Go's atomic.Load64 and Store64
         use LDAR and STLR on this target. }
-      Line('  lsr x9, x0, #4');
-      Line('  eor x9, x9, x0, lsr #17');
+      { Same index as pasheap.RootHintSlot. }
+      Line('  lsr x9, x0, #10');
+      Line('  eor x9, x9, x0, lsr #26');
       Line('  and x9, x9, #0xffff');
       LeaS('v_pasheap.gcrootnoted', 'x10');
       Line('  add x10, x10, x9, lsl #3');
@@ -75419,7 +75599,13 @@ begin
   Line('  mov x21, x0');
   Line('  sub x0, x22, x20');
   Line('  cbnz x21, .ns_same');
+  { Same growth interval and forced-move rule as on amd64. }
   Line('  lsl x0, x0, #1');
+  Line('  cmp x0, #16, lsl #12');
+  Line('  b.lo .ns_same');
+  Line('  cmp x0, #2048, lsl #12');
+  Line('  b.hi .ns_same');
+  Line('  add x0, x0, x0');
   Line('.ns_same:');
   Imm('x9', 8192);
   Line('  cmp x0, x9');
@@ -75450,7 +75636,7 @@ begin
   Line('  cbnz x0, .ns_have');
   Line('.ns_fresh:');
   Line('  mov x0, x21');
-  Line('  bl rt_mmap');
+  Line('  bl rt_stackspan');
   Line('  mov x19, x0');
   Line('  mov x0, x19');
   Line('  bl rt_guard');

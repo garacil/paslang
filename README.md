@@ -179,6 +179,8 @@ incurred fewer minor page faults in the stack tests. See the
 [separate series, dispatch tails and page faults](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction#both-series),
 the [new dispatch results](https://github.com/garacil/paslang/wiki/Parallel-dispatch) and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
 
+[New stack timings, minor faults and peak memory](https://github.com/garacil/paslang/wiki/Stack-growth)
+
 [Medians and quartiles](https://raw.githubusercontent.com/wiki/garacil/paslang/ryzen9.csv) · [Individual rounds](https://raw.githubusercontent.com/wiki/garacil/paslang/ryzen9-samples.csv) · [Method and source code](https://github.com/garacil/paslang/wiki/Ryzen-9-reproduction) · [Earlier tables](https://github.com/garacil/paslang/blob/5baaddd5501bc72dbcf49a1c85acbb682a953abc/README.md#benchmarks)
 
 #### Services, concurrency and stacks
@@ -207,6 +209,40 @@ two unbuffered channels and one Rust worker thread.
 | 2,000 tasks × 20,000 calls, 32 CPUs, ms | **27.896** | 119.199 | 150.448 |
 | 8 million closures in 64 slots, ms | **33.628** | 199.250 | 97.176 |
 | 32,768 short requests retained by closures, ms | **1.904** | 4.110 | 4.598 |
+
+#### Stack growth after the allocator change
+
+On 23 December 2026 we repeated both recursive workloads on the same
+Ryzen 9. Each number is the median of 48 processes across two balanced
+series. The counts include startup and stack growth. Lower is better
+in every row.
+
+| Descents × depth | CPUs | Metric | Paslang | Go | Rust |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 20 × 1,000,000 | 1 | ms | **73.621** | 181.730 | 185.193 |
+| 20 × 1,000,000 | 1 | Minor faults | **70** | 159 | 7,898 |
+| 20 × 1,000,000 | 1 | Peak KiB | **22,700** | 62,004 | 33,666 |
+| 2,000 × 20,000 | 1 | ms | **94.550** | 1,734.681 | 810.438 |
+| 2,000 × 20,000 | 1 | Minor faults | **78** | 130 | 316,392.5 |
+| 2,000 × 20,000 | 1 | Peak KiB | **2,260** | 9,762 | 52,112 |
+| 20 × 1,000,000 | 16 | ms | **75.908** | 175.636 | 197.186 |
+| 20 × 1,000,000 | 16 | Minor faults | **78** | 174 | 7,898 |
+| 20 × 1,000,000 | 16 | Peak KiB | **22,732** | 63,016 | 33,404 |
+| 2,000 × 20,000 | 16 | ms | **19.818** | 124.529 | 168.282 |
+| 2,000 × 20,000 | 16 | Minor faults | **136** | 215 | 316,363.5 |
+| 2,000 × 20,000 | 16 | Peak KiB | **14,594** | 26,212 | 57,216 |
+| 20 × 1,000,000 | 32 | ms | **77.002** | 177.933 | 194.752 |
+| 20 × 1,000,000 | 32 | Minor faults | **87** | 185 | 7,898 |
+| 20 × 1,000,000 | 32 | Peak KiB | **22,768** | 63,104 | 33,268 |
+| 2,000 × 20,000 | 32 | ms | **20.304** | 120.287 | 151.123 |
+| 2,000 × 20,000 | 32 | Minor faults | **180.5** | 276 | 316,373 |
+| 2,000 × 20,000 | 32 | Peak KiB | **22,844** | 38,608 | 56,996 |
+
+Peak memory for 2,000 descents rose from 1,792 to 2,260 KiB on one CPU.
+It remained below Go and Rust at all three CPU counts.
+See the [new stack measurements](https://github.com/garacil/paslang/wiki/Stack-growth) for the previous compiler,
+the base build, both series and [individual samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p545-stack.csv).
+These runs are separate from the original 96 comparisons.
 
 #### Parallel dispatch after the scheduler change
 

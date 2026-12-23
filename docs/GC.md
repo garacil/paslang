@@ -541,6 +541,17 @@ not miss every time (`pcvalueCache` and `pcvalue` in
 record has, with the same replacement. The walk of a stack that moved
 keeps the last two as well.
 
+A growing stack first looks for a guarded spare of its exact size.
+On a miss, the runtime can share a fresh 2 MiB mapping with other
+stacks and the slabs that hold new routine records. The allocator
+splits the smallest available range that fits, saving each unused
+half. The first store in a new mapping precedes any guard installation
+so that Linux can supply a transparent huge page. Each grown stack
+gets its own guard before the copy. A stack evicted from the cache
+releases only its own range. The collector still uses each routine's
+individual stack bounds. The reservation and the order of the first
+store and guard are checked by `scripts/check_heap_hugepages.py`.
+
 A direct recursive call with a reversible integer step can keep its
 argument and result in registers (P870). Its frame holds the saved
 frame pointer and return PC. The entry guard still calls `rt_morestack`
@@ -1228,6 +1239,14 @@ closure. Allocations
 made during the trace survive that cycle. Before termination the
 collector follows scheduler events since the cut, including routines
 that ran and parked again.
+
+The scheduler and collector use the same 65,536 hints to suppress
+duplicate notes. They index the table by the low 16 bits of
+`(G shr 10) xor (G shr 26)`. Consecutive routine records start at least
+1,360 bytes apart. Indexing by KiB groups their hints on a few pages.
+A match requires the complete address. A collision can add a duplicate
+note. The collector clears the matching hint on consumption so the
+next dispatch can add a fresh note.
 
 Those events are a list the scheduler writes. Whoever makes a routine,
 readies one or gives one a thread notes it there: a place is taken with

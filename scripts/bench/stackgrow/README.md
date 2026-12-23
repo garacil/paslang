@@ -1,4 +1,4 @@
-# Growing a stack (P869 and P870)
+# Growing a stack (P545, P869 and P870)
 
 [`b28stack`](../b28stack.paslang) recurses through one function that
 adds two bits of its argument to what the call below returns. `deep`
@@ -9,11 +9,105 @@ goroutines. The [Rust twin](b28stack.rs) uses threads: `deep` asks for
 a 256 MiB stack and `many` for 2 MiB each, and `black_box` keeps the
 call a call.
 
-A paslang or Go stack starts small and moves to one twice as large each
-time it fills. A Rust thread reserves its whole stack when it starts
-and the stack never moves.
+A Paslang or Go stack starts small and moves as it fills. A Rust
+thread reserves its whole stack at startup and the stack never moves.
 
-## Reproduce on GNU/Linux amd64
+## Stack growth on Ryzen 9 (P545, 23 December 2026)
+
+The programs and recursive work are unchanged. The machine was a
+Ryzen 9 5950X with boost off, Linux 7.3.8 and transparent huge pages
+set to `always`. Paslang used `-cpu native -tune native`, Go 1.27.5 used
+`GOAMD64=v3`, and Rust 1.100.1 used `-O -C target-cpu=native`.
+The previous compiler was built from
+[c82e96ce](https://github.com/garacil/paslang/commit/c82e96ce8c57b8bf5104dcbc569a37aee4ef775f).
+The additional 16-CPU series compares the base and native Paslang
+builds against the same optimized Go and Rust programs. CPUs 0 to 15
+were used for that series, CPU 10 for one CPU and 0 to 31 for all CPUs.
+
+Each series covers all 24 launch orders after four warmups. The second
+series reverses the rounds and the order in each round. Each process
+must return the exact expected sum. The launcher includes startup,
+first touch and exit in the measurements. The table gives medians over
+both series. Page faults and peak resident memory cover the whole process.
+Linux can fall back to smaller pages on a busy machine, so page counts
+depend on the host's available memory.
+
+The first numeric column after the metric shows the previous compiler
+for 1 and 32 CPUs, and the current base build for 16 CPUs. The Paslang
+column always shows the current native build.
+
+| Descents × depth | CPUs | Metric | Previous or base | Paslang | Go | Rust |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 20 × 1,000,000 | 1 | ms | 82.013 | **73.621** | 181.730 | 185.193 |
+| 20 × 1,000,000 | 1 | Minor faults | 2,166 | **70** | 159 | 7,898 |
+| 20 × 1,000,000 | 1 | Peak KiB | 31,088 | **22,700** | 62,004 | 33,666 |
+| 2,000 × 20,000 | 1 | ms | 144.448 | **94.550** | 1,734.681 | 810.438 |
+| 2,000 × 20,000 | 1 | Minor faults | 477 | **78** | 130 | 316,392.5 |
+| 2,000 × 20,000 | 1 | Peak KiB | **1,792** | 2,260 | 9,762 | 52,112 |
+| 20 × 1,000,000 | 16 | ms | 77.059 | **75.908** | 175.636 | 197.186 |
+| 20 × 1,000,000 | 16 | Minor faults | **78** | **78** | 174 | 7,898 |
+| 20 × 1,000,000 | 16 | Peak KiB | **22,732** | **22,732** | 63,016 | 33,404 |
+| 2,000 × 20,000 | 16 | ms | **19.563** | 19.818 | 124.529 | 168.282 |
+| 2,000 × 20,000 | 16 | Minor faults | **135** | 136 | 215 | 316,363.5 |
+| 2,000 × 20,000 | 16 | Peak KiB | **14,588** | 14,594 | 26,212 | 57,216 |
+| 20 × 1,000,000 | 32 | ms | 83.715 | **77.002** | 177.933 | 194.752 |
+| 20 × 1,000,000 | 32 | Minor faults | 2,183 | **87** | 185 | 7,898 |
+| 20 × 1,000,000 | 32 | Peak KiB | 31,156 | **22,768** | 63,104 | 33,268 |
+| 2,000 × 20,000 | 32 | ms | 30.105 | **20.304** | 120.287 | 151.123 |
+| 2,000 × 20,000 | 32 | Minor faults | 5,638.5 | **180.5** | 276 | 316,373 |
+| 2,000 × 20,000 | 32 | Peak KiB | **18,176** | 22,844 | 38,608 | 56,996 |
+
+For 2,000 concurrent descents, peak memory rose relative to the previous
+compiler. Paslang still used less memory than Go and Rust at every CPU
+count tested.
+
+The main stack starts at 64 KiB. From 32 KiB through 4 MiB a growing
+stack takes two doubling steps at once. This skips a copy and a walk
+of the frame chain. The recursive call is still present. On amd64 its
+compact entry is aligned to 64 bytes so the guard and call can fit
+in one fetch region.
+
+A fresh 2 MiB mapping can supply several independently guarded stacks.
+Writing a usable word before installing the first guard lets Linux
+allocate a transparent huge page. Each guard is installed before the
+stack receives a live frame. Adjacent routine records also use nearby
+slots in the collector's table of recently dispatched routines. Every
+lookup checks the full address.
+
+To repeat P545, run these commands from the repository root with the new
+SDK on the path. Set `PREVIOUS` to the preceding SDK's compiler first.
+Use a fresh output directory.
+
+```sh
+src=scripts/bench
+out=build/stackgrow
+mkdir -p "$out"
+"$PREVIOUS" -cpu native -tune native -o "$out/previous" "$src/b28stack.paslang"
+paslangc -cpu native -tune native -o "$out/paslang" "$src/b28stack.paslang"
+paslangc -cpu base -o "$out/base" "$src/b28stack.paslang"
+GOAMD64=v3 go build -trimpath -o "$out/go" "$src/b28stack.go"
+rustc --edition 2021 -O -C target-cpu=native -o "$out/rust" "$src/stackgrow/b28stack.rs"
+cc -std=c17 -O2 -Wall -Wextra -Werror -o "$out/launch" "$src/stackgrow/launch.c"
+for series in one1 all1 all2 one2 sixteen1 sixteen2; do
+    cpus=10
+    other=previous
+    case "$series" in
+        all*) cpus=$(seq -s, 0 31) ;;
+        sixteen*) cpus=$(seq -s, 0 15); other=base ;;
+    esac
+    flag=
+    case "$series" in *2) flag=--reverse ;; esac
+    python3 "$src/stackgrow/measure.py" "$out" "$out/$series" \
+        --cpus "$cpus" --rounds 24 --previous "$out/$other" $flag
+done
+```
+
+The driver labels the fourth build `previous`. For the two 16-CPU
+series the published CSV uses `base` for that column. The CSV omits warmups.
+
+[Individual measurements](https://raw.githubusercontent.com/wiki/garacil/paslang/p545-stack.csv) · [Separate series](https://github.com/garacil/paslang/wiki/Stack-growth)
+
+## Reproduce the earlier comparisons on GNU/Linux amd64
 
 From the repository root with an installed SDK, an x86-64-v3 processor,
 Go, Rust, a C compiler and Python 3, while no suite is running.

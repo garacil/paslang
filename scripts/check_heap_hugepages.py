@@ -409,6 +409,39 @@ def check_private(compiler, units, launch, work, target):
             raise RuntimeError(f'{image}: private copies failed, {run}')
 
 
+def check_stack_layout(assembly, unit, arm):
+    # A guard in a new mapping must follow its first store. This order
+    # matters even on a host that cannot supply a huge page today.
+    call = 'bl ' if arm else 'call '
+    touch = 'str xzr, [x0, #4096]' if arm else 'movq $0, 4096(%rax)'
+    span = assembly.split('\nrt_stackspan:\n')[1].split('\nrt_guard:\n')[0]
+    for path in (span.split('.ss_take:')[0], span.split('.ss_large:')[1]):
+        if path.count(call + 'rt_mmap\n  ' + touch) != 1:
+            raise RuntimeError('missing first store in fresh stack mapping')
+    fresh = assembly.split('\n.ns_fresh:\n')[1].split('\n.ns_have:\n')[0]
+    if not 0 <= fresh.find(call + 'rt_stackspan') < fresh.find(call + 'rt_guard'):
+        raise RuntimeError('stack guard must follow span acquisition')
+    # The worker checks the scheduler side dynamically. The collector
+    # must clear exactly that slot when it consumes a note.
+    hint = unit.split('_roothintslot:\n')[1].split('.cfi_endproc')[0]
+    shifts = re.findall(r'lsr .*?, #(\d+)' if arm else r'shrq \$(\d+),', hint)
+    if shifts != ['10', '26']:
+        raise RuntimeError(f'unexpected collector root hint shifts {shifts}')
+
+
+def check_stack_spans(compiler, units, launch, work, target, cpu):
+    image = work / f'{target}-stackspan-{cpu}'
+    subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
+                    '-o', image, 'testdata/stackspan.paslang'], check=True, timeout=90)
+    check_stack_layout(image.with_suffix('.s').read_text(), (units / 'pasheap.s').read_text(),
+                       target == 'arm64')
+    result = subprocess.run([*launch, image], env=dict(os.environ, PASLANG_MAXPROCS='1'),
+                            capture_output=True, timeout=30)
+    if (result.returncode, result.stdout, result.stderr) != (0, b'ok stack spans\n', b''):
+        raise RuntimeError(f'{image}: stack growth or dispatch hint failed, {result}')
+    print(f'ok stack spans {target} {cpu}')
+
+
 def check(compiler, sdk, work, qemu, pmd):
     source = work / 'heapusage.paslang'
     source.write_text(PROGRAM.replace('PMD_BYTES', str(pmd)))
@@ -419,6 +452,7 @@ def check(compiler, sdk, work, qemu, pmd):
     for target, units, launch in (('amd64', sdk, []), ('arm64', sdk / 'a64', [str(qemu)])):
         check_private(compiler, units, launch, work, target)
         for cpu in ('base', 'native' if target == 'amd64' else 'max'):
+            check_stack_spans(compiler, units, launch, work, target, cpu)
             if pmd == 2097152:
                 aligned = work / f'{target}-aligned-{cpu}'
                 probe = work / 'alignspan.paslang'
