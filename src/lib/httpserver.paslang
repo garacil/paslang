@@ -331,6 +331,8 @@ type
     { CLOCK_REALTIME less Nanotime, and when it was taken (DateNow) }
     FWallOffset: Int64;
     FCalibrated: Int64;
+    FDateSec: Int64;
+    FDateText: string;
     procedure Track(C: THttpConn);
     procedure Untrack(C: THttpConn);
   public
@@ -1851,10 +1853,23 @@ begin
     AtomicStore(S.FCalibrated, m);
   end;
   t := (m + AtomicLoad(S.FWallOffset)) div 1000000000;
-  if t <> C.DateSec then
+  if (t <> C.DateSec) or (C.DateText = '') then
   begin
-    C.DateSec := t;
-    C.DateText := HttpDate(t);
+    { Cache one rendering per second as in Hyper common/date.rs.
+      Keep the pair under the server lock. Repeated responses on a
+      connection in that second only read its local copy. }
+    S.FMu.Lock;
+    try
+      if (t <> S.FDateSec) or (S.FDateText = '') then
+      begin
+        S.FDateText := HttpDate(t);
+        S.FDateSec := t;
+      end;
+      C.DateText := S.FDateText;
+      C.DateSec := t;
+    finally
+      S.FMu.Unlock;
+    end;
   end;
   Result := C.DateText;
 end;
@@ -3621,6 +3636,23 @@ type
     Done: waitgroup;
   end;
 
+{ Select the listener mode before spawning. The server and descriptor
+  fit the routine's two argument words without a heap closure. }
+procedure TcpConnMain(S: THttpServer; Fd: Integer);
+begin
+  ConnMain(S, Fd, False, True);
+end;
+
+procedure UnixConnMain(S: THttpServer; Fd: Integer);
+begin
+  ConnMain(S, Fd, False, False);
+end;
+
+procedure TrustedUnixConnMain(S: THttpServer; Fd: Integer);
+begin
+  ConnMain(S, Fd, True, False);
+end;
+
 { accept4 with SOCK_NONBLOCK and SOCK_CLOEXEC. If Shutdown won
   the race the accepted descriptor still belongs to the acceptor. }
 function AcceptOne(S: THttpServer; Listener: Integer; UnixProxy, Tcp: Boolean): Integer;
@@ -3633,7 +3665,10 @@ begin
     if fd >= 0 then TcpClose(fd);
     Exit(-9);
   end;
-  if fd >= 0 then pas ConnMain(S, fd, UnixProxy, Tcp);
+  if fd >= 0 then
+    if Tcp then pas TcpConnMain(S, fd)
+    else if UnixProxy then pas TrustedUnixConnMain(S, fd)
+    else pas UnixConnMain(S, fd);
   Result := fd;
 end;
 

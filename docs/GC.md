@@ -356,6 +356,21 @@ conservatively, word by word, and does not move what it finds that way.
    the copy-on-write header and writes every character once. Tiny
    allocations still share zeroed slots. Growing a string with
    `SetLength` exposes zero bytes in the newly added range.
+   With eight or more Ps and a heap goal up to 16 MiB, several
+   caches can take disjoint runs from an empty span of objects up
+   to 512 bytes. Under the heap lock, a refill reserves about 512
+   bytes for pointer-free objects. With pointers it takes the
+   smallest whole number of objects spanning a multiple of 512
+   bytes. Each 64-bit pointer map word then has a single writer.
+   The allocation path within a run still needs no lock.
+
+   At a stop, the first cache to return a run sets allocation bits
+   for the entire reserved prefix. Each cache clears its unused tail.
+   The marker, sweep and allocation audit can then distinguish live
+   slots from holes even when several caches return part of a span.
+   A span with all runs consumed keeps its dense prefix. The test
+   in `testdata/gcgrants.paslang` holds the marker while routines
+   build linked lists, then audits the new slots and traces again.
 3. **What a block holds.** Three kinds, decided by the compiler at the
    allocation site: *noscan* (strings, arrays of scalars, sets);
    *typed*, with a pointer bitmap the compiler writes in `.rodata`
@@ -1211,6 +1226,15 @@ at either threshold. A full-only executable keeps its ordinary goal.
 The setting can be changed while other routines allocate. Negative
 values are rejected and leave the previous setting in effect.
 
+With the default adaptive policy and at least eight Ps, a live set
+below 2 MiB at the 4 MiB minimum goal leaves half the growth allowance
+for allocation during marking. With zero bytes retained the first
+trigger is 2.5 MiB. A growing live set below 4 MiB also
+triggers a full trace at the next collection if old spans occupy
+at least 2 MiB and more than twice the retained bytes. These
+tests use the last completed sweep. An explicit `GcConfigure`, a
+positive young budget or stress mode disables both adjustments.
+
 A young collection counts all old objects as survivors. When a
 program replaces a large cache, the old entries can therefore raise
 the goal for the next cycle even after the program drops them. With
@@ -1389,7 +1413,7 @@ completed index, a store to an unclassified destination records the
 incoming value or requests a full root scan. If a routine runs or
 moves its stack after the visit, the scheduler records it for the next
 young collection. When rebuilding the index, the collector clears just the
-occupied slots if there are at most 256. Larger indexes use a full
+occupied slots if there are at most 8,192. Larger indexes use a full
 reset. This keeps unused pages of the 4 MiB table untouched in small
 services.
 

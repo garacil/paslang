@@ -1,0 +1,91 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcgrants;
+uses pasheap;
+
+{ P881. A cold size class on a many-P heap should not charge a full
+  page to each P. Leave holes in several runs of the same empty span
+  while the marker waits. All the allocated slots must be audited,
+  then survive a second trace through their pointer maps. }
+const
+  Workers = 16;
+  Count = 73;
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Id: Integer;
+    Data: array of Byte;
+    Tag: Integer;
+  end;
+var
+  Roots: array[0..Workers - 1] of PNode;
+  A, B, C: array of Byte;
+  Before, I, J, R, Done: Integer;
+  P: PNode;
+
+procedure Build(K: Integer);
+var n, len: Integer; item: PNode;
+begin
+  while not GcProbeMarkActive do Yield;
+  for n := 1 to Count do
+  begin
+    New(item);
+    if (item^.Next <> nil) or (item^.Tag <> 0) or (Length(item^.Data) <> 0) then Halt(2);
+    item^.Next := Roots[K];
+    item^.Id := K * Count + n;
+    item^.Tag := R;
+    len := 17 + (n mod 5) * 96;
+    SetLength(item^.Data, len);
+    if item^.Data[len - 1] <> 0 then Halt(3);
+    item^.Data[len - 1] := Byte(n);
+    Roots[K] := item;
+    if n mod 11 = 0 then Yield;
+  end;
+  if AtomicAdd(@Done, 1) = Workers then GcProbeReleaseMarker;
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  Before := HeapStat(7);
+  SetLength(A, 157);
+  SetLength(B, 191);
+  SetLength(C, 223);
+  A[156] := 11;
+  B[190] := 13;
+  C[222] := 17;
+  if HeapStat(7) - Before >= 8192 then
+  begin
+    WriteLn('cold bytes ', HeapStat(7) - Before);
+    Halt(4);
+  end;
+  GcCollect;
+  GcProbeMode(False);
+  GcProbeAuditMajors;
+  for R := 1 to 5 do
+  begin
+    Done := 0;
+    Before := GcProbeAuditedBlocks;
+    GcProbeConcurrent;
+    for I := 0 to Workers - 1 do pas Build(I);
+    if GcCollect <> 1 then Halt(5);
+    if GcProbeAuditedBlocks - Before < Workers * Count then Halt(6);
+    GcCollect;
+    for I := 0 to Workers - 1 do
+    begin
+      P := Roots[I];
+      for J := Count downto 1 do
+      begin
+        if (P = nil) or (P^.Id <> I * Count + J) or (P^.Tag <> R) or
+           (P^.Data[High(P^.Data)] <> Byte(J)) then Halt(7);
+        P := P^.Next;
+      end;
+      if P <> nil then Halt(8);
+      Roots[I] := nil;
+    end;
+    GcCollect;
+    if HeapCheck <> 0 then Halt(9);
+  end;
+  if A[156] + B[190] + C[222] <> 41 then Halt(10);
+  WriteLn('ok gcgrants');
+end.

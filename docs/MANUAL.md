@@ -16826,10 +16826,15 @@ Memory is collected. A cycle of the collector stops the routines at
 their next safe point, marks every block the globals, the routines'
 records and their stacks reach, and frees the rest; pages that stay
 free go back to the kernel. Compiled code carries a map of its frame at
-every call, so a stack is read by the types of what it holds. Automatic
-collection starts on the allocation slow path at the live bytes from
-the last cycle plus the configured percentage of those bytes, with a
-4 MiB minimum heap goal. `PASLANG_GC=100` is the default. A larger
+every call, so a stack is read by the types of what it holds. The
+automatic collection goal is the live bytes from the last cycle plus
+the configured percentage of those bytes, with a default minimum
+of 4 MiB. The allocator can start a cycle early to make room for
+allocations during marking. With the default adaptive policy, at least
+eight Ps and under 2 MiB live, it starts halfway to the minimum goal
+or at 2.5 MiB when starting with no retained objects.
+Calling `GcConfigure` or setting a positive young budget disables this
+halfway trigger. `PASLANG_GC=100` is the default. A larger
 percentage trades memory for fewer cycles. `PASLANG_GC=off` disables
 automatic collection outside the runtime stress mode.
 `GcCollect` runs a cycle at once and answers 1 (0 when it cannot, under

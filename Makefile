@@ -1825,8 +1825,10 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	echo ok inline; \
 	echo "==== dead code ===="; \
 	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698. It was 220000 up to 1.3.120, 219678 measured, and the word of a remembered page tested where a young collection reads it added 3386 P726. It was 230000 up to 1.3.124, 228726 measured, and the running stacks read in the stop that ends a young mark added 1821 P733; \
+	: P881 adds 3193 bytes for shared spans and GC pacing, from 238362 to 241555. Keep the same headroom and check the discarded units by name; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 240000 ] || { echo "hello's text is $$sz bytes: the core routines it does not use were linked"; exit 1; }; \
+	[ "$$sz" -lt 243193 ] || { echo "hello's text is $$sz bytes, expected less than 243193"; exit 1; }; \
+	if nm $(BUILDDIR)/hello | grep -E 'p_[a-z][.](6_pasmap|7_(pashash|pastree|pasjson))[0-9]'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
 	grep -q '^\.section pasgcmaps\.p_f[.]7_pastree10_pastreeget,"awo"' $(BUILDDIR)/pastree.s || { echo "pastree.s has no map section per routine"; exit 1; }; \
 	if nm $(BUILDDIR)/hello | grep -q "_waitcardworkers$$"; then echo "hello links the card worker probe"; exit 1; fi; \
@@ -6966,6 +6968,10 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  diff -u testdata/gcstackedge.out $$p.got; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCAUDIT PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_MAXPROCS=1 timeout 300 $$runner $$p > $$p.vgot; \
 	  diff -u testdata/gcstackedge.out $$p.vgot; \
+	  p=$(BUILDDIR)/gcgrants-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcgrants.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_GCPOISON=1 PASLANG_MAXPROCS=8 timeout 180 $$runner $$p > $$p.got; \
+	  diff -u testdata/gcgrants.out $$p.got; \
 	  p=$(BUILDDIR)/gcrawstore-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcrawstore.paslang; \
 	  python3 -I scripts/check_rawstore.py $$p.s $$arm; \

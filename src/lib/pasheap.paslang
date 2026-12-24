@@ -396,6 +396,7 @@ const
   SAllocCount = 56;
   SHeapBits = 64;
   SLargeType = 72;
+  SShared = SLargeType;  { small spans only, disjoint runs on several Ps }
   SNext = 80;
   SAll = 88;
   SAllocBits = 96;
@@ -561,7 +562,9 @@ var
   { Existing slots in each packed class. The heap lock or a stopped
     world protects their counts across span creation and release. }
   PackedSlots: array[0..(MCacheEntries - PackedEntryStart) div 2 - 1] of Integer;
-  OldCapacity: Integer;
+  OldCapacity, SweptCapacity, ExplicitPolicy: Integer;
+  { At most one unfinished empty span per class under HLock. }
+  Remainder: array[0..MCacheEntries - 1] of Integer;
   DirtyScans, SweepVisits: Integer;
   { Upper word: workers that read pages in the last minor. Lower word:
     pages read by its busiest worker. Publish both measurements together. }
@@ -620,7 +623,7 @@ var
   SingleLive, SweepSingles, SweepDropped, SweepWarmEnd: Integer;
   TrackRoots, SubsetRoots: Boolean;
   RootList: array [0..75535] of Integer;
-  RootSeen: array [0..65535] of Integer;
+  RootSeen: array [0..4095] of Integer;
   RootListN, RootsScanned, RootsSkipped: Integer;
   ExternalRootWrite, ProbeSeenRootEvents: Integer;
   ProbeValueRoots: Boolean;
@@ -638,7 +641,7 @@ var
   ProbeStackIndex, StackIndexReady: Boolean;
   ProbeIndexEntries, ProbeIndexMisses, ProbeSeenIndexMisses: Integer;
   StackPageIndex: array [0..524287] of Integer;
-  StackPageSlots: array [0..255] of LongWord;
+  StackPageSlots: array [0..8191] of LongWord;
   ValuesWritten, CapturedValues, ProbeSeenMissingWidth: Integer;
   ProbeMissingWidth: Integer;
   ExternalValues: array [0..1, 0..65535] of Integer;
@@ -2501,8 +2504,15 @@ end;
   paced separately by retained bytes since the last completed full trace.
   Periodically trace even a stable old generation to discover old objects
   that lost their roots, as Go bounds postponement with forcegcperiod. }
+function DefaultBurstPolicy(H0: Integer): Boolean;
+begin
+  Result := (RdW(H0 + HNProc) >= 8) and (AtomicLoad(ExplicitPolicy) = 0) and
+    (AtomicLoad(PInt(H0 + HGcPercent)^) = PasDefaultGcPercent) and
+    (RdW(H0 + HStressN) = 0);
+end;
+
 function MajorDue(H0: Integer): Boolean;
-var last, live, retained, headroom, target: Integer;
+var last, live, retained, headroom, target, capacity: Integer;
 begin
   if not AdaptiveMajors then Exit(AtomicLoad(GenAutoRemaining) <= 0);
   last := AtomicLoad(MajorCompletedAt);
@@ -2523,7 +2533,13 @@ begin
     trace. Empty spans kept for reuse are outside the old generation. }
   if (RdW(H0 + HStressN) > 0) and
      (AtomicLoad(StressPromotedBytes) > target - live) then Exit(True);
-  Result := retained > target;
+  { Sparse promotions can pin many pages even with very few live bytes.
+    Use the last completed sweep, never a count changing under HLock. }
+  capacity := AtomicLoad(SweptCapacity);
+  Result := (retained > target) or
+    ((capacity >= PasDefaultGcMinHeapBytes div 2) and (capacity > retained * 2) and
+     (live < retained) and (retained < PasDefaultGcMinHeapBytes) and
+     (AtomicLoad(YoungTriggerBytes) = 0) and DefaultBurstPolicy(H0));
 end;
 
 { The allocated count starts each cycle at the surviving bytes. A
@@ -2548,6 +2564,15 @@ begin
   if not ordinary and (budget = 0) and AdaptiveMajors and
     (allocated - live >= (goal - live) shr 2) and
     (allocated >= AtomicLoad(GcMinHeapBytes)) and PagePressure(live) then
+    ordinary := True;
+  { Go runtime/mgcpacer.go leaves runway even at the minimum goal.
+    With many allocators and a small live set reserve half the growth
+    allowance for work arriving during marking. An empty heap can
+    spend another eighth before paying for the first trace. }
+  if not ordinary and (budget = 0) and AdaptiveMajors and
+    (goal = PasDefaultGcMinHeapBytes) and (live < goal div 2) and
+    (allocated - live >= (goal - live) shr 1) and
+    ((live > 0) or (allocated >= goal * 5 div 8)) and DefaultBurstPolicy(H0) then
     ordinary := True;
   if budget = 0 then Result := ordinary
   else Result := allocated - live >= budget;
@@ -2694,11 +2719,53 @@ begin
   end;
 end;
 
+{ Like Go runtime/mcache.go refill, the P owns its run until it
+  runs out or the world stops. With many Ps split a cold class into
+  smaller runs under HLock. Only empty spans qualify. A scanned run
+  must end on a 512-byte boundary so two Ps never update the same
+  64-bit pointer map word in rt_alloc. The smallest such slot count
+  is 512 / gcd(512, size). Keep whole spans for large heaps. }
+function ShareRun(H0, Sp, E, K: Integer): Boolean;
+var start, stop, n, size, grant, base: Integer;
+begin
+  Result := False;
+  size := PInt(Sp + SElemSize)^;
+  if (size > 512) or (PInt(H0 + HNProc)^ < 8) or
+     (PInt(Sp + SAllocCount)^ <> 0) or (PInt(H0 + HGcOn)^ = 0) then Exit;
+  if (Remainder[K] = 0) and
+     (PInt(H0 + HGoal)^ > 4 * PasDefaultGcMinHeapBytes) then Exit;
+  if (K and 1) = 0 then grant := 512 div (size and (-size))
+  else grant := 512 div size;
+  n := PInt(Sp + SNElems)^;
+  if grant >= n then Exit;
+  start := PInt(Sp + SFreeIndex)^;
+  stop := start + grant;
+  if stop >= n then
+  begin
+    stop := n;
+    Remainder[K] := 0;
+  end
+  else Remainder[K] := Sp;
+  base := PInt(Sp + SBase)^;
+  if start = 0 then
+  begin
+    PInt(Sp + SShared)^ := 1;
+    { Fault both halves once before different Ps write the page. }
+    PByte(base)^ := 0;
+    PByte(base + 4096)^ := 0;
+  end;
+  PInt(Sp + SFreeIndex)^ := stop;
+  PInt(E)^ := base + start * size;
+  PInt(E + 8)^ := base + stop * size;
+  PInt(E + 16)^ := Sp;
+  PInt(E + 24)^ := 0;
+  Result := True;
+end;
 
 function PasHeapRefill(H, MC: Pointer; SC: Integer): Integer;
 var
   h0, k, cls, size, npages, sp, e: Integer;
-  gc, bits: Boolean;
+  gc, bits, shared: Boolean;
 begin
   Result := 0;
   h0 := Integer(H);
@@ -2707,6 +2774,12 @@ begin
   bits := (PInt(h0 + HRtCaps)^ and 4) <> 0;
   e := Integer(MC) + 32 + k * 32;
   sp := PInt(e + 16)^;
+  if (sp <> 0) and (PInt(sp + SShared)^ <> 0) then
+  begin
+    { The span cursor belongs to the central allocator. }
+    WrW(e + 16, 0);
+    sp := 0;
+  end;
   if sp <> 0 then
   begin
     { The cursor is a whole number of slots from the base: the index by
@@ -2748,7 +2821,8 @@ begin
     if gc then
     begin
       if SweepPending <> 0 then SweepMore(h0, 4);
-      sp := TakeSmallSpan(h0, k);
+      sp := Remainder[k];
+      if sp = 0 then sp := TakeSmallSpan(h0, k);
     end;
     if sp = 0 then
       sp := NewSpan(h0, npages, size, k);
@@ -2758,10 +2832,11 @@ begin
       sp := TakeSmallSpan(h0, k);
       if sp = 0 then sp := NewSpan(h0, npages, size, k);
     end;
+    shared := (sp <> 0) and ShareRun(h0, sp, e, k);
     SpinUnlock(PInt(h0 + HLock));
     if sp = 0 then
       Exit;
-    if not NextRun(sp, e, bits) then
+    if not shared and not NextRun(sp, e, bits) then
       Exit;
   end;
   if HandOut(h0, sp, e) then
@@ -3123,8 +3198,33 @@ begin
   end;
 end;
 
-{ Every P's mcache gives its runs back: a span's FreeIndex goes back to
-  the entry's cursor, so the slots not handed out are free again. }
+procedure SetPrefix(Bits, Used: Integer);
+var i: Integer;
+begin
+  for i := 0 to Used div 64 - 1 do WrW(Bits + i * 8, -1);
+  if (Used and 63) <> 0 then
+    WrW(Bits + (Used div 64) * 8, (1 shl (Used and 63)) - 1);
+end;
+
+{ Stopped. An exhausted grant needs no entry. On the first return
+  materialize the entire reserved prefix once, then subtract every
+  unused tail. With no returns the ordinary prefix stays valid. }
+procedure EndGrant(Sp, E: Integer);
+var i, hi, lo, used, bits: Integer;
+begin
+  bits := RdW(Sp + SAllocBits);
+  used := RdW(Sp + SFreeIndex);
+  if used > 0 then
+  begin
+    SetPrefix(bits, used);
+    WrW(Sp + SFreeIndex, 0);
+  end;
+  lo := (RdW(E) - RdW(Sp + SBase)) div RdW(Sp + SElemSize);
+  hi := (RdW(E + 8) - RdW(Sp + SBase)) div RdW(Sp + SElemSize);
+  for i := lo to hi - 1 do
+    WrW(bits + (i shr 6) * 8, RdW(bits + (i shr 6) * 8) and not (1 shl (i and 63)));
+end;
+
 procedure FlushCacheEntries(Ent, Limit: Integer);
 var sp: Integer;
 begin
@@ -3133,7 +3233,8 @@ begin
     sp := PInt(Ent + 16)^;
     if sp <> 0 then
     begin
-      PInt(sp + SFreeIndex)^ := (PInt(Ent)^ - PInt(sp + SBase)^) div PInt(sp + SElemSize)^;
+      if RdW(sp + SShared) <> 0 then EndGrant(sp, Ent)
+      else PInt(sp + SFreeIndex)^ := (PInt(Ent)^ - PInt(sp + SBase)^) div PInt(sp + SElemSize)^;
       PInt(Ent)^ := 0;
       PInt(Ent + 8)^ := 0;
       PInt(Ent + 16)^ := 0;
@@ -3146,6 +3247,7 @@ end;
 procedure FlushCaches(H0: Integer);
 var mc, stride: Integer;
 begin
+  ZeroMem(Integer(@Remainder[0]), SizeOf(Remainder));
   stride := PInt(H0 + HMCacheSize)^;
   while ActiveCaches <> 0 do
   begin
@@ -4932,19 +5034,26 @@ begin
   if GenMinor then SweepSingles := AtomicLoad(SingleLive) else SweepSingles := 0;
 end;
 
-{ Allocations during a mark are black (Go runtime/mgcmark.go,
-  gcmarknewobject). Each GenNew span starts empty and has a contiguous
-  allocated prefix after FlushCaches. Materialize its bits under sweep
-  ownership just before they become allocation bits (runtime/mgcsweep.go). }
-procedure MarkNewPrefix(Span: Integer);
-var used, marks, index: Integer;
+{ Shared spans with returned grants have holes recorded in the
+  allocation bitmap. Other new spans still have a dense prefix. }
+function GrantBits(Span: Integer): Boolean;
 begin
-  used := RdW(Span + SFreeIndex);
-  marks := RdW(Span + SMarkBits);
-  for index := 0 to used div 64 - 1 do
-    WrW(marks + index * 8, -1);
-  if (used and 63) <> 0 then
-    WrW(marks + (used div 64) * 8, (1 shl (used and 63)) - 1);
+  Result := (RdW(Span + SState) = StSmall) and
+    (RdW(Span + SShared) <> 0) and (RdW(Span + SFreeIndex) = 0);
+end;
+
+{ Objects allocated during a mark are black, as in Go
+  runtime/mgcmark.go gcmarknewobject. Exclude returned tails. }
+procedure MarkNewSlots(Sp: Integer);
+var ab, mb, i: Integer;
+begin
+  mb := RdW(Sp + SMarkBits);
+  if GrantBits(Sp) then
+  begin
+    ab := RdW(Sp + SAllocBits);
+    for i := 0 to RdW(Sp + SNWords) - 1 do WrW(mb + i * 8, RdW(ab + i * 8));
+  end
+  else SetPrefix(mb, RdW(Sp + SFreeIndex));
 end;
 
 { The mark bits become the allocation bits. Nonempty spans age together.
@@ -4967,7 +5076,7 @@ begin
     mb := RdW(sp + SMarkBits);
     if (RdW(sp + SGen) and GenNew) <> 0 then
     begin
-      MarkNewPrefix(sp);
+      MarkNewSlots(sp);
       IndexPages(H0, RdW(sp + SBase), RdW(sp + SNPages), sp);
     end;
     promote := GenEnabled;
@@ -4991,6 +5100,7 @@ begin
       WrW(sp + SMarkBits, ab);
       ZeroMem(ab, nw * 8);
       WrW(sp + SFreeIndex, 0);
+      WrW(sp + SShared, 0);
       WrW(sp + SAllocCount, cnt);
       WrW(sp + SNeedZero, 1);
       { Count a whole pointer-free object once. During a young
@@ -5178,6 +5288,7 @@ begin
   if (h0 = 0) or (Percent < -1) or (MinHeapBytes < 0) then
     Exit;
   SpinLock(PInt(h0 + HLock));
+  AtomicStore(ExplicitPolicy, 1);
   GcMinHeapBytes := MinHeapBytes;
   AtomicStore(PInt(h0 + HGoal)^, GcGoal(RdW(h0 + HLive), Percent, MinHeapBytes));
   AtomicStore(PInt(h0 + HGcPercent)^, Percent);
@@ -5481,7 +5592,9 @@ end;
   write barrier until the table is rebuilt. }
 function StackPageSlot(Page: Integer): Integer;
 begin
-  Result := (QWord(Page xor (Page shr 19)) * QWord($9E3779B97F4A7C15)) shr 45;
+  { Keep nearby stack pages on nearby index pages. Resolve collisions
+    by the full page number as before. }
+  Result := (Page xor (Page shr 19)) and (Length(StackPageIndex) - 1);
   while (StackPageIndex[Result] <> 0) and (StackPageIndex[Result] <> Page) do
     Result := (Result + 1) and (Length(StackPageIndex) - 1);
 end;
@@ -6521,7 +6634,7 @@ procedure PushRoot(G: Integer);
 var slot: Integer;
 begin
   if G = 0 then Exit;
-  slot := RootHintSlot(G);
+  slot := RootHintSlot(G) and High(RootSeen);
   if RootSeen[slot] = G then Exit;
   RootSeen[slot] := G;
   RootList[RootListN] := G;
@@ -6705,6 +6818,9 @@ end;
   nothing or the routine, and what gives nothing is waited for with
   atomic ones. }
 function RootLogTake(How: Integer): Integer;
+const
+  { Short logs need only touch the pages containing their own hints. }
+  SparseLimit = 4096;
 var noted, top, taken, at, last, into, g: Integer;
 begin
   taken := 0;
@@ -6723,7 +6839,7 @@ begin
         g := PInt(at)^;
         if g = 0 then g := RootLogAwait(at);
         PInt(at)^ := 0;
-        if top <= 256 then GcRootNoted[RootHintSlot(g)] := 0;
+        if top <= SparseLimit then GcRootNoted[RootHintSlot(g)] := 0;
         if How = 1 then PInt(at + into)^ := g
         else if How = 2 then PushRoot(g);
         at := at + 8;
@@ -6732,7 +6848,7 @@ begin
     end;
     taken := top;
   until AtomicCas(@GcRootN, noted, 0);
-  if noted > 256 then ZeroMem(Integer(@GcRootNoted[0]), SizeOf(GcRootNoted));
+  if noted > SparseLimit then ZeroMem(Integer(@GcRootNoted[0]), SizeOf(GcRootNoted));
   Result := noted;
 end;
 
@@ -6963,7 +7079,7 @@ begin
     span := RdW(H0 + HSpans);
     while span <> 0 do
     begin
-      MarkNewPrefix(span);
+      MarkNewSlots(span);
       span := RdW(span + SAll);
     end;
   end;
@@ -7620,8 +7736,8 @@ end;
   The words read are those ScanObj would read: the words a descriptor
   marks, tiled, every word of a block that may hold a pointer anywhere,
   the words the span's bits mark; nothing of a span whose class holds no
-  pointer. The caches are flushed first, so SFreeIndex bounds the blocks
-  of each span, which were handed out one after another. A word that is
+  pointer. The caches are flushed first, so a prefix or the allocation
+  bits identify exactly the blocks handed out. A word that is
   a number and happens to be the address of a block this collection
   frees would stop the program too: the audit is a test's tool. }
 procedure AuditNewWord(Slot: Integer);
@@ -7657,7 +7773,7 @@ begin
 end;
 
 procedure ProbeNewBlockCheck(H0: Integer);
-var span, base, esz, hb, used, idx, obj, i, k, bit0: Integer;
+var span, base, esz, hb, used, idx, obj, i, k, bit0, ab: Integer;
 begin
   span := RdW(H0 + HSpans);
   while span <> 0 do
@@ -7674,9 +7790,17 @@ begin
       begin
         esz := RdW(span + SElemSize);
         hb := RdW(span + SHeapBits);
+        ab := 0;
         used := RdW(span + SFreeIndex);
+        if GrantBits(span) then
+        begin
+          ab := RdW(span + SAllocBits);
+          used := RdW(span + SNElems);
+        end;
         for idx := 0 to used - 1 do
         begin
+          if (ab <> 0) and ((RdW(ab + (idx shr 6) * 8) and (1 shl (idx and 63))) = 0) then
+            Continue;
           obj := base + idx * esz;
           AuditBlocks := AuditBlocks + 1;
           if hb = 0 then
@@ -8241,6 +8365,7 @@ begin
   MSweepNs := Nanotime - t1;
   live := SweepSurvivors;
   AtomicStore(SingleLive, SweepSingles);
+  AtomicStore(SweptCapacity, OldCapacity);
   if GenEnabled then OldLive := live;
   WrW(h0 + HLive, live);
   AtomicStore(PInt(h0 + HGoal)^, GcGoal(live, RdW(h0 + HGcPercent), GcMinHeapBytes));
