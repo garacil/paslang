@@ -222,85 +222,98 @@ two unbuffered channels and one Rust worker thread.
 
 #### Terminal sessions on loopback
 
-Each client read the greeting, set its name, echoed its ID, checked
-an unknown command and quit. Times include both clients and server
-on the Ryzen 9 5950X, from launch through exit. On 23 December 2026
-we ran all 24 orders of the four programs. Cells show medians of
-24 runs.
+Each client checks a greeting, a name change, an echo, an unknown
+command and a farewell. Each session has a separate writer with a
+64-line channel. The server counts the quit before sending `bye`.
+
+The Ryzen 9 5950X ran all 24 orders of the four builds on 23 December
+2026. Each cell shows the median of 24 runs. Time and peak resident
+memory include the clients and server in the same process.
 
 | Profile | Sessions | Measure | Previous Paslang | Paslang | Go | Rust |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| native | 2,000 | Time (ms) | 132.66 | **67.06** | 114.50 | 101.38 |
-| native | 2,000 | Peak (MiB) | 32.94 | 32.14 | 51.41 | **4.99** |
-| native | 10,000 | Time (ms) | 1,173.12 | **309.14** | 4,134.74 | 4,155.51 |
-| native | 10,000 | Peak (MiB) | 120.95 | 98.09 | 146.43 | **12.96** |
-| base | 2,000 | Time (ms) | 136.71 | **72.81** | 122.87 | 100.21 |
-| base | 2,000 | Peak (MiB) | 31.13 | 35.33 | 52.28 | **4.95** |
-| base | 10,000 | Time (ms) | 1,187.89 | **302.54** | 2,141.86 | 4,145.63 |
-| base | 10,000 | Peak (MiB) | 126.60 | 95.57 | 143.29 | **13.23** |
+| native | 2,000 | Time (ms) | 67.11 | **34.11** | 122.59 | 99.30 |
+| native | 2,000 | Peak (MiB) | 31.41 | **4.68** | 51.28 | 4.98 |
+| native | 10,000 | Time (ms) | 291.60 | **172.52** | 4,171.44 | 4,153.95 |
+| native | 10,000 | Peak (MiB) | 92.25 | **10.93** | 146.21 | 13.22 |
+| base | 2,000 | Time (ms) | 69.01 | **33.85** | 118.84 | 98.08 |
+| base | 2,000 | Peak (MiB) | 35.71 | **4.62** | 51.42 | 4.96 |
+| base | 10,000 | Time (ms) | 285.82 | **168.48** | 2,188.03 | 4,157.68 |
+| base | 10,000 | Peak (MiB) | 87.21 | **12.03** | 147.33 | 13.22 |
 
-Paslang had the lowest elapsed medians. Rust used the least memory.
-At 2,000 sessions on the base profile, Paslang used 4.20 MiB more
-than the prior build. The 10,000-session burst can fill the TCP
-accept queue. Elapsed times include retransmissions and greeting
-retries. Peak memory includes the clients.
+Paslang took the least time and memory at both loads in both
+profiles. At 10,000 sessions on native, peak memory fell by 81.32 MiB
+from the previous build and was 2.29 MiB below Rust. Go had fewer
+minor faults at 10,000 sessions.
 
-The separate Go server check passed all 16 combinations of server,
-profile and load for both time and peak memory. These results are
-separate from the 96 comparisons above.
+The 10,000-client burst can fill the TCP accept queue. Elapsed
+times include retries. The counts are total clients launched.
+The number active at once depends on scheduling.
+These runs are separate from the 96 comparisons above.
 
 [Reproduce the comparison](scripts/bench/servers/termd-rust/README.md) · [Raw samples and Go budget](https://github.com/garacil/paslang/wiki/Terminal-sessions)
 
 #### Plain HTTP on loopback
 
-Each client opened one TCP connection and checked three HTTP/1.1
-greetings. A final request checked the counters as JSON. These
-times include both clients and server on the same
-Ryzen 9 5950X, from process launch through shutdown. We ran all 24
-orders of the four programs on 23 December 2026. Each cell shows
-the median of 24 runs.
+Each client checks three HTTP/1.1 greetings on one connection.
+A final connection checks the JSON counts for requests, connections
+and errors.
+
+The Ryzen 9 5950X ran all 24 orders of the four builds on 23 December
+2026. Each cell shows the median of 24 runs. Time and peak resident
+memory include the clients and server in the same process.
 
 | Profile | Clients | Measure | Previous Paslang | Paslang | Go | Rust |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| native | 2,000 | Time (ms) | 139.76 | **35.13** | 129.04 | 103.15 |
-| native | 2,000 | Peak (MiB) | 34.64 | 18.48 | 59.01 | **7.90** |
-| native | 10,000 | Time (ms) | 1,261.69 | **159.33** | 1,397.86 | 2,144.40 |
-| native | 10,000 | Peak (MiB) | 89.53 | 35.23 | 163.17 | **23.99** |
-| base | 2,000 | Time (ms) | 134.82 | **34.17** | 128.08 | 106.83 |
-| base | 2,000 | Peak (MiB) | 34.00 | 18.58 | 58.47 | **7.76** |
-| base | 10,000 | Time (ms) | 1,297.55 | **160.02** | 1,392.54 | 1,375.39 |
-| base | 10,000 | Peak (MiB) | 90.05 | 32.85 | 166.80 | **23.69** |
+| native | 2,000 | Time (ms) | 33.43 | **29.20** | 131.51 | 104.72 |
+| native | 2,000 | Peak (MiB) | 17.34 | **5.83** | 58.74 | 7.99 |
+| native | 10,000 | Time (ms) | 161.39 | **141.17** | 1,380.20 | 2,139.51 |
+| native | 10,000 | Peak (MiB) | 32.58 | **14.30** | 163.81 | 24.82 |
+| base | 2,000 | Time (ms) | 34.37 | **29.09** | 128.73 | 108.69 |
+| base | 2,000 | Peak (MiB) | 17.79 | **5.64** | 58.55 | 7.76 |
+| base | 10,000 | Time (ms) | 162.05 | **142.36** | 1,376.35 | 1,381.64 |
+| base | 10,000 | Peak (MiB) | 33.37 | **13.82** | 164.63 | 24.16 |
 
-Paslang finished first at both loads in both profiles. Peak memory
-includes the clients. The 10,000-client burst can fill the TCP
-accept queue. Elapsed times include retransmissions.
-This experiment is separate from the 96 comparisons above.
+Paslang took the least time and memory in all four cases.
+Go had the fewest minor faults at both loads in both profiles.
+
+The 10,000-client burst can fill the TCP accept queue. Elapsed
+times include retries. The counts are total clients launched.
+The number active at once depends on scheduling.
+These runs are separate from the 96 comparisons above.
 
 [Reproduce the comparison](scripts/bench/servers/httpd-rust/README.md) · [Raw samples and Go budget](https://github.com/garacil/paslang/wiki/Plain-HTTP)
 
-#### JSON API on loopback
+#### Json API on loopback
 
-Each client opened one TCP connection and checked three HTTP/1.1
-responses from a JSON API. The times include both ends on the same
-Ryzen 9 5950X, from process launch through shutdown. We ran all 24
-orders of the four programs on 23 December 2026. Each cell shows
-the median of 24 runs.
+Each client checks a greeting, fetches an item by ID and posts
+a JSON item on one connection. It checks all three HTTP/1.1 status
+lines and bodies, including the incremented ID.
+
+The Ryzen 9 5950X ran all 24 orders of the four builds on 23 December
+2026. Each cell shows the median of 24 runs. Time and peak resident
+memory include the clients and server in the same process.
 
 | Profile | Clients | Measure | Previous Paslang | Paslang | Go | Rust |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| native | 2,000 | Time (ms) | 211.49 | **93.66** | 133.67 | 106.92 |
-| native | 2,000 | Peak (MiB) | 52.89 | 39.20 | 51.13 | **8.61** |
-| native | 10,000 | Time (ms) | 1,336.05 | **357.32** | 1,330.77 | 1,772.56 |
-| native | 10,000 | Peak (MiB) | 110.10 | 47.14 | 168.91 | **26.63** |
-| base | 2,000 | Time (ms) | 211.79 | **90.29** | 135.72 | 110.67 |
-| base | 2,000 | Peak (MiB) | 53.47 | 38.76 | 59.00 | **7.96** |
-| base | 10,000 | Time (ms) | 1,292.28 | **362.07** | 1,373.45 | 2,159.52 |
-| base | 10,000 | Peak (MiB) | 108.75 | 46.70 | 166.42 | **26.71** |
+| native | 2,000 | Time (ms) | 92.74 | **62.97** | 126.15 | 109.46 |
+| native | 2,000 | Peak (MiB) | 39.02 | 27.79 | 59.04 | **8.65** |
+| native | 10,000 | Time (ms) | 364.69 | **288.86** | 1,416.01 | 2,150.52 |
+| native | 10,000 | Peak (MiB) | 46.52 | 40.36 | 168.67 | **26.58** |
+| base | 2,000 | Time (ms) | 92.69 | **63.39** | 135.52 | 108.24 |
+| base | 2,000 | Peak (MiB) | 38.82 | 29.53 | 59.06 | **9.07** |
+| base | 10,000 | Time (ms) | 362.10 | **287.05** | 1,401.58 | 2,133.18 |
+| base | 10,000 | Peak (MiB) | 46.88 | 40.45 | 171.66 | **26.82** |
 
-Paslang finished first at both loads in both profiles. Rust used
-the least memory. The 10,000-client burst can fill the TCP accept
-queue, so retransmissions account for part of the time difference.
-This experiment is separate from the 96 comparisons above.
+Paslang finished first in all four cases. Rust used the least
+memory and Go had the fewest minor faults. At 10,000 clients on
+native, Paslang used 6.16 MiB less than the previous build and
+13.78 MiB more than Rust.
+
+The 10,000-client burst can fill the TCP accept queue. Elapsed
+times include retries. The counts are total clients launched.
+The number active at once depends on scheduling.
+These runs are separate from the 96 comparisons above.
 
 [Reproduce the comparison](scripts/bench/servers/apisrv-rust/README.md) · [Raw samples and Go budget](https://github.com/garacil/paslang/wiki/Json-API)
 

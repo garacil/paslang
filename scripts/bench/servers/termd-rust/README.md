@@ -11,10 +11,15 @@ use the same commands, expected replies and counters. The Rust twin
 uses Tokio and a mutex around a HashMap. No session broadcasts during
 this test.
 
+All clients are launched without a concurrency limit. The number of
+simultaneously open connections can differ across runtimes. This is
+a burst test. It does not measure the cost of holding every socket
+open behind a barrier.
+
 ## Reproduce the four-program series
 
 Use Linux on a quiet machine. Build the previous revision
-[e32bfeb4eb58](https://github.com/garacil/paslang/commit/e32bfeb4eb58d2110c77204735e464659d1ee83e)
+[3e8c2964b07d](https://github.com/garacil/paslang/commit/3e8c2964b07d2ed6076d9bedb885d31861068cf7)
 in a separate tree first. Set `OLD` to that tree's absolute path. Build
 this revision from its root. The following settings match a Ryzen 9 5950X
 with 32 logical CPUs. Use an open-file limit permitted by the host and

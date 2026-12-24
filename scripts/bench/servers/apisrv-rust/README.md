@@ -13,10 +13,15 @@ and encoding/json, and Rust's Axum with Hyper, Tokio and Serde. Go's client
 uses http.ReadResponse. The Paslang and Rust clients parse just the status
 line, headers and fixed-length body needed by this test.
 
+All clients are launched without a concurrency limit. The number of
+simultaneously open connections can differ across runtimes. This is
+a burst test. It does not measure the cost of holding every socket
+open behind a barrier.
+
 ## Reproduce the four-program series
 
 Use Linux on a quiet machine. Build the previous revision
-[a251fec62a17](https://github.com/garacil/paslang/commit/a251fec62a177c418d10ec9ad8b13dfbf8a8535d)
+[3e8c2964b07d](https://github.com/garacil/paslang/commit/3e8c2964b07d2ed6076d9bedb885d31861068cf7)
 in a separate tree first. Set `OLD` to that tree's absolute path. Build
 this revision from its root. The following settings match a Ryzen 9 5950X
 with 32 logical CPUs. Use an open-file limit permitted by the host and

@@ -5575,17 +5575,42 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
 
 <span class="kw">function</span> Header(Code: <span class="kw">Integer</span>; <span class="kw">const</span> Text: <span class="kw">string</span>; <span class="kw">const</span> Body: <span class="kw">string</span>; KeepAlive: <span class="kw">Boolean</span>;
   <span class="kw">const</span> Kind: <span class="kw">string</span> = <span class="str">'text/plain'</span>): <span class="kw">string</span>;
+<span class="kw">const</span>
+  Prefix = <span class="str">'HTTP/1.1 '</span>;
+  Media = <span class="str">#13</span><span class="str">#10</span> + <span class="str">'Content-Type: '</span>;
+  SizeField = <span class="str">'; charset=utf-8'</span> + <span class="str">#13</span><span class="str">#10</span> + <span class="str">'Content-Length: '</span>;
 <span class="kw">var</span>
-  h: <span class="kw">string</span>;
+  codeText, sizeText, connection: <span class="kw">string</span>;
+  cursor: <span class="kw">Integer</span>;
+
+  <span class="kw">procedure</span> Put(<span class="kw">const</span> S: <span class="kw">string</span>);
+  <span class="kw">begin</span>
+    <span class="kw">if</span> Length(S) = <span class="num">0</span> <span class="kw">then</span> <span class="kw">Exit</span>;
+    Move(S[<span class="num">1</span>], <span class="kw">Result</span>[cursor], Length(S));
+    Inc(cursor, Length(S));
+  <span class="kw">end</span>;
+
 <span class="kw">begin</span>
-  h := <span class="str">'HTTP/1.1 '</span> + IntToStr(Code) + <span class="str">' '</span> + Text + <span class="str">#13</span><span class="str">#10</span> +
-    <span class="str">'Content-Type: '</span> + Kind + <span class="str">'; charset=utf-8'</span> + <span class="str">#13</span><span class="str">#10</span> +
-    <span class="str">'Content-Length: '</span> + IntToStr(Length(Body)) + <span class="str">#13</span><span class="str">#10</span>;
-  <span class="kw">if</span> KeepAlive <span class="kw">then</span>
-    h := h + <span class="str">'Connection: keep-alive'</span> + <span class="str">#13</span><span class="str">#10</span>
-  <span class="kw">else</span>
-    h := h + <span class="str">'Connection: close'</span> + <span class="str">#13</span><span class="str">#10</span>;
-  <span class="kw">Result</span> := h + <span class="str">#13</span><span class="str">#10</span> + Body;
+  codeText := IntToStr(Code);
+  sizeText := IntToStr(Length(Body));
+  <span class="kw">if</span> KeepAlive <span class="kw">then</span> connection := <span class="str">'Connection: keep-alive'</span> + <span class="str">#13</span><span class="str">#10</span><span class="str">#13</span><span class="str">#10</span>
+  <span class="kw">else</span> connection := <span class="str">'Connection: close'</span> + <span class="str">#13</span><span class="str">#10</span><span class="str">#13</span><span class="str">#10</span>;
+  <span class="cmt">{ Reserve the complete response once as Go strings.Join does. }</span>
+  SetLength(<span class="kw">Result</span>, Length(Prefix) + Length(codeText) + <span class="num">1</span> + Length(Text) +
+    Length(Media) + Length(Kind) + Length(SizeField) + Length(sizeText) +
+    <span class="num">2</span> + Length(connection) + Length(Body));
+  cursor := <span class="num">1</span>;
+  Put(Prefix);
+  Put(codeText);
+  Put(<span class="str">' '</span>);
+  Put(Text);
+  Put(Media);
+  Put(Kind);
+  Put(SizeField);
+  Put(sizeText);
+  Put(<span class="str">#13</span><span class="str">#10</span>);
+  Put(connection);
+  Put(Body);
 <span class="kw">end</span>;
 
 <span class="cmt">{ The word from position I of S up to the next space, I moved past it. }</span>
@@ -6088,6 +6113,10 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
   guard: <span class="kw">Mutex</span>;
   nextId, quitCount, bad: <span class="kw">Integer</span>;
   done: <span class="kw">WaitGroup</span>;
+  <span class="cmt">{ A bounded cache as in Go sync.Pool, protected here by the
+    session mutex. A miss always creates a fresh channel. }</span>
+  spare: <span class="kw">array</span>[<span class="num">0</span>..<span class="num">63</span>] <span class="kw">of</span> PSession;
+  available: <span class="kw">Integer</span>;
 
 <span class="cmt">{ The writer of a session: what the channel brings goes to the socket. }</span>
 <span class="kw">procedure</span> Writer(S: PSession);
@@ -6102,6 +6131,17 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
     TcpWrite(S^.Fd, line + <span class="str">#10</span>);
   <span class="kw">end</span>;
   TcpClose(S^.Fd);
+  <span class="cmt">{ Session removes S under guard before sending the final LF.
+    Broadcast holds guard through Send, so no sender can still
+    have work for this writer. Only the writer returns S. }</span>
+  S^.Name := <span class="str">''</span>;
+  guard.<span class="kw">Lock</span>;
+  <span class="kw">if</span> available &lt; Length(spare) <span class="kw">then</span>
+  <span class="kw">begin</span>
+    spare[available] := S;
+    Inc(available);
+  <span class="kw">end</span>;
+  guard.Unlock;
 <span class="kw">end</span>;
 
 <span class="kw">procedure</span> Broadcast(From: PSession; <span class="kw">const</span> Text: <span class="kw">string</span>);
@@ -6134,10 +6174,19 @@ else if n &lt;&gt; -110 then HandleError(n);</code></pre>
   buf, line, cmd, arg: <span class="kw">string</span>;
   i, id: <span class="kw">Integer</span>;
 <span class="kw">begin</span>
-  <span class="kw">New</span>(s);
-  s^.Fd := Fd;
-  s^.<span class="kw">Out</span> := <span class="kw">MakeChan</span>(<span class="num">64</span>);
   guard.<span class="kw">Lock</span>;
+  <span class="kw">if</span> available &gt; <span class="num">0</span> <span class="kw">then</span>
+  <span class="kw">begin</span>
+    Dec(available);
+    s := spare[available];
+    spare[available] := <span class="kw">nil</span>;
+  <span class="kw">end</span>
+  <span class="kw">else</span>
+  <span class="kw">begin</span>
+    <span class="kw">New</span>(s);
+    s^.<span class="kw">Out</span> := <span class="kw">MakeChan</span>(<span class="num">64</span>);
+  <span class="kw">end</span>;
+  s^.Fd := Fd;
   nextId := nextId + <span class="num">1</span>;
   id := nextId;
   s^.Name := <span class="str">'guest'</span> + IntToStr(id);

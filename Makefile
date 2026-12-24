@@ -6398,6 +6398,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: a service of two servers, the admin one a background routine, ends on SIGTERM, P639; \
 	$(OUTDIR)/paslangc -Fu $(BUILDDIR) -o $(BUILDDIR)/ex_twoservers examples/twoservers.paslang; \
 	python3 -I scripts/check_twoservers.py examples/twoservers.out $(BUILDDIR)/ex_twoservers; \
+	python3 -I scripts/check_termd.py $(BUILDDIR)/ex_termd; \
 	python3 -I scripts/check_maporder.py $$(ls $(BUILDDIR)/ex_* | grep -v '[.][a-z]*$$'); \
 	python3 -I scripts/check_paslines.py $$(ls $(BUILDDIR)/ex_* | grep -v '[.][a-z]*$$'); \
 	echo ok examples; \
@@ -8559,6 +8560,7 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	echo "300 clients, 300 said, 2700 delivered of 2700, 0 bad" | diff -u - $(BUILDDIR)/ex_chat-arm.got; \
 	$(OUTDIR)/paslangc -target arm64 -Fu $(BUILDDIR)/a64 -o $(BUILDDIR)/ex_twoservers-arm examples/twoservers.paslang; \
 	python3 -I scripts/check_twoservers.py examples/twoservers.out $(BUILDDIR)/ex_twoservers-arm $(QEMU_A64); \
+	python3 -I scripts/check_termd.py $(BUILDDIR)/ex_termd-arm $(QEMU_A64); \
 	echo "300 clients, 300 forwarded, 900 requests, 900 served, 0 bad" | diff -u - $(BUILDDIR)/ex_proxy-arm.got; \
 	echo "300 clients, 900 requests, 900 served, 0 bad" | diff -u - $(BUILDDIR)/ex_apisrv-arm.got; \
 	: P210 JSON-RPC over NDJSON, its 2000 clients under qemu too; \

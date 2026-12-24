@@ -428,8 +428,6 @@ type
     { the head and small bodies, gathered for one write }
     OutBuf: array of Byte;
     OutLen: Integer;
-    { the path of the request being served, its segments }
-    PathV: TSegView;
     WriteDeadline: Integer;
     { the handler set its own write deadline (SetWriteDeadline), which
       a Flush keeps }
@@ -851,6 +849,9 @@ end;
 
 { ---- the connection's bytes ---- }
 
+const
+  InitialReadSize = 256;
+
 { More bytes into the buffer before Deadline (a Nanotime, 0 none): the
   count, 0 at the end of the stream, -110 at the deadline, -errno }
 function Fill(C: THttpConn; Deadline: Integer): Integer;
@@ -864,7 +865,7 @@ begin
     C.BufEnd := C.BufEnd - C.BufPos;
     C.BufPos := 0;
   end;
-  if Length(C.Buf) - C.BufEnd < 512 then
+  if Length(C.Buf) - C.BufEnd < InitialReadSize then
     SetLength(C.Buf, Length(C.Buf) * 2);
   if C.Stream <> nil then
     n := C.Stream.ReadInto(@C.Buf[C.BufEnd], Length(C.Buf) - C.BufEnd, Deadline)
@@ -2884,6 +2885,9 @@ var
   headDeadline: Integer;
   ok, pathFound, validPath: Boolean;
   methods: TStringArray;
+  { The segment offsets are only needed while dispatching this
+    request. An idle connection need not retain the decoded path. }
+  pathView: TSegView;
   headError: string;
 
   procedure Reject(Code: Integer; const Msg: string; LogDefault: Boolean = False);
@@ -3203,7 +3207,7 @@ begin
       Exit;
     end;
   end;
-  if not ViewPath(req.RawPath, C.PathV) then
+  if not ViewPath(req.RawPath, pathView) then
   begin
     Reject(400, '400 Bad Request: bad request path', True);
     Exit;
@@ -3213,7 +3217,7 @@ begin
   pathFound := False;
   for k := 0 to High(S.FRouter.FRoutes) do
   begin
-    score := RouteScore(S.FRouter.FRoutes[k], C.PathV);
+    score := RouteScore(S.FRouter.FRoutes[k], pathView);
     if score < 0 then
       Continue;
     pathFound := True;
@@ -3233,7 +3237,7 @@ begin
     else
     begin
       for k := 0 to High(S.FRouter.FRoutes) do
-        if RouteScore(S.FRouter.FRoutes[k], C.PathV) >= 0 then
+        if RouteScore(S.FRouter.FRoutes[k], pathView) >= 0 then
         begin
           SetLength(methods, Length(methods) + 1);
           methods[High(methods)] := S.FRouter.FRoutes[k].Method;
@@ -3269,7 +3273,7 @@ begin
   else
   begin
     pattern := S.FRouter.FRoutes[best].Pattern;
-    BindParams(req, S.FRouter.FRoutes[best], C.PathV);
+    BindParams(req, S.FRouter.FRoutes[best], pathView);
     if S.FRouter.FRoutes[best].MaxBody >= 0 then
       C.BodyLimit := S.FRouter.FRoutes[best].MaxBody;
     if req.ContentLength > C.BodyLimit then
@@ -3326,7 +3330,7 @@ begin
   c.Server := S;
   c.Fd := Fd;
   c.TrustedUnixProxy := TrustedUnixProxy;
-  SetLength(c.Buf, 512);
+  SetLength(c.Buf, InitialReadSize);
   SetLength(c.OutBuf, 256);
   S.Track(c);
   try

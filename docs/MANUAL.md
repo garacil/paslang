@@ -9962,17 +9962,42 @@ var
 
 function Header(Code: Integer; const Text: string; const Body: string; KeepAlive: Boolean;
   const Kind: string = 'text/plain'): string;
+const
+  Prefix = 'HTTP/1.1 ';
+  Media = #13#10 + 'Content-Type: ';
+  SizeField = '; charset=utf-8' + #13#10 + 'Content-Length: ';
 var
-  h: string;
+  codeText, sizeText, connection: string;
+  cursor: Integer;
+
+  procedure Put(const S: string);
+  begin
+    if Length(S) = 0 then Exit;
+    Move(S[1], Result[cursor], Length(S));
+    Inc(cursor, Length(S));
+  end;
+
 begin
-  h := 'HTTP/1.1 ' + IntToStr(Code) + ' ' + Text + #13#10 +
-    'Content-Type: ' + Kind + '; charset=utf-8' + #13#10 +
-    'Content-Length: ' + IntToStr(Length(Body)) + #13#10;
-  if KeepAlive then
-    h := h + 'Connection: keep-alive' + #13#10
-  else
-    h := h + 'Connection: close' + #13#10;
-  Result := h + #13#10 + Body;
+  codeText := IntToStr(Code);
+  sizeText := IntToStr(Length(Body));
+  if KeepAlive then connection := 'Connection: keep-alive' + #13#10#13#10
+  else connection := 'Connection: close' + #13#10#13#10;
+  { Reserve the complete response once as Go strings.Join does. }
+  SetLength(Result, Length(Prefix) + Length(codeText) + 1 + Length(Text) +
+    Length(Media) + Length(Kind) + Length(SizeField) + Length(sizeText) +
+    2 + Length(connection) + Length(Body));
+  cursor := 1;
+  Put(Prefix);
+  Put(codeText);
+  Put(' ');
+  Put(Text);
+  Put(Media);
+  Put(Kind);
+  Put(SizeField);
+  Put(sizeText);
+  Put(#13#10);
+  Put(connection);
+  Put(Body);
 end;
 
 { The word from position I of S up to the next space, I moved past it. }
@@ -10485,6 +10510,10 @@ var
   guard: Mutex;
   nextId, quitCount, bad: Integer;
   done: WaitGroup;
+  { A bounded cache as in Go sync.Pool, protected here by the
+    session mutex. A miss always creates a fresh channel. }
+  spare: array[0..63] of PSession;
+  available: Integer;
 
 { The writer of a session: what the channel brings goes to the socket. }
 procedure Writer(S: PSession);
@@ -10499,6 +10528,17 @@ begin
     TcpWrite(S^.Fd, line + #10);
   end;
   TcpClose(S^.Fd);
+  { Session removes S under guard before sending the final LF.
+    Broadcast holds guard through Send, so no sender can still
+    have work for this writer. Only the writer returns S. }
+  S^.Name := '';
+  guard.Lock;
+  if available < Length(spare) then
+  begin
+    spare[available] := S;
+    Inc(available);
+  end;
+  guard.Unlock;
 end;
 
 procedure Broadcast(From: PSession; const Text: string);
@@ -10531,10 +10571,19 @@ var
   buf, line, cmd, arg: string;
   i, id: Integer;
 begin
-  New(s);
-  s^.Fd := Fd;
-  s^.Out := MakeChan(64);
   guard.Lock;
+  if available > 0 then
+  begin
+    Dec(available);
+    s := spare[available];
+    spare[available] := nil;
+  end
+  else
+  begin
+    New(s);
+    s^.Out := MakeChan(64);
+  end;
+  s^.Fd := Fd;
   nextId := nextId + 1;
   id := nextId;
   s^.Name := 'guest' + IntToStr(id);

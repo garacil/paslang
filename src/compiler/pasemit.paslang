@@ -121,7 +121,16 @@ const
   { Keep the initial stack and the first slab of each P small. Deeper
     stacks can share the next mapping with other growths. }
   RuntimeMainStackBytes = 65536;
-  RuntimeGSlabBytes = 65536;
+  { Match Go runtime/stack.go stackcacherefill, half the 32 KiB
+    cache in runtime/malloc.go. A P that starts a few connections
+    leaves less of a shared stack span idle. }
+  RuntimeGSlabBytes = 16384;
+  { Record plus first stack. Arm needs the larger red zone even
+    without I/O. Both sizes preserve 16-byte alignment. }
+  RuntimeSmallGBytes = 1360;
+  RuntimeLargeGBytes = 2048;
+  RuntimeIoBurst = 4;
+  RuntimeIoWaiters = 32;
   RuntimeTimerHeapBytes = 67108864;
   RuntimePopulateWrite = 23;  { MADV_POPULATE_WRITE, Linux madvise(2) }
   RuntimeNoHugePage = 15;  { MADV_NOHUGEPAGE, Linux madvise(2) }
@@ -51784,7 +51793,7 @@ begin
   Line('  lock decq rt_nlive(%rip)');
   { A stack the routine grew goes to the cache of stacks, or back to the
     system when that is full, and its record has its first stack again,
-    the 1,072 bytes above it, as Go's gfput frees a stack that is not of
+    the bytes above it, as Go's gfput frees a stack that is not of
     the starting size: the next routine takes a record with a small stack
     and grows it from the cache (P256). }
   Line('  leaq 288(%r14), %rcx');
@@ -51793,7 +51802,11 @@ begin
   Line('  je .ge_small');
   Line('  movq 8(%r14), %rsi');
   Line('  subq %rdi, %rsi');
-  Line('  leaq 1360(%r14), %rax');
+  { G+156 is the immutable slab stride on amd64. Status occupies
+    the low half only. The collector preserves the high half when
+    claiming a parked routine, as for the checkptr cache on arm64. }
+  Line('  movl 156(%r14), %eax');
+  Line('  addq %r14, %rax');
   Line('  movq %rcx, 0(%r14)');
   Line('  movq %rax, 8(%r14)');
   Line('  movq %rcx, 16(%r14)');
@@ -52514,9 +52527,19 @@ begin
   Line('  jne .ng_pop');
   Line('  movq 2104(%rbx), %rax');
   Line('  movq 2112(%rbx), %rcx');
+  { Go runtime/stack.go adapts the initial stack from past scans.
+    A burst can precede the first scan. With concurrent poll waits,
+    leave room for the connection and poll frames in the same slab.
+    One waiter can be the collector alone. Sample once, before the
+    fit check, and keep that size across rt_stackspan and reuse. }
+  Line('  movl $' + IntToStr(RuntimeSmallGBytes) + ', %r12d');
+  Line('  cmpq $2, rt_npollwait(%rip)');
+  Line('  jb .ng_stride');
+  Line('  movl $' + IntToStr(RuntimeLargeGBytes) + ', %r12d');
+  Line('.ng_stride:');
   Line('  testq %rax, %rax');
   Line('  jz .ng_pmap');
-  Line('  leaq 1360(%rax), %rdx');
+  Line('  leaq (%rax,%r12), %rdx');
   Line('  cmpq %rcx, %rdx');
   Line('  jbe .ng_ptake');
   Line('.ng_pmap:');
@@ -52527,11 +52550,12 @@ begin
   Line('  movq %rcx, 2112(%rbx)');
   Line('.ng_ptake:');
   Line('  movq 2104(%rbx), %rax');
-  Line('  leaq 1360(%rax), %rdx');
+  Line('  leaq (%rax,%r12), %rdx');
+  Line('  movl %r12d, 156(%rax)');
   Line('  movq %rdx, 2104(%rbx)');
   { the record at the chunk's start, its first stack above it to the
-    chunk's end, bottom and guard at the record's end: 1360 bytes, three
-    routines a page, no guard page, the red zone proved (P342) }
+    chunk's end, bottom and guard at the record's end. No guard
+    page, the red zone proved (P342). }
   Line('  leaq 288(%rax), %rcx');
   Line('  movq %rcx, 0(%rax)');
   Line('  movq %rdx, 8(%rax)');
@@ -52562,7 +52586,7 @@ begin
   Line('  movq rt_slabend(%rip), %rcx');
   Line('  testq %rax, %rax');
   Line('  jz .ng_slab');
-  Line('  leaq 1360(%rax), %rdx');
+  Line('  leaq ' + IntToStr(RuntimeSmallGBytes) + '(%rax), %rdx');
   Line('  cmpq %rcx, %rdx');
   Line('  jbe .ng_take');
   Line('.ng_slab:');
@@ -52577,7 +52601,7 @@ begin
   Line('  movq rt_slabend(%rip), %rcx');
   Line('  testq %rax, %rax');
   Line('  jz .ng_inst');
-  Line('  leaq 1360(%rax), %rdx');
+  Line('  leaq ' + IntToStr(RuntimeSmallGBytes) + '(%rax), %rdx');
   Line('  cmpq %rcx, %rdx');
   Line('  jbe .ng_take');
   Line('.ng_inst:');
@@ -52586,12 +52610,13 @@ begin
   Line('  movq %rcx, rt_slabend(%rip)');
   Line('  movq %r12, %rax');
   Line('.ng_take:');
-  Line('  leaq 1360(%rax), %rdx');
+  Line('  leaq ' + IntToStr(RuntimeSmallGBytes) + '(%rax), %rdx');
   Line('  movq %rdx, rt_slabnext(%rip)');
   Line('  movq %rdx, %rbx');
   Line('  movq %rax, %r12');
   Line('  leaq rt_gflock(%rip), %rdi');
   Line('  call rt_unlock');
+  Line('  movl $' + IntToStr(RuntimeSmallGBytes) + ', 156(%r12)');
   Line('  leaq 288(%r12), %rcx');
   Line('  movq %rcx, 0(%r12)');
   Line('  movq %rbx, 8(%r12)');
@@ -72138,7 +72163,7 @@ begin
   Line('  b.eq .ge_small');
   Line('  ldr x1, [x28, #8]');
   Line('  sub x1, x1, x0');
-  Line('  add x2, x28, #1360');
+  AddImmArmT('x2', 'x28', RuntimeLargeGBytes, 'x2');
   Line('  str x9, [x28]');
   Line('  str x2, [x28, #8]');
   Line('  str x9, [x28, #16]');
@@ -72885,7 +72910,7 @@ begin
   Line('  ldr x0, [x19, #2104]');
   Line('  ldr x1, [x19, #2112]');
   Line('  cbz x0, .ng_pmap');
-  AddImmArmT('x2', 'x0', 2048, 'x2');
+  AddImmArmT('x2', 'x0', RuntimeLargeGBytes, 'x2');
   Line('  cmp x2, x1');
   Line('  b.ls .ng_ptake');
   Line('.ng_pmap:');
@@ -72896,7 +72921,7 @@ begin
   Line('  str x1, [x19, #2112]');
   Line('.ng_ptake:');
   Line('  ldr x0, [x19, #2104]');
-  AddImmArmT('x2', 'x0', 2048, 'x2');
+  AddImmArmT('x2', 'x0', RuntimeLargeGBytes, 'x2');
   Line('  str x2, [x19, #2104]');
   { as on amd64 (P342): the record at the chunk's start, its first stack
     above it, no guard page }
@@ -72929,7 +72954,7 @@ begin
   LdS('rt_slabnext', 'x0');
   LdS('rt_slabend', 'x1');
   Line('  cbz x0, .ng_slab');
-  AddImmArmT('x2', 'x0', 2048, 'x2');
+  AddImmArmT('x2', 'x0', RuntimeLargeGBytes, 'x2');
   Line('  cmp x2, x1');
   Line('  b.ls .ng_take');
   Line('.ng_slab:');
@@ -72943,7 +72968,7 @@ begin
   LdS('rt_slabnext', 'x0');
   LdS('rt_slabend', 'x1');
   Line('  cbz x0, .ng_inst');
-  AddImmArmT('x2', 'x0', 2048, 'x2');
+  AddImmArmT('x2', 'x0', RuntimeLargeGBytes, 'x2');
   Line('  cmp x2, x1');
   Line('  b.ls .ng_take');
   Line('.ng_inst:');
@@ -72952,7 +72977,7 @@ begin
   StS('x1', 'rt_slabend');
   Line('  mov x0, x20');
   Line('.ng_take:');
-  AddImmArmT('x2', 'x0', 2048, 'x2');
+  AddImmArmT('x2', 'x0', RuntimeLargeGBytes, 'x2');
   StS('x2', 'rt_slabnext');
   Line('  mov x19, x2');
   Line('  mov x20, x0');
@@ -80993,9 +81018,12 @@ begin
     another worker first. In a long burst also let the children run
     before exhausting the local free list. With 62 queued and one in
     runnext, all 63 can finish without spilling at 64 (rt_goexit,
-    Go's gfput). Put the producer at the local tail via goyield_m's
-    path. This is a scheduling hint only. A steal can shorten the
-    queue and children can park or outlive the producer. Do not wait
+    Go's gfput). When many routines wait for I/O, give newly
+    queued handlers a turn earlier so more can finish before the
+    next burst. Like Tokio schedule_local, keep the latest child in
+    runnext and put the yielding producer at the local tail. This is
+    a scheduling hint only. A steal can shorten the queue and children
+    can park or outlive the producer. Do not wait
     for them, switch with a runtime lock held or yield from rt_passys.
     The tail branch keeps the caller's stack map and saved registers. }
   Line('  movq %rax, %rsi');
@@ -81011,8 +81039,13 @@ begin
     Line('  movq 8(%rax), %rax');
     Line('  movl 20(%rax), %ecx');
     Line('  subl 16(%rax), %ecx');
-    Line('  cmpl $62, %ecx');
+    Line('  cmpl $' + IntToStr(RuntimeIoBurst) + ', %ecx');
     Line('  jb ' + Glob + '_ret');
+    Line('  cmpl $62, %ecx');
+    Line('  jae ' + Glob + '_give');
+    Line('  cmpq $' + IntToStr(RuntimeIoWaiters) + ', rt_npollwait(%rip)');
+    Line('  jb ' + Glob + '_ret');
+    Line(Glob + '_give:');
     Line('  cmpl $0, 184(%r14)');
     Line('  je rt_goyield');
     Line(Glob + '_ret:');
@@ -81163,8 +81196,15 @@ begin
     Line('  ldar w10, [x10]');
     Line('  ldr w11, [x9, #20]');
     Line('  sub w11, w11, w10');
-    Line('  cmp w11, #62');
+    Line('  cmp w11, #' + IntToStr(RuntimeIoBurst));
     Line('  b.lo .pas_ret' + Sfx);
+    Line('  cmp w11, #62');
+    Line('  b.hs .pas_give' + Sfx);
+    LeaS('rt_npollwait', 'x16');
+    Line('  ldar x10, [x16]');
+    Line('  cmp x10, #' + IntToStr(RuntimeIoWaiters));
+    Line('  b.lo .pas_ret' + Sfx);
+    Line('.pas_give' + Sfx + ':');
     Line('  ldr w10, [x28, #184]');
     Line('  cbnz w10, .pas_ret' + Sfx);
     Line('  b rt_goyield');

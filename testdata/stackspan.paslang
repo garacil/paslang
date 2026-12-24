@@ -2,7 +2,7 @@
   Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
   SPDX-License-Identifier: GPL-3.0-or-later }
 program stackspan;
-uses pasheap;
+uses pasheap, pasnet;
 
 { Check the reservation on a real growth. A kernel may decline a huge
   page, so check the bytes mapped by the runtime, independent of RSS. }
@@ -41,6 +41,38 @@ var
   joined, parked: waitgroup;
   gate: chan of Integer;
   count, errors, wide, small: Integer;
+
+  readers, writers: array[0..1] of Integer;
+  expected, larger: Integer;
+
+{ One P. Make the same record grow repeatedly. Each dispatch must
+  start with its full original stack even after the last one grew. }
+procedure Recycled;
+begin
+  if Capacity <> expected then Halt(10);
+  if Down(500) <> 750 then Halt(11);
+  joined.Done;
+end;
+
+procedure ReadOne(Fd: Integer);
+var buf, line: string;
+begin
+  parked.Done;
+  if not TcpReadLine(Fd, buf, line) or (line <> 'release') then Halt(12);
+  joined.Done;
+end;
+
+procedure Hold;
+var bytes: Integer;
+begin
+  bytes := Capacity;
+  if bytes = 1760 then Inc(larger)
+  else if (Amd64 = 0) or (bytes <> 1072) then Halt(13);
+  if Down(500) <> 750 then Halt(14);
+  parked.Done;
+  if Recv(gate) <> 0 then Halt(18);
+  joined.Done;
+end;
 
 { A live pointer and a local keep these frames on the general map
   walk. Hold four batches plus one stack to check the return to
@@ -108,5 +140,37 @@ begin
   Close(gate);
   joined.Wait;
   if errors <> 0 then Halt(9);
+  expected := 1760;
+  if Amd64 = 1 then expected := 1072;
+  for count := 1 to 4 do
+  begin
+    joined.Add(1);
+    pas Recycled;
+    joined.Wait;
+  end;
+  { Pin two readers in the poller. Exceed the previous high water
+    mark so the free list cannot satisfy the whole wave. }
+  gate := MakeChan();
+  joined.Add(131);
+  parked.Add(2);
+  for count := 0 to 1 do
+  begin
+    if not UnixPair(readers[count], writers[count]) then Halt(15);
+    pas ReadOne(readers[count]);
+  end;
+  parked.Wait;
+  parked.Add(129);
+  for count := 1 to 129 do pas Hold;
+  parked.Wait;
+  if larger = 0 then Halt(16);
+  Close(gate);
+  for count := 0 to 1 do
+    if TcpWrite(writers[count], 'release' + #10) < 0 then Halt(17);
+  joined.Wait;
+  for count := 0 to 1 do
+  begin
+    TcpClose(readers[count]);
+    TcpClose(writers[count]);
+  end;
   WriteLn('ok stack spans');
 end.
