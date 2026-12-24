@@ -11795,14 +11795,16 @@ File: paslang.info,  Node: HTTP server example,  Next: DNS server example,  Prev
        served, opened, bad: Integer;   { the counters, AtomicAdd from every routine }
        done: WaitGroup;
 
-     function Header(Code: Integer; const Text: string; const Body: string; KeepAlive: Boolean;
+     { The code and reason are fixed for each response, as in Go
+       net/http/status.go. Carry them together through the write. }
+     function Header(const Status, Body: string; KeepAlive: Boolean;
        const Kind: string = 'text/plain'): string;
      const
        Prefix = 'HTTP/1.1 ';
        Media = #13#10 + 'Content-Type: ';
        SizeField = '; charset=utf-8' + #13#10 + 'Content-Length: ';
      var
-       codeText, sizeText, connection: string;
+       sizeText, connection: string;
        cursor: Integer;
 
        procedure Put(const S: string);
@@ -11813,19 +11815,16 @@ File: paslang.info,  Node: HTTP server example,  Next: DNS server example,  Prev
        end;
 
      begin
-       codeText := IntToStr(Code);
        sizeText := IntToStr(Length(Body));
        if KeepAlive then connection := 'Connection: keep-alive' + #13#10#13#10
        else connection := 'Connection: close' + #13#10#13#10;
        { Reserve the complete response once as Go strings.Join does. }
-       SetLength(Result, Length(Prefix) + Length(codeText) + 1 + Length(Text) +
+       SetLength(Result, Length(Prefix) + Length(Status) +
          Length(Media) + Length(Kind) + Length(SizeField) + Length(sizeText) +
          2 + Length(connection) + Length(Body));
        cursor := 1;
        Put(Prefix);
-       Put(codeText);
-       Put(' ');
-       Put(Text);
+       Put(Status);
        Put(Media);
        Put(Kind);
        Put(SizeField);
@@ -11856,7 +11855,7 @@ File: paslang.info,  Node: HTTP server example,  Next: DNS server example,  Prev
      begin
        if Method <> 'GET' then
        begin
-         Result := Header(405, 'Method Not Allowed', 'only GET' + #10, KeepAlive);
+         Result := Header('405 Method Not Allowed', 'only GET' + #10, KeepAlive);
          Exit;
        end;
        if Path = '/' then
@@ -11872,15 +11871,15 @@ File: paslang.info,  Node: HTTP server example,  Next: DNS server example,  Prev
          st.Connections := opened;
          st.Requests := served;
          st.Bad := bad;
-         Result := Header(200, 'OK', JsonEncode(JsonOf(st)) + #10, KeepAlive, 'application/json');
+         Result := Header('200 OK', JsonEncode(JsonOf(st)) + #10, KeepAlive, 'application/json');
          Exit;
        end
        else
        begin
-         Result := Header(404, 'Not Found', 'no ' + Path + #10, KeepAlive);
+         Result := Header('404 Not Found', 'no ' + Path + #10, KeepAlive);
          Exit;
        end;
-       Result := Header(200, 'OK', body, KeepAlive);
+       Result := Header('200 OK', body, KeepAlive);
      end;
 
      { One connection: requests until the peer closes or asks to. }
@@ -12316,8 +12315,8 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
 
      { A terminal server and its client (P114): a line protocol over TCP,
        one routine per session, the sessions in a map guarded by a mutex,
-       and say broadcasts to every other session through its channel, so a
-       session's writer is one routine and no two write at once.
+       and say broadcasts to every other session through its writer.
+       Each writer runs only while it has output to send.
 
          termd [port]            serve (2323 by default) until killed
          termd -unix path        serve on a Unix-domain socket at path
@@ -12340,8 +12339,10 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
        TSession = record
          Fd: Integer;
          Name: string;
-         Out: chan of string;      { lines to write, one writer routine; a
-                                     line of one LF alone tells it to close }
+         First: string;
+         OutputLock: Mutex;
+         Pending: Integer;         { includes the line in the writer }
+         Out: chan of string;      { up to 64 more while the writer is busy }
        end;
 
      var
@@ -12350,26 +12351,41 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
        nextId, quitCount, bad: Integer;
        done: WaitGroup;
        { A bounded cache as in Go sync.Pool, protected here by the
-         session mutex. A miss always creates a fresh channel. }
+         session mutex. Only busy writers need a channel. }
        spare: array[0..63] of PSession;
        available: Integer;
 
-     { The writer of a session: what the channel brings goes to the socket. }
+     { One writer owns the socket until its last write finishes. An idle
+       session keeps no writer stack. Like a Rust Future returning Pending,
+       it needs only the state required to resume on the next message. }
      procedure Writer(S: PSession);
      var
        line: string;
      begin
-       while True do
+       line := S^.First;
+       S^.First := '';
+       { Only the two close messages contain LF. A normal echo of bye
+         must keep the session open. }
+       while (line <> #10) and (line <> 'bye' + #10) do
        begin
-         line := Recv(S^.Out);
-         if line = #10 then          { no line holds an LF: the end }
-           Break;
          TcpWrite(S^.Fd, line + #10);
+         S^.OutputLock.Lock;
+         Dec(S^.Pending);
+         if S^.Pending = 0 then
+         begin
+           S^.OutputLock.Unlock;
+           Exit;
+         end;
+         S^.OutputLock.Unlock;
+         line := Recv(S^.Out);
        end;
+       if line <> #10 then
+         TcpWrite(S^.Fd, line);
        TcpClose(S^.Fd);
        { Session removes S under guard before sending the final LF.
-         Broadcast holds guard through Send, so no sender can still
+         Broadcast holds guard through Queue, so no sender can still
          have work for this writer. Only the writer returns S. }
+       S^.Pending := 0;
        S^.Name := '';
        guard.Lock;
        if available < Length(spare) then
@@ -12380,6 +12396,27 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
        guard.Unlock;
      end;
 
+     { Hand the first line straight to the writer. Like the direct handoff
+       in Go runtime/chan.go, this needs no buffer. Reserve a pending line
+       under the lock before sending so the writer cannot retire. A sender
+       waiting on a full channel must leave the lock free for the reader. }
+     procedure Queue(S: PSession; const Line: string);
+     begin
+       S^.OutputLock.Lock;
+       Inc(S^.Pending);
+       if S^.Pending = 1 then
+       begin
+         S^.First := Line;
+         S^.OutputLock.Unlock;
+         pas Writer(S);
+         Exit;
+       end;
+       if S^.Out = nil then
+         S^.Out := MakeChan(64);
+       S^.OutputLock.Unlock;
+       Send(S^.Out, Line);
+     end;
+
      procedure Broadcast(From: PSession; const Text: string);
      var
        id: Integer;
@@ -12388,7 +12425,7 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
        guard.Lock;
        for id, s in sessions do
          if s <> From then
-           Send(s^.Out, '[' + From^.Name + '] ' + Text);
+           Queue(s, '[' + From^.Name + '] ' + Text);
        guard.Unlock;
      end;
 
@@ -12418,18 +12455,17 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
          spare[available] := nil;
        end
        else
-       begin
          New(s);
-         s^.Out := MakeChan(64);
-       end;
        s^.Fd := Fd;
        nextId := nextId + 1;
        id := nextId;
-       s^.Name := 'guest' + IntToStr(id);
+       s^.Name := IntToStrWithPrefix('guest', id);
+       { Reserve the greeting before a broadcaster can find this guest. }
+       s^.Pending := 1;
        sessions[id] := s;
        guard.Unlock;
+       s^.First := 'welcome ' + s^.Name + ', type help';
        pas Writer(s);
-       Send(s^.Out, 'welcome ' + s^.Name + ', type help');
        buf := '';
        while TcpReadLine(Fd, buf, line) do
        begin
@@ -12446,7 +12482,7 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
            arg := Copy(line, i + 1, Length(line) - i);
          end;
          if cmd = 'help' then
-           Send(s^.Out, 'help name who echo say count quit')
+           Queue(s, 'help name who echo say count quit')
          else if cmd = 'name' then
          begin
            if arg <> '' then
@@ -12455,23 +12491,23 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
              s^.Name := arg;
              guard.Unlock;
            end;
-           Send(s^.Out, 'you are ' + s^.Name);
+           Queue(s, 'you are ' + s^.Name);
          end
          else if cmd = 'who' then
-           Send(s^.Out, Who)
+           Queue(s, Who)
          else if cmd = 'echo' then
-           Send(s^.Out, arg)
+           Queue(s, arg)
          else if cmd = 'say' then
          begin
            Broadcast(s, arg);
-           Send(s^.Out, 'said');
+           Queue(s, 'said');
          end
          else if cmd = 'count' then
          begin
            guard.Lock;
            i := Length(sessions);
            guard.Unlock;
-           Send(s^.Out, IntToStr(i));
+           Queue(s, IntToStr(i));
          end
          else if cmd = 'quit' then
          begin
@@ -12481,18 +12517,17 @@ File: paslang.info,  Node: Terminal server example,  Next: FTP server example,  
            Delete(sessions, id);
            quitCount := quitCount + 1;
            guard.Unlock;
-           Send(s^.Out, 'bye');
-           Send(s^.Out, #10);
+           Queue(s, 'bye' + #10);
            Exit;
          end
          else
-           Send(s^.Out, 'what? ' + cmd);
+           Queue(s, 'what? ' + cmd);
        end;
        { the peer went without quit: not counted as one }
        guard.Lock;
        Delete(sessions, id);
        guard.Unlock;
-       Send(s^.Out, #10);        { the writer closes the socket }
+       Queue(s, #10);        { the writer closes the socket }
      end;
 
      procedure Listen(L: Integer);
@@ -22416,46 +22451,46 @@ Node: Shared memory with passhm501523
 Node: Service notifications504713
 Node: Testing network servers508234
 Node: HTTP server example510638
-Node: DNS server example521754
-Node: Terminal server example527229
-Node: FTP server example539087
-Node: NTP server example564719
-Node: WebSocket server example573173
-Node: Chat server example588351
-Node: TCP proxy example600612
-Node: Network waits608668
-Node: Files and processes with paslib616651
-Node: Signals and file notifications619967
-Node: Routing HTTP requests625275
-Node: Password hashing with Argon2641255
-Node: Ciphers and certificates643853
-Node: TLS clients and servers660944
-Node: HTTP2 streams669718
-Node: Text codecs and time zones680745
-Node: Reading and writing XML685711
-Node: Compression and archives698005
-Node: Spreadsheets707403
-Node: PDF documents and forms715473
-Node: HTTP clients736973
-Node: Reading HTML747181
-Node: Mail751990
-Node: PostgreSQL with paspostgres763167
-Node: SQLite767341
-Node: Time and ordering775682
-Node: SysUtils787526
-Node: API design inventory787724
-Node: Exact decimal Currency840634
-Node: Dates and times845897
-Node: Runtime851094
-Node: Runtime words888747
-Node: Debugging893283
-Node: Debugger console904302
-Node: Differences909901
-Node: Reserved words931401
-Node: Commands942894
-Node: Reproducible builds954141
-Node: GNU Free Documentation License958562
-Node: Index983570
+Node: DNS server example521753
+Node: Terminal server example527228
+Node: FTP server example540326
+Node: NTP server example565958
+Node: WebSocket server example574412
+Node: Chat server example589590
+Node: TCP proxy example601851
+Node: Network waits609907
+Node: Files and processes with paslib617890
+Node: Signals and file notifications621206
+Node: Routing HTTP requests626514
+Node: Password hashing with Argon2642494
+Node: Ciphers and certificates645092
+Node: TLS clients and servers662183
+Node: HTTP2 streams670957
+Node: Text codecs and time zones681984
+Node: Reading and writing XML686950
+Node: Compression and archives699244
+Node: Spreadsheets708642
+Node: PDF documents and forms716712
+Node: HTTP clients738212
+Node: Reading HTML748420
+Node: Mail753229
+Node: PostgreSQL with paspostgres764406
+Node: SQLite768580
+Node: Time and ordering776921
+Node: SysUtils788765
+Node: API design inventory788963
+Node: Exact decimal Currency841873
+Node: Dates and times847136
+Node: Runtime852333
+Node: Runtime words889986
+Node: Debugging894522
+Node: Debugger console905541
+Node: Differences911140
+Node: Reserved words932640
+Node: Commands944133
+Node: Reproducible builds955380
+Node: GNU Free Documentation License959801
+Node: Index984809
 
 End Tag Table
 

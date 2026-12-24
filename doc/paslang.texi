@@ -13294,20 +13294,16 @@ var
 @end ifnottex
   done: WaitGroup;
 
-@iftex
-function Header(Code: Integer; const Text: string; const Body: string;
-  KeepAlive: Boolean;
-@end iftex
-@ifnottex
-function Header(Code: Integer; const Text: string; const Body: string; KeepAlive: Boolean;
-@end ifnottex
+@{ The code and reason are fixed for each response, as in Go
+  net/http/status.go. Carry them together through the write. @}
+function Header(const Status, Body: string; KeepAlive: Boolean;
   const Kind: string = 'text/plain'): string;
 const
   Prefix = 'HTTP/1.1 ';
   Media = #13#10 + 'Content-Type: ';
   SizeField = '; charset=utf-8' + #13#10 + 'Content-Length: ';
 var
-  codeText, sizeText, connection: string;
+  sizeText, connection: string;
   cursor: Integer;
 
   procedure Put(const S: string);
@@ -13318,19 +13314,16 @@ var
   end;
 
 begin
-  codeText := IntToStr(Code);
   sizeText := IntToStr(Length(Body));
   if KeepAlive then connection := 'Connection: keep-alive' + #13#10#13#10
   else connection := 'Connection: close' + #13#10#13#10;
   @{ Reserve the complete response once as Go strings.Join does. @}
-  SetLength(Result, Length(Prefix) + Length(codeText) + 1 + Length(Text) +
+  SetLength(Result, Length(Prefix) + Length(Status) +
     Length(Media) + Length(Kind) + Length(SizeField) + Length(sizeText) +
     2 + Length(connection) + Length(Body));
   cursor := 1;
   Put(Prefix);
-  Put(codeText);
-  Put(' ');
-  Put(Text);
+  Put(Status);
   Put(Media);
   Put(Kind);
   Put(SizeField);
@@ -13361,7 +13354,7 @@ var
 begin
   if Method <> 'GET' then
   begin
-    Result := Header(405, 'Method Not Allowed', 'only GET' + #10, KeepAlive);
+    Result := Header('405 Method Not Allowed', 'only GET' + #10, KeepAlive);
     Exit;
   end;
   if Path = '/' then
@@ -13390,20 +13383,20 @@ begin
     st.Requests := served;
     st.Bad := bad;
 @iftex
-    Result := Header(200, 'OK', JsonEncode(JsonOf(st)) + #10, KeepAlive,
+    Result := Header('200 OK', JsonEncode(JsonOf(st)) + #10, KeepAlive,
   'application/json');
 @end iftex
 @ifnottex
-    Result := Header(200, 'OK', JsonEncode(JsonOf(st)) + #10, KeepAlive, 'application/json');
+    Result := Header('200 OK', JsonEncode(JsonOf(st)) + #10, KeepAlive, 'application/json');
 @end ifnottex
     Exit;
   end
   else
   begin
-    Result := Header(404, 'Not Found', 'no ' + Path + #10, KeepAlive);
+    Result := Header('404 Not Found', 'no ' + Path + #10, KeepAlive);
     Exit;
   end;
-  Result := Header(200, 'OK', body, KeepAlive);
+  Result := Header('200 OK', body, KeepAlive);
 end;
 
 @{ One connection: requests until the peer closes or asks to. @}
@@ -13905,8 +13898,8 @@ end.
 @smallexample
 @{ A terminal server and its client (P114): a line protocol over TCP,
   one routine per session, the sessions in a map guarded by a mutex,
-  and say broadcasts to every other session through its channel, so a
-  session's writer is one routine and no two write at once.
+  and say broadcasts to every other session through its writer.
+  Each writer runs only while it has output to send.
 
     termd [port]            serve (2323 by default) until killed
     termd -unix path        serve on a Unix-domain socket at path
@@ -13929,8 +13922,10 @@ type
   TSession = record
     Fd: Integer;
     Name: string;
-    Out: chan of string;      @{ lines to write, one writer routine; a
-                                line of one LF alone tells it to close @}
+    First: string;
+    OutputLock: Mutex;
+    Pending: Integer;         @{ includes the line in the writer @}
+    Out: chan of string;      @{ up to 64 more while the writer is busy @}
   end;
 
 var
@@ -13939,26 +13934,41 @@ var
   nextId, quitCount, bad: Integer;
   done: WaitGroup;
   @{ A bounded cache as in Go sync.Pool, protected here by the
-    session mutex. A miss always creates a fresh channel. @}
+    session mutex. Only busy writers need a channel. @}
   spare: array[0..63] of PSession;
   available: Integer;
 
-@{ The writer of a session: what the channel brings goes to the socket. @}
+@{ One writer owns the socket until its last write finishes. An idle
+  session keeps no writer stack. Like a Rust Future returning Pending,
+  it needs only the state required to resume on the next message. @}
 procedure Writer(S: PSession);
 var
   line: string;
 begin
-  while True do
+  line := S^.First;
+  S^.First := '';
+  @{ Only the two close messages contain LF. A normal echo of bye
+    must keep the session open. @}
+  while (line <> #10) and (line <> 'bye' + #10) do
   begin
-    line := Recv(S^.Out);
-    if line = #10 then          @{ no line holds an LF: the end @}
-      Break;
     TcpWrite(S^.Fd, line + #10);
+    S^.OutputLock.Lock;
+    Dec(S^.Pending);
+    if S^.Pending = 0 then
+    begin
+      S^.OutputLock.Unlock;
+      Exit;
+    end;
+    S^.OutputLock.Unlock;
+    line := Recv(S^.Out);
   end;
+  if line <> #10 then
+    TcpWrite(S^.Fd, line);
   TcpClose(S^.Fd);
   @{ Session removes S under guard before sending the final LF.
-    Broadcast holds guard through Send, so no sender can still
+    Broadcast holds guard through Queue, so no sender can still
     have work for this writer. Only the writer returns S. @}
+  S^.Pending := 0;
   S^.Name := '';
   guard.Lock;
   if available < Length(spare) then
@@ -13969,6 +13979,27 @@ begin
   guard.Unlock;
 end;
 
+@{ Hand the first line straight to the writer. Like the direct handoff
+  in Go runtime/chan.go, this needs no buffer. Reserve a pending line
+  under the lock before sending so the writer cannot retire. A sender
+  waiting on a full channel must leave the lock free for the reader. @}
+procedure Queue(S: PSession; const Line: string);
+begin
+  S^.OutputLock.Lock;
+  Inc(S^.Pending);
+  if S^.Pending = 1 then
+  begin
+    S^.First := Line;
+    S^.OutputLock.Unlock;
+    pas Writer(S);
+    Exit;
+  end;
+  if S^.Out = nil then
+    S^.Out := MakeChan(64);
+  S^.OutputLock.Unlock;
+  Send(S^.Out, Line);
+end;
+
 procedure Broadcast(From: PSession; const Text: string);
 var
   id: Integer;
@@ -13977,7 +14008,7 @@ begin
   guard.Lock;
   for id, s in sessions do
     if s <> From then
-      Send(s^.Out, '[' + From^.Name + '] ' + Text);
+      Queue(s, '[' + From^.Name + '] ' + Text);
   guard.Unlock;
 end;
 
@@ -14007,18 +14038,17 @@ begin
     spare[available] := nil;
   end
   else
-  begin
     New(s);
-    s^.Out := MakeChan(64);
-  end;
   s^.Fd := Fd;
   nextId := nextId + 1;
   id := nextId;
-  s^.Name := 'guest' + IntToStr(id);
+  s^.Name := IntToStrWithPrefix('guest', id);
+  @{ Reserve the greeting before a broadcaster can find this guest. @}
+  s^.Pending := 1;
   sessions[id] := s;
   guard.Unlock;
+  s^.First := 'welcome ' + s^.Name + ', type help';
   pas Writer(s);
-  Send(s^.Out, 'welcome ' + s^.Name + ', type help');
   buf := '';
   while TcpReadLine(Fd, buf, line) do
   begin
@@ -14035,7 +14065,7 @@ begin
       arg := Copy(line, i + 1, Length(line) - i);
     end;
     if cmd = 'help' then
-      Send(s^.Out, 'help name who echo say count quit')
+      Queue(s, 'help name who echo say count quit')
     else if cmd = 'name' then
     begin
       if arg <> '' then
@@ -14044,23 +14074,23 @@ begin
         s^.Name := arg;
         guard.Unlock;
       end;
-      Send(s^.Out, 'you are ' + s^.Name);
+      Queue(s, 'you are ' + s^.Name);
     end
     else if cmd = 'who' then
-      Send(s^.Out, Who)
+      Queue(s, Who)
     else if cmd = 'echo' then
-      Send(s^.Out, arg)
+      Queue(s, arg)
     else if cmd = 'say' then
     begin
       Broadcast(s, arg);
-      Send(s^.Out, 'said');
+      Queue(s, 'said');
     end
     else if cmd = 'count' then
     begin
       guard.Lock;
       i := Length(sessions);
       guard.Unlock;
-      Send(s^.Out, IntToStr(i));
+      Queue(s, IntToStr(i));
     end
     else if cmd = 'quit' then
     begin
@@ -14070,18 +14100,17 @@ begin
       Delete(sessions, id);
       quitCount := quitCount + 1;
       guard.Unlock;
-      Send(s^.Out, 'bye');
-      Send(s^.Out, #10);
+      Queue(s, 'bye' + #10);
       Exit;
     end
     else
-      Send(s^.Out, 'what? ' + cmd);
+      Queue(s, 'what? ' + cmd);
   end;
   @{ the peer went without quit: not counted as one @}
   guard.Lock;
   Delete(sessions, id);
   guard.Unlock;
-  Send(s^.Out, #10);        @{ the writer closes the socket @}
+  Queue(s, #10);        @{ the writer closes the socket @}
 end;
 
 procedure Listen(L: Integer);

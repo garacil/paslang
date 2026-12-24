@@ -2,7 +2,11 @@
 
 Both endpoints run in one process. Each session registers a guest
 name under a mutex and uses a separate writer with a channel for 64
-lines. Each client reads the welcome line, sets a name, echoes its
+lines. Paslang hands the first line directly to the writer and allocates
+the channel when another line arrives while the writer is busy. The
+writer exits when its queue empties. A new line starts it again.
+Go and Rust keep a writer waiting on each session's channel.
+Each client reads the welcome line, sets a name, echoes its
 ID, checks the response to an unknown command and quits. It verifies
 all four replies. The server counts the quit before sending `bye`.
 A greeting gets three seconds per connection, up to five attempts.
@@ -19,7 +23,7 @@ open behind a barrier.
 ## Reproduce the four-program series
 
 Use Linux on a quiet machine. Build the previous revision
-[c1f9735b8c9e](https://github.com/garacil/paslang/commit/c1f9735b8c9e99ea3c04570dc4955b7da3b76f51)
+[091dcedf0fc8](https://github.com/garacil/paslang/commit/091dcedf0fc82f334c7c50c317ca65afd84a4010)
 in a separate tree first. Set `OLD` to that tree's absolute path. Build
 this revision from its root. The following settings match a Ryzen 9 5950X
 with 32 logical CPUs. Use an open-file limit permitted by the host and

@@ -126,8 +126,10 @@ const
     leaves less of a shared stack span idle. }
   RuntimeGSlabBytes = 16384;
   { Record plus first stack. Arm needs the larger red zone even
-    without I/O. Both sizes preserve 16-byte alignment. }
+    without I/O. Keep 16-byte alignment. On amd64 nine I/O routines
+    fit in one slab, including the room for their poll frames. }
   RuntimeSmallGBytes = 1360;
+  RuntimeIoGBytes = 1808;
   RuntimeLargeGBytes = 2048;
   { Go runtime/proc.go gfget and gfput. Transfer half a slab of
     2 KiB routines so a burst finishing on other Ps feeds the spawner. }
@@ -52538,7 +52540,7 @@ begin
   Line('  movl $' + IntToStr(RuntimeSmallGBytes) + ', %r12d');
   Line('  cmpq $2, rt_npollwait(%rip)');
   Line('  jb .ng_stride');
-  Line('  movl $' + IntToStr(RuntimeLargeGBytes) + ', %r12d');
+  Line('  movl $' + IntToStr(RuntimeIoGBytes) + ', %r12d');
   Line('.ng_stride:');
   Line('  testq %rax, %rax');
   Line('  jz .ng_pmap');
@@ -52550,7 +52552,18 @@ begin
   Line('  call rt_stackspan');
   Line('  movq %rax, 2104(%rbx)');
   Line('  leaq ' + IntToStr(RuntimeGSlabBytes) + '(%rax), %rcx');
+  { Keep the first slab demand paged. When this P fills it, ask Linux
+    to populate each refill in one call. Like rt_deepstack, correctness
+    does not depend on the advice. Go runtime/sys_linux_amd64.s madvise.
+    The cursor is already saved and .ng_ptake reloads it. }
+  Line('  cmpq $0, 2112(%rbx)');
   Line('  movq %rcx, 2112(%rbx)');
+  Line('  je .ng_ptake');
+  Line('  movq %rax, %rdi');
+  Line('  movl $' + IntToStr(RuntimeGSlabBytes) + ', %esi');
+  Line('  movl $' + IntToStr(RuntimePopulateWrite) + ', %edx');
+  Line('  movl $28, %eax');
+  Line('  syscall');
   Line('.ng_ptake:');
   Line('  movq 2104(%rbx), %rax');
   Line('  leaq (%rax,%r12), %rdx');
@@ -72921,7 +72934,14 @@ begin
   Line('  bl rt_stackspan');
   Line('  str x0, [x19, #2104]');
   AddImmArmT('x1', 'x0', RuntimeGSlabBytes, 'x1');
+  { As on amd64, advise refills only. Go runtime/sys_linux_arm64.s. }
+  Line('  ldr x9, [x19, #2112]');
   Line('  str x1, [x19, #2112]');
+  Line('  cbz x9, .ng_ptake');
+  Imm('x1', RuntimeGSlabBytes);
+  Imm('x2', RuntimePopulateWrite);
+  Line('  mov x8, #233');
+  Line('  svc #0');
   Line('.ng_ptake:');
   Line('  ldr x0, [x19, #2104]');
   AddImmArmT('x2', 'x0', RuntimeLargeGBytes, 'x2');

@@ -672,6 +672,8 @@ var
   { Bytes assigned to fully overwritten packed spans in the last
     chunk entered by the cursor. Protected by the heap lock. }
   MPackedBytes, MPackedCache: Integer;
+  { Bytes in single-page spans in the first PMD, under the heap lock. }
+  MFirstSmall: Integer;
   { First fresh chunk still eligible for advice. Once advised or
     scavenged, a chunk never qualifies a second time. }
   MNextHuge: Integer;
@@ -1795,6 +1797,7 @@ begin
   MHugeByDefault := BootHugeByDefault;
   MPackedBytes := 0;
   MPackedCache := 0;
+  MFirstSmall := 0;
   MNextHuge := base;
   SysMadvise(base, MapStep, AdviseNoHugePage);
   WrW(h0 + HTable, base - TableReserve);
@@ -1926,6 +1929,20 @@ begin
   end
   else
     MPackedBytes := 0;
+  { Go runtime/mgcscavenge.go uses density to choose where to keep
+    huge pages. For a burst on many Ps, let the next small span use
+    the second PMD if single-page spans filled at least three quarters
+    of the first PMD. Limit speculation to one PMD, even on continued
+    growth. Keep sparse heaps on the usual policy. }
+  if (NPages = 1) and MHugeByDefault and (chunk <= MapStep div 2) and
+     (RdW(H0 + HNProc) >= 8) then
+  begin
+    if oldEnd < RdW(H0 + HBase) + chunk then
+      Inc(MFirstSmall, PageSize)
+    else if (oldEnd = RdW(H0 + HBase) + chunk) and
+      (MFirstSmall >= chunk * 3 div 4) then
+      eligibleEnd := oldEnd + chunk;
+  end;
   if eligibleEnd > MNextHuge then
   begin
     { Go runtime/mem_linux.go also advises complete aligned chunks.
@@ -1935,7 +1952,7 @@ begin
       The worker copies its own data after releasing the heap lock. }
     if SysMadvise(MNextHuge, eligibleEnd - MNextHuge, AdviseHugePage) = 0 then
       if (eligibleEnd > newEnd) and (RdW(H0 + HNProc) > 1) and
-         SharedPackedChunk(chunk, NPages) then
+         ((NPages = 1) or SharedPackedChunk(chunk, NPages)) then
         PByte(last)^ := 0;
     MNextHuge := eligibleEnd;
   end;

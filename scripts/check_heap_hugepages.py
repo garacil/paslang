@@ -48,6 +48,39 @@ begin
 end.
 """
 
+# Hold the heap just inside the next PMD. The policy concerns the
+# mapping flags, even if Linux cannot supply the physical huge page.
+BURST_PROGRAM = """program burstpages;
+uses pasheap;
+var
+  blocks: array[0..17407] of array of Byte;
+  pad: array of Byte;
+  i, first, addr, boundary: Integer;
+  reply: string;
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  if ParamCount > 0 then SetLength(pad, 1048576);
+  for i := 0 to High(blocks) do
+  begin
+    SetLength(blocks[i], 256);
+    addr := Integer(@blocks[i][0]);
+    if i = 0 then
+    begin
+      first := addr;
+      boundary := (first and (-2097152)) + 2097152;
+    end;
+    if addr >= boundary then
+    begin
+      WriteLn(addr);
+      ReadLn(reply);
+      Inc(boundary, 2097152);
+      if boundary > first + 4194304 then Exit;
+    end;
+  end;
+  Halt(2);
+end.
+"""
+
 # Packed copy spans are handed out a few slots at a time. Stop inside a
 # newly entered chunk, before the next span could finish it. No test
 # assumes that the kernel can actually supply a huge page.
@@ -299,6 +332,37 @@ def check_image(argv, large, sparse=None, bulk=False):
                 p.communicate(timeout=5)
 
 
+def check_burst(argv):
+    policy = Path('/sys/kernel/mm/transparent_hugepage/enabled')
+    try:
+        default = policy.read_text().startswith('[always] ')
+    except OSError:
+        default = False
+    for workers, args in ((1, []), (8, ['sparse']), (8, [])):
+        env = dict(os.environ, PASLANG_MAXPROCS=str(workers))
+        with subprocess.Popen(argv + args, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                for chunk in (2, 3):
+                    ready, _, _ = select.select([p.stdout], [], [], 30)
+                    if not ready:
+                        raise RuntimeError(f'{argv}: missing heap chunk {chunk}')
+                    addr = int(p.stdout.readline())
+                    flags, _ = vm_pages(p.pid, [addr])[0]
+                    early = default and workers >= 8 and not args and chunk == 2
+                    if ('hg' if early else 'nh') not in flags:
+                        raise RuntimeError(f'{argv} {workers=} {args=} {chunk=} {flags=}')
+                    p.stdin.write(b'\n')
+                    p.stdin.flush()
+                out, err = p.communicate(timeout=30)
+                if p.returncode or out or err:
+                    raise RuntimeError(f'{argv}: burst heap failed {out!r} {err!r}')
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate(timeout=5)
+
+
 def check_growth(argv, pmd, workers):
     env = dict(os.environ, PASLANG_MAXPROCS=str(workers))
     page = os.sysconf('SC_PAGE_SIZE')
@@ -435,6 +499,19 @@ def check_stack_layout(assembly, unit, arm):
     if not (0 <= take.find(publish) < take.find(call + 'rt_unlock') <
             take.find(call + 'rt_guard') < take.find(start) < take.find(size) < take.find(advise)):
         raise RuntimeError('invalid reservation, guard or prefault of deep stack')
+    # Keep a P's first slab demand paged. Advise only the new slab,
+    # after saving the cursor and before handing out its first stack.
+    refill = assembly.split('\n.ng_pmap:\n')[1].split('\n.ng_ptake:\n')[0]
+    ops = (['str x0, [x19, #2104]', 'ldr x9, [x19, #2112]', 'str x1, [x19, #2112]',
+            'cbz x9, .ng_ptake', 'mov x1, #16384', advise, 'mov x8, #233', 'svc #0']
+           if arm else
+           ['movq %rax, 2104(%rbx)', 'cmpq $0, 2112(%rbx)', 'movq %rcx, 2112(%rbx)',
+            'je .ng_ptake', 'movq %rax, %rdi', 'movl $16384, %esi', advise,
+            'movl $28, %eax', 'syscall'])
+    for op in [call + 'rt_stackspan', *ops]:
+        if op not in refill:
+            raise RuntimeError(f'missing or misplaced stack refill operation: {op}')
+        refill = refill.split(op, 1)[1]
     # M0 and replacement workers map separately. The initial workers
     # index backwards from the P array by their own immutable M id.
     worker = assembly.split('\nrt_workersig:\n')[1].split('\nrt_sigstack:\n')[0]
@@ -493,6 +570,12 @@ def check(compiler, sdk, work, qemu, pmd):
         for cpu in ('base', 'native' if target == 'amd64' else 'max'):
             check_stack_spans(compiler, units, launch, work, target, cpu)
             if pmd == 2097152:
+                burst = work / f'{target}-burst-{cpu}'
+                probe = work / 'burstpages.paslang'
+                probe.write_text(BURST_PROGRAM)
+                subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
+                                '-o', burst, probe], check=True, timeout=90)
+                check_burst(launch + [str(burst)])
                 aligned = work / f'{target}-aligned-{cpu}'
                 probe = work / 'alignspan.paslang'
                 probe.write_text(ALIGN_PROGRAM)

@@ -22,8 +22,8 @@ so that file must name one.
 The fixture exits 0 only when every connection had a peer at once and
 carried its bytes and the name gave up in time.
 
-Every stop is in PasConnect or AskWithin, which only connections and
-the resolver run: a breakpoint on rt_syscall or rt_waitio stops every
+Every stop is in PasConnect, HasPeer or AskWithin, which only connections and
+the resolver run: a breakpoint on rt_syscall or PollWait stops every
 routine's every call, and under QEMU's stub that is not a tool (P220). A line of
 the source is found by its text, as inject_debug_growth.py finds one;
 the call it makes, by disassembling forward from the line. Breakpoints
@@ -85,9 +85,10 @@ def value(register):
 connects = "function PasConnect(Fd: Integer; Sa: Pointer; Size, Deadline: Integer): Integer;"
 routines = "src/lib/pasroutines.paslang"
 connect_line = line_of(routines, connects, "Result := Syscall(nconnect, Fd, Sa, Size);")
-timed_line = line_of(routines, connects, "w := WaitMs(Fd, 4, left div 1000000 + 1);")
-wait_line = line_of(routines, connects, "w := WaitIo(Fd, 4);")
-peer_line = line_of(routines, connects, "if Syscall(ngetpeername, Fd, @peer, @plen) = 0 then")
+timed_line = line_of(routines, connects, "w := PollWait(Fd, 4, Deadline);")
+wait_line = line_of(routines, connects, "w := PollWait(Fd, 4, -1);")
+peer_line = line_of(routines, "function HasPeer(Fd, Nr: Integer): Boolean;",
+                    "Result := Syscall(Nr, Fd, @peer, @plen) = 0;", 1)
 asks = "function AskWithin(const Host, Server: string; Port, Deadline: Integer): string;"
 ask_connect_line = line_of("src/lib/pasnet.paslang", asks,
                            "if (not FillSockaddr(Server, Port, sa, size)) or (Syscall(SnConnect, fd, @sa, size) < 0) then", 1)
@@ -111,8 +112,8 @@ gdb.write("injected EINTR into the first connect\n")
 # is the slow TcpConnectTo while the queue is full.
 stop_at(timed_line, "a connect's wait with a deadline")
 stop_at(wait_line, "the slow connect's wait")
-call, _ = call_ahead("rt_waitio")
-stop_at(f"*{call}", "the slow connect's call of rt_waitio")
+call, _ = call_ahead("PollWait")
+stop_at(f"*{call}", "the slow connect's call of PollWait")
 gdb.execute(f"set ${first} = 100")
 gdb.write("pointed the slow connect's wait at an always writable socket\n")
 

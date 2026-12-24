@@ -57,6 +57,38 @@ def exercise(name, server):
         expect(observer, b"")
 
 
+def pipeline(name, server):
+    # Keep one reader behind while the writer drains several channel
+    # capacities. Each line identifies its position, including the last
+    # line before close. Then check that a fresh guest sees no leftovers.
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(15)
+        sock.connect("\0" + name)
+        with sock.makefile("rb") as reader:
+            expect(reader, b"welcome guest152, type help\n")
+            # A CR can be the last byte in the first 112-byte read.
+            for length in (105, 106, 107, 108, 255, 1024):
+                value = b"v" * length
+                sock.sendall(b"echo " + value + b"\r\n")
+                expect(reader, value + b"\n")
+            for batch in range(3):
+                lines = [f"{batch}-{i} ".encode() + b"x" * 512 + b"\n"
+                         for i in range(192)]
+                sock.sendall(b"".join(b"echo " + line for line in lines))
+                for line in lines:
+                    expect(reader, line)
+            sock.sendall(b"echo bye\necho last\nquit\n")
+            expect(reader, b"bye\n")
+            expect(reader, b"last\n")
+            expect(reader, b"bye\n")
+            expect(reader, b"")
+    with connect(name, server) as guest:
+        expect(guest, b"welcome guest153, type help\n")
+        guest.write(b"quit\n")
+        expect(guest, b"bye\n")
+        expect(guest, b"")
+
+
 if __name__ == "__main__":
     address = f"termd-{os.getpid()}-{time.monotonic_ns()}"
     env = dict(os.environ, PASLANG_MAXPROCS="4", PASLANG_GCSTRESS="13")
@@ -64,6 +96,7 @@ if __name__ == "__main__":
     with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL) as child:
         try:
             exercise(address, child)
+            pipeline(address, child)
         finally:
             child.terminate()
             try:

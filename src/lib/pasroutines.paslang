@@ -1525,25 +1525,40 @@ const
     system call's answer and long reads stay aligned }
   MaxRW = 1073741824;
 
+{ Like Go internal/poll/fd_poll_runtime.go, enter the poller directly.
+  Its deadline is already absolute. Keep the public millisecond wrappers
+  out of the parked stack. }
+{$if PASLANG_FULLVERSION >= 1003055}
+function PollWait(Fd, Ev, Deadline: Integer): Integer; forward;
+{$endif}
+
 function PasIoRetry(var Answer: Integer; Fd, Ev, Deadline: Integer): Boolean;
 var
-  left, w: Integer;
+  w: Integer;
 begin
   Result := Answer = -4;
   if Answer <> -11 then
     Exit;
   if Deadline > 0 then
   begin
-    left := Deadline - Nanotime;
-    if left <= 0 then
+    w := Deadline - Nanotime;
+    if w <= 0 then
     begin
       Answer := -110;
       Exit;
     end;
-    w := WaitMs(Fd, Ev, left div 1000000 + 1);
+{$if PASLANG_FULLVERSION >= 1003055}
+    w := PollWait(Fd, Ev, Deadline);
+{$else}
+    w := WaitMs(Fd, Ev, w div 1000000 + 1);
+{$endif}
   end
   else
+{$if PASLANG_FULLVERSION >= 1003055}
+    w := PollWait(Fd, Ev, -1);
+{$else}
     w := WaitIo(Fd, Ev);
+{$endif}
   if w = -1 then
     Exit;
   if w < 0 then
@@ -1574,7 +1589,7 @@ function PollReadTurn(Fd: Integer): Integer; forward;
   less (Go's Read returns at once for an empty buffer), or -errno. }
 function PasIoRead(Fd: Integer; Buf: Pointer; N, Deadline: Integer): Integer;
 var
-  nr, turn: Integer;
+  nr: Integer;
 begin
   Result := 0;
   if N <= 0 then
@@ -1589,9 +1604,12 @@ begin
 {$if PASLANG_FULLVERSION >= 1003055}
   if (Result = -11) and (Deadline = 0) then
   begin
-    turn := PollReadTurn(Fd);
-    if turn < 0 then Exit(turn);
-    if turn > 0 then Result := Syscall(nr, Fd, Buf, N);
+    Result := PollReadTurn(Fd);
+    if Result < 0 then Exit;
+    if Result > 0 then
+      Result := Syscall(nr, Fd, Buf, N)
+    else
+      Result := -11;  { no turn, keep EAGAIN for PasIoRetry }
   end;
 {$endif}
   while PasIoRetry(Result, Fd, 1, Deadline) do
@@ -1687,6 +1705,17 @@ end;
 
 { ---- connecting (P216) ---- }
 
+{ As in Go net/fd_unix.go, confirm SO_ERROR zero with getpeername.
+  Its sockaddr is only needed after the wait has returned. }
+function HasPeer(Fd, Nr: Integer): Boolean;
+var
+  peer: array[0..127] of Byte;
+  plen: Integer;
+begin
+  plen := 128;
+  Result := Syscall(Nr, Fd, @peer, @plen) = 0;
+end;
+
 { A connection on Fd, a socket that does not block, to the sockaddr of
   Size bytes at Sa: 0 once it is made, else -errno; Deadline a Nanotime
   (0 none), past which the answer is -110, Go's ErrDeadlineExceeded.
@@ -1705,8 +1734,7 @@ end;
   zsysnum_linux_*.go, the same on both machines but the calls. }
 function PasConnect(Fd: Integer; Sa: Pointer; Size, Deadline: Integer): Integer;
 var
-  nconnect, ngetsockopt, ngetpeername, err, olen, plen, left, w: Integer;
-  peer: array[0..127] of Byte;
+  nconnect, ngetsockopt, ngetpeername, err, olen, left, w: Integer;
 begin
   if Amd64 = 1 then
   begin
@@ -1738,10 +1766,18 @@ begin
         Result := -110;
         Exit;
       end;
+{$if PASLANG_FULLVERSION >= 1003055}
+      w := PollWait(Fd, 4, Deadline);
+{$else}
       w := WaitMs(Fd, 4, left div 1000000 + 1);
+{$endif}
     end
     else
+{$if PASLANG_FULLVERSION >= 1003055}
+      w := PollWait(Fd, 4, -1);
+{$else}
       w := WaitIo(Fd, 4);
+{$endif}
     if w < 0 then
     begin
       Result := w;
@@ -1759,8 +1795,7 @@ begin
     end;
     if err = 0 then
     begin
-      plen := 128;
-      if Syscall(ngetpeername, Fd, @peer, @plen) = 0 then
+      if HasPeer(Fd, ngetpeername) then
       begin
         Result := 0;
         Exit;
@@ -1869,7 +1904,7 @@ end;
     part of.
 
   The records are system pages that never go back (mmap), found through
-  three levels by the descriptor's number, a page each, 32 records a
+  three levels by the descriptor's number, a page each, 56 records a
   page; the first 32 descriptors have theirs in the program's own data,
   so a small program maps nothing. They are not the collector's: a
   record names its waiters by token, and the nodes of Head and Watch
@@ -1900,12 +1935,12 @@ type
     Ev0: Integer;
     Head: array[0..1] of PPollNode;
     Watch: PPollNode;
-    Spare: array[0..6] of Integer;
   end;
 
 const
-  { SizeOf(TPollRec): 32 of them a page }
-  PollRecSize = 128;
+  { Pack the records in one page. Even the largest Linux descriptor
+    needs fewer than 256 top entries (two 9-bit levels below it). }
+  PollPerPage = 4096 div SizeOf(TPollRec);
 
 var
   PollLeaf0: array[0..31] of TPollRec;
@@ -2028,7 +2063,7 @@ end;
   no page for it. }
 function PollRec(Fd: Integer): PPollRec;
 var
-  p: Integer;
+  p, page: Integer;
 begin
   if Fd < 32 then
   begin
@@ -2036,16 +2071,18 @@ begin
     Exit;
   end;
   Result := nil;
-  p := PollSlot(Integer(@PollTop[Fd shr 23]));
+  Dec(Fd, 32);
+  page := Fd div PollPerPage;
+  p := PollSlot(Integer(@PollTop[page shr 18]));
   if p = 0 then
     Exit;
-  p := PollSlot(p + ((Fd shr 14) and 511) * 8);
+  p := PollSlot(p + ((page shr 9) and 511) * 8);
   if p = 0 then
     Exit;
-  p := PollSlot(p + ((Fd shr 5) and 511) * 8);
+  p := PollSlot(p + (page and 511) * 8);
   if p = 0 then
     Exit;
-  Result := PPollRec(Pointer(p + (Fd and 31) * PollRecSize));
+  Result := PPollRec(Pointer(p + (Fd - page * PollPerPage) * SizeOf(TPollRec)));
 end;
 
 { A hint, like the local queue check in rt_canspin. The running G
