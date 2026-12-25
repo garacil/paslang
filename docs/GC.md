@@ -412,6 +412,36 @@ conservatively, word by word, and does not move what it finds that way.
    records are reserved by the M limit, but threads and system stacks
    are allocated only on demand. A returning no-P M waits for reuse;
    all of these transitions preserve GC roots and stack maps.
+
+   The order matters across consecutive stops. The collector publishes
+   the number of other Ms in `HStopWait` before setting `HGcWaiting`.
+   It counts each idle or blocked M whose state it can claim. A new
+   worker starts idle. Only a running M can stop itself, so after it
+   acquires the request the stop must remain open until that M stores
+   `MsStopped` and decrements the count. It samples `HGcGen` between
+   those two events, after the request and before the decrement.
+   A marking wake or an interrupted wait keeps the M in the same stop.
+   A refill that sees a stop for collection joins it at the existing
+   safe point, even below the heap ceiling. The allocator still runs
+   during concurrent marking. An inspection alone does not request
+   a collection and a runtime lock holder retains its refill exemption.
+   After a stop longer than 50 µs, a concurrent mark on multiple Ps
+   leaves at least 25 µs for the program before its next stop. Tracing
+   beside the program counts toward that time. This gives workers a
+   chance to fill and use their caches between successive stops.
+
+   To resume, the collector first withdraws the request, then releases
+   the states it owns, then advances the generation and wakes waiters.
+   A worker that regains its state cannot count against the old request.
+   A waiter that saw a taken state can only sleep on the old generation.
+   The final acquire of the count and `CheckStopped` precede root scans.
+   The [controlled test](../scripts/inject_gc_stop.py) runs the linked
+   worker and collector under GDB and exercises a new stop arriving
+   before a worker has returned from the previous one.
+   It also checks the range scanner on a stopped stack. The scanner
+   can skip 64 adjacent slots when their mark bits are all set, or
+   a page absent from the frozen index. Each hint ends at the edge
+   of that range and lasts only for the current walk.
 6. **Mark.** A grey stack in memory outside the heap; mark bits per span;
    an interior pointer (`@r.f`, `PChar` arithmetic) finds its object
    through the span table; a word that is not inside an allocated object

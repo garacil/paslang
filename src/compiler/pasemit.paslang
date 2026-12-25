@@ -63505,28 +63505,20 @@ begin
   Line('  xorl %r11d, %r11d');
   Line('  jmp rt_gccollect');
   Line('');
-  { rt_gcstopm: while a cycle stops the world (HGcWaiting), this M (r13)
-    stops: it counts itself once (MState 0 to 4, HStopWait down, the last
-    one wakes the cycle) and sleeps on HGcGen until the cycle ends; a
-    cycle that began meanwhile stops it again. rbx kept; rax, rcx, rdx,
-    rsi, rdi, r10, r11 clobbered. }
+  { P886. As in Go runtime/proc.go gcstopm, only a running worker
+    stops itself. StartTheWorld clears the request before returning
+    any M to that state. Acquire the request FIRST. Until this M
+    counts itself the stop cannot finish, so the generation stays
+    fixed. Only the collector clears state 4, before advancing the
+    generation. Spurious wakes and marking stay in the inner loop.
+    r13 is the M, rbx kept; rax, rcx, rdx, rsi, rdi, r10, r11 clobbered. }
   Line('rt_gcstopm:');
   Line('  pushq %rbx');
   Line('.gs_top:');
-  Line('  movl rt_heapstate+216(%rip), %ebx');
   Line('  cmpq $0, rt_heapstate+200(%rip)');
   Line('  je .gs_ret');
-  { A 4 is from a cycle that ended between the check above and the
-    swap below: no cycle counts it, so it is taken back to 0 and this
-    cycle counts the M (1.0.78; the M waited uncounted and the cycle
-    waited for it for ever). }
-  Line('  movq $4, %rax');
-  Line('  xorq %rcx, %rcx');
-  Line('  lock cmpxchgq %rcx, 120(%r13)');
-  Line('  xorq %rax, %rax');
-  Line('  movq $4, %rcx');
-  Line('  lock cmpxchgq %rcx, 120(%r13)');
-  Line('  jne .gs_wait');
+  Line('  movl rt_heapstate+216(%rip), %ebx');
+  Line('  movq $4, 120(%r13)');
   Line('  lock decq rt_heapstate+208(%rip)');
   Line('  jnz .gs_wait');
   Line('  leaq rt_heapstate+208(%rip), %rdi');
@@ -63545,12 +63537,7 @@ begin
   Line('  cmpl rt_heapstate+216(%rip), %ebx');
   Line('  je .gs_wait');
   Line('  jmp .gs_top');
-  { The world runs: a 4 set after its cycle ended goes back to 0, or the
-    next cycle would neither count nor stop this running M. }
   Line('.gs_ret:');
-  Line('  movq $4, %rax');
-  Line('  xorq %rcx, %rcx');
-  Line('  lock cmpxchgq %rcx, 120(%r13)');
   Line('  popq %rbx');
   Line('  ret');
   Line('');
@@ -79326,36 +79313,38 @@ begin
   Line('  stp x19, x20, [sp, #-16]!');
   Line('.ags_top:');
   LeaS('rt_heapstate', 'x20');
+  { Acquire the request before sampling the futex word, as on amd64.
+    Go internal/runtime/atomic/atomic_arm64.s Load64, Store64, Xadd64. }
+  Line('  add x9, x20, #200');
+  Line('  ldar x9, [x9]');
+  Line('  cbz x9, .ags_ret');
   Line('  add x9, x20, #216');
   Line('  ldar w19, [x9]');
-  Line('  ldr x9, [x20, #200]');
-  Line('  cbz x9, .ags_ret');
   Line('  add x10, x21, #120');
-  { A 4 is stale, as on amd64: taken again and counted (1.0.78). }
-  Line('.ags_cas:');
-  Line('  ldaxr x11, [x10]');
-  Line('  cmp x11, #4');
-  Line('  b.eq .ags_take');
-  Line('  cbnz x11, .ags_waitx');
-  Line('.ags_take:');
   Line('  mov x12, #4');
-  Line('  stlxr w13, x12, [x10]');
-  Line('  cbnz w13, .ags_cas');
+  Line('  stlr x12, [x10]');
   Line('  add x10, x20, #208');
-  Line('.ags_dec:');
-  Line('  ldaxr x11, [x10]');
-  Line('  sub x11, x11, #1');
-  Line('  stlxr w13, x11, [x10]');
-  Line('  cbnz w13, .ags_dec');
-  Line('  cbnz x11, .ags_wait');
+  if HasFeat(CpuFeatBit('atomics', True)) then
+  begin
+    Line('  mov x12, #-1');
+    Line('  ldaddal x12, x11, [x10]');
+    Line('  cmp x11, #1');
+    Line('  b.ne .ags_wait');
+  end
+  else
+  begin
+    Line('.ags_dec:');
+    Line('  ldaxr x11, [x10]');
+    Line('  sub x11, x11, #1');
+    Line('  stlxr w13, x11, [x10]');
+    Line('  cbnz w13, .ags_dec');
+    Line('  cbnz x11, .ags_wait');
+  end;
   Line('  add x0, x20, #208');
   Line('  mov x1, #129');
   Line('  mov x2, #1');
   Line('  mov x8, #98');
   Line('  svc #0');
-  Line('  b .ags_wait');
-  Line('.ags_waitx:');
-  Line('  clrex');
   Line('.ags_wait:');
   Line('  bl rt_gcwork');
   Line('  add x0, x20, #216');
@@ -79370,17 +79359,6 @@ begin
   Line('  b.eq .ags_wait');
   Line('  b .ags_top');
   Line('.ags_ret:');
-  Line('  add x10, x21, #120');
-  Line('.ags_rn:');
-  Line('  ldaxr x11, [x10]');
-  Line('  cmp x11, #4');
-  Line('  b.ne .ags_rx');
-  Line('  stlxr w13, xzr, [x10]');
-  Line('  cbnz w13, .ags_rn');
-  Line('  b .ags_rd');
-  Line('.ags_rx:');
-  Line('  clrex');
-  Line('.ags_rd:');
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');

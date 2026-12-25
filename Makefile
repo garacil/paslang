@@ -7067,6 +7067,8 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  echo "ok gcstores $$profile"; \
 	done
 	@python3 -I scripts/check_stackread.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
+	@: each worker counts once across consecutive stops, including after a syscall or idle release, P886
+	@python3 -I scripts/check_gc_stop.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
 	@: the collector waits for a place of its list of routines that a thread it does not stop took and has not written, P747
 	@python3 -I scripts/check_rootnote.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64)
 	@: and the count of that list changes only by an atomic add or a compare-and-swap, P747

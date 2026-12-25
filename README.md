@@ -382,6 +382,29 @@ This series is separate from the 96 comparisons above.
 
 [Workloads and budget](scripts/bench/gc/README.md#cycle-pauses) · [Timings, memory and raw samples](https://github.com/garacil/paslang/wiki/Collector-pauses)
 
+#### Concurrent allocation bursts
+
+On 25 December 2026 each program ran 128 waves of four tasks on four
+Ryzen 9 5950X cores. Each process allocated and read 4,194,304 records
+and produced the same checksum. Elapsed time includes task creation
+and process startup. Each row summarizes 80 launches.
+
+| Program | Elapsed (ms) | Million records/s | GC p95 (µs) | GC p99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Paslang | **18.58** | **225.73** | **56.87** | **76.26** |
+| C (GCC) | 32.86 | 127.64 | — | — |
+| Go | 34.15 | 122.83 | 80.45 | 123.20 |
+| Rust | 38.01 | 110.33 | — | — |
+
+We summed the global pauses per collection and took each process's
+p95 and p99. The table shows the medians of those values. With fewer
+than 100 cycles per process, p99 was the maximum. C and Rust have no
+tracing GC here. Go had the lower p99 in the first of four series. Compared with the
+previous Paslang build, elapsed time rose 5.20% from 17.66 ms and GC
+p99 fell 75.21% from 307.60 µs. This test is separate from the 96 comparisons.
+
+[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [All four series and the previous build](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 400 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p886-bursts.csv)
+
 #### Sixteen routines in deep recursion
 
 On 23 December 2026 we measured how long all sixteen routines took

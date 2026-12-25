@@ -13,6 +13,36 @@ contains the total time the runtime reports the world stopped during that
 cycle and the elapsed time of the collection call. Each program checks the
 cycle counter and joins every routine before exit.
 
+## Concurrent allocation bursts
+
+Select four CPUs on separate physical cores, and two installed SDKs
+for the same machine. Run on a quiet machine with no suite in progress.
+Use a fresh output directory for each comparison.
+
+```sh
+taskset -c 11-14 python3 -I scripts/bench/gc/bursts.py /tmp/bursts-run \
+  --previous /path/to/previous/bin/paslangc --candidate /path/to/new/bin/paslangc \
+  --go-level v3
+```
+
+Each process starts and joins four tasks per wave for 128 waves. Each
+task allocates eight batches of 1,024 separate 32-byte records. It reads
+all four fields in reverse record order before starting the next batch.
+The 4,194,304 records sum to 35,187,610,091,520. C uses pthreads and
+malloc/free, Rust uses threads and Box, Go uses goroutines and Paslang
+uses pasroutines. This includes thread creation, allocation, scheduling,
+release and process overhead. It does not isolate allocator speed.
+
+The runner balances launch positions and neighbours, then reverses the
+series. Each executable runs 20 times per series. The CSV preserves every
+launch. The JSON file records compiler commands, versions, hashes, affinity
+and runtime settings. The p95 and p99 columns give nanoseconds of total
+stopped time per completed collection, computed separately in each
+process with the same quantile index in Go and Paslang. With fewer
+than 100 cycles p99 equals the maximum. Empty GC fields in C and Rust
+indicate that they have no tracing collector. Throughput uses the median
+elapsed time of complete processes.
+
 ## Cycle pauses
 
 `make -j$(nproc) bench-gc-pauses BENCH_GO_NATIVE_LEVEL=v3` runs the

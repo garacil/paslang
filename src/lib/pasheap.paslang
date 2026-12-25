@@ -2625,6 +2625,13 @@ begin
   if AtomicLoad(GcProbeReads) <> 0 then Exit;
   if AtomicLoad(PInt(H0 + HGcBusy)^) <> 0 then
   begin
+    { P886. A refill outside the allocator lock is a safe point, as
+      in Go runtime/malloc.go and mgc.go gcStart. Join a stop even
+      below the allocation ceiling. While this M runs the stop cannot
+      finish. Recheck the owner after acquiring the request to exclude
+      heap inspections. rt_gccollect still refuses a lock holder. }
+    if (AtomicLoad(PInt(H0 + HGcWaiting)^) <> 0) and
+       (AtomicLoad(PInt(H0 + HGcBusy)^) = 1) then Exit(True);
     if not BackgroundPolicy or (AtomicLoad(PInt(H0 + HGcPercent)^) < 0) then Exit;
     { An allocation already in flight can cross the ceiling. Subsequent
       safe refills join the active cycle, from its claim on: the thread
@@ -3093,8 +3100,10 @@ begin
     while AtomicExchange(PInt32(H0 + HMTableLock)^, 2) <> 0 do
       FutexWait(H0 + HMTableLock, 2, 50000);
   n := MCount(H0);
+  { Publish the frozen count before rt_gcstopm can acquire the request.
+    Keep the exchange with retake under the table lock. }
   WrW(H0 + HStopWait, n - 1);
-  AtomicAdd(PInt(H0 + HGcWaiting), 1);
+  AtomicStore(PInt(H0 + HGcWaiting)^, 1);
   if (RdW(H0 + HRtCaps) and 8) <> 0 then
   begin
     AtomicExchange(PInt32(H0 + HMTableLock)^, 0);
@@ -3109,7 +3118,7 @@ begin
       m := allm + i * MRecSize;
       if m <> me then
       begin
-        s := RdW(m + MState);
+        s := AtomicLoad(PInt(m + MState)^);
         if s = MsIdle then
         begin
           if AtomicCas(PInt(m + MState), MsIdle, MsIdleTaken) then
@@ -3141,7 +3150,7 @@ begin
         end;
       end;
     end;
-    left := RdW(H0 + HStopWait);
+    left := AtomicLoad(PInt(H0 + HStopWait)^);
     if left = 0 then
       Break;
     { An M leaving its helper loop can become idle after our
@@ -3164,8 +3173,12 @@ begin
   end;
 end;
 
-{ Every M goes back to what it was doing; the stopped ones sleep on
-  HGcGen until it moves. }
+{ P886. As in Go runtime/proc.go startTheWorldWithSema, withdraw the
+  request before letting any worker run. The collector alone can change
+  a taken state. Release stores pair with the CAS in rt_gcidle, syscall
+  return and retake. A running M cannot see that old request again.
+  Advance the futex word last. A thread that still sees a taken state
+  must have sampled the old generation, so it cannot miss its wake. }
 procedure StartTheWorld(H0: Integer);
 var
   me, allm, n, i, m, s: Integer;
@@ -3173,6 +3186,7 @@ begin
   me := RdW(RdW(H0 + HGcG) + GM);
   allm := RdW(H0 + HAllM);
   n := MCount(H0);
+  AtomicStore(PInt(H0 + HGcWaiting)^, 0);
   for i := 0 to n - 1 do
   begin
     m := allm + i * MRecSize;
@@ -3180,16 +3194,15 @@ begin
     begin
       s := RdW(m + MState);
       if s = MsStopped then
-        WrW(m + MState, MsRun)
+        AtomicStore(PInt(m + MState)^, MsRun)
       else if s = MsIdleTaken then
-        AtomicCas(PInt(m + MState), MsIdleTaken, MsIdle)
+        AtomicStore(PInt(m + MState)^, MsIdle)
       else if s = MsSyscallTaken then
-        AtomicCas(PInt(m + MState), MsSyscallTaken, MsSyscall)
+        AtomicStore(PInt(m + MState)^, MsSyscall)
       else if s = MsSyscallNoPTaken then
-        AtomicCas(PInt(m + MState), MsSyscallNoPTaken, MsSyscallNoP);
+        AtomicStore(PInt(m + MState)^, MsSyscallNoP);
     end;
   end;
-  WrW(H0 + HGcWaiting, 0);
   AtomicAdd(PInt(H0 + HGcGen), 1);
   FutexWake(H0 + HGcGen);
 end;
@@ -3429,7 +3442,7 @@ begin
   end;
 end;
 
-{ MarkPtr for a loop that reads the words of one range: OldLo and OldHi,
+{ MarkPtr for a loop that reads the words of one range: SkipLo and SkipHi,
   both 0 before the first word, bound the last span that a young
   collection found all old, and a word that points into it is done with
   after two comparisons. Objects made one after another lie one after
@@ -3444,24 +3457,53 @@ end;
   span, and the sweep, which frees or ages a span, runs after the mark.
   A large span grows where it is during such a mark only when the mark
   made it (PasHeapGrowLarge), and more pages would only leave the bounds
-  short. }
-procedure MarkWord(W, P: Integer; var OldLo, OldHi: Integer); inline;
+  short.
+
+  P886. A stopped worker may have a long array of pointers to
+  objects marked in an earlier pass. As in Go runtime/mgcmark.go
+  greyobject, skip a mark that is already set. All 64 bits set
+  also prove that the entire group of slots can be skipped. Marks
+  only accumulate during a walk. Keep the range within this span
+  even for a short final word. An empty page in the frozen index
+  stays absent until sweep, even if a mutator uses it in the meantime.
+  Partial words still go through MarkIn, including its allocation
+  and generation checks and atomic claim. }
+procedure MarkWord(W, P: Integer; var SkipLo, SkipHi: Integer); inline;
 var
-  sp, age: Integer;
+  sp, age, idx, base, size: Integer;
 begin
-  if (P < OldLo) or (P >= OldHi) then
+  if (P < SkipLo) or (P >= SkipHi) then
   begin
     sp := TraceSpan(P);
     if sp <> 0 then
     begin
-      age := RdW(sp + SGen);
+      age := PInt(sp + SGen)^;
       if GenMinor and (age = GenOld) then
       begin
-        OldLo := RdW(sp + SBase);
-        OldHi := OldLo + RdW(sp + SNPages) * PageSize;
+        SkipLo := PInt(sp + SBase)^;
+        SkipHi := SkipLo + PInt(sp + SNPages)^ * PageSize;
       end
       else if (age and GenNew) = 0 then
-        MarkIn(W, P, sp, age);
+      begin
+        base := PInt(sp + SBase)^;
+        idx := ((P - base) * PInt(sp + SDivMul)^) shr 32;
+        if (PInt(sp + SState)^ = StSmall) and (P >= base) and (P < PInt(sp + SLimit)^) and
+           (AtomicLoad(PInt(PInt(sp + SMarkBits)^ + (idx shr 6) * 8)^) = -1) then
+        begin
+          size := PInt(sp + SElemSize)^;
+          SkipLo := base + (idx and -64) * size;
+          SkipHi := SkipLo + size * 64;
+          if SkipHi > PInt(sp + SLimit)^ then SkipHi := PInt(sp + SLimit)^;
+        end
+        else MarkIn(W, P, sp, age);
+      end;
+    end
+    else if SnapshotActive then
+    begin
+      { PasHeapInit maps at HeapHint + i * HintStep + TableReserve,
+        a multiple of PageSize in every case. }
+      SkipLo := P and (-PageSize);
+      SkipHi := SkipLo + PageSize;
     end;
   end;
 end;
@@ -7838,6 +7880,20 @@ begin
   end;
 end;
 
+{ A worker can now acknowledge a stop on its first refill. With
+  consecutive long stops it could repeatedly lose its allocation
+  cache before making progress. Like Go runtime/mgclimit.go, charge
+  time stopped against time the program can run. Here this applies
+  between stops within one mark. After a stop longer than the first
+  retry interval in StopTheWorld, leave at least one allocator
+  handoff interval (ProbeOfferHeapLock) before stopping again.
+  Concurrent tracing counts towards it. Never hold a lock here. }
+procedure AllowMutators(H0, Elapsed, Started: Integer);
+begin
+  if (Elapsed > 50000) and (RdW(H0 + HNProc) > 1) then
+    while Nanotime - Started < 25000 do Pause;
+end;
+
 procedure RunProbeMark(H0: Integer; IndexDuringMark: Boolean; var Start, FirstPause: Integer);
 var
   allm, me, w, jobs, j, tables, snapshot, originalCount, untilNs: Integer;
@@ -8010,6 +8066,7 @@ begin
     ProbeCardJobs := 0;
     cardJobs := 0;
     traced := traced + Nanotime - started;
+    AllowMutators(H0, piece, started);
     Start := Nanotime;
     StopTheWorld(H0);
     CheckStopped(H0);
@@ -8062,6 +8119,7 @@ begin
       ClaimLateStacks(H0, w, late);
       TraceProbeShared(H0, w, 0);
       traced := traced + Nanotime - started;
+      AllowMutators(H0, piece, started);
       Start := Nanotime;
       StopTheWorld(H0);
       CheckStopped(H0);

@@ -1,0 +1,219 @@
+# Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""P886. Run the linked collector and worker before the first thread starts.
+
+Use the real futex mismatch path, stopping at rt_gcwork before a wait that
+would sleep. Only the other workers and the timing of the next stop are
+simulated. The program itself also runs normally outside the debugger.
+"""
+import gdb
+
+inferior = gdb.selected_inferior()
+arm = inferior.architecture().name() == "aarch64"
+saved = "x19" if arm else "rbx"
+worker = "x21" if arm else "r13"
+
+
+def reg(name):
+    return int(gdb.parse_and_eval("$" + name))
+
+
+def setreg(name, value):
+    gdb.execute(f"set ${name} = {value:#x}")
+
+
+def addr(symbol):
+    return int(gdb.parse_and_eval(f"(unsigned long)&'{symbol}'"))
+
+
+def get(at):
+    return int.from_bytes(inferior.read_memory(at, 8), "little")
+
+
+def put(at, value):
+    inferior.write_memory(at, value.to_bytes(8, "little"))
+
+
+def check(ok, reason):
+    if not ok:
+        raise gdb.GdbError(reason)
+
+
+heap, table = addr("rt_heapstate"), addr("rt_allm")
+request, left, generation = heap + 200, heap + 208, heap + 216
+# The first five Ms are the collector, an idle M, a system call with
+# and without its P, and a new M that has not started yet.
+states = [table + i * 128 + 120 for i in range(5)]
+gc = table + 8 * 128
+put(heap + 184, table)
+put(heap + 232, gc)
+put(heap + 504, 8)
+put(heap + 344, len(states))
+put(gc + 32, table)
+put(gc + 184, 1)  # runtime stack, raw futex
+setreg("x28" if arm else "r14", gc)
+stack = reg("sp") & ~15
+end, work = addr("rt_ioinit"), addr("rt_gcwork")
+points = [gdb.Breakpoint(f"*{p:#x}", internal=True) for p in (end, work)]
+
+
+def enter(symbol):
+    setreg("sp", stack if arm else stack - 8)
+    if arm:
+        setreg("x30", end)
+    else:
+        put(stack - 8, end)
+    setreg("x0" if arm else "rdi", heap)
+    setreg("pc", addr(symbol))
+
+
+def resume(until):
+    gdb.execute("continue", to_string=True)
+    check(reg("pc") == until, f"expected stop at {until:#x}")
+
+
+def next_stop(number):
+    # The other M has yet to reach its safe point.
+    put(request, 0)
+    put(states[1], 0)
+    put(generation, number)
+    put(left, 2)
+    put(request, 1)
+
+
+def counted(number):
+    resume(work)
+    if reg(saved) != number:
+        # A stale snapshot makes the real FUTEX_WAIT return EAGAIN.
+        resume(work)
+    print(f"generation {number}: saved={reg(saved)} left={get(left)} state={get(states[1])}")
+    check(reg(saved) == number and get(left) == 1 and get(states[1]) == 4,
+          "one worker must leave exactly one other worker outstanding")
+
+
+setreg(worker, table + 128)
+next_stop(69)
+enter("rt_gcstopm")
+counted(69)  # uninterrupted control
+next_stop(70)
+counted(70)  # the worker is still at its first wait when the next stop starts
+put(request, 0)
+put(states[1], 0)
+put(generation, 71)
+put(left, 0)
+resume(end)
+
+# A released M can still have seen the previous request in its outer
+# polling loop. Stop just after the generation load, or at the return
+# if the worker has already seen that the request has been withdrawn.
+# Use a breakpoint since gdb may step over an entire atomic sequence.
+code = inferior.architecture().disassemble(addr("rt_gcstopm"), addr("rt_gcidle"))
+opcode, dest = ("ldar", "w19,") if arm else ("mov", "%ebx")
+load = next((i for i in code if i["asm"].startswith(opcode) and dest in i["asm"]), None)
+check(load is not None, "cannot locate the generation load in rt_gcstopm")
+after = load["addr"] + load["length"]
+sample = gdb.Breakpoint(f"*{after:#x}", internal=True)
+setreg(saved, 0)
+enter("rt_gcstopm")
+gdb.execute("continue", to_string=True)
+sample.delete()
+check(reg("pc") == end or (reg("pc") == after and reg(saved) == 71),
+      "worker neither sampled the generation nor returned")
+next_stop(72)
+if reg("pc") == end:
+    enter("rt_gcstopm")
+counted(72)
+
+# Release while there is no successor. A stale mark must never survive.
+put(request, 0)
+put(states[1], 0)
+put(left, 0)
+put(generation, 73)
+resume(end)
+check(get(states[1]) == 0 and get(left) == 0, "stale stop on return")
+
+# Exercise the other half of the protocol in the linked pasheap unit.
+for at, value in zip(states, [0, 1, 2, 8, 1]):
+    put(at, value)
+enter("p_f.7_pasheap12_stoptheworld")
+resume(end)
+check([get(a) for a in states] == [0, 5, 6, 9, 5] and get(left) == 0 and get(request) == 1,
+      "idle, syscall, retaken or newly allocated M missed")
+# Replay the last acknowledgement with the new M already running.
+# Its self-stop must reach zero, taking the wake path.
+put(states[4], 0)
+put(left, 1)
+setreg(worker, table + 4 * 128)
+enter("rt_gcstopm")
+resume(work)
+check(get(states[4]) == 4 and get(left) == 0, "last worker failed to stop")
+enter("p_f.7_pasheap12_checkstopped")
+resume(end)
+enter("p_f.7_pasheap13_starttheworld")
+for step in range(1000):
+    if get(states[4]) == 0:
+        break
+    gdb.execute("stepi", to_string=True)
+    check(get(states[1]) == 5 or get(request) == 0, "released an M under an old stop request")
+    check(get(generation) == 73, "advanced generation before releasing all workers")
+else:
+    raise gdb.GdbError("release did not finish")
+resume(end)
+check([get(a) for a in states] == [0, 1, 2, 8, 0] and get(generation) == 74 and get(request) == 0,
+      "incorrect state after release")
+# Below the allocation ceiling a refill can join a requested collection.
+# An inspection must never initiate an extra collection and a running
+# mark without a stop should allow the program to continue allocating.
+put(heap + 256, (1 << 64) - 1)  # automatic collections off
+for owner, waiting, expected in ((2, 1, 0), (1, 0, 0), (1, 1, 1)):
+    put(heap + 224, owner)
+    put(request, waiting)
+    enter("p_f.7_pasheap5_gcdue")
+    resume(end)
+    check(reg("x0" if arm else "rax") == expected,
+          f"unexpected refill decision for owner={owner} request={waiting}")
+# A stopped stack can refer to adjacent slots on opposite sides of a
+# full mark word. Only the middle 64 slots have already been marked.
+# Exercise interior pointers, a partial word and a page outside the
+# snapshot. The range reader must visit both unmarked neighbours.
+put(request, 0)
+put(heap + 224, 0)
+base = 0x40000000
+page = base + 8192
+leaf, span, masks = table + 2048, table + 2112, table + 2304
+words, marker = table + 2368, table + 2496
+put(addr("v_pasheap.mbase"), base)
+put(addr("v_pasheap.mend"), page + 8192)
+put(addr("v_pasheap.snapshotactive"), 1)
+put(addr("v_pasheap.spanindex"), leaf)
+put(leaf, 0)
+put(leaf + 8, span)
+# A single page of 32-byte pointer-free records, all allocated.
+for offset, value in ((0, page), (8, page + 8192), (16, 1), (24, 32),
+                      (32, 256), (40, 1), (48, 256), (104, masks),
+                      (112, 1), (128, 4), (136, 1 << 27)):
+    put(span + offset, value)
+full = (1 << 64) - 1
+for i, value in enumerate((0, full, 1 << 1, 0)):
+    put(masks + 8 * i, value)
+slots = [base, page - 1, page + 64 * 32, page + 127 * 32 + 31,
+         page + 128 * 32, page + 129 * 32, page + 65 * 32, page + 64 * 32 - 1]
+for i, value in enumerate(slots):
+    put(words + i * 8, value)
+mark = addr("p_f.7_pasheap6_markin")
+visit = gdb.Breakpoint(f"*{mark:#x}", internal=True)
+enter("p_f.7_pasheap9_scanrange")
+for i, name in enumerate(("x0", "x1", "x2") if arm else ("rdi", "rsi", "rdx")):
+    setreg(name, (marker, words, words + 8 * len(slots))[i])
+seen = []
+while True:
+    gdb.execute("continue", to_string=True)
+    if reg("pc") == end:
+        break
+    check(reg("pc") == mark, "unexpected stop in the range scanner")
+    seen.append(reg("x1" if arm else "rsi"))
+visit.delete()
+check([get(masks + 8 * i) for i in range(4)] == [1 << 63, full, 3, 0],
+      "lost a neighbour of an already marked range")
+check(seen == [slots[4], slots[5], slots[7]], f"unexpected slow mark visits {seen}")
+print("ok collector generations")
