@@ -39,6 +39,237 @@ begin
   if (bytes[Level] <> Level) or (PByte(P)^ <> 77) then Halt(20);
 end;
 
+{ The two addresses map the same bytes. Even when the compiler
+  keeps the pointers in registers, every load must see the store.
+  The vector starts eight bytes past the page boundary. }
+procedure Aliases(A, B: PInteger);
+type PBlock = ^V256;
+var i, total: Integer; v: V256; q: PBlock;
+begin
+  total := 0;
+  for i := 1 to 1024 do
+  begin
+    AtomicStore(A[0], i);
+    Inc(total, AtomicLoad(B[0]));
+    AtomicStore(A[1], i);
+    Inc(total, AtomicLoad(B[1]));
+  end;
+  if total <> 1024 * 1025 then Halt(34);
+  AtomicStore(A[2], High(Integer));
+  if AtomicAdd(A + 2, 1) <> Low(Integer) then Halt(35);
+  if AtomicCas(A + 2, High(Integer), 0) then Halt(36);
+  if not AtomicCas(A + 2, Low(Integer), -1) then Halt(37);
+  A[3] := 12;
+  q := PBlock(B);
+  v := VSplat64(3);
+  v := VAdd64(v, q[0]);
+  if VSum64(v) <> 2071 then Halt(38);
+end;
+
+{ Splat from a mapped word, a parameter and a computed value.
+  Both widths must work when the high half is nonzero. }
+function Broadcast(P: PInteger; Value: Integer): Integer;
+var a, b: V256; c: V128; i, total: Integer;
+begin
+  total := 0;
+  a := VSplat64(P[2]);
+  c := VSplat64(Value);
+  for i := 1 to 5 do
+  begin
+    { Cache hints with pure addresses must preserve the live sums. }
+    Prefetch(P);
+    PrefetchWrite(P + 1);
+    PrefetchNTA(P + (i and 3));
+    b := VSplat64(Value + i);
+    Inc(total, VSum64(VAdd64(a, b)));
+  end;
+  Result := total + VSum64(c);
+end;
+
+{ A hidden vector local must be initialized on each invocation,
+  including the path on which there is no explicit assignment. }
+procedure ResetLanes(Value: Integer; var Sum: Integer); inline;
+var a: V128; b: V256;
+begin
+  if (Value and 1) <> 0 then
+  begin
+    a := VSplat64(Value);
+    b := VSplat64(Value + 1);
+  end;
+  Sum := VSum64(a) + VSum64(b);
+end;
+
+procedure CheckLanes;
+var i, total: Integer;
+begin
+  for i := 1 to 256 do
+  begin
+    ResetLanes(i, total);
+    if (i and 1) = 0 then
+    begin
+      if total <> 0 then Halt(49);
+    end
+    else if total <> i * 6 + 4 then Halt(50);
+  end;
+end;
+
+{ The block writes first, but the nested routine also reads the
+  vector. Its home must be current when the block finishes. }
+procedure CapturedLanes;
+var v: V256; stamp, total, i: Integer;
+  function ReadBack: Integer;
+  begin
+    Result := VSum64(v);
+  end;
+begin
+  total := 0;
+  for i := 1 to 32 do
+  begin
+    stamp := Nanotime;
+    if stamp > 0 then
+    begin
+      v := VSplat64(i);
+      Inc(total, VSum64(v));
+    end;
+    if ReadBack <> 4 * i then Halt(64);
+  end;
+  if total <> 4 * 528 then Halt(65);
+end;
+
+{ Grow can move the stack and runs the collector. Keep both
+  vector widths alive across a call and a timestamp assignment. }
+procedure LiveLanes(P: Pointer);
+var a: V128; b: V256; i, j, stamp: Integer;
+begin
+  a := VSplat64($100000001);
+  b := VSplat64(9);
+  for i := 1 to 4 do
+  begin
+    Grow(P, 64);
+    stamp := Nanotime;
+    for j := 1 to 32 do
+    begin
+      a := VAdd64(a, VSplat64(i));
+      b := VAdd64(b, VSplat64(j));
+    end;
+    if stamp <= 0 then Halt(51);
+  end;
+  if (VSum64(a) <> 2 * ($100000001 + 320)) or
+     (VSum64(b) <> 4 * (9 + 4 * 528)) then Halt(52);
+end;
+
+{ A concurrent store is allowed between release and acquire.
+  check_service_units also verifies that the load survives. }
+function Recheck(P: PInteger): Integer;
+var i, total, seen: Integer;
+begin
+  total := 0;
+  for i := 1 to 10 do
+  begin
+    AtomicStore(P[0], i);
+    seen := AtomicLoad(P[0]);
+    Inc(total, seen);
+    Inc(total, AtomicLoad(P[0]));
+    if i = AtomicLoad(P[0]) then Inc(total);
+  end;
+  Result := total;
+end;
+
+{ The result of XADD is already the previous word. Exercise a
+  wrapping step, a negative delta, and a different subtrahend. }
+function Prior(P: PInteger; N: Integer): Integer;
+var i, total: Integer;
+begin
+  total := 0;
+  for i := 1 to N do Inc(total, AtomicAdd(P, 1) - 1);
+  Result := total;
+end;
+
+procedure Steps(P: PInteger);
+var i, old, total: Integer;
+begin
+  AtomicStore(P[0], 0);
+  total := 0;
+  for i := 1 to 256 do
+  begin
+    Inc(total, AtomicAdd(P, 2));
+    AtomicAdd(P, -1);
+    old := AtomicLoad(P[0]);
+    if AtomicCas(P, old, old + 1) then
+    begin
+      if AtomicCas(P, old, old + 1) then Halt(39);
+    end
+    else Halt(40);
+    if not AtomicCas(P, old, old + 1) then Pause else Halt(41);
+  end;
+  if (total <> 256 * 257) or (P^ <> 512) then Halt(42);
+  old := High(Integer);
+  AtomicStore(P[0], old);
+  if not AtomicCas(P, old, old + 1) then Halt(43);
+  if AtomicLoad(P[0]) <> Low(Integer) then Halt(44);
+  AtomicAdd(P, 0);
+  if AtomicAdd(P, -2147483648) <> High(Integer) - 2147483647 then Halt(45);
+  AtomicStore(P[0], High(Integer));
+  if (Prior(P, 2) <> -1) or (P^ <> Low(Integer) + 1) then Halt(60);
+  if AtomicAdd(P, -2) - (-2) <> Low(Integer) + 1 then Halt(61);
+  if AtomicAdd(P, 2) - 1 <> Low(Integer) then Halt(62);
+  if P^ <> Low(Integer) + 1 then Halt(63);
+end;
+
+{ Walk the same range in both directions. The end pointer is
+  compared only, never dereferenced. }
+function Walk(A, B: PInteger): Integer;
+var q, stop: PInteger; i, total: Integer;
+begin
+  q := A;
+  stop := A + 64;
+  i := 0;
+  repeat
+    Inc(i);
+    AtomicStore(q[0], i);
+    q := q + 1;
+  until q = stop;
+  q := B + 64;
+  total := 0;
+  repeat
+    q := q - 1;
+    Inc(total, AtomicLoad(q[0]));
+  until q = B;
+  Result := total;
+end;
+
+procedure Words;
+var a, b: PInteger; empty: TShmView;
+begin
+  empty := Default(TShmView);
+  if (ShmWords64(empty, 0, 1) <> nil) or
+     (ShmWords64(mapping, -8, 1) <> nil) or
+     (ShmWords64(mapping, 1, 1) <> nil) or
+     (ShmWords64(mapping, 0, 0) <> nil) or
+     (ShmWords64(mapping, 0, -1) <> nil) or
+     (ShmWords64(mapping, 0, High(Integer)) <> nil) or
+     (ShmWords64(mapping, High(Integer)-7, 1) <> nil) or
+     (ShmWords64(mapping, 4096, 1) <> nil) or
+     (ShmWords64(mapping, 8, 512) <> nil) then Halt(29);
+  a := ShmWords64(mapping, 8, 511);
+  b := ShmWords64(other, 4088, 1);
+  if (a = nil) or (b = nil) then Halt(30);
+  Aliases(a, ShmWords64(other, 8, 4));
+  { a[2] is still -1 from Aliases. }
+  if Broadcast(a, $100000001) <> 22 * $100000001 + 40 then Halt(48);
+  CheckLanes;
+  CapturedLanes;
+  Steps(a);
+  if Recheck(a) <> 120 then Halt(46);
+  if Walk(a, ShmWords64(other, 8, 64)) <> 2080 then Halt(47);
+  AtomicStore(a[510], 77);
+  Grow(b, 64);
+  LiveLanes(b);
+  if AtomicLoad(b^) <> 77 then Halt(31);
+  if not AtomicCas(a + 510, 77, 9) then Halt(32);
+  if (AtomicAdd(a + 510, 3) <> 12) or (ShmLoad64(b) <> 12) then Halt(33);
+end;
+
 procedure Exercise;
 var i: Integer; spare: TShmView; p: Pointer; failed: Boolean;
 begin
@@ -46,6 +277,7 @@ begin
   if ShmOpen(name, 4097, True, spare) <> -22 then Halt(3);
   if ShmOpen(name, 4096, True, other) <> 0 then Halt(4);
   try
+    Words;
     p := PByte(mapping.Data) + 11;
     PByte(p)^ := 77;
     Grow(PByte(other.Data) + 11, 64);
@@ -70,6 +302,10 @@ begin
       on E: EArgumentException do failed := True;
     end;
     if not failed then Halt(14);
+    { Initialize the entire pair before publishing the first even
+      version to readers. Words also exercised byte eight. }
+    StoreLE32(PByte(mapping.Data)+1, 0);
+    StoreLE32(PByte(mapping.Data)+5, 0);
     workers.Add(4);
     for i := 1 to 4 do pas Reader;
     while AtomicLoad(readers) < 4 do Yield;

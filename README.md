@@ -88,6 +88,9 @@ and column.
   maps files under `/dev/shm` for readers and writers. Use byte offsets
   and length-prefixed strings for existing binary formats. The unit
   also provides atomic operations on aligned 32-bit and 64-bit words.
+  `ShmWords64` checks a range once before repeated access.
+  The [shared memory benchmark](scripts/bench/shm/README.md) checks
+  snapshots, counters and round trips between independent processes.
 - **Public-key cryptography.** `pasnist` supports P-256/P-384 ECDH,
   ECDSA verification and deterministic RFC 6979 signing. Fixed-width
   raw signature components support ES256/ES384, and private scalars
@@ -180,6 +183,8 @@ incurred fewer minor page faults in the stack tests. See the
 the [new dispatch results](https://github.com/garacil/paslang/wiki/Parallel-dispatch) and the [previous 82 of 96 results](https://github.com/garacil/paslang/blob/64a3fa657b8f0bb066667dd985b0cb5b9f7aa5e1/README.md#benchmarks).
 
 [Terminal session timings and peak memory](https://github.com/garacil/paslang/wiki/Terminal-sessions)
+
+[Shared memory timings and round-trip latency](#shared-memory-on-the-ryzen-9-5950x)
 
 [Plain HTTP timings and peak memory](https://github.com/garacil/paslang/wiki/Plain-HTTP)
 
@@ -630,6 +635,112 @@ The single-interval XOR measurements include the cost of the timer.
 | XOR through 2 billion, global counter, including timer, ms | **0.000630** | 1,185.305 | 74.150 |
 | XOR over 20,000 varying intervals, ms | **0.0509** | 291.609 | 36.849 |
 | 100,000 array sums, 205,551,227 integers, ms | **8.003** | 122.764 | 8.808 |
+
+### Shared memory on the Ryzen 9 5950X
+
+On 24 December 2026 we ran 36 rounds in balanced language order on
+a Ryzen 9 5950X with Linux 7.3.8, Go 1.27.5 and Rust 1.100.1.
+Paslang had the lowest median time per operation in **44 of 44** cases.
+Of the 15 round-trip latency percentiles, paslang won **11** outright
+and tied for first in **4**.
+These 4,752 measurements are separate from the earlier 96 comparisons.
+Times are in nanoseconds. **Bold** marks the lowest unrounded median.
+
+In a round trip, one process writes the record and the other sums it
+and acknowledges it before the writer can reuse the space. The table
+includes loop overhead and storing the timing sample. The individual
+percentiles below exclude that overhead.
+
+| Operation | Bytes | Processes | Paslang | Go | Rust |
+|---|---:|---:|---:|---:|---:|
+| Round trip | 8 | 2 | **129.06** | 222.87 | 142.97 |
+| Round trip | 64 | 2 | **131.22** | 195.41 | 142.23 |
+| Round trip | 256 | 2 | **167.21** | 236.88 | 182.72 |
+| Round trip | 4096 | 2 | **344.00** | 1,063.12 | 372.80 |
+| Round trip | 65536 | 2 | **3,196.79** | 9,139.18 | 3,271.81 |
+
+<details>
+<summary>All 44 median times per operation</summary>
+
+For snapshots, W and R indicate the number of writers and readers.
+
+| Operation | Bytes | Processes | Paslang | Go | Rust |
+|---|---:|---:|---:|---:|---:|
+| Sequential read | 8 | 1 | **0.310** | 2.110 | 2.287 |
+| Sequential write | 8 | 1 | **0.388** | 2.187 | 2.507 |
+| Random read | 8 | 1 | **2.024** | 3.866 | 3.244 |
+| Random write | 8 | 1 | **1.583** | 2.515 | 2.562 |
+| Round trip | 8 | 2 | **129.06** | 222.87 | 142.97 |
+| Snapshot (1 W, 1 R) | 8 | 2 | **1.503** | 6.809 | 3.237 |
+| Snapshot (1 W, 32 R) | 8 | 33 | **1.258** | 3.057 | 2.691 |
+| Snapshot (8 W, 24 R) | 8 | 32 | **0.504** | 1.147 | 1.001 |
+| Sequential read | 64 | 1 | **0.962** | 6.539 | 4.855 |
+| Sequential write | 64 | 1 | **1.769** | 5.048 | 3.406 |
+| Random read | 64 | 1 | **1.964** | 9.342 | 4.885 |
+| Random write | 64 | 1 | **2.453** | 5.337 | 3.481 |
+| Round trip | 64 | 2 | **131.22** | 195.41 | 142.23 |
+| Snapshot (1 W, 1 R) | 64 | 2 | **2.952** | 45.029 | 6.135 |
+| Snapshot (1 W, 32 R) | 64 | 33 | **0.582** | 24.830 | 6.164 |
+| Snapshot (8 W, 24 R) | 64 | 32 | **0.384** | 4.330 | 2.166 |
+| Sequential read | 256 | 1 | **3.801** | 22.650 | 6.107 |
+| Sequential write | 256 | 1 | **5.633** | 15.474 | 6.920 |
+| Random read | 256 | 1 | **6.183** | 29.196 | 7.202 |
+| Random write | 256 | 1 | **6.890** | 15.533 | 8.233 |
+| Round trip | 256 | 2 | **167.21** | 236.88 | 182.72 |
+| Snapshot (1 W, 1 R) | 256 | 2 | **6.874** | 91.339 | 15.565 |
+| Snapshot (1 W, 32 R) | 256 | 33 | **1.989** | 27.518 | 11.940 |
+| Snapshot (8 W, 24 R) | 256 | 32 | **6.665** | 10.508 | 9.226 |
+| Sequential read | 4096 | 1 | **61.12** | 330.13 | 63.21 |
+| Sequential write | 4096 | 1 | **88.59** | 211.85 | 97.82 |
+| Random read | 4096 | 1 | **66.36** | 335.16 | 75.41 |
+| Random write | 4096 | 1 | **96.55** | 222.20 | 110.63 |
+| Round trip | 4096 | 2 | **344.00** | 1,063.12 | 372.80 |
+| Snapshot (1 W, 1 R) | 4096 | 2 | **126.09** | 1,194.69 | 131.27 |
+| Snapshot (1 W, 32 R) | 4096 | 33 | **43.36** | 148.35 | 49.85 |
+| Snapshot (8 W, 24 R) | 4096 | 32 | **99.14** | 116.88 | 104.75 |
+| Sequential read | 65536 | 1 | **948.37** | 5,186.06 | 998.43 |
+| Sequential write | 65536 | 1 | **1,419.30** | 3,272.47 | 1,582.61 |
+| Random read | 65536 | 1 | **947.64** | 5,175.83 | 961.29 |
+| Random write | 65536 | 1 | **1,410.48** | 3,283.02 | 1,604.53 |
+| Round trip | 65536 | 2 | **3,196.79** | 9,139.18 | 3,271.81 |
+| Snapshot (1 W, 1 R) | 65536 | 2 | **1,463.32** | 11,650.85 | 1,837.64 |
+| Snapshot (1 W, 32 R) | 65536 | 33 | **583.94** | 1,590.84 | 626.43 |
+| Snapshot (8 W, 24 R) | 65536 | 32 | **1,400.19** | 1,788.19 | 1,432.88 |
+| Atomic addition | 8 | 1 | **2.241** | 2.333 | 2.261 |
+| Atomic addition | 8 | 8 | **4.479** | 12.470 | 12.756 |
+| Compare and swap | 8 | 1 | **2.681** | 2.740 | 2.719 |
+| Compare and swap | 8 | 8 | **3.613** | 47.293 | 59.309 |
+
+</details>
+
+<details>
+<summary>Round-trip latency at p50, p99 and p99.9</summary>
+
+Each entry is the median of 36 within-run percentiles. The p99.9
+for a 65,536-byte record uses 4,096 exchanges per run, so a few
+interruptions can move it appreciably.
+
+| Operation | Bytes | Processes | Paslang | Go | Rust |
+|---|---:|---:|---:|---:|---:|
+| p50 | 8 | 2 | **100.00** | 170.00 | **100.00** |
+| p99 | 8 | 2 | **110.00** | 180.00 | 150.00 |
+| p99.9 | 8 | 2 | **225.00** | 635.00 | 270.00 |
+| p50 | 64 | 2 | **100.00** | 140.00 | **100.00** |
+| p99 | 64 | 2 | **101.00** | 140.00 | 120.00 |
+| p99.9 | 64 | 2 | **220.00** | 575.00 | 225.00 |
+| p50 | 256 | 2 | **120.00** | 180.00 | 140.00 |
+| p99 | 256 | 2 | **180.00** | **180.00** | 190.00 |
+| p99.9 | 256 | 2 | **235.00** | 860.00 | **235.00** |
+| p50 | 4096 | 2 | **310.00** | 980.00 | 330.00 |
+| p99 | 4096 | 2 | **360.00** | 1,041.00 | 380.00 |
+| p99.9 | 4096 | 2 | **390.00** | 7,305.50 | 510.00 |
+| p50 | 65536 | 2 | **3,130.00** | 8,880.00 | 3,180.00 |
+| p99 | 65536 | 2 | **3,320.00** | 14,875.00 | 3,515.00 |
+| p99.9 | 65536 | 2 | **8,026.00** | 24,815.50 | 8,850.00 |
+
+</details>
+
+[All timings, latency percentiles and samples](https://github.com/garacil/paslang/wiki/Shared-memory) · [Reproduction](scripts/bench/shm/README.md)
 
 ### Reproducing the benchmarks
 

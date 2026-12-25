@@ -71,6 +71,9 @@ for each machine (its license is in `LICENSE-GO`);
 | `TrailingZeros`, `LeadingZeros` | the zeros below the lowest 1 and above the highest, the width for 0 | amd64 BMI1 `tzcnt` (`bmi1`) and `lzcnt` (`lzcnt`), which count a zero's width themselves (P261): `tzcnt` 2 ops of latency 2 against `bsf`'s 6 of latency 3 on Zen to Zen 3, the same as `bsf` on Zen 5 and Skylake; `lzcnt` 1 of latency 1 against `bsr`'s 6 of latency 4 (AMD's latency tables, Intel 336289-001); arm64 `rbit` and `clz`, part of the base | `bsf` over a sentinel bit, `bsr` with a `cmov` for 0 | `testdata/bitwords`, `testdata/cputune` (the `.s` of each processor) | `pasemit`, `EmitBitUn` |
 | `VFmaF32`, `VFmaF64` | `a*b+c` in 128 or 256 bits | amd64 `fma` (`zen1`, `v3`) selects packed VFMADD231 or VFMADD213. AVX2 controls width independently. With both features, call-free V256 reductions whose variables fit in registers can process eight steps per branch, keeping the original order of operations. Arm64 uses NEON FMLA, including a scalar lane shared by both halves. | amd64 without FMA rounds twice as VMul then VAdd. Arm64 always fuses. | `check_vfma.py` compares with libm fmaf/fma and separate rounded operations. The 4 × 16 and 3 × 32 tiles check indirect stores and register use. | `pasemit`, `VecTreeX`, `VecTreeA`, `VecFmaLaneA`, `VecChoose`, `VectorLeaf` |
 | `VSumF32` | Add opposite halves first for V256, then adjacent pairs, then the two pair sums in Single | AVX2 extracts the upper half, then VADDPS, VMOVSHDUP, VPSHUFD and VADDSS. Arm64 uses FADD and FADDP. | SSE2 ADDPS, PSHUFD and ADDSS. Arm64 baseline NEON. | `testdata/vfma` and the order-sensitive scalar model in `scripts/check_vfma.py` | `pasemit`, `VecReduceX`, `VecSumPairsX`, `VecSinkA` |
+| `Prefetch`, `PrefetchWrite`, `PrefetchNTA` | Request a cache line without ordering accesses. Keep promoted values live when the address is safe to compute inline. Fold a constant byte offset into the hint when it fits. | AMD64 PREFETCHT0, PREFETCHW and PREFETCHNTA. Arm64 PRFM PLDL1KEEP, PSTL1KEEP and PLDL1STRM. | The processor may ignore the hint. Addresses requiring calls still use the ordinary call path. | `testdata/shmviews` and `scripts/check_service_units.py` | `pasemit`, `PromoStmtOK` and `PrefetchOperand` |
+| `VSplat64` | Broadcast a word to two or four lanes | AMD64 AVX2 uses VPBROADCASTQ directly from an address or VMOVQ from the computed register followed by VPBROADCASTQ. | Two SSE2 halves for V256 on amd64 base and NEON on arm64. | `testdata/vectors` and `testdata/shmviews` check mapped data, parameters and arithmetic. | `pasemit`, `VecTreeX` and `VecScalarMem` |
+| `VAdd64` and `VSum64` | Add or reduce 64-bit lanes modulo 2 to the power 64 | AVX2 on amd64 folds an unaligned direct memory operand into VPADDQ. For a sum, combine halves and shuffle the high lane down before one scalar transfer. | SSE2 loads unaligned operands separately and uses PADDQ and PSHUFD. Arm64 uses NEON. | `testdata/vecmore` and `testdata/shmviews` compare with integer sums, including a vector at byte offset eight. | `pasemit`, `VecTreeX` and `VecReduceX` |
 | `V256` words | 32-byte vectors | AVX2 (`avx2`); `VShuffle8` SSSE3 (`ssse3`) | two SSE2 halves | `testdata/vectors`, `vecmore`, `vecpool` | `pasemit`, `EmitVecStmt` |
 | Sets of 32 bytes | `+ - *` of two sets of up to 256 elements, `=`, `<>`, and `<=` and `>=` as subset tests; a set made one of another range | amd64 AVX2 (`avx2`): one `vpor`, `vpand`, `vpandn`, and `vptest` whose CF says the subset; SSE4.1 (`sse41`) `ptest` for the subset; arm64 NEON, part of the base (`orr`, `and`, `bic`, `eor` on two q registers) | two SSE2 halves, `pcmpeqb` and `pmovmskb` for the tests | `testdata/set256` against Free Pascal 3.2.2, native, `-cpu v2` and `-cpu base`, arm64 `max` and `base` | `pasemit`, `EmitSetBin`, `EmitSetConv` |
 | Set walk and words | `for x in s`, the next element; `x - y` and the subset of sets of one word | BMI1 (`bmi1`): `tzcnt` and `blsr`, `andn` (whose ZF is the subset test); arm64 `rbit` and `clz`, part of the base | `bsf`, and `lea` and `and`; `not` and `and` | `testdata/set256`, as above | `pasemit`, `EmitSetFor`, `EmitSetBin` |
@@ -247,7 +250,7 @@ mapping, all short paths, split checksums and allocation counts.
 [Block measurements](../scripts/bench/hashrange/README.md) compare
 direct reads and copies.
 
-## Aligned 32-bit atomic operations
+## Aligned 32-bit and 64-bit atomic operations
 
 `src/lib/passhm.paslang` implements `ShmFetchAdd32` and `ShmCas32`
 on naturally aligned addresses. Addition returns the old word. CAS
@@ -257,6 +260,38 @@ uses an `ldaxr` and `stlxr` retry loop. The comparison path clears
 the reservation with `clrex`. With CPU_ATOMICS (for example
 `-cpu v8.2`), arm64 selects `ldaddal` and `casal` at compile time.
 The 64-bit wrappers reuse the runtime atomic primitives.
+`ShmWords64` validates a borrowed range for direct typed access.
+In optimized routines that allow asynchronous preemption,
+`TEmitter.WordAtomic` emits `lock xaddq` or `lock cmpxchgq` on amd64
+and `ldaddal` or `casal` on arm64 with LSE. Other calls keep the
+runtime entries, including the exclusive loop on base arm64.
+`AtomicSlotX` emits one memory access for an aligned word at a
+constant index through a local integer pointer on amd64. It keeps
+the original acquire or release ordering and the checked path under
+`-checkptr`. Store forwarding stops at these accesses. An aligned
+acquire can use the single memory source of a register addition or
+equality comparison. Go uses an exchange for its sequentially
+consistent store. The release defined by paslang needs only a move
+on amd64. For a constant step, `AtomicStepX`
+uses a locked add when the new value is unused. For
+`AtomicAdd(P, d) - d` with matching signed 32-bit constants,
+`AtomicPreviousX` keeps the old value supplied by XADD. Adding
+the delta and subtracting it again would cancel at 64 bits, even
+across a wrap. Other uses still get the updated value.
+`AtomicBranchX` can branch directly on the result of a locked compare-and-swap
+when the desired word adds a constant to the expected local word.
+The spin hint is `pause` on amd64 and `yield` on arm64.
+
+Within a call-free block between clock calls, the vector allocator
+can retain a private broadcast in registers. It checks for a first
+write, references elsewhere, captured or shared storage and escaped
+addresses. The SHM service tests check both the inlined fill and
+the named vector in the short sender for stack traffic.
+
+For register-held pointers, `WordAssign` applies a scaled constant
+step with LEA on amd64 or `AddImmArm` on arm64. `OrdJcc` compares
+end pointers directly in registers. `check-pointer-walks` exercises
+both compiler targets with and without pointer checking.
 
 `testdata/shmviews.paslang` checks the previous value, wraparound,
 success and failure of replacement, neighboring words, alignment and

@@ -2142,9 +2142,10 @@ bits, 44.
 
 The atomic words take an integer variable of any width (`Byte` to
 `Integer`) and work at its width; the loads and stores in an order take
-any pointer and give a `Word`, a `UInt32` or an `Integer`. A fence, a
-prefetch and any word called for its effect end a run of the register
-pool, as a call does. `safe` code refuses a load or a store at a
+any pointer and give a `Word`, a `UInt32` or an `Integer`. A fence
+ends a run of the register pool. A prefetch with a simple pointer or
+a call-free offset can keep both scalar and vector values in registers.
+A prefetch is a cache hint. It provides no synchronization. `safe` code refuses a load or a store at a
 pointer, which sees memory as another type.
 
 `examples/atomics.paslang`:
@@ -3543,7 +3544,10 @@ never goes into itself. Small means the body counts `-inline n`
 statements and expression nodes or fewer, 40 unless the flag says
 otherwise; `inline` after the head puts the routine in whatever its
 size, and `-inline 0` is the size level, where every routine exists
-once and is called from everywhere. The places taken are a call
+once and is called from everywhere. An explicit `inline` also allows
+local `V128` and `V256` variables. Each starts at zero on every call
+unless the body writes it before any read. The usual parameter and
+result restrictions still apply. The places taken are a call
 statement, an assignment whose right side is the call, and a call
 evaluated first in an `if`, a `case`, an assignment's value or place,
 the arguments of a call or of `Write`, and the condition of a `while`
@@ -9818,6 +9822,23 @@ Both require space for the whole field, including the length byte.
 They return False for a capacity outside 0 through 255 or a length
 larger than the capacity. The writer preserves unused trailing bytes.
 Initialize them explicitly when the format requires zero padding.
+
+For repeated access to an array of 64-bit words, call
+`ShmWords64(mapping, offset, count)` once. The offset is in bytes and
+the count is in words. The result is a borrowed `PInteger` to the first
+word. It is nil for an empty view, negative offset, empty or oversized
+range, or misaligned address. The check covers the entire range without
+multiplying an unchecked count. Use only a live, unmodified view. The
+pointer does not keep the mapping open or change its protection.
+
+For example, after checking that `p := ShmWords64(mapping, 8, 4)`
+succeeded, use `AtomicStore(p[2], value)` in a writer and
+`AtomicLoad(p[2])` in a reader. Only indices 0 through 3 are valid.
+Each process obtains its own pointer. The caller must enforce the
+index range and use a writable view for updates. `AtomicAdd(p + 2, 1)`
+returns the new value. The raw-address fetch-add below returns the
+previous value. These operations synchronize individual words. A
+multiword snapshot needs a separate publication protocol.
 
 For an aligned word at a raw address, `ShmLoad32` and `ShmStore32`
 use acquire and release ordering. `ShmFetchAdd32(p, delta)` returns

@@ -250,6 +250,7 @@ end;
 
 type
   TRotPart = (rpPlain, rpPrime, rpStream, rpDrain);
+  TAtomicResult = (arUnused, arPrevious, arUpdated);
   TSym = record
     Name: string;
     Off: LongInt;
@@ -865,7 +866,15 @@ type
     function FunnelPoolOK(E: PExpr): Boolean;
     procedure FunnelLoad(E: PExpr; D: LongInt; const R: string);
     function OrdAssign0(S: PStmt): Boolean;
+    function PrefetchOperand(E: PExpr): string;
     function EmitInlineStmt(S: PStmt): Boolean;
+    function AtomicBaseX(E: PExpr; out Base: TSym): Boolean;
+    function AtomicUseX(E: PExpr; const Op, Reg: string): Boolean;
+    function AtomicBranchX(E: PExpr; const Target: string; WhenTrue: Boolean): Boolean;
+    function AtomicPreviousX(E: PExpr; Generate: Boolean): Boolean;
+    function AtomicStepX(const Args: TExprArray; Generate: Boolean; Want: TAtomicResult): Boolean;
+    procedure FetchAddX(const Base, Delta: string; Want: TAtomicResult);
+    function AtomicSlotX(Addr, Value: PExpr; Generate: Boolean; const Op, Reg: string): Boolean;
     function EmitAtomicFn(E: PExpr): Boolean;
     function EmitCpuFn(E: PExpr): Boolean;
     procedure RotX86K(Kind, N: LongInt; Cn: Int64; const Opnd: string);
@@ -1008,6 +1017,7 @@ type
     procedure LoadVar(const N: string);
     procedure StoreVar(const N: string);
     procedure EmitStmt(S: PStmt);
+    procedure EmitVectorBlock(S: PStmt);
     procedure EmitStmtNow(S: PStmt);
     procedure SelectBodies(S: PStmt; const BoxOff: array of LongInt);
     function DaBit(const N: string): Int64;
@@ -1531,6 +1541,7 @@ type
     procedure EmitProcAt(const Pr: TProc);
     procedure ExternalSlotArm(const Sym, Op, Reg: string);
     procedure ExternalImports(const Prog: TProgram);
+    procedure WordAtomic(Compare: Boolean);
     procedure CallEntry(const Name: string);
     procedure ExternalCheck(const Pr: TProc);
     procedure ExternalEnter(const Entry: string; Count: LongInt);
@@ -13560,6 +13571,7 @@ var
   rin: Boolean;
 begin
   Result := False;
+  if AtomicBranchX(E, Target, WhenTrue) then Exit(True);
   if (E <> nil) and (E^.Kind = ekInt) then
   begin
     { A constant condition, while True for one: a jump or nothing. }
@@ -13655,6 +13667,23 @@ begin
   if (E^.Bin <> boEq) and (E^.Bin <> boNe) and (E^.Bin <> boLt) and
     (E^.Bin <> boLe) and (E^.Bin <> boGt) and (E^.Bin <> boGe) then
     Exit;
+  if not FArm and ((E^.Bin = boEq) or (E^.Bin = boNe)) then
+  begin
+    { Equality is symmetric. The other input already lives in a register. }
+    a := E^.L;
+    b := E^.R;
+    if a^.Kind = ekVar then
+    begin
+      a := E^.R;
+      b := E^.L;
+    end;
+    if (a^.Kind = ekCall) and (b^.Typ = TyInteger) and WordVar(b, rs) and
+      (rs.Typ = TyInteger) and (rs.Reg <> '') and AtomicUseX(a, 'cmpq', rs.Reg) then
+    begin
+      Line('  ' + X86Jcc(CondCC(E^.Bin, WhenTrue)) + ' ' + Target);
+      Exit(True);
+    end;
+  end;
   { a set's comparison is EmitSetBin's (P126): <= is a subset }
   if (TKind(E^.L^.Typ) = tykSet) or (TKind(E^.R^.Typ) = tykSet) then
     Exit;
@@ -18280,6 +18309,10 @@ begin
     FCurDa := S^.Da;
   if FPromoOn and (Length(FIsles) > 0) and (IsleAt(S) >= 0) then
     EmitIsle(S, IsleAt(S))
+  else if FPromoOn and (Length(FIsles) > 0) and (FVecNeed > 0) and
+    (Length(FVPromo) = 0) and (S <> nil) and (S^.Kind = skBlock) and
+    (not FIsleTry) and (FSelBody <> nil) and PromoStmtOK(S, False) then
+    EmitVectorBlock(S)
   else
     EmitStmtNow(S);
   FCurDa := old;
@@ -26695,15 +26728,49 @@ begin
   if wide then Line('  vzeroupper');
 end;
 
+{ Go's amd64 and arm64 SSA emitters take the prefetch address
+  from its register. Also fold the byte offset computed by PtrScale
+  if the instruction can encode it. MemPtr adds a pointer conversion.
+  Preserve normal evaluation for checked arithmetic and calls. }
+function TEmitter.PrefetchOperand(E: PExpr): string;
+var
+  p, base: PExpr;
+  offset: Int64;
+  reg: string;
+begin
+  if not FCheckPtr and not FDebug then
+  begin
+    p := E;
+    if (p^.Kind = ekUn) and (p^.Un = uoConv) and
+      (TKind(p^.L^.Typ) = tykPointer) then p := p^.L;
+    if not ConstAddend(p, base, offset) then
+    begin
+      base := p;
+      offset := 0;
+    end;
+    reg := WordReg(base);
+    if (reg <> '') and (TKind(base^.Typ) = tykPointer) then
+    begin
+      if not FArm then Exit(IntToStr(offset) + '(%' + reg + ')');
+      { Arm ARM PRFM immediate scales the unsigned 12-bit field by 8. }
+      if (offset >= 0) and (offset <= 32760) and ((offset and 7) = 0) then
+        Exit('[' + reg + ', #' + IntToStr(offset) + ']');
+    end;
+  end;
+  EmitExpr(E);
+  if FArm then Result := '[x0]' else Result := '(%rax)';
+end;
+
 { The statements of P106 put in line (1.0.123): the fences (lfence,
   sfence, mfence; dmb ishld, ishst, ish), prefetches (prefetcht0,
   prefetchw; prfm pldl1keep, pstl1keep), a non-temporal store (movnti;
   a plain str on arm64, which has no single one) and a releasing store
   at the variable's width (mov, which x86 orders; stlrb, stlrh, stlr). A
-  statement call ends a run the pool keeps in registers, as any call. }
+  prefetch can keep its enclosing register region active. }
 function TEmitter.EmitInlineStmt(S: PStmt): Boolean;
 var
   sz: LongInt;
+  addr: string;
 begin
   Result := True;
   if (S^.Name = 'rt_lfence') or (S^.Name = 'rt_sfence') or (S^.Name = 'rt_mfence') then
@@ -26732,28 +26799,35 @@ begin
   end;
   if (S^.Name = 'rt_prefetch') or (S^.Name = 'rt_prefetchw') or (S^.Name = 'rt_prefetchnta') then
   begin
-    EmitExpr(S^.Args[0]);
+    addr := PrefetchOperand(S^.Args[0]);
     if FArm then
     begin
       if S^.Name = 'rt_prefetch' then
-        Line('  prfm pldl1keep, [x0]')
+        Line('  prfm pldl1keep, ' + addr)
       else if S^.Name = 'rt_prefetchnta' then
-        Line('  prfm pldl1strm, [x0]')
+        Line('  prfm pldl1strm, ' + addr)
       else
-        Line('  prfm pstl1keep, [x0]');
+        Line('  prfm pstl1keep, ' + addr);
     end
     else if S^.Name = 'rt_prefetch' then
-      Line('  prefetcht0 (%rax)')
+      Line('  prefetcht0 ' + addr)
     else if S^.Name = 'rt_prefetchnta' then
-      Line('  prefetchnta (%rax)')
+      Line('  prefetchnta ' + addr)
     else
-      Line('  prefetchw (%rax)');
+      Line('  prefetchw ' + addr);
+    Exit;
+  end;
+  if (S^.Name = 'rt_xadd') and AtomicStepX(S^.Args, True, arUnused) then Exit;
+  if (S^.Name = 'rt_pause') and FAsyncOK and not FDebug then
+  begin
+    if FArm then Line('  yield') else Line('  pause');
     Exit;
   end;
   if (S^.Name = 'rt_storent') or (S^.Name = 'rt_astore') then
   begin
     { Args: the address, the value, the variable's type }
     sz := TSize(LongInt(S^.Args[2]^.Num));
+    if (S^.Name = 'rt_astore') and AtomicSlotX(S^.Args[0], S^.Args[1], True, 'movq', 'rax') then Exit;
     EmitExpr(S^.Args[1]);
     if FArm then PshK('x0', 0) else PushK('rax', 0);
     EmitExpr(S^.Args[0]);
@@ -26780,6 +26854,7 @@ begin
         Line('  movnti %ecx, (%rax)')
       else
         StoreWidth('rcx', 'rax', sz);
+      FLastIns := '';
     end;
     Exit;
   end;
@@ -28132,6 +28207,7 @@ var
   lane: LongInt;
   c: Int64;
   Vex: Boolean;
+  scalar: TSym;
 begin
   Vex := (Mode = 1) or (Mode = 3);
   { In a compact AVX2 region only loads, broadcasts and FMA use
@@ -28209,7 +28285,40 @@ begin
         Exit;
       end;
     end;
-    VecIntX(E^.Args[0], 'rcx');
+    { Rust's slice fill broadcasts the computed word directly. Intel
+      SDM VPBROADCASTQ takes either an xmm register or one m64.
+      Retain staged operands and the checks on indirect reads. }
+    a := 'rcx';
+    if Vex and FVecDirect and (op = 'splat64') and (E^.Args[0]^.Typ = TyInteger) then
+    begin
+      h := VecScalarMem(E^.Args[0]);
+      a := '';
+      if WordVar(E^.Args[0], scalar) and (scalar.Typ = TyInteger) and
+        not scalar.Global and not scalar.InBox and not scalar.Boxed then
+      begin
+        a := scalar.Reg;
+        if a = '' then h := MemA(scalar);
+      end;
+      if h <> '' then
+      begin
+        Line('  vpbroadcastq ' + h + ', ' + o);
+        Exit;
+      end;
+      if a = '' then
+      begin
+        if PoolPlain(E^.Args[0]) and OrdSimple(E^.Args[0], 0) then
+        begin
+          EmitOrdTo(E^.Args[0], 0);
+          a := OrdPool(0);
+        end
+        else
+        begin
+          a := 'rax';
+          VecIntX(E^.Args[0], a);
+        end;
+      end;
+    end
+    else VecIntX(E^.Args[0], a);
     { the xmm register under o }
     if Copy(o, 1, 4) = '%ymm' then
       h := '%xmm' + Copy(o, 5, Length(o) - 4)
@@ -28217,7 +28326,7 @@ begin
       h := o;
     if Vex then
     begin
-      Line('  vmovq %rcx, ' + h);
+      Line('  vmovq %' + a + ', ' + h);
       if lane = 8 then
         Line('  vpbroadcastb ' + h + ', ' + o)
       else if lane = 16 then
@@ -28533,6 +28642,12 @@ begin
         a := VecR(R, Mode);
       end;
       b := VecPReg(E^.Args[1], Half, Mode);
+      { Intel SDM VPADDQ accepts a full unaligned m128 or m256.
+        Like rustc's u64 slice sum, fold the load into the add. Only
+        direct leaves use the current address. Other trees keep the
+        address saved in their first evaluation phase. }
+      if (b = '') and FVecDirect and (ins = 'vpaddq') and (Half = 0) then
+        b := VecIdxX(E^.Args[1], h1);
       if b = '' then
       begin
         VecTreeX(E^.Args[1], R + 1, Half, Mode);
@@ -28946,6 +29061,25 @@ begin
       Line('  addss %xmm3, %xmm2');
     end;
     Line('  ' + v + 'movd %xmm2, %eax');
+    Exit;
+  end;
+  if Op = 'sum64' then
+  begin
+    { Integer lanes wrap. Fold halves, then move the high qword
+      down with PSHUFD (selectors 2,3,2,3). One scalar transfer. }
+    if Vex then
+    begin
+      if Sz = 32 then Line('  vpaddq %xmm3, %xmm2, %xmm2');
+      Line('  vpshufd $238, %xmm2, %xmm3');
+      Line('  vpaddq %xmm3, %xmm2, %xmm2');
+    end
+    else
+    begin
+      if Sz = 32 then Line('  paddq %xmm3, %xmm2');
+      Line('  pshufd $238, %xmm2, %xmm3');
+      Line('  paddq %xmm3, %xmm2');
+    end;
+    Line('  ' + v + 'movq %xmm2, %rax');
     Exit;
   end;
   Line('  xorl %eax, %eax');
@@ -29813,6 +29947,53 @@ begin
     if FVPromo[I].R1 >= 0 then
       Line('  movdqu ' + r1 + ', ' + h1);
   end;
+end;
+
+{ The caller can contain calls even when the inlined loop has none.
+  As in Go's cmd/compile/internal/ssa/regalloc.go, a value that does
+  not live across a call needs no spill there. Use the existing vector
+  allocator inside a call-free block. Require a private, unshared
+  temporary whose entire lifetime is here and whose first use writes
+  it. The outer region already selected the instruction set. A slow
+  path inside the block still uses PromoSpill and PromoReload. }
+procedure TEmitter.EmitVectorBlock(S: PStmt);
+var
+  top, need: LongInt;
+  i: SizeInt;
+  dump, ok: Boolean;
+  names, written: TStrArray;
+  n: string;
+begin
+  top := FVecTop;
+  need := FVecNeed;
+  VecChoose(S^.Stmts, 0, High(S^.Stmts));
+  if Length(FVPromo) > 0 then
+  begin
+    dump := FSawDump;
+    written := FirstWrites(S^.Stmts, 0, High(S^.Stmts));
+    FSawDump := False;
+    CollectNames(FSelBody, names, S);
+    ok := not FSawDump;
+    FSawDump := dump;
+    for i := 0 to High(FVPromo) do
+    begin
+      n := NormName(FVPromo[i].Place.Name);
+      { VAdd already rejects a result, address-taken or indirect
+        variable. A named local can be private too. Exclude captured
+        storage and nested users as in PromoCand. }
+      if FVPromo[i].Place.Global or FVPromo[i].Place.Boxed or
+        FVPromo[i].Place.InBox or InNames(FNestNames, n) or
+        (not FAsyncOK and (Copy(n, 1, 4) <> 'inl.')) or
+        PlaceShared(FVPromo[i].Place, n) or InNames(names, n) or
+        not InNames(written, n) then ok := False;
+    end;
+    if not ok then FVPromo := nil;
+  end;
+  if Length(FVPromo) = 0 then FVecTop := top;
+  FVecNeed := need;
+  EmitStmtNow(S);
+  FVPromo := nil;
+  FVecTop := top;
 end;
 
 procedure TEmitter.VecLoadAll;
@@ -31994,12 +32175,171 @@ begin
   Line('  orq %r10, %r8');
 end;
 
+{ The shortcut must never bypass a conversion, indirection or
+  managed-pointer barrier. WordVar excludes outer and var parameters. }
+function TEmitter.AtomicBaseX(E: PExpr; out Base: TSym): Boolean;
+begin
+  Result := WordVar(E, Base) and (Base.Typ = E^.Typ) and
+    (TKind(Base.Typ) = tykPointer) and (FTypes[Base.Typ].Elem = TyInteger) and
+    not Base.Global and not Base.Boxed and not Base.InBox;
+end;
+
+{ A conditional compare-and-swap on a local pointer can branch on
+  CMPXCHG's ZF. A common desired value is the unescaped expected
+  word plus a constant. LEA computes the wrapping sum without
+  another read. Other argument shapes still use the call planner. }
+function TEmitter.AtomicBranchX(E: PExpr; const Target: string; WhenTrue: Boolean): Boolean;
+var
+  base, expected: TSym;
+  next: PExpr;
+  b: string;
+begin
+  Result := False;
+  if (E = nil) or (E^.Kind <> ekCall) or (E^.Name <> 'rt_cas') or
+    FArm or not FAsyncOK or FCheckPtr or FDebug or (Length(E^.Args) <> 3) then Exit;
+  next := E^.Args[2];
+  if (next^.Kind <> ekBin) or (next^.Bin <> boAdd) or (next^.Typ <> TyInteger) or
+    (next^.R^.Kind <> ekInt) or not Fits32(next^.R^.Num) or
+    (next^.L^.Kind <> ekVar) or not WordVar(E^.Args[1], expected) or
+    not SameSym(expected.Name, next^.L^.Name) or (expected.Typ <> TyInteger) or
+    expected.Global or expected.InBox or not PromoCand(expected) or
+    not AtomicBaseX(E^.Args[0], base) then Exit;
+  Result := True;
+  if Target = '' then Exit;
+  b := base.Reg;
+  if b = '' then
+  begin
+    b := 'rcx';
+    LoadWordVar(base, b);
+  end;
+  LoadWordVar(expected, 'rax');
+  Line('  leaq ' + IntToStr(next^.R^.Num) + '(%rax), %rdx');
+  Line('  lock cmpxchgq %rdx, (%' + b + ')');
+  if WhenTrue then Line('  je ' + Target) else Line('  jne ' + Target);
+end;
+
+{ Intel SDM XADD. Go's AMD64.rules adds the delta back to produce
+  the updated value. For the previous value (Rust fetch_add) the
+  instruction itself already supplies exactly the required bits. }
+procedure TEmitter.FetchAddX(const Base, Delta: string; Want: TAtomicResult);
+begin
+  Line('  movq ' + Delta + ', %rax');
+  Line('  lock xaddq %rax, (%' + Base + ')');
+  if Want = arUpdated then Line('  addq ' + Delta + ', %rax');
+end;
+
+{ AtomicAdd(P, d) - d cancels modulo 2^64. Only fold equal
+  constants and a full-width result. The atomic operation still
+  occurs exactly once, including when d is zero. }
+function TEmitter.AtomicPreviousX(E: PExpr; Generate: Boolean): Boolean;
+var
+  step: PExpr;
+begin
+  Result := False;
+  if FArm or (E = nil) or (E^.Kind <> ekBin) or (E^.Bin <> boSub) or
+    (E^.Typ <> TyInteger) or (E^.R^.Kind <> ekInt) then Exit;
+  step := E^.L;
+  if (step^.Kind <> ekCall) or (step^.Name <> 'rt_xadd') or
+    (step^.Typ <> TyInteger) or (Length(step^.Args) <> 2) or
+    (step^.Args[1]^.Kind <> ekInt) or (step^.Args[1]^.Num <> E^.R^.Num) then Exit;
+  Result := AtomicStepX(step^.Args, Generate, arPrevious);
+end;
+
+{ A plain pointer and a sign-extendible immediate need no call
+  registers. With no use of the result, LOCK ADD has the same
+  read-modify-write semantics, including for a zero delta. }
+function TEmitter.AtomicStepX(const Args: TExprArray; Generate: Boolean; Want: TAtomicResult): Boolean;
+var
+  base: TSym;
+  b, delta: string;
+begin
+  Result := False;
+  if FArm or not FAsyncOK or FCheckPtr or FDebug or (Length(Args) <> 2) or
+    (Args[1]^.Kind <> ekInt) or not Fits32(Args[1]^.Num) or
+    not AtomicBaseX(Args[0], base) then Exit;
+  Result := True;
+  if not Generate then Exit;
+  b := base.Reg;
+  if b = '' then
+  begin
+    b := 'rcx';
+    LoadWordVar(base, b);
+  end;
+  delta := '$' + IntToStr(Args[1]^.Num);
+  if Want <> arUnused then FetchAddX(b, delta, Want)
+  else Line('  lock addq ' + delta + ', (%' + b + ')');
+end;
+
+{ A constant offset from a local typed pointer. No address escape,
+  call, scratch stack or change to a promoted variable. On amd64 the
+  acquire and release are a single MOV, just as in the general path.
+  Preserve the number and order of memory accesses. The predicate is
+  shared with register allocation, never with expression folding. }
+function TEmitter.AtomicSlotX(Addr, Value: PExpr; Generate: Boolean; const Op, Reg: string): Boolean;
+var
+  e: PExpr;
+  base, src: TSym;
+  disp: Int64;
+  b, v, mem: string;
+begin
+  Result := False;
+  if FArm or not FAsyncOK or FCheckPtr or FDebug or (Addr = nil) or
+    (Addr^.Kind <> ekAddr) or (Addr^.L = nil) then Exit;
+  e := Addr^.L;
+  if (e^.Kind <> ekIndex) or (e^.Typ <> TyInteger) or
+    (e^.R = nil) or (e^.R^.Kind <> ekInt) or
+    not AtomicBaseX(e^.L, base) then Exit;
+  if (e^.R^.Num < -268435456) or (e^.R^.Num > 268435455) then Exit;
+  if Value <> nil then
+    if not WordVar(Value, src) or (src.Typ <> TyInteger) or
+      src.Global or src.Boxed or src.InBox then Exit;
+  Result := True;
+  if not Generate then Exit;
+  disp := e^.R^.Num * 8;
+  if Value <> nil then
+  begin
+    v := src.Reg;
+    if v = '' then
+    begin
+      v := 'rcx';
+      LoadWordVar(src, v);
+    end;
+  end;
+  b := base.Reg;
+  if b = '' then
+  begin
+    b := 'rax';
+    LoadWordVar(base, b);
+  end;
+  mem := IntToStr(disp) + '(%' + b + ')';
+  { A peer may change this word between adjacent instructions.
+    Never forward a store into an acquire or out of a release. }
+  FLastIns := '';
+  if Value = nil then Line('  ' + Op + ' ' + mem + ', %' + Reg)
+  else Line('  movq %' + v + ', ' + mem);
+  FLastIns := '';
+end;
+
+{ Intel SDM ADD and CMP permit one memory source. As for MOV,
+  the aligned read acquires on amd64. Only a register destination
+  may absorb it. No access is reordered or shared across uses. }
+function TEmitter.AtomicUseX(E: PExpr; const Op, Reg: string): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekCall) and (E^.Name = 'rt_aload') and
+    (E^.Typ = TyInteger) and AtomicSlotX(E^.Args[0], nil, True, Op, Reg);
+end;
+
 function TEmitter.EmitAtomicFn(E: PExpr): Boolean;
 var
   t, sz: LongInt;
   lp, sfx, ra, rc, r8, op: string;
 begin
   Result := False;
+  if E^.Name = 'rt_xadd' then
+  begin
+    Result := AtomicStepX(E^.Args, True, arUpdated);
+    Exit;
+  end;
   if (E^.Name <> 'rt_aload') and (E^.Name <> 'rt_axchg') and (E^.Name <> 'rt_aand') and
     (E^.Name <> 'rt_aor') and (E^.Name <> 'rt_axor') then
     Exit;
@@ -32008,6 +32348,7 @@ begin
   sz := TSize(t);
   if E^.Name = 'rt_aload' then
   begin
+    if AtomicSlotX(E^.Args[0], nil, True, 'movq', 'rax') then Exit;
     EmitExpr(E^.Args[0]);
     if FArm then
     begin
@@ -32023,6 +32364,7 @@ begin
     end
     else
     begin
+      FLastIns := '';
       if sz = 1 then
         Line('  movzbl (%rax), %eax')
       else if sz = 2 then
@@ -33581,6 +33923,7 @@ begin
       Line('  xorq %rax, %rax');
     Exit;
   end;
+  if (E^.Kind = ekBin) and AtomicPreviousX(E, True) then Exit;
   { a set's operation (P126) }
   if (E^.Kind = ekBin) and (((E^.Bin = boIn) and (TKind(E^.R^.Typ) = tykSet)) or
     ((E^.Bin <> boIn) and (E^.L <> nil) and (TKind(E^.L^.Typ) = tykSet))) then
@@ -37723,6 +38066,8 @@ begin
         (FindSym(S^.Dest^.Name).Reg <> '') then
       begin
         vs := FindSym(S^.Dest^.Name);
+        if (S^.Kind = skInc) and (vs.Typ = TyInteger) and
+          AtomicUseX(S^.E, 'addq', vs.Reg) then Exit;
         if (S^.E <> nil) and (S^.E^.Kind = ekInt) and Fits32(S^.E^.Num) then
         begin
           if S^.Kind = skInc then
@@ -38239,7 +38584,9 @@ begin
         Result := True;
       end;
     ekCall:
-      if E^.Name = 'rt_mulwide' then
+      if E^.Name = 'rt_aload' then
+        Result := AtomicSlotX(E^.Args[0], nil, False, 'movq', 'rax')
+      else if E^.Name = 'rt_mulwide' then
         Result := PlainOrd(E^.Args[2]^.L, dest) and
           PromoExprOK(E^.Args[0]) and PromoExprOK(E^.Args[1])
       else if (E^.Name = 'rt_length') or (E^.Name = 'rt_high') or
@@ -38366,8 +38713,8 @@ begin
           Result := PromoScalar(sy.Typ) or ((TKind(sy.Typ) = tykReal) and (TSize(sy.Typ) <= 8));
       end;
     skIf:
-      Result := PromoExprOK(S^.E) and PromoStmtOK(S^.ThenSt, InLoop) and
-        PromoStmtOK(S^.ElseSt, InLoop);
+      Result := (PromoExprOK(S^.E) or AtomicBranchX(S^.E, '', False)) and
+        PromoStmtOK(S^.ThenSt, InLoop) and PromoStmtOK(S^.ElseSt, InLoop);
     skWhile, skRepeat:
       Result := PromoExprOK(S^.E) and PromoStmtOK(S^.Body, True);
     skExit:
@@ -38396,15 +38743,29 @@ begin
         Result := PromoStmtOK(S^.ElseSt, InLoop);
       end;
     skInc, skDec:
-      Result := PromoExprOK(S^.E) and PromoLValOK(S^.Dest);
+      if (S^.E <> nil) and (S^.E^.Kind = ekCall) and (S^.E^.Name = 'rt_xadd') then
+        Result := AtomicStepX(S^.E^.Args, False, arUpdated) and PromoLValOK(S^.Dest)
+      else if AtomicPreviousX(S^.E, False) then
+        Result := PromoLValOK(S^.Dest)
+      else Result := PromoExprOK(S^.E) and PromoLValOK(S^.Dest);
     skBreak, skContinue:
       Result := InLoop;
     skWith:
       Result := PromoStmtOK(S^.Body, InLoop);
     skCall:
-      { FillChar, its call on a slow path or keeping the registers
-        (P301) }
-      if PromoFillOK(S) or PromoMoveOK(S) then
+      if (S^.Name = 'rt_pause') and FAsyncOK and not FDebug then
+        Result := True
+      { As in Go's AMD64.rules and ARM64.rules, a prefetch is a
+        memory hint. Only computing its address can require a call.
+        Keep scalar and vector registers live through the hint. }
+      else if (S^.Name = 'rt_prefetch') or (S^.Name = 'rt_prefetchw') or
+        (S^.Name = 'rt_prefetchnta') then
+        Result := (Length(S^.Args) = 1) and PromoExprOK(S^.Args[0])
+      else if S^.Name = 'rt_xadd' then
+        Result := AtomicStepX(S^.Args, False, arUnused)
+      else if (S^.Name = 'rt_astore') and (Length(S^.Args) = 3) then
+        Result := AtomicSlotX(S^.Args[0], S^.Args[1], False, 'movq', 'rax')
+      else if PromoFillOK(S) or PromoMoveOK(S) then
         Result := True
       { Carry's words touch no register a promoted variable holds
         (1.0.129) }
@@ -46040,6 +46401,7 @@ var
   s, src: TSym;
   m: string;
   sz: LongInt;
+  step: Int64;
   k: TTypeKind;
 begin
   Result := False;
@@ -46116,6 +46478,25 @@ begin
     if not WordVar(Dest, s) then
       Exit;
     Result := True;
+    { Go AMD64.rules and ARM64.rules OffPtr. PtrScale already
+      converted an element step to bytes. Keep the pointer in its
+      register, including a walk backwards through a mapped buffer. }
+    if (s.Reg <> '') and (TKind(s.Typ) = tykPointer) and
+      (E^.Typ = s.Typ) and (E^.Kind = ekBin) and
+      ((E^.Bin = boAdd) or (E^.Bin = boSub)) and
+      (E^.R^.Kind = ekInt) and (E^.R^.Num <> Low(Int64)) and
+      WordVar(E^.L, src) and (src.Typ = s.Typ) and (src.Reg <> '') then
+    begin
+      step := E^.R^.Num;
+      if E^.Bin = boSub then step := -step;
+      if Fits32(step) then
+      begin
+        FSkipCanon := False;
+        if FArm then AddImmArm(s.Reg, src.Reg, step)
+        else Line('  leaq ' + IntToStr(step) + '(%' + src.Reg + '), %' + s.Reg);
+        Exit;
+      end;
+    end;
     { a copy between two variables of one size, one of them in a
       register, is one move, load or store, where it went through the
       pool (P303) }
@@ -46581,6 +46962,7 @@ var
   k: Int64;
   u: PExpr;
   uns: Boolean;
+  left, right: TSym;
 begin
   Result := False;
   if (E = nil) or (E^.Kind <> ekBin) then
@@ -46601,6 +46983,25 @@ begin
   if uns then
     E := u;
   Result := True;
+  { A promoted pointer and its end address need no scratch copy. }
+  if ((E^.Bin = boEq) or (E^.Bin = boNe)) and
+    (TKind(E^.L^.Typ) = tykPointer) and WordVar(E^.L, left) and
+    WordVar(E^.R, right) and (left.Typ = E^.L^.Typ) and
+    (right.Typ = left.Typ) and (left.Reg <> '') and (right.Reg <> '') then
+  begin
+    cc := CondCC(E^.Bin, WhenTrue);
+    if FArm then
+    begin
+      Line('  cmp ' + left.Reg + ', ' + right.Reg);
+      Line('  b.' + cc + ' ' + Target);
+    end
+    else
+    begin
+      Line('  cmpq %' + right.Reg + ', %' + left.Reg);
+      Line('  ' + X86Jcc(cc) + ' ' + Target);
+    end;
+    Exit;
+  end;
   EmitOrdTo(E^.L, 0);
   if uns then
     cc := CondCCU(E^.Bin, WhenTrue)
@@ -49475,6 +49876,41 @@ begin
   Line('.popsection');
 end;
 
+{ The same arguments and result registers as the out-of-line entries.
+  Go internal/runtime/atomic/atomic_amd64.s and atomic_arm64.s Xadd64 and Cas64.
+  Intel SDM XADD, CMPXCHG and LOCK. Arm DDI 0487 C6.2.51 and C6.2.180.
+  Keep the original expected value in x1, and give LDADDAL a real
+  destination even when the caller ignores the sum (acquire). }
+procedure TEmitter.WordAtomic(Compare: Boolean);
+begin
+  if FArm then
+  begin
+    if Compare then
+    begin
+      Line('  mov x3, x1');
+      Line('  casal x3, x2, [x0]');
+      Line('  cmp x3, x1');
+      Line('  cset x0, eq');
+    end
+    else
+    begin
+      Line('  ldaddal x1, x2, [x0]');
+      Line('  add x0, x2, x1');
+    end;
+  end
+  else
+  begin
+    if Compare then
+    begin
+      Line('  movq %rsi, %rax');
+      Line('  lock cmpxchgq %rdx, (%rdi)');
+      Line('  sete %al');
+      Line('  movzbq %al, %rax');
+    end
+    else FetchAddX('rdi', '%rsi', arUpdated);
+  end;
+end;
+
 { Skip the wrapper frame only when rt_ccall saves every argument
   and the adapter needs no Pascal homes. On amd64 rcx is scratch
   during publication. The C adapter itself and the mapped return
@@ -49484,6 +49920,15 @@ var
   i, target: LongInt;
   ok: Boolean;
 begin
+  { Keep the normal argument evaluation and register clobber contract.
+    Runtime units and non-preemptible loops retain the shared stubs. }
+  if FAsyncOK and not FDebug and not FCheckPtr and
+    ((Name = 'rt_xadd') or (Name = 'rt_cas')) and
+    (not FArm or HasFeat(CpuFeatBit('atomics', True))) then
+  begin
+    WordAtomic(Name = 'rt_cas');
+    Exit;
+  end;
   if FDynamic and FAsyncOK and FMapOn and not FDebug and not FCheckPtr and
     (FColdAt < 0) and (Length(FProcHash) <> 0) then
   begin
@@ -55299,15 +55744,10 @@ begin
     Line('  jmp p_f.7_pasheap13_gcprobeassign');
   end;
   Line('rt_xadd:');
-  Line('  movq %rsi, %rax');
-  Line('  lock xaddq %rax, (%rdi)');
-  Line('  addq %rsi, %rax');
+  WordAtomic(False);
   Line('  ret');
   Line('rt_cas:');
-  Line('  movq %rsi, %rax');
-  Line('  lock cmpxchgq %rdx, (%rdi)');
-  Line('  sete %al');
-  Line('  movzbq %al, %rax');
+  WordAtomic(True);
   Line('  ret');
   { The bit words on memory (P105, 1.0.118): rt_bitget reads bit rsi
     of the rdx bits at rdi, or goes to rt_bitfail with the caller's

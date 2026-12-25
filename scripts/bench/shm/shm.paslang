@@ -1,0 +1,635 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program shm;
+uses passhm, paslinux;
+type
+  PBlock = ^V256;
+  TTimes = array of Integer;
+
+function Arg(K: Integer): Integer;
+var err: Integer;
+begin
+  Val(ParamStr(K), Result, err);
+  if (err <> 0) or (Result < 0) then Halt(2);
+end;
+
+{ Ordered records form a contiguous sequence. Carry the cursor
+  across records for writes and reduce the read lanes only once. }
+procedure LinearWrite(Data: PInteger; Words, Rounds, Mask: Integer);
+var r, k: Integer; q, stop: PBlock; v: V256;
+begin
+  for r := 1 to Rounds do
+  begin
+    q := PBlock(Data);
+    for k := 0 to Mask do
+    begin
+      v := VSplat64(k + r);
+      stop := PBlock(PInteger(q) + Words);
+      repeat
+        q[0] := v;
+        q[1] := v;
+        q[2] := v;
+        q[3] := v;
+        q := q + 4;
+      until q = stop;
+    end;
+  end;
+end;
+
+function LinearRead(Data: PInteger; Words, Rounds: Integer): Integer;
+var r: Integer; q, stop, edge: PBlock; a, b, c, d: V256;
+begin
+  a := VSplat64(0);
+  b := a;
+  c := a;
+  d := a;
+  stop := PBlock(Data + Words);
+  for r := 1 to Rounds do
+  begin
+    q := PBlock(Data);
+    { Stop issuing hints before the last KiB. }
+    edge := stop - 32;
+    repeat
+      Prefetch(q + 32);
+      a := VAdd64(a, q[0]);
+      b := VAdd64(b, q[1]);
+      c := VAdd64(c, q[2]);
+      d := VAdd64(d, q[3]);
+      q := q + 4;
+    until q = edge;
+    repeat
+      a := VAdd64(a, q[0]);
+      b := VAdd64(b, q[1]);
+      c := VAdd64(c, q[2]);
+      d := VAdd64(d, q[3]);
+      q := q + 4;
+    until q = stop;
+  end;
+  Result := VSum64(VAdd64(VAdd64(a, b), VAdd64(c, d)));
+end;
+
+{ All vector payloads span whole cache lines. Beyond the 32 KiB
+  L1 data cache on Zen 3, request each pair of lines 512 bytes
+  in advance. Stop the hints before the last 512 bytes. }
+procedure WriteLines(Q: PBlock; Words, Value: Integer); inline;
+var v: V256; stop, edge: PBlock;
+begin
+  v := VSplat64(Value);
+  stop := PBlock(PInteger(Q) + Words);
+  if Words > 4096 then
+  begin
+    edge := stop - 16;
+    repeat
+      PrefetchWrite(Q + 16);
+      PrefetchWrite(Q + 18);
+      Q[0] := v;
+      Q[1] := v;
+      Q[2] := v;
+      Q[3] := v;
+      Q := Q + 4;
+    until Q = edge;
+  end;
+  repeat
+    Q[0] := v;
+    Q[1] := v;
+    Q := Q + 2;
+  until Q = stop;
+end;
+
+{ Defer the horizontal sum until every record has been visited.
+  The permutation still selects exactly the same records in order. }
+function Scan(Data: PInteger; Mode, Words, Rounds, Mask: Integer): Integer;
+var r, k, slot: Integer; a, b, c, d: V256; q, stop, edge: PBlock; next: PInteger;
+begin
+  slot := 0;
+  a := VSplat64(0);
+  b := a;
+  c := a;
+  d := a;
+  for r := 1 to Rounds do
+    for k := 0 to Mask do
+    begin
+      if Mode = 0 then slot := k else slot := (slot * 1664525 + 1013904223) and Mask;
+      q := PBlock(Data + slot * Words);
+      if Words = 8 then
+      begin
+        a := VAdd64(a, q[0]);
+        b := VAdd64(b, q[1]);
+      end
+      else
+      begin
+        if Words > 32 then
+        begin
+          { Ask for the first two lines of the next record. }
+          next := Data + ((slot * 1664525 + 1013904223) and Mask) * Words;
+          Prefetch(next);
+          Prefetch(next + 8);
+        end;
+        stop := PBlock(PInteger(q) + Words);
+        { Stay within this record, one hint per two cache lines. }
+        if Words > 64 then
+        begin
+          edge := stop - 16;
+          repeat
+            Prefetch(q + 16);
+            a := VAdd64(a, q[0]);
+            b := VAdd64(b, q[1]);
+            c := VAdd64(c, q[2]);
+            d := VAdd64(d, q[3]);
+            q := q + 4;
+          until q = edge;
+        end;
+        repeat
+          a := VAdd64(a, q[0]);
+          b := VAdd64(b, q[1]);
+          c := VAdd64(c, q[2]);
+          d := VAdd64(d, q[3]);
+          q := q + 4;
+        until q = stop;
+      end;
+    end;
+  Result := VSum64(VAdd64(VAdd64(a, c), VAdd64(b, d)));
+end;
+
+{ Four cache lines per record. Keep the permutation in a register
+  and use the fixed stride for the destination address. }
+procedure Scatter(Data: PInteger; Rounds, Mask: Integer);
+var r, k, slot: Integer; q: PBlock; v: V256;
+begin
+  slot := 0;
+  for r := 1 to Rounds do
+    for k := 0 to Mask do
+    begin
+      slot := (slot * 1664525 + 1013904223) and Mask;
+      q := PBlock(Data + slot * 32);
+      v := VSplat64(k + r);
+      q[0] := v;
+      q[1] := v;
+      q[2] := v;
+      q[3] := v;
+      q[4] := v;
+      q[5] := v;
+      q[6] := v;
+      q[7] := v;
+    end;
+end;
+
+{ Carry the next destination across records. The same full-period
+  permutation visits each slot once, including across pass boundaries. }
+procedure ScatterLarge(Data: PInteger; Words, Rounds, Mask: Integer);
+var r, k, slot: Integer; q, stop: PBlock; v: V256; next: PInteger;
+begin
+  slot := 1013904223 and Mask;
+  next := Data + slot * Words;
+  for r := 1 to Rounds do
+    for k := 0 to Mask do
+    begin
+      q := PBlock(next);
+      stop := PBlock(next + Words);
+      slot := (slot * 1664525 + 1013904223) and Mask;
+      next := Data + slot * Words;
+      v := VSplat64(k + r);
+      repeat
+        q[0] := v;
+        q[1] := v;
+        q[2] := v;
+        q[3] := v;
+        q[4] := v;
+        q[5] := v;
+        q[6] := v;
+        q[7] := v;
+        q := q + 8;
+      until q = stop;
+      PrefetchWrite(next);
+      PrefetchWrite(next + 8);
+    end;
+end;
+
+{ A power of two records. The mixed LCG has a full period. }
+function Stream(Data: PInteger; Mode, Words, Rounds, Mask: Integer): Integer;
+var r, k, slot, total, extent, status: Integer; q: PBlock; v: V256;
+begin
+  { Populate writable page tables in one request. Include its cost
+    in the measured interval. The whole stream has one owner. }
+  if (Words >= 32) and ((Mode and 1) <> 0) then
+  begin
+    status := MemPrefault(Data, (Mask + 1) * Words * 8);
+    { As in testdata/alignedio, arm64 user emulation may reject
+      MADV_POPULATE_WRITE. Demand paging preserves every store. }
+    if (status <> 0) and ((Amd64 = 1) or
+       ((status <> -22) and (status <> -38))) then Halt(8);
+  end;
+  total := 0;
+  slot := 0;
+  if Words = 1 then
+  begin
+    for r := 1 to Rounds do
+      case Mode of
+        0: for k := 0 to Mask do Inc(total, Data[k]);
+        1: for k := 0 to Mask do Data[k] := k + r;
+        2: for k := 0 to Mask do
+           begin
+             slot := (slot * 1664525 + 1013904223) and Mask;
+             Inc(total, Data[slot]);
+           end;
+        3: for k := 0 to Mask do
+           begin
+             slot := (slot * 1664525 + 1013904223) and Mask;
+             Data[slot] := k + r;
+           end;
+      end;
+    Exit(total);
+  end;
+  extent := (Mask + 1) * Words;
+  if (Mode = 0) and (extent > 128) and ((extent and 31) = 0) then
+    Exit(LinearRead(Data, extent, Rounds));
+  if (Mode = 1) and (Words >= 32) then
+  begin
+    LinearWrite(Data, Words, Rounds, Mask);
+    Exit(0);
+  end;
+  if (Mode and 1) = 0 then Exit(Scan(Data, Mode, Words, Rounds, Mask));
+  if Words = 32 then Scatter(Data, Rounds, Mask)
+  else if Words > 32 then ScatterLarge(Data, Words, Rounds, Mask)
+  else
+    for r := 1 to Rounds do
+      for k := 0 to Mask do
+      begin
+        if Mode = 1 then slot := k else slot := (slot * 1664525 + 1013904223) and Mask;
+        q := PBlock(Data + slot * 8);
+        v := VSplat64(k + r);
+        q[0] := v;
+        q[1] := v;
+      end;
+  Result := total;
+end;
+
+{ Defer the reduction for a single cache line. Both loads still
+  complete before the acknowledgement releases the record. }
+function ReceiveLine(Data: PInteger; N: Integer): Integer;
+var i: Integer; q: PBlock; a, b: V256;
+begin
+  q := PBlock(Data + 16);
+  a := VSplat64(0);
+  b := a;
+  for i := 1 to N do
+  begin
+    while AtomicLoad(Data[0]) <> i do Pause;
+    a := VAdd64(a, q[0]);
+    b := VAdd64(b, q[1]);
+    AtomicStore(Data[8], i);
+    FullFence;
+    Prefetch(Data);
+    Pause;
+  end;
+  Result := VSum64(VAdd64(a, b));
+end;
+
+{ For short exchanges let the acknowledgement become visible
+  before polling the next turn. }
+function ReceiveShort(Data: PInteger; N: Integer): Integer;
+var i, sum: Integer;
+begin
+  sum := 0;
+  for i := 1 to N do
+  begin
+    while AtomicLoad(Data[0]) <> i do Pause;
+    PrefetchWrite(Data + 8);
+    Inc(sum, AtomicLoad(Data[16]));
+    AtomicStore(Data[8], i);
+    FullFence;
+    Pause;
+    Pause;
+  end;
+  Result := sum;
+end;
+
+{ Only the final sum crosses the process boundary. Finish every
+  memory access before releasing the record to the sender. }
+function Receive(Data: PInteger; Words, N: Integer): Integer;
+var i: Integer; a, b, c, d: V256; q, stop, edge: PBlock; p: PInteger;
+begin
+  if Words = 8 then Exit(ReceiveLine(Data, N));
+  if Words = 1 then Exit(ReceiveShort(Data, N));
+  p := Data + 16;
+  stop := PBlock(p + Words);
+  a := VSplat64(0);
+  b := a;
+  c := a;
+  d := a;
+  for i := 1 to N do
+  begin
+    if Words = 32 then PrefetchWrite(Data + 8);
+    while AtomicLoad(Data[0]) <> i do Pause;
+    q := PBlock(p);
+    { Request the next four lines only inside the acquired record. }
+    if Words > 32 then
+    begin
+      edge := stop - 8;
+      repeat
+        Prefetch(q + 8);
+        Prefetch(q + 10);
+        Prefetch(q + 12);
+        Prefetch(q + 14);
+        a := VAdd64(a, q[0]);
+        b := VAdd64(b, q[1]);
+        c := VAdd64(c, q[2]);
+        d := VAdd64(d, q[3]);
+        a := VAdd64(a, q[4]);
+        b := VAdd64(b, q[5]);
+        c := VAdd64(c, q[6]);
+        d := VAdd64(d, q[7]);
+        q := q + 8;
+      until q = edge;
+    end;
+    repeat
+      a := VAdd64(a, q[0]);
+      b := VAdd64(b, q[1]);
+      c := VAdd64(c, q[2]);
+      d := VAdd64(d, q[3]);
+      q := q + 4;
+    until q = stop;
+    AtomicStore(Data[8], i);
+  end;
+  Result := VSum64(VAdd64(VAdd64(a, b), VAdd64(c, d)));
+end;
+
+{ For payloads of at most one cache line, address the single
+  word directly or store the two vectors without a loop. }
+procedure SendShort(Data: PInteger; Words, N: Integer; Samples: PInteger);
+var i, stamp: Integer; v: V256; q: PBlock;
+begin
+  q := PBlock(Data + 16);
+  for i := 1 to N do
+  begin
+    stamp := Nanotime;
+    if Words = 1 then AtomicStore(Data[16], i)
+    else
+    begin
+      v := VSplat64(i);
+      q[0] := v;
+      q[1] := v;
+    end;
+    AtomicStore(Data[0], i);
+    if Words = 8 then
+    begin
+      Pause;
+      Pause;
+      Pause;
+    end;
+    while AtomicLoad(Data[8]) <> i do begin end;
+    Samples^ := Nanotime - stamp;
+    Samples := Samples + 1;
+  end;
+end;
+
+{ The turn and acknowledgement have separate cache lines. Neither side
+  touches the payload until it has acquired exclusive ownership. }
+function Exchange(Data: PInteger; Id, Words, N: Integer; var Times: TTimes): Integer;
+var i, stamp: Integer; p, samples: PInteger;
+begin
+  p := Data + 16;
+  if Id <> 0 then Exit(Receive(Data, Words, N));
+  samples := @Times[0];
+  if Words <= 8 then
+  begin
+    SendShort(Data, Words, N, samples);
+    Exit(0);
+  end;
+  for i := 1 to N do
+  begin
+    stamp := Nanotime;
+    PrefetchWrite(p);
+    WriteLines(PBlock(p), Words, i);
+    AtomicStore(Data[0], i);
+    if Words = 32 then
+    begin
+      Pause;
+      Pause;
+      Pause;
+      Pause;
+    end;
+    while AtomicLoad(Data[8]) <> i do Pause;
+    samples^ := Nanotime - stamp;
+    samples := samples + 1;
+  end;
+  Result := 0;
+end;
+
+{ As in rustc's unrolled counter, keep separate sums in flight.
+  Each operation still increments by exactly one and its observed
+  previous value contributes once. }
+function AddLoop(Data: PInteger; N: Integer): Integer;
+var a, b, left: Integer;
+begin
+  a := 0;
+  b := 0;
+  left := N;
+  while left >= 8 do
+  begin
+    Inc(a, AtomicAdd(Data, 1) - 1);
+    Inc(b, AtomicAdd(Data, 1) - 1);
+    Inc(a, AtomicAdd(Data, 1) - 1);
+    Inc(b, AtomicAdd(Data, 1) - 1);
+    Inc(a, AtomicAdd(Data, 1) - 1);
+    Inc(b, AtomicAdd(Data, 1) - 1);
+    Inc(a, AtomicAdd(Data, 1) - 1);
+    Inc(b, AtomicAdd(Data, 1) - 1);
+    Dec(left, 8);
+  end;
+  while left > 0 do
+  begin
+    Inc(a, AtomicAdd(Data, 1) - 1);
+    Dec(left);
+  end;
+  Result := a + b;
+end;
+
+{ Back off only when another process incremented the same word
+  during this group. Stagger retries by worker so all eight do
+  not try to reclaim the cache line together. }
+function SharedAdd(Data: PInteger; N, Id: Integer): Integer;
+var first, last, k, j, total: Integer;
+begin
+  total := 0;
+  for k := 1 to N div 4 do
+  begin
+    first := AtomicAdd(Data, 1) - 1;
+    Inc(total, AtomicAdd(Data, 1) - 1);
+    Inc(total, AtomicAdd(Data, 1) - 1);
+    last := AtomicAdd(Data, 1) - 1;
+    Inc(total, first + last);
+    if last - first > 3 then
+      for j := 1 to 64 + Id * 61 do Pause;
+  end;
+  for k := 1 to N mod 4 do Inc(total, AtomicAdd(Data, 1) - 1);
+  Result := total;
+end;
+
+function CasLoop(Data: PInteger; N: Integer): Integer;
+var k, old, total, j: Integer;
+begin
+  total := 0;
+  for k := 1 to N do
+  begin
+    repeat
+      old := AtomicLoad(Data[0]);
+      if AtomicCas(Data, old, old + 1) then Break;
+      { Reduce ownership transfers after a failed attempt. }
+      for j := 1 to 128 do Pause;
+    until False;
+    Inc(total, old);
+  end;
+  Result := total;
+end;
+
+procedure Publish(Data: PInteger; Words, Stride, N: Integer);
+var i, seq: Integer; p, q, stop: PInteger;
+begin
+  for i := 1 to N do
+  begin
+    p := Data + (i and 63) * stride;
+    if Words = 1 then PrefetchWrite(Data + ((i + 8) and 63) * Stride);
+    { Unique writer. Each payload store releases, so an acquire
+      that observes a new payload also observes at least the odd
+      version on the second sequence load. }
+    seq := 2 * i - 1;
+    AtomicStore(p[0], seq);
+    if Words = 1 then AtomicStore(p[1], i)
+    else if Words = 8 then
+    begin
+      AtomicStore(p[1], i);
+      AtomicStore(p[2], i);
+      AtomicStore(p[3], i);
+      AtomicStore(p[4], i);
+      AtomicStore(p[5], i);
+      AtomicStore(p[6], i);
+      AtomicStore(p[7], i);
+      AtomicStore(p[8], i);
+    end
+    else
+    begin
+      q := p; stop := p + Words;
+      repeat
+        AtomicStore(q[1], i);
+        AtomicStore(q[2], i);
+        AtomicStore(q[3], i);
+        AtomicStore(q[4], i);
+        AtomicStore(q[5], i);
+        AtomicStore(q[6], i);
+        AtomicStore(q[7], i);
+        AtomicStore(q[8], i);
+        q := q + 8;
+      until q = stop;
+    end;
+    seq := i * 2;
+    AtomicStore(p[0], seq);
+  end;
+end;
+
+{ Each writer owns a stripe of 64 records. Even a failed snapshot
+  accesses its payload atomically. No process-private pointers in SHM. }
+function Snapshot(Data: PInteger; Id, Writers, Count, Words, N: Integer; var Retries: Integer): Integer;
+var i, first, sum, total, stride, misses, second, j, delay: Integer; p, q, stop: PInteger;
+begin
+  stride := (Words + 8) and (-8);
+  Data := Data + (Id mod Writers) * 64 * stride;
+  { A sequence number and a one-word record share one line.
+    Give the publisher longer when many readers poll that line. }
+  delay := 512;
+  if (Words = 1) and (Count > 2 * Writers) then
+    Inc(delay, 128 * (Count div Writers - 2));
+  misses := 0;
+  total := 0;
+  if Id < Writers then Publish(Data, Words, stride, N)
+  else
+    for i := 1 to N do
+    begin
+      p := Data + (i and 63) * stride;
+      repeat
+        first := AtomicLoad(p[0]);
+        if (first <> 0) and ((first and 1) = 0) then
+        begin
+          if Words = 1 then sum := AtomicLoad(p[1])
+          else
+          begin
+            sum := 0;
+            second := 0;
+            q := p; stop := p + Words;
+            repeat
+              Inc(sum, AtomicLoad(q[1]));
+              Inc(second, AtomicLoad(q[2]));
+              Inc(sum, AtomicLoad(q[3]));
+              Inc(second, AtomicLoad(q[4]));
+              Inc(sum, AtomicLoad(q[5]));
+              Inc(second, AtomicLoad(q[6]));
+              Inc(sum, AtomicLoad(q[7]));
+              Inc(second, AtomicLoad(q[8]));
+              q := q + 8;
+            until q = stop;
+            Inc(sum, second);
+          end;
+{$ifdef CPUAARCH64}
+          LoadFence;
+{$endif}
+          if first = AtomicLoad(p[0]) then Break;
+        end;
+        Inc(misses);
+        { Let the publisher regain the cache line before retrying. }
+        for j := 1 to delay do Pause;
+      until False;
+      if sum <> (first shr 1) * Words then Halt(7);
+      Inc(total, sum);
+    end;
+  Retries := misses;
+  Result := total;
+end;
+
+var
+  mapping: TShmView;
+  data: PInteger;
+  needed: Integer;
+  gate: string;
+  times: TTimes;
+  mode, id, count, writers, words, n, mask, retries, total, started, ended, i: Integer;
+begin
+  mode := Arg(3);
+  id := Arg(4);
+  count := Arg(5);
+  writers := Arg(6);
+  words := Arg(7);
+  n := Arg(8);
+  mask := Arg(9);
+  if (words <> 1) and (words <> 8) and (words <> 32) and
+     (words <> 512) and (words <> 8192) then Halt(2);
+  if (mode > 7) or (n < 1) or (n > 4194304) or (mask > 524287) or
+     (count < 1) or (count > 33) or (id >= count) or (writers > count) or
+     ((mode = 7) and (writers = 0)) or ((mode = 4) and (count <> 2)) then Halt(2);
+  if mode < 4 then needed := (mask + 1) * words
+  else if mode = 4 then needed := 16 + words + n
+  else if mode = 7 then needed := writers * 64 * ((words + 8) and (-8))
+  else needed := 1;
+  if (Pos('paslang-shm-', ParamStr(1)) <> 1) or (Arg(2) <> 4096 + needed * 8) then Halt(2);
+  if ShmOpen(ParamStr(1), Arg(2), False, mapping) <> 0 then Halt(3);
+  data := ShmWords64(mapping, 4096, needed);
+  if data = nil then Halt(5);
+  if (mode = 4) and (id = 0) then SetLength(times, n);
+  WriteLn('ready');
+  ReadLn(gate);
+  if gate <> 'go' then Halt(6);
+  ShmFetchAdd64(mapping.Data, 1);
+  while ShmLoad64(mapping.Data) <> count do Pause;
+  started := Nanotime;
+  case mode of
+    0..3: total := Stream(data, mode, words, n, mask);
+    4: total := Exchange(data, id, words, n, times);
+    5: if count = 1 then total := AddLoop(data, n) else total := SharedAdd(data, n, id);
+    6: total := CasLoop(data, n);
+    7: total := Snapshot(data, id, writers, count, words, n, retries);
+  end;
+  ended := Nanotime;
+  for i := 0 to Length(times)-1 do data[16 + words + i] := times[i];
+  WriteLn(started, ' ', ended, ' ', total, ' ', retries);
+  ReadLn(gate);
+  if ShmClose(mapping) <> 0 then Halt(4);
+end.
