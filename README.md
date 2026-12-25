@@ -186,6 +186,8 @@ the [new dispatch results](https://github.com/garacil/paslang/wiki/Parallel-disp
 
 [Terminal session timings and peak memory](https://github.com/garacil/paslang/wiki/Terminal-sessions)
 
+[N-body, Mandelbrot, spectral norm and FASTA with C, Rust and Go](#numeric-benchmarks-on-the-ryzen-9-5950x)
+
 [Shared memory timings and round-trip latency](#shared-memory-on-the-ryzen-9-5950x)
 
 [Plain HTTP timings and peak memory](https://github.com/garacil/paslang/wiki/Plain-HTTP)
@@ -637,6 +639,28 @@ The single-interval XOR measurements include the cost of the timer.
 | XOR through 2 billion, global counter, including timer, ms | **0.000630** | 1,185.305 | 74.150 |
 | XOR over 20,000 varying intervals, ms | **0.0509** | 291.609 | 36.849 |
 | 100,000 array sums, 205,551,227 integers, ms | **8.003** | 122.764 | 8.808 |
+
+### Numeric benchmarks on the Ryzen 9 5950X
+
+On 25 December 2026, Paslang with explicit SIMD had the lowest median
+in all four workloads in both series. The table shows median elapsed
+time in **milliseconds** over 24 runs per cell on one logical CPU.
+All four programs produced identical output byte for byte.
+
+| Workload and input | Paslang (explicit SIMD) | Go | Rust | C (GCC) |
+|---|---:|---:|---:|---:|
+| N-body, 5,000,000 steps | **168.44** | 406.98 | 253.70 | 328.08 |
+| Mandelbrot, 3,200 × 3,200 | **256.16** | 692.70 | 717.98 | 689.21 |
+| Spectral norm, n = 2,200 | **67.44** | 265.94 | 261.47 | 261.21 |
+| FASTA, n = 2,500,000 | **132.60** | 359.64 | 331.42 | 359.39 |
+
+The Paslang program uses hand-written AVX2 assembly for N-body and
+`V256` operations for the other three workloads. C, Rust and Go use
+scalar source. Rust generated packed instructions for N-body. The
+original scalar Paslang program won none of the four workloads.
+These results are separate from the 96 comparisons above.
+
+[Method, both series and the scalar control](https://github.com/garacil/paslang/wiki/Numeric-benchmarks) · [384 individual timings](https://raw.githubusercontent.com/wiki/garacil/paslang/numeric-ryzen9.csv)
 
 ### Shared memory on the Ryzen 9 5950X
 
