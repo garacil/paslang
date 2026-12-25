@@ -512,6 +512,7 @@ type
     FVecNeed: LongInt;        { the registers the region's deepest vector tree needs; 0 when it has none }
     FVecCLane: array of LongInt;  { the vector constants of VSplat on amd64: 32 bytes each (1.0.128) }
     FVecCVal: array of Int64;
+    FLane64, FQuotientIndices: Boolean;
     FShiftXorCounts: array[1..4] of Boolean;
     FAffineTables: array of TAffineTable;
     FScratchMax: LongInt;   { the high-water mark of the scratch area of this routine }
@@ -1051,6 +1052,7 @@ type
     function RealLeaf(E: PExpr): Boolean;
     function RealSign(E: PExpr): Boolean;
     function RealOperand(E: PExpr; K: LongInt): Boolean;
+    procedure CheckedSqrt(const R: string; K: LongInt);
     procedure RealTo(E: PExpr; K: LongInt);
     procedure RealToD(E: PExpr; K, D: LongInt);
     function RealSpine(E: PExpr; const Reg: string): Boolean;
@@ -1061,6 +1063,7 @@ type
     function DirectSignedToDouble(E: PExpr; const Dest: string; Depth: LongInt = 7): Boolean;
     function SdOp(B: TBinOp): string;
     procedure RealInPlace(E: PExpr; K: LongInt);
+    function RealUpdate(Dest, E: PExpr): Boolean;
     function RealAssign(S: PStmt): Boolean;
     function InternReal(Bits: Int64): string;
     function RealRhs(E: PExpr): string;
@@ -1120,11 +1123,14 @@ type
     procedure ReduceX86(const Key, Cursor, Top, Tail, OneVec, Finish: string; Size, Width: LongInt; Down, Masked: Boolean);
     function ByteFold(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym; out Op: TBinOp; out Factor: Int64): Boolean;
     procedure EmitByteFold(Elem: PExpr; const Acc, Ctr: TSym; Op: TBinOp; Factor: Int64; const Body, Test: string);
+    function QuotientRun(S: PStmt; const Ctr: TSym; const Body: string): Boolean;
     function OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
     procedure EmitOrderedSum(Elem: PExpr; const Acc, Ctr: TSym; const Body, Test: string);
     function PointerRun(S: PStmt; const Ctr: TSym; out Walk: TPointerRun): Boolean;
     function StringWalk(S: PStmt; out W: TStringWalk): Boolean;
     procedure EmitStringWalk(const W: TStringWalk);
+    procedure PredicateGroups(S: PStmt; const Ctr: TSym);
+    procedure PackedFields(S: PStmt; const Ctr: TSym; const Bound: string);
     procedure EmitFor(S: PStmt);
     procedure ForEnter(S: PStmt; const Skip: string);
     procedure JumpCC(const CC, L: string);
@@ -1157,6 +1163,8 @@ type
     function RunStep(St: PStmt; const N: string; out C: Int64): Boolean;
     function CountedLoop(S: PStmt; out Leaf: PExpr; out Up: Boolean): Boolean;
     procedure RunRest(E, Leaf: PExpr; var Rest: TExprArray);
+    function CanPackDoubles: Boolean;
+    function ScanDoubles(S: PStmt; const Tail, Done: string): Boolean;
     function EmitLoopRun(S: PStmt): Boolean;
     procedure RunEnd(E: PExpr; const V: string; Up: Boolean);
     function WritesVar(S: PStmt; const N: string): Boolean;
@@ -16144,6 +16152,255 @@ begin
   JumpCC('', Test);
 end;
 
+{ Require both features even when selected by individual names. XBlock
+  saves the upper halves during preemption only for AVX targets. The
+  high registers must not already hold live vector temporaries. }
+function TEmitter.CanPackDoubles: Boolean;
+begin
+  Result := FPromoOn and not FDebug and not FCheckPtr and (FVecTop = 0) and
+    (Length(FVPromo) = 0) and VexOk and HasFeat(CpuFeatBit('avx2', False));
+end;
+
+{ Four independent divisions of Double slice elements followed by their
+  original left-to-right additions. As in Go cmd/compile/internal/ssa/
+  prove.go, narrow arithmetic only when each intermediate fits. Four
+  signed dwords convert exactly with VCVTDQ2PD. Bound the magnitude of
+  the expression at compile time, guarding its inputs once per run.
+  Leave at least one scalar iteration to define every written temporary.
+  Intel SDM, VPADDD, VPSUBD, VPMULLD, VPSRAD, VDIVPD and VADDSD. }
+function TEmitter.QuotientRun(S: PStmt; const Ctr: TSym; const Body: string): Boolean;
+const
+  { A sum of two such inputs and its square both fit a signed dword. }
+  InputMax = 16383;
+var
+  stmts: TStmtArray;
+  putSt, a, b: PStmt;
+  rhs, elem, divisor, flag: PExpr;
+  acc, base, v, alt, choice: TSym;
+  temps: array[0..4] of string;
+  bounds: array[0..4] of Int64;
+  slots, i: SizeInt;
+  lo, hi: Int64;
+  pre, ptr, len, other, done, top, sum, ctrOp, endOp: string;
+  ops, guards: TStrArray;
+
+  procedure AddLine(var L: TStrArray; const Text: string);
+  var
+    n: SizeInt;
+  begin
+    if Body = '' then Exit;
+    n := Length(L);
+    SetLength(L, n + 1);
+    L[n] := Text;
+  end;
+
+  function LocalPut(St: PStmt; Typ: LongInt; out Sy: TSym): Boolean;
+  var
+    name: string;
+  begin
+    Result := False;
+    if (St = nil) or (St^.Kind <> skAssign) or (St^.E = nil) or
+      (St^.Track <> '') or (St^.E^.Typ <> Typ) then Exit;
+    name := St^.Name;
+    if St^.Dest <> nil then
+    begin
+      if (St^.Dest^.Kind <> ekVar) or (St^.Dest^.Typ <> Typ) then Exit;
+      name := St^.Dest^.Name;
+    end;
+    Result := TryFindSym(name, Sy) and (Sy.Typ = Typ) and OwnLocal(Sy) and
+      not SameSym(Ctr.Name, name);
+  end;
+
+  { xmm0 to xmm5 hold the temporaries and the expression stack. xmm6
+    contains the four indices and xmm7 their step. The promoted Double
+    accumulator lives in xmm8 or above. }
+  function Lane(E: PExpr; K: SizeInt; out Limit: Int64): Boolean;
+  var
+    sy: TSym;
+    j: SizeInt;
+    dst, src, ins: string;
+    left, right: Int64;
+  begin
+    Result := False;
+    if (E = nil) or (K >= 6) or (E^.Typ <> TyInteger) then Exit;
+    dst := '%xmm' + IntToStr(K);
+    if E^.Kind = ekInt then
+    begin
+      if (E^.Num < -2147483647) or (E^.Num > 2147483647) then Exit;
+      Limit := E^.Num;
+      if Limit < 0 then Limit := -Limit;
+      if Body <> '' then
+        AddLine(ops, '  vpbroadcastd ' + InternReal(E^.Num) + '(%rip), ' + dst);
+      Exit(True);
+    end;
+    if E^.Kind = ekVar then
+    begin
+      if not TryFindSym(E^.Name, sy) or (sy.Typ <> TyInteger) then Exit;
+      Limit := InputMax;
+      if SameSym(sy.Name, Ctr.Name) then
+        src := '%xmm6'
+      else
+      begin
+        for j := 0 to slots - 1 do
+          if SameSym(sy.Name, temps[j]) then
+          begin
+            Limit := bounds[j];
+            AddLine(ops, '  vmovdqa %xmm' + IntToStr(j) + ', ' + dst);
+            Exit(True);
+          end;
+        { A read before a definition would carry state between lanes. }
+        if not OwnLocal(sy) or (sy.Reg = '') or WritesVar(S^.Body, sy.Name) then Exit;
+        if not InNames(guards, sy.Reg) then AddLine(guards, sy.Reg);
+        AddLine(ops, '  vmovd %' + X86Sub(sy.Reg, 4) + ', ' + dst);
+        AddLine(ops, '  vpbroadcastd ' + dst + ', ' + dst);
+        Exit(True);
+      end;
+      AddLine(ops, '  vmovdqa ' + src + ', ' + dst);
+      Exit(True);
+    end;
+    if (E^.Kind <> ekBin) or (E^.R = nil) or
+      not (E^.Bin in [boAdd, boSub, boMul, boSar]) or not Lane(E^.L, K, left) then Exit;
+    if E^.Bin = boSar then
+    begin
+      if (E^.R^.Kind <> ekInt) or (E^.R^.Num < 0) or (E^.R^.Num > 31) then Exit;
+      Limit := left;
+      AddLine(ops, '  vpsrad $' + IntToStr(E^.R^.Num) + ', ' + dst + ', ' + dst);
+      Exit(True);
+    end;
+    if not Lane(E^.R, K + 1, right) then Exit;
+    if E^.Bin = boMul then
+    begin
+      Limit := left * right;
+      ins := 'vpmulld';
+    end
+    else
+    begin
+      Limit := left + right;
+      if E^.Bin = boAdd then ins := 'vpaddd' else ins := 'vpsubd';
+    end;
+    if Limit > 2147483647 then Exit;
+    AddLine(ops, '  ' + ins + ' %xmm' + IntToStr(K + 1) + ', ' + dst + ', ' + dst);
+    Result := True;
+  end;
+
+begin
+  Result := False;
+  if not CanPackDoubles or FFlat or S^.Down or (S^.Body = nil) or
+    (Ctr.Typ <> TyInteger) or (Ctr.Reg = '') or not OwnLocal(Ctr) then Exit;
+  if S^.Body^.Kind = skBlock then stmts := S^.Body^.Stmts
+  else
+  begin
+    SetLength(stmts, 1);
+    stmts[0] := S^.Body;
+  end;
+  if (Length(stmts) = 0) or (Length(stmts) > 6) then Exit;
+  putSt := stmts[High(stmts)];
+  if not LocalPut(putSt, TyReal, acc) or (Copy(acc.Reg, 1, 3) <> 'xmm') then Exit;
+  rhs := putSt^.E;
+  if (rhs^.Kind <> ekBin) or (rhs^.Bin <> boAdd) or (rhs^.L = nil) or
+    (rhs^.L^.Kind <> ekVar) or (rhs^.L^.Typ <> TyReal) or
+    not SameSym(rhs^.L^.Name, acc.Name) then Exit;
+  rhs := rhs^.R;
+  if (rhs = nil) or (rhs^.Kind <> ekBin) or (rhs^.Bin <> boSlash) or
+    (rhs^.Typ <> TyReal) then Exit;
+  elem := rhs^.L;
+  divisor := rhs^.R;
+  if (elem = nil) or (elem^.Kind <> ekIndex) or (elem^.Typ <> TyReal) or
+    (elem^.L = nil) or (elem^.L^.Kind <> ekVar) or not IsDyn(elem^.L^.Typ) or
+    (LoadTyp(elem) <> TyReal) or (elem^.R = nil) or (elem^.R^.Kind <> ekVar) or
+    (elem^.R^.Typ <> TyInteger) or not SameSym(elem^.R^.Name, Ctr.Name) or
+    not TryFindSym(elem^.L^.Name, base) or (base.Typ <> elem^.L^.Typ) or
+    base.Global or base.Boxed or base.InBox or (base.Up <> 0) then Exit;
+  pre := '';
+  if not SliceOps(elem^.L, ptr, len) and not SliceRefOps(elem^.L, pre, ptr, len) then Exit;
+  slots := 0;
+  ops := nil;
+  guards := nil;
+  while slots < High(stmts) do
+  begin
+    a := stmts[slots];
+    if a = nil then Exit;
+    b := nil;
+    if a^.Kind = skIf then
+    begin
+      flag := a^.E;
+      if (flag = nil) or (flag^.Kind <> ekVar) or (flag^.Typ <> TyBoolean) or
+        not TryFindSym(flag^.Name, choice) or (choice.Typ <> TyBoolean) or
+        (choice.Reg = '') or not OwnLocal(choice) then Exit;
+      b := a^.ElseSt;
+      a := a^.ThenSt;
+      if not LocalPut(b, TyInteger, alt) then Exit;
+      if Body <> '' then
+      begin
+        other := Lab;
+        done := Lab;
+        AddLine(ops, '  testq %' + choice.Reg + ', %' + choice.Reg);
+        AddLine(ops, '  jz ' + other);
+      end;
+    end;
+    if not LocalPut(a, TyInteger, v) or not Lane(a^.E, slots, lo) then Exit;
+    for i := 0 to slots - 1 do if SameSym(v.Name, temps[i]) then Exit;
+    if b <> nil then
+    begin
+      if not SameSym(v.Name, alt.Name) then Exit;
+      AddLine(ops, '  jmp ' + done);
+      AddLine(ops, other + ':');
+      if not Lane(b^.E, slots, hi) then Exit;
+      if hi > lo then lo := hi;
+      AddLine(ops, done + ':');
+    end;
+    temps[slots] := v.Name;
+    bounds[slots] := lo;
+    Inc(slots);
+  end;
+  if not Lane(divisor, slots, hi) then Exit;
+  Result := True;
+  if Body = '' then Exit;
+  top := Lab;
+  sum := '%' + acc.Reg;
+  ctrOp := '%' + Ctr.Reg;
+  endOp := '%' + FChunkReg;
+  EmitLoc(elem^.PosLine);
+  Line('  cmpq $' + IntToStr(InputMax) + ', ' + endOp);
+  Line('  ja ' + Body);
+  Line('  testq ' + ctrOp + ', ' + ctrOp);
+  Line('  js ' + Body);
+  for i := 0 to High(guards) do
+  begin
+    Line('  cmpq $' + IntToStr(InputMax) + ', %' + guards[i]);
+    Line('  ja ' + Body);
+  end;
+  if pre <> '' then Line(pre);
+  Line('  cmpq ' + len + ', ' + endOp);
+  Line('  jae ' + Body);
+  Line('  movq ' + ptr + ', %rcx');
+  Line('  leaq -4(' + endOp + '), %rax');
+  Line('  cmpq %rax, ' + ctrOp);
+  Line('  jg ' + Body);
+  FQuotientIndices := True;
+  Line('  vmovd %' + X86Sub(Ctr.Reg, 4) + ', %xmm6');
+  Line('  vpbroadcastd %xmm6, %xmm6');
+  Line('  vpaddd .LquotientIndices(%rip), %xmm6, %xmm6');
+  Line('  vpbroadcastd .LquotientIndices+16(%rip), %xmm7');
+  AlignLoop;
+  Line(top + ':');
+  for i := 0 to High(ops) do Line(ops[i]);
+  Line('  vcvtdq2pd %xmm' + IntToStr(slots) + ', %ymm0');
+  Line('  vmovupd (%rcx,' + ctrOp + ',8), %ymm1');
+  Line('  vdivpd %ymm0, %ymm1, %ymm1');
+  Line('  vunpckhpd %xmm1, %xmm1, %xmm2');
+  Line('  vextractf128 $1, %ymm1, %xmm3');
+  Line('  vunpckhpd %xmm3, %xmm3, %xmm4');
+  for i := 1 to 4 do
+    Line('  vaddsd %xmm' + IntToStr(i) + ', ' + sum + ', ' + sum);
+  Line('  vpaddd %xmm7, %xmm6, %xmm6');
+  Line('  addq $4, ' + ctrOp);
+  Line('  cmpq %rax, ' + ctrOp);
+  Line('  jle ' + top);
+  Line('  vzeroupper');
+  JumpCC('', Body);
+end;
+
 { A single ordered addition. A promoted local holds each sum, and a
   fact or the run's bounds proof covers every indexed load. }
 function TEmitter.OrderedSum(S: PStmt; const Ctr: TSym; out Elem: PExpr; out Acc: TSym): Boolean;
@@ -16983,6 +17240,1055 @@ begin
     (b^.E = nil) and (b^.E2 = nil) and (Length(b^.Args) = 0);
 end;
 
+{ Four independent instances of a fixed-trip computation with an early
+  exit. The producer initializes private Doubles, iterates assignments
+  with a final "if p then break", and exports just the truth value of
+  the opposite ordered comparison. The integer consumer still runs
+  once per instance, in order, including any calls and their stack maps.
+
+  As in Go's cmd/compile/internal/ssacompile/loopbce.go, use the
+  induction variable only between its entry and the saved limit. Keep
+  a scalar last iteration to restore the observable values of the
+  private variables and both counters, even at a break. No reassociation
+  or contraction. See Intel SDM, VADDPD, VSUBPD, VMULPD, VDIVPD,
+  VBROADCASTSD, VCMPPD, VORPD, VANDNPD, VMOVMSKPD and VZEROUPPER. }
+procedure TEmitter.PredicateGroups(S: PStmt; const Ctr: TSym);
+var
+  init, step: TStmtArray;
+  loop, stop, use: PStmt;
+  outer, iter: TSym;
+  at, first, j, count: SizeInt;
+  defs, splat: TStrArray;
+  beginAt, tail, compute, done, consume, skip, mask, r, a, b: string;
+  readsIndex, calls: Boolean;
+
+  { No stack-slot sharing, escaping state, aliased accesses or fields. }
+  function LocalReg(const N: string; T: LongInt; out V: TSym): Boolean;
+  var
+    k: SizeInt;
+  begin
+    Result := False;
+    if not TryFindSym(N, V) or (V.Typ <> T) or V.Global or V.Boxed or
+      V.ByRef or V.InBox or (V.Up <> 0) or (V.Reg = '') or LocAddrTaken(N) then Exit;
+    for k := 0 to High(FPromo) do
+      if (FPromo[k].Reg = V.Reg) and (FPromo[k].Part = 0) and
+        (not FPromo[k].Shared) and SameSym(FPromo[k].Place.Name, N) then
+        Exit(True);
+  end;
+
+  function DestReg(St: PStmt; T: LongInt): string;
+  var
+    n: string;
+    v: TSym;
+  begin
+    Result := '';
+    if (St = nil) or (St^.Kind <> skAssign) or (St^.Track <> '') or
+      (St^.E = nil) or (St^.E^.Typ <> T) then Exit;
+    n := St^.Name;
+    if St^.Dest <> nil then
+    begin
+      if (St^.Dest^.Kind <> ekVar) or (St^.Dest^.Typ <> T) then Exit;
+      n := St^.Dest^.Name;
+    end;
+    if LocalReg(n, T, v) then Result := v.Reg;
+  end;
+
+  { The scalar part may read the outer counter, but it may neither
+    inspect nor change the producer's state. No hidden control flow. }
+  function WordExpr(E: PExpr): Boolean;
+  var
+    v: TSym;
+  begin
+    Result := False;
+    if E = nil then Exit;
+    case E^.Kind of
+      ekInt: Result := E^.Typ = TyInteger;
+      ekVar: Result := (E^.Typ = TyInteger) and LocalReg(E^.Name, TyInteger, v) and
+        (v.Reg <> iter.Reg);
+      ekBin: Result := (E^.Bin in [boAdd,boSub,boMul,boAnd,boOr,boXor,boShl,boShr,
+        boLt,boLe,boGt,boGe,boEq,boNe]) and (E^.Typ in [TyInteger,TyBoolean]) and
+        WordExpr(E^.L) and WordExpr(E^.R);
+    end;
+  end;
+
+  function Consumer(St: PStmt): Boolean;
+  var
+    k: SizeInt;
+    d: string;
+  begin
+    Result := True;
+    if St = nil then Exit;
+    case St^.Kind of
+      skBlock:
+        for k := 0 to High(St^.Stmts) do
+          if not Consumer(St^.Stmts[k]) then Exit(False);
+      skIf: Result := WordExpr(St^.E) and Consumer(St^.ThenSt) and Consumer(St^.ElseSt);
+      skAssign:
+        begin
+          d := DestReg(St, TyInteger);
+          Result := (d <> '') and (d <> Ctr.Reg) and (d <> iter.Reg) and WordExpr(St^.E);
+        end;
+      skCall:
+        begin
+          calls := True;
+          k := IsleAt(St);
+          if (k < 0) or (FIsleCall[k] <> 1) or (St^.E <> nil) or (St^.E2 <> nil) or
+            (Copy(St^.Name, 1, 4) <> 'p_f.') then Exit(False);
+          for k := 0 to High(St^.Args) do
+            if not WordExpr(St^.Args[k]) then Exit(False);
+        end;
+    else
+      Result := False;
+    end;
+  end;
+
+  function Wide(const X: string): string;
+  begin
+    Result := '%ymm' + Copy(X, 4, Length(X));
+  end;
+
+  { A producer input is its lane number, an invariant, or a register
+    definitely initialized earlier in the very same instance. }
+  function Valid(E: PExpr; Depth: LongInt): Boolean;
+  var
+    v: TSym;
+  begin
+    Result := False;
+    if (E = nil) or (Depth > 4) then Exit;
+    case E^.Kind of
+      ekVar:
+        begin
+          if (E^.Typ = TyInteger) and LocalReg(E^.Name, TyInteger, v) then
+          begin
+            if v.Reg = Ctr.Reg then readsIndex := True;
+            Exit((v.Reg <> iter.Reg) and not WritesVar(S^.Body, E^.Name));
+          end;
+          if (E^.Typ <> TyReal) or not LocalReg(E^.Name, TyReal, v) then Exit;
+          if InNames(defs, v.Reg) then Exit(True);
+          if WritesVar(S^.Body, E^.Name) then Exit;
+          AddName(splat, v.Reg);
+          Result := True;
+        end;
+      ekReal: Result := E^.Typ = TyReal;
+      ekCall: Result := (E^.Name = 'rt_int2real') and (E^.Typ = TyReal) and
+        (Length(E^.Args) = 1) and (E^.Args[0] <> nil) and
+        (E^.Args[0]^.Typ = TyInteger) and Valid(E^.Args[0], Depth);
+      ekBin: Result := (E^.Typ = TyReal) and (E^.Bin in [boAdd,boSub,boMul,boSlash]) and
+        Valid(E^.L, Depth) and Valid(E^.R, Depth + 1);
+    end;
+  end;
+
+  function SameValue(X, Y: PExpr): Boolean;
+  begin
+    Result := False;
+    if (X = nil) or (Y = nil) or (X^.Typ <> Y^.Typ) or (X^.Kind <> Y^.Kind) then Exit;
+    case X^.Kind of
+      ekVar: Result := SameSym(X^.Name, Y^.Name);
+      ekReal: Result := X^.Num = Y^.Num;
+      ekBin: Result := (X^.Bin = Y^.Bin) and SameValue(X^.L, Y^.L) and SameValue(X^.R, Y^.R);
+    end;
+  end;
+
+  function Opposite(X, Y: PExpr): Boolean;
+  begin
+    Result := False;
+    if (X = nil) or (Y = nil) or (X^.Kind <> ekBin) or (Y^.Kind <> ekBin) or
+      not SameValue(X^.L, Y^.L) or not SameValue(X^.R, Y^.R) or
+      (X^.L^.Typ <> TyReal) or (X^.R^.Typ <> TyReal) or
+      not Valid(X^.L, 0) or not Valid(X^.R, 1) then Exit;
+    case X^.Bin of
+      boGt: Result := Y^.Bin = boLe;
+      boGe: Result := Y^.Bin = boLt;
+      boLt: Result := Y^.Bin = boGe;
+      boLe: Result := Y^.Bin = boGt;
+    end;
+  end;
+
+  function Compare(Op: TBinOp): string;
+  begin
+    case Op of
+      boGt: Result := 'vcmpgt_oqpd';
+      boGe: Result := 'vcmpge_oqpd';
+      boLt: Result := 'vcmplt_oqpd';
+    else
+      Result := 'vcmple_oqpd';
+    end;
+  end;
+
+  { Return a register. No pending result uses a temporary numbered
+    above K. A promoted register is only overwritten at the root. }
+  function Value(E: PExpr; K: LongInt; const Dest: string): string;
+  var
+    v: TSym;
+    x, y, op, dst, tmp: string;
+  begin
+    dst := Dest;
+    if dst = '' then dst := '%ymm' + IntToStr(K);
+    Result := dst;
+    if E^.Kind = ekCall then E := E^.Args[0];
+    case E^.Kind of
+      ekVar:
+        begin
+          v := FindSym(E^.Name);
+          if v.Typ = TyReal then
+          begin
+            Result := Wide(v.Reg);
+            if (Dest <> '') and (Result <> Dest) then
+              Line('  vmovapd ' + Result + ', ' + Dest);
+          end
+          else
+          begin
+            tmp := '%xmm' + IntToStr(K);
+            Line('  vcvtsi2sdq %' + v.Reg + ', %xmm7, ' + tmp);
+            Line('  vbroadcastsd ' + tmp + ', ' + dst);
+            if v.Reg = Ctr.Reg then
+              Line('  vaddpd .Llane64(%rip), ' + dst + ', ' + dst);
+          end;
+        end;
+      ekReal:
+        if E^.Num = 0 then Line('  vxorpd ' + dst + ', ' + dst + ', ' + dst)
+        else Line('  vbroadcastsd ' + InternReal(E^.Num) + '(%rip), ' + dst);
+      ekBin:
+        begin
+          if (E^.Bin = boMul) and (E^.L^.Kind = ekReal) and
+            (E^.L^.Num = $4000000000000000) then
+          begin
+            { Go, ssa/_gen/generic.rules, Mul64F x 2. }
+            x := Value(E^.R, K, '');
+            y := x;
+            op := 'vaddpd';
+          end
+          else
+          begin
+            x := Value(E^.L, K, '');
+            y := Value(E^.R, K + 1, '');
+            case E^.Bin of
+              boAdd: op := 'vaddpd';
+              boSub: op := 'vsubpd';
+              boMul: op := 'vmulpd';
+            else
+              op := 'vdivpd';
+            end;
+          end;
+          Line('  ' + op + ' ' + y + ', ' + x + ', ' + dst);
+        end;
+    end;
+  end;
+
+begin
+  if not CanPackDoubles or FFlat or (not FAsyncOK) or
+    (Length(FTryRec) <> 0) or FIsleOn or S^.Down or
+    (Ctr.Typ <> TyInteger) or (Ctr.Reg = '') or (S^.Body = nil) or
+    (S^.Body^.Kind <> skBlock) or (S^.E = nil) or (S^.E^.Kind <> ekInt) or
+    not Fits32(S^.E^.Num) or not LimitPlain(S^.E2) or
+    ((S^.E2^.Kind <> ekInt) and (Copy(S^.E2^.Name, 1, 7) <> 'for.lim')) then Exit;
+  init := S^.Body^.Stmts;
+  if (Length(init) < 3) or (Length(init) > 20) then Exit;
+  at := 0;
+  while (at < Length(init)) and (init[at] <> nil) and (init[at]^.Kind = skAssign) do Inc(at);
+  if (at = 0) or (at >= High(init)) then Exit;
+  loop := init[at];
+  use := init[at + 1];
+  if (loop = nil) or (loop^.Kind <> skFor) or loop^.Down or (loop^.E = nil) or
+    (loop^.E^.Kind <> ekInt) or (loop^.E2 = nil) or (loop^.E2^.Kind <> ekInt) or
+    (loop^.E^.Num > loop^.E2^.Num) or (loop^.Body = nil) or
+    (loop^.Body^.Kind <> skBlock) or (use = nil) or (use^.Kind <> skIf) or
+    not LocalReg(S^.Name, TyInteger, outer) or not LocalReg(loop^.Name, TyInteger, iter) or
+    (outer.Reg <> Ctr.Reg) or (iter.Reg = Ctr.Reg) or WritesVar(S^.Body, S^.Name) then Exit;
+  count := loop^.E2^.Num - loop^.E^.Num;
+  if (count < 1) or (count > 1023) then Exit;
+  for j := 0 to High(FProgProcs) do
+    if FProgProcs[j].ParentSym = FCurProc then Exit;
+  step := loop^.Body^.Stmts;
+  if (Length(step) < 2) or (Length(step) > 16) then Exit;
+  stop := step[High(step)];
+  if (stop = nil) or (stop^.Kind <> skIf) or (stop^.ThenSt = nil) or
+    (stop^.ThenSt^.Kind <> skBreak) or (stop^.ElseSt <> nil) then Exit;
+  defs := nil;
+  splat := nil;
+  readsIndex := False;
+  calls := False;
+  first := 0;
+  while first < at do
+  begin
+    r := DestReg(init[first], TyReal);
+    if r = '' then Break;
+    if not Valid(init[first]^.E, 0) then Exit;
+    AddName(defs, r);
+    Inc(first);
+  end;
+  if first = 0 then Exit;
+  for j := 0 to High(step) - 1 do
+  begin
+    r := DestReg(step[j], TyReal);
+    if (r = '') or not InNames(defs, r) or not Valid(step[j]^.E, 0) then Exit;
+  end;
+  if not Opposite(stop^.E, use^.E) or not readsIndex then Exit;
+  for j := first to at - 1 do if not Consumer(init[j]) then Exit;
+  if not Consumer(use^.ThenSt) or not Consumer(use^.ElseSt) then Exit;
+  for j := at + 2 to High(init) do if not Consumer(init[j]) then Exit;
+  { The private iteration counter is dead between the predicate and
+    the next producer. Use it as the mask, also across call islands. }
+  if calls and (iter.Reg <> 'rbx') and (iter.Reg <> 'r12') and
+    (iter.Reg <> 'r13') and (iter.Reg <> 'r15') then Exit;
+  mask := '%' + iter.Reg;
+  FLane64 := True;
+  beginAt := Lab;
+  tail := Lab;
+  compute := Lab;
+  done := Lab;
+  consume := Lab;
+  skip := Lab;
+  { Restrict the induction range to signed 32 bits once. Conversion
+    and addition of the offsets are then exact, and the next group
+    cannot wrap. Reserve the final one to four instances for scalar. }
+  Line('  movl $2147483647, %eax');
+  CmpCounterR(S^.E2, 'rax');
+  Line('  jl ' + tail);
+  Line(beginAt + ':');
+  Line('  leaq 4(%' + Ctr.Reg + '), %rax');
+  CmpCounterR(S^.E2, 'rax');
+  Line('  jg ' + tail);
+  Line('  vxorpd %ymm7, %ymm7, %ymm7');
+  for j := 0 to High(splat) do
+    Line('  vbroadcastsd %' + splat[j] + ', ' + Wide(splat[j]));
+  for j := 0 to first - 1 do
+    Value(init[j]^.E, 0, Wide(DestReg(init[j], TyReal)));
+  Line('  movl $' + IntToStr(count + 1) + ', %ecx');
+  if stop^.E^.R^.Kind = ekReal then Value(stop^.E^.R, 0, '%ymm5');
+  AlignLoop;
+  Line(compute + ':');
+  for j := 0 to High(step) - 1 do
+    Value(step[j]^.E, 0, Wide(DestReg(step[j], TyReal)));
+  a := Value(stop^.E^.L, 0, '');
+  if stop^.E^.R^.Kind = ekReal then b := '%ymm5'
+  else b := Value(stop^.E^.R, 1, '');
+  Line('  ' + Compare(stop^.E^.Bin) + ' ' + b + ', ' + a + ', %ymm6');
+  Line('  vorpd %ymm6, %ymm7, %ymm7');
+  Line('  vmovmskpd %ymm7, %eax');
+  Line('  cmpl $15, %eax');
+  Line('  je ' + done);
+  Line('  decl %ecx');
+  Line('  jne ' + compute);
+  Line(done + ':');
+  { Once stopped, a lane never becomes true again. The final ordered
+    comparison separately rejects an unordered value on the last pass. }
+  Line('  ' + Compare(use^.E^.Bin) + ' ' + b + ', ' + a + ', %ymm6');
+  Line('  vandnpd %ymm6, %ymm7, %ymm6');
+  Line('  vmovmskpd %ymm6, ' + mask);
+  Line('  vzeroupper');
+  { A sentinel bit reaches position zero after four lanes. }
+  Line('  orq $16, ' + mask);
+  Line(consume + ':');
+  for j := first to at - 1 do EmitStmt(init[j]);
+  Line('  testq $1, ' + mask);
+  Line('  jz ' + skip);
+  EmitStmt(use^.ThenSt);
+  if use^.ElseSt <> nil then
+  begin
+    done := Lab;
+    JumpCC('', done);
+    Line(skip + ':');
+    EmitStmt(use^.ElseSt);
+    skip := done;
+  end;
+  Line(skip + ':');
+  for j := at + 2 to High(init) do EmitStmt(init[j]);
+  Line('  incq %' + Ctr.Reg);
+  Line('  shrq $1, ' + mask);
+  Line('  cmpq $1, ' + mask);
+  Line('  jne ' + consume);
+  JumpCC('', beginAt);
+  Line(tail + ':');
+end;
+
+{ Pack straight-line updates of short Double vectors in an array of
+  records. As in Go's ssacompile/prove.go, prove every index before eliding a
+  check. Only one fixed array and private scalar definitions are allowed.
+  A field value carries the position of its read in the store stream.
+  This permits independent reductions to run together, without moving
+  a read across a write to the same field. The arithmetic stays in
+  source order, including both roundings of a scaled update. Compare
+  Rust's SLP option in rustc_codegen_llvm/src/back/write.rs. }
+procedure TEmitter.PackedFields(S: PStmt; const Ctr: TSym; const Bound: string);
+type
+  TLanes = array[0..2] of LongInt;
+  TValue = record
+    Kind: TExprKind;
+    Op: TBinOp;
+    A, B, AtStore, Offset: LongInt;
+    Bits: Int64;
+    NonNegative: Boolean;
+  end;
+  TBinding = record
+    Name: string;
+    Value, Base: LongInt;
+  end;
+  TWrite = record
+    Offset, A, B: LongInt;
+    Op: TBinOp;
+  end;
+  TInput = record
+    A, B: LongInt;
+    Op: TBinOp;
+  end;
+  TScale = record
+    Value: LongInt;
+    Source: TInput;
+  end;
+  TTransform = record
+    Op: TBinOp;
+    ConstArg: LongInt;   { zero for the sum of squares }
+    OnLeft: Boolean;
+  end;
+  TUpdate = record
+    Dest, Scale, Weight: LongInt;
+    Source: TInput;
+    Op, Combine: TBinOp;
+    ScaleFirst, WeightFirst: Boolean;
+  end;
+var
+  values: array of TValue;
+  bindings: array of TBinding;
+  writes: array of TWrite;
+  scales: array of TScale;
+  steps: array of TUpdate;
+  transforms: array[0..15] of TTransform;
+  offsets: array[0..15] of LongInt;
+  dirty: array[0..15] of Boolean;
+  sourceName, top, tail: string;
+  nodeCount, writeCount, bindingCount, scaleCount, width, regs, i, transformCount: LongInt;
+
+  function RootIn(E: PExpr): Boolean;
+  begin
+    Result := (E <> nil) and
+      (((E^.Kind = ekCall) and (E^.Name = 'rt_sqrt')) or
+      ((E^.Kind = ekBin) and (RootIn(E^.L) or RootIn(E^.R))));
+  end;
+
+  function HasRoot(St: PStmt): Boolean;
+  var
+    k: LongInt;
+  begin
+    if St = nil then Exit(False);
+    if St^.Kind = skAssign then Exit(RootIn(St^.E));
+    if St^.Kind = skBlock then
+      for k := 0 to High(St^.Stmts) do
+        if HasRoot(St^.Stmts[k]) then Exit(True);
+    Result := False;
+  end;
+
+  function FindBinding(const Name: string): LongInt;
+  var
+    k: LongInt;
+  begin
+    for k := 0 to bindingCount - 1 do
+      if SameSym(bindings[k].Name, Name) then Exit(k);
+    Result := -1;
+  end;
+
+  { Resolve both a direct selection and the temporary introduced by
+    ParseWith. Reject other pointer expressions, retyped storage and
+    nonconstant or out-of-range indices. }
+  function RecordOffset(E: PExpr): LongInt;
+  var
+    sym: TSym;
+    t, k: LongInt;
+    distance: Int64;
+  begin
+    Result := -1;
+    if (E = nil) or (TKind(E^.Typ) <> tykRecord) or (E^.L = nil) then Exit;
+    if (E^.Kind = ekDeref) and (E^.L^.Kind = ekVar) then
+    begin
+      k := FindBinding(E^.L^.Name);
+      if (k >= 0) and (TKind(E^.L^.Typ) = tykPointer) and
+        (FTypes[E^.L^.Typ].Elem = E^.Typ) and (LoadTyp(E^.L) = E^.L^.Typ) then
+        Result := bindings[k].Base;
+      Exit;
+    end;
+    if (E^.Kind <> ekIndex) or (E^.L^.Kind <> ekVar) or (E^.R = nil) or
+      (E^.R^.Kind <> ekInt) or (E^.R^.Typ <> TyInteger) then Exit;
+    t := E^.L^.Typ;
+    if (TKind(t) <> tykArray) or IsDyn(t) or (FTypes[t].Elem <> E^.Typ) or
+      not TryFindSym(E^.L^.Name, sym) or (sym.Typ <> t) or (not sym.Global) or
+      ExtGlobal(sym.Name) or (sym.Reg <> '') or
+      (E^.R^.Num < FTypes[t].Lo) or (E^.R^.Num > FTypes[t].Hi) then Exit;
+    distance := E^.R^.Num - FTypes[t].Lo;
+    if (distance < 0) or (TSize(E^.Typ) < 8) or
+      (distance >= TSize(t) div TSize(E^.Typ)) then Exit;
+    if sourceName = '' then
+    begin
+      for k := 0 to High(FTypes[E^.Typ].Fields) do
+        if FTypes[E^.Typ].Fields[k].Typ <> TyReal then Exit;
+      sourceName := sym.Name;
+    end;
+    if SameSym(sourceName, sym.Name) then Result := distance * TSize(E^.Typ);
+  end;
+
+  function FieldOffset(E: PExpr): LongInt;
+  var
+    base: LongInt;
+  begin
+    Result := -1;
+    if (E = nil) or (E^.Kind <> ekField) or (E^.Typ <> TyReal) or
+      (E^.L = nil) or (E^.Off < 0) or (E^.Off > TSize(E^.L^.Typ) - 8) or
+      (FieldTypAt(E^.L^.Typ, E^.Off, E^.Name) <> TyReal) then Exit;
+    base := RecordOffset(E^.L);
+    if (base >= 0) and ((base + E^.Off) mod 8 = 0) then Result := base + E^.Off;
+  end;
+
+  { Zero denotes failure. Repeated reads of a local use its current
+    definition. A square, and a sum of squares, cannot be below zero
+    even on overflow, underflow, signed zero or unordered inputs. }
+  function Value(E: PExpr): LongInt;
+  var
+    a, b, k: LongInt;
+  begin
+    Result := 0;
+    if (E = nil) or (E^.Typ <> TyReal) or (nodeCount >= High(values)) then Exit;
+    if E^.Kind = ekVar then
+    begin
+      k := FindBinding(E^.Name);
+      if (k >= 0) and (LoadTyp(E) = TyReal) then Result := bindings[k].Value;
+      Exit;
+    end;
+    Inc(nodeCount);
+    k := nodeCount;
+    values[k].Kind := E^.Kind;
+    case E^.Kind of
+      ekReal: values[k].Bits := E^.Num;
+      ekField:
+        begin
+          values[k].Offset := FieldOffset(E);
+          if values[k].Offset < 0 then Exit;
+          values[k].AtStore := writeCount;
+        end;
+      ekBin:
+        begin
+          if not (E^.Bin in [boAdd, boSub, boMul, boSlash]) then Exit;
+          a := Value(E^.L);
+          b := Value(E^.R);
+          if (a = 0) or (b = 0) then Exit;
+          values[k].Op := E^.Bin;
+          values[k].A := a;
+          values[k].B := b;
+          values[k].NonNegative := ((E^.Bin = boMul) and (a = b)) or
+            ((E^.Bin = boAdd) and values[a].NonNegative and values[b].NonNegative);
+        end;
+      ekCall:
+        begin
+          if (E^.Name <> 'rt_sqrt') or (Length(E^.Args) <> 1) then Exit;
+          a := Value(E^.Args[0]);
+          if (a = 0) or not values[a].NonNegative then Exit;
+          values[k].A := a;
+        end;
+    else
+      Exit;
+    end;
+    Result := k;
+  end;
+
+  function Collect(St: PStmt): Boolean;
+  var
+    k, a, dst: LongInt;
+    name: string;
+    sym: TSym;
+    e: PExpr;
+  begin
+    Result := False;
+    if St = nil then Exit(True);
+    if St^.Kind = skBlock then
+    begin
+      for k := 0 to High(St^.Stmts) do
+        if not Collect(St^.Stmts[k]) then Exit;
+      Exit(True);
+    end;
+    if (St^.Kind <> skAssign) or (St^.Track <> '') or (St^.E = nil) then Exit;
+    e := St^.E;
+    if (St^.Dest <> nil) and (St^.Dest^.Kind = ekField) then
+    begin
+      dst := FieldOffset(St^.Dest);
+      if (dst < 0) or (writeCount > High(writes)) or (e^.Kind <> ekBin) or
+        (e^.Typ <> TyReal) or not (e^.Bin in [boAdd, boSub]) or
+        (FieldOffset(e^.L) <> dst) then Exit;
+      a := Value(e^.R);
+      if (a = 0) or (values[a].Kind <> ekBin) or (values[a].Op <> boMul) then Exit;
+      writes[writeCount].Offset := dst;
+      writes[writeCount].A := values[a].A;
+      writes[writeCount].B := values[a].B;
+      writes[writeCount].Op := e^.Bin;
+      Inc(writeCount);
+      Exit(True);
+    end;
+    name := St^.Name;
+    if St^.Dest <> nil then
+    begin
+      if (St^.Dest^.Kind <> ekVar) or (St^.Dest^.Typ <> e^.Typ) then Exit;
+      name := St^.Dest^.Name;
+    end;
+    if not TryFindSym(name, sym) or sym.Global or (sym.Typ <> e^.Typ) or
+      not PromoCand(sym) or (FHasRes and (sym.Off = FResOff)) or
+      PlaceShared(sym, NormName(name)) or
+      SameSym(name, Ctr.Name) or SameSym(name, S^.E2^.Name) then Exit;
+    k := FindBinding(name);
+    if k < 0 then
+    begin
+      if bindingCount > High(bindings) then Exit;
+      k := bindingCount;
+      Inc(bindingCount);
+      bindings[k].Name := name;
+      bindings[k].Base := -1;
+    end;
+    case e^.Kind of
+      ekAddr:
+        begin
+          if (TKind(sym.Typ) <> tykPointer) or (e^.L = nil) or
+            (FTypes[sym.Typ].Elem <> e^.L^.Typ) then Exit;
+          bindings[k].Base := RecordOffset(e^.L);
+          Result := bindings[k].Base >= 0;
+        end;
+      ekInt: Result := sym.Typ = TyInteger;
+    else
+      bindings[k].Value := Value(e);
+      Result := bindings[k].Value > 0;
+    end;
+  end;
+
+  { Every lane has the same width, with no partially aliased packs. }
+  function RegisterAt(Offset: LongInt): LongInt;
+  var
+    k: LongInt;
+  begin
+    Result := -1;
+    for k := 0 to regs - 1 do
+      if offsets[k] = Offset then Exit(k)
+      else if Abs(offsets[k] - Offset) < width * 8 then Exit;
+    if regs > High(offsets) then Exit;
+    offsets[regs] := Offset;
+    dirty[regs] := False;
+    Result := regs;
+    Inc(regs);
+  end;
+
+  function Stable(K, AtUse: LongInt): Boolean;
+  var
+    p, lo, hi: LongInt;
+  begin
+    lo := values[K].AtStore;
+    hi := AtUse;
+    if lo > hi then
+    begin
+      hi := lo;
+      lo := AtUse;
+    end;
+    for p := lo to hi - 1 do
+      if writes[p].Offset = values[K].Offset then Exit(False);
+    Result := True;
+  end;
+
+  function Input(const Nodes: TLanes; AtUse: LongInt; out V: TInput): Boolean;
+  var
+    k, h, a, b, first, second: LongInt;
+  begin
+    Result := False;
+    first := -1;
+    second := -1;
+    V.B := -1;
+    for k := 0 to width - 1 do
+    begin
+      h := Nodes[k];
+      a := h;
+      b := 0;
+      if values[h].Kind = ekBin then
+      begin
+        if not (values[h].Op in [boAdd, boSub]) then Exit;
+        if k = 0 then V.Op := values[h].Op
+        else if values[h].Op <> V.Op then Exit;
+        a := values[h].A;
+        b := values[h].B;
+      end;
+      if (values[a].Kind <> ekField) or not Stable(a, AtUse) then Exit;
+      if k = 0 then first := values[a].Offset
+      else if (values[a].Offset <> first + 8*k) or ((b = 0) <> (second < 0)) then Exit;
+      if b > 0 then
+      begin
+        if (values[b].Kind <> ekField) or not Stable(b, AtUse) then Exit;
+        if k = 0 then second := values[b].Offset
+        else if values[b].Offset <> second + 8*k then Exit;
+      end;
+    end;
+    V.A := RegisterAt(first);
+    if V.A < 0 then Exit;
+    if second < 0 then Exit(True);
+    V.B := RegisterAt(second);
+    Result := V.B >= 0;
+  end;
+
+  function IsLeaf(K: LongInt): Boolean;
+  begin
+    Result := (values[K].Kind = ekReal) or
+      ((values[K].Kind = ekField) and Stable(K, 0) and Stable(K, writeCount));
+  end;
+
+  function SameValue(A, B: LongInt): Boolean;
+  begin
+    if A = B then Exit(True);
+    Result := (values[A].Kind = ekReal) and (values[B].Kind = ekReal) and
+      (values[A].Bits = values[B].Bits);
+  end;
+
+  { A sequence operating on a norm and its square root, with the
+    same operations and constants in each lane. }
+  function Scale(K: LongInt): LongInt;
+  var
+    path: array[0..15] of TTransform;
+    terms: TLanes;
+    h, a, b, z, p, m, side: LongInt;
+  begin
+    Result := -1;
+    for p := 0 to scaleCount - 1 do
+      if scales[p].Value = K then Exit(p);
+    if scaleCount > High(scales) then Exit;
+    h := K;
+    m := 0;
+    while values[h].Kind = ekBin do
+    begin
+      if m > High(path) then Exit;
+      a := values[h].A;
+      b := values[h].B;
+      path[m].Op := values[h].Op;
+      path[m].OnLeft := (values[a].Kind = ekReal) or values[a].NonNegative;
+      if path[m].OnLeft then
+      begin
+        path[m].ConstArg := a;
+        h := b;
+      end
+      else
+      begin
+        path[m].ConstArg := b;
+        h := a;
+      end;
+      Inc(m);
+    end;
+    if values[h].Kind <> ekCall then Exit;
+    z := values[h].A;
+    scales[scaleCount].Value := K;
+    if scaleCount = 0 then transformCount := m
+    else if transformCount <> m then Exit;
+    for p := 0 to m - 1 do
+    begin
+      side := path[p].ConstArg;
+      if side = z then path[p].ConstArg := 0
+      else if values[side].Kind <> ekReal then Exit;
+      if scaleCount = 0 then transforms[p] := path[p]
+      else if (transforms[p].Op <> path[p].Op) or
+        (transforms[p].OnLeft <> path[p].OnLeft) or
+        not SameValue(transforms[p].ConstArg, path[p].ConstArg) then Exit;
+    end;
+    h := z;
+    for p := width - 1 downto 0 do
+    begin
+      a := h;
+      if p > 0 then
+      begin
+        if (values[h].Kind <> ekBin) or (values[h].Op <> boAdd) then Exit;
+        a := values[h].B;
+        h := values[h].A;
+      end;
+      if (values[a].Kind <> ekBin) or (values[a].Op <> boMul) or
+        (values[a].A <> values[a].B) then Exit;
+      terms[p] := values[a].A;
+    end;
+    if not Input(terms, 0, scales[scaleCount].Source) then Exit;
+    Result := scaleCount;
+    Inc(scaleCount);
+  end;
+
+  function Plan: Boolean;
+  var
+    k, p, n, a, b, dst, uniform, j: LongInt;
+    lane: TLanes;
+    step: TUpdate;
+  begin
+    Result := False;
+    if writeCount mod width <> 0 then Exit;
+    scaleCount := 0;
+    regs := 0;
+    n := writeCount div width;
+    SetLength(steps, n);
+    for k := 0 to n - 1 do
+    begin
+      step := Default(TUpdate);
+      p := width*k;
+      dst := writes[p].Offset;
+      step.Dest := RegisterAt(dst);
+      if step.Dest < 0 then Exit;
+      dirty[step.Dest] := True;
+      step.Op := writes[p].Op;
+      step.ScaleFirst := SameValue(writes[p].A, writes[p+1].A);
+      for j := 0 to width - 1 do
+      begin
+        if (writes[p+j].Offset <> dst + 8*j) or (writes[p+j].Op <> step.Op) then Exit;
+        if step.ScaleFirst then
+        begin
+          a := writes[p+j].A;
+          lane[j] := writes[p+j].B;
+        end
+        else
+        begin
+          a := writes[p+j].B;
+          lane[j] := writes[p+j].A;
+        end;
+        if j = 0 then uniform := a
+        else if not SameValue(a, uniform) then Exit;
+      end;
+      if not Input(lane, p, step.Source) then Exit;
+      step.Scale := -1;
+      step.Weight := 0;
+      if IsLeaf(uniform) then step.Weight := uniform
+      else
+      begin
+        if values[uniform].Kind = ekBin then
+        begin
+          a := values[uniform].A;
+          b := values[uniform].B;
+          step.Combine := values[uniform].Op;
+          if (values[a].Kind = ekField) and IsLeaf(a) then
+          begin
+            step.Weight := a;
+            step.WeightFirst := True;
+            uniform := b;
+          end
+          else if (values[b].Kind = ekField) and IsLeaf(b) then
+          begin
+            step.Weight := b;
+            uniform := a;
+          end;
+        end;
+        step.Scale := Scale(uniform);
+        if step.Scale < 0 then Exit;
+      end;
+      steps[k] := step;
+    end;
+    Result := (scaleCount >= 2) and (scaleCount mod 2 = 0) and
+      (regs + 3 + (scaleCount + 3) div 4 <= 16);
+  end;
+
+  function Y(K: LongInt): string;
+  begin
+    Result := '%ymm' + IntToStr(K);
+  end;
+
+  function X(K: LongInt): string;
+  begin
+    Result := '%xmm' + IntToStr(K);
+  end;
+
+  function Mem(Off: LongInt): string;
+  begin
+    Result := VarLabel(sourceName) + '+' + IntToStr(Off) + '(%rip)';
+  end;
+
+  procedure Binary(Op: TBinOp; const A, B, D: string);
+  var
+    inst: string;
+  begin
+    case Op of
+      boAdd: inst := 'vaddpd';
+      boSub: inst := 'vsubpd';
+      boMul: inst := 'vmulpd';
+      boSlash: inst := 'vdivpd';
+    end;
+    Line('  ' + inst + ' ' + B + ', ' + A + ', ' + D);
+  end;
+
+  function Source(const V: TInput; const Tmp: string): string;
+  begin
+    if V.B < 0 then Exit(Y(V.A));
+    Binary(V.Op, Y(V.A), Y(V.B), Tmp);
+    Result := Tmp;
+  end;
+
+  procedure Splat(K, Slot: LongInt);
+  var
+    op: string;
+  begin
+    if values[K].Kind = ekReal then op := InternReal(values[K].Bits) + '(%rip)'
+    else op := Mem(values[K].Offset);
+    Line('  vbroadcastsd ' + op + ', ' + Y(Slot));
+  end;
+
+  { Interleave separately, then add. Neither commutation nor reassociation
+    is required, even for NaNs. Missing components in a short vector are
+    zeroed on every load. Intel SDM, VUNPCKLPD/HPD and VPERM2F128. }
+  procedure Pair(First, Dst: LongInt);
+  var
+    a, b, t, u: string;
+  begin
+    a := Y(regs);
+    b := Y(regs+1);
+    t := Source(scales[First].Source, a);
+    Binary(boMul, t, t, a);
+    u := Source(scales[First+1].Source, b);
+    Binary(boMul, u, u, b);
+    Line('  vunpcklpd ' + b + ', ' + a + ', ' + Y(regs+2));
+    Line('  vunpckhpd ' + b + ', ' + a + ', ' + b);
+    Binary(boAdd, Y(regs+2), b, Y(Dst));
+  end;
+
+  procedure Batch(First, Count: LongInt);
+  var
+    norm, tmp, resultReg: string;
+    slot, k: LongInt;
+    operand: string;
+  begin
+    slot := 15 - First div 4;
+    Pair(First, slot);
+    if Count = 4 then
+    begin
+      Pair(First+2, regs);
+      norm := Y(regs);
+      tmp := Y(regs+1);
+      resultReg := Y(slot);
+      Line('  vperm2f128 $32, ' + norm + ', ' + resultReg + ', ' + tmp);
+      Line('  vperm2f128 $49, ' + norm + ', ' + resultReg + ', ' + norm);
+      Binary(boAdd, tmp, norm, norm);
+    end
+    else
+    begin
+      norm := X(regs);
+      tmp := X(regs+1);
+      resultReg := X(slot);
+      Line('  vextractf128 $1, ' + Y(slot) + ', ' + tmp);
+      Binary(boAdd, resultReg, tmp, norm);
+    end;
+    Line('  vsqrtpd ' + norm + ', ' + resultReg);
+    for k := transformCount - 1 downto 0 do
+    begin
+      operand := norm;
+      if transforms[k].ConstArg > 0 then
+      begin
+        Splat(transforms[k].ConstArg, regs+1);
+        operand := tmp;
+      end;
+      if transforms[k].OnLeft then Binary(transforms[k].Op, operand, resultReg, resultReg)
+      else Binary(transforms[k].Op, resultReg, operand, resultReg);
+    end;
+  end;
+
+  procedure Updates;
+  var
+    k, cached: LongInt;
+    prev: TInput;
+    step: TUpdate;
+    scalar, tmp, coeff, v, dst: string;
+  begin
+    scalar := Y(regs);
+    tmp := Y(regs+1);
+    cached := -1;
+    for k := 0 to High(steps) do
+    begin
+      step := steps[k];
+      dst := Y(step.Dest);
+      if (step.Scale >= 0) and (step.Scale <> cached) then
+      begin
+        cached := step.Scale;
+        Line('  vpermpd $' + IntToStr((cached mod 4)*85) + ', ' +
+          Y(15 - cached div 4) + ', ' + scalar);
+      end;
+      coeff := scalar;
+      if step.Weight > 0 then
+      begin
+        Splat(step.Weight, regs+1);
+        if step.Scale >= 0 then
+        begin
+          if step.WeightFirst then Binary(step.Combine, tmp, scalar, tmp)
+          else Binary(step.Combine, scalar, tmp, tmp);
+        end;
+        coeff := tmp;
+      end;
+      { A second use can reuse the difference until either operand
+        changes. Destinations leave all three scratch registers intact
+        except for the scaled vector in tmp. }
+      if (k > 0) and (step.Source.B >= 0) and
+        (prev.A = step.Source.A) and (prev.B = step.Source.B) and
+        (prev.Op = step.Source.Op) then v := Y(regs+2)
+      else v := Source(step.Source, Y(regs+2));
+      prev := step.Source;
+      if (prev.A = step.Dest) or (prev.B = step.Dest) then prev.B := -1;
+      if step.ScaleFirst then Binary(boMul, coeff, v, tmp)
+      else Binary(boMul, v, coeff, tmp);
+      Binary(step.Op, dst, tmp, dst);
+    end;
+  end;
+
+begin
+  if not CanPackDoubles or FFlat or FIsUnit or not FAsyncOK or S^.Down or
+    (Length(FTryRec) <> 0) or (S^.Body = nil) or (S^.Body^.Kind <> skBlock) or
+    (Ctr.Typ <> TyInteger) or (Ctr.Reg = '') or (Bound = '') or
+    (S^.E2^.Kind <> ekVar) or (S^.E2^.Typ <> TyInteger) or
+    not HasRoot(S^.Body) then Exit;
+  sourceName := '';
+  bindingCount := 0;
+  nodeCount := 0;
+  writeCount := 0;
+  SetLength(bindings, 64);
+  SetLength(values, 1024);
+  SetLength(writes, 192);
+  SetLength(scales, 48);
+  if not Collect(S^.Body) or (writeCount < 2) then Exit;
+  { The final scalar pass restores the private temporaries and the
+    counters of any expanded loops. All incoming FP registers must be
+    assigned before use there. }
+  for i := 0 to High(FPromo) do
+    if (Copy(FPromo[i].Reg, 1, 3) = 'xmm') and
+      (FindBinding(FPromo[i].Place.Name) < 0) then Exit;
+  width := 3;
+  if not Plan then
+  begin
+    width := 2;
+    if not Plan then Exit;
+  end;
+  top := Lab;
+  tail := Lab;
+  Line('  cmpq %' + Bound + ', %' + Ctr.Reg);
+  JumpCC('ge', tail);
+  AlignLoop;
+  Line(top + ':');
+  for i := 0 to regs - 1 do
+  begin
+    Line('  vmovupd ' + Mem(offsets[i]) + ', ' + X(i));
+    if width = 3 then
+    begin
+      Line('  vmovsd ' + Mem(offsets[i]+16) + ', ' + X(regs));
+      Line('  vinsertf128 $1, ' + X(regs) + ', ' + Y(i) + ', ' + Y(i));
+    end;
+  end;
+  i := 0;
+  while i < scaleCount do
+  begin
+    if scaleCount - i >= 4 then Batch(i, 4)
+    else Batch(i, 2);
+    i := i + 4;
+  end;
+  Updates;
+  for i := 0 to regs - 1 do
+    if dirty[i] then
+    begin
+      Line('  vmovupd ' + X(i) + ', ' + Mem(offsets[i]));
+      if width = 3 then
+      begin
+        Line('  vextractf128 $1, ' + Y(i) + ', ' + X(regs));
+        Line('  vmovsd ' + X(regs) + ', ' + Mem(offsets[i]+16));
+      end;
+    end;
+  Line('  incq %' + Ctr.Reg);
+  Line('  cmpq %' + Bound + ', %' + Ctr.Reg);
+  JumpCC('lt', top);
+  Line('  vzeroupper');
+  Line(tail + ':');
+end;
+
 { for S: the counter is compared with the limit before it steps, so it
   stops on the limit and never passes it: a loop up to High(Integer)
   ends, and the counter holds the limit after a loop that ran to its
@@ -16996,7 +18302,7 @@ var
   elem: PExpr;
   top, head, body, test, brk, ftop, fbody, ftest, fillx, oldfill, oldctr: string;
   bound: string;
-  paired, strip, fact, ordered, affine, walking, packedFold, grouped: Boolean;
+  paired, strip, fact, ordered, quotient, affine, walking, packedFold, grouped: Boolean;
   foldOp: TBinOp;
   foldShift: LongInt;
   foldFactor: Int64;
@@ -17052,6 +18358,7 @@ begin
   ForEnter(S, brk);
   vs := FindSym(S^.Name);
   if FStrFill <> '' then PeriodicFill(S, fille, vs);
+  if FStrFill = '' then PredicateGroups(S, vs);
   { P289: limits that are constants bound the counter in the body, when
     nothing but the loop can write it: a local of this routine whose
     address nothing takes (a var argument takes it), which the body
@@ -17096,6 +18403,7 @@ begin
     packedFold := ArrayReduction(S, vs, elem, sum, foldOp, foldShift);
     bytes := (not packedFold) and ByteFold(S, vs, elem, sum, foldOp, foldFactor);
     ordered := (not packedFold) and (not bytes) and OrderedSum(S, vs, elem, sum);
+    quotient := (not packedFold) and (not bytes) and (not ordered) and QuotientRun(S, vs, '');
     affine := AffineFill(S, vs, recurrence, False);
     byteRunOn := BytePass(S, vs, pass);
     FProvOn := False;
@@ -17103,7 +18411,7 @@ begin
     FProv := nil;
     FProvCtr := '';
     walking := (Length(proofs) = 0) and PointerRun(S, vs, walk);
-    grouped := packedFold or bytes or ordered or affine or byteRunOn;
+    grouped := packedFold or bytes or ordered or quotient or affine or byteRunOn;
     strip := (not FAsyncOK) or (Length(proofs) <> 0) or grouped or walking;
     if not strip then
     begin
@@ -17125,6 +18433,7 @@ begin
   end
   else if FArm and (vs.Reg <> '') and PlainOrd(S^.E2, limit) then
     bound := limit.Reg;
+  if not strip and (bound <> '') then PackedFields(S, vs, bound);
   paired := (not strip) and PairCalls(S, vs);
   if paired then
   begin
@@ -17188,6 +18497,7 @@ begin
       if packedFold and (foldShift <> 0) then EmitShiftXor(elem, sum, vs, foldShift, body, test)
       else if packedFold then EmitArrayReduction(elem, sum, vs, foldOp, S^.Down, body, test)
       else if bytes then EmitByteFold(elem, sum, vs, foldOp, foldFactor, body, test)
+      else if quotient then quotient := QuotientRun(S, vs, body)
       else if byteRunOn then EmitBytePass(pass, vs, body, test)
       else if affine then EmitAffineFill(recurrence, vs, body, test)
       else EmitOrderedSum(elem, sum, vs, body, test);
@@ -17976,6 +19286,72 @@ begin
   k := Length(Rest);
   SetLength(Rest, k + 1);
   Rest[k] := E^.R;
+end;
+
+{ A forward scan such as "while x >= a[j] do Inc(j)". Use the mask of
+  lanes that would stop the loop, including unordered comparisons. The
+  first such lane wins even for unsorted data, as in Go's
+  internal/bytealg/indexbyte_amd64.s (mask and bit scan). Require private
+  register operands and a unit stride. Leave the tail and any failing
+  index to the ordinary checked loop. Intel SDM, VCMPPD predicates,
+  VBROADCASTSD, VMOVMSKPD, BSF and VZEROUPPER. }
+function TEmitter.ScanDoubles(S: PStmt; const Tail, Done: string): Boolean;
+var
+  e, item: PExpr;
+  idx, data: TSym;
+  n: Int64;
+  op, valueOp, base, size, j, top, found: string;
+begin
+  Result := False;
+  if not CanPackDoubles or not FAsyncOK or (S^.Body = nil) or
+    (S^.Body^.Track <> '') or ((S^.Body^.Dest <> nil) and
+    (S^.Body^.Dest^.Typ <> TyInteger)) then Exit;
+  e := S^.E;
+  if (e = nil) or (e^.Kind <> ekBin) or (e^.Typ <> TyBoolean) or
+    (e^.L = nil) or (e^.L^.Kind <> ekVar) or (e^.L^.Typ <> TyReal) then Exit;
+  case e^.Bin of
+    boGe: op := '25';
+    boGt: op := '26';
+    boLe: op := '22';
+    boLt: op := '21';
+  else
+    Exit;
+  end;
+  item := e^.R;
+  if (item = nil) or (item^.Kind <> ekIndex) or (item^.Typ <> TyReal) or
+    (item^.L = nil) or (item^.L^.Kind <> ekVar) or not IsDyn(item^.L^.Typ) or
+    (FTypes[item^.L^.Typ].Elem <> TyReal) or not TryFindSym(item^.L^.Name, data) or
+    (data.Typ <> item^.L^.Typ) or not PlainOrd(item^.R, idx) or
+    (item^.R^.Typ <> TyInteger) or (idx.Typ <> TyInteger) or idx.Global or idx.Boxed or
+    (idx.Reg = '') or LocAddrTaken(idx.Name) or
+    not RunStep(S^.Body, idx.Name, n) or (n <> 1) then Exit;
+  valueOp := RealRhs(e^.L);
+  base := PartReg(data, 1);
+  size := PartReg(data, 2);
+  if (Copy(valueOp, 1, 4) <> '%xmm') or (base = '') or (size = '') then Exit;
+  j := '%' + idx.Reg;
+  top := Lab;
+  found := Lab;
+  Line('  testq ' + j + ', ' + j);
+  Line('  js ' + Tail);
+  Line(top + ':');
+  { The inclusive last index is compared unsigned. A nonnegative
+    signed index plus three cannot overflow an unsigned word. }
+  Line('  leaq 3(' + j + '), %rax');
+  Line('  cmpq %' + size + ', %rax');
+  Line('  jae ' + Tail);
+  Line('  vbroadcastsd ' + valueOp + ', %ymm0');
+  Line('  vcmppd $' + op + ', (%' + base + ',' + j + ',8), %ymm0, %ymm0');
+  Line('  vmovmskpd %ymm0, %eax');
+  Line('  vzeroupper');
+  Line('  bsfl %eax, %eax');
+  Line('  jnz ' + found);
+  Line('  addq $4, ' + j);
+  Line('  jmp ' + top);
+  Line(found + ':');
+  Line('  addq %rax, ' + j);
+  Line('  jmp ' + Done);
+  Result := True;
 end;
 
 { A counted while or repeat needs runs only to poll cooperatively or
@@ -23914,6 +25290,15 @@ begin
       Result := RealOperand(E^.L, K);
     Exit;
   end;
+  { Sqrt needs one additional temporary for zero on amd64. Keep
+    Single widening, conversions and calls on their ordinary paths. }
+  if (E^.Kind = ekCall) and (E^.Name = 'rt_sqrt') and (Length(E^.Args) = 1) and
+    (E^.Args[0] <> nil) and (E^.Args[0]^.Kind = ekVar) and (E^.Args[0]^.Typ = TyReal) and
+    (K < 7) then
+  begin
+    Result := RealLeaf(E^.Args[0]);
+    Exit;
+  end;
   { Double(n) of an integer leaf (P540): cvtsi2sd into the register itself }
   if (E^.Kind = ekCall) and (E^.Name = 'rt_int2real') and (Length(E^.Args) = 1) and
     (E^.Args[0] <> nil) and (TKind(E^.Args[0]^.Typ) <> tykReal) and RealLeaf(E^.Args[0]) then
@@ -24281,6 +25666,37 @@ begin
     StFP('d0', Sy.Off);
 end;
 
+{ Like the Sqrt operation in Go's ssa/_gen/AMD64.rules and ARM64.rules,
+  but reject negative values before the operation. Compare zero with
+  the argument on amd64. JA excludes unordered and both signed zeros
+  (Intel SDM, UCOMISD, Jcc, SQRTSD). On arm64 unordered clears N
+  (Arm ARM, FCMP, B.cond, FSQRT). }
+procedure TEmitter.CheckedSqrt(const R: string; K: LongInt);
+var
+  z: string;
+begin
+  if FArm then
+  begin
+    Line('  fcmp ' + R + ', #0.0');
+    ColdBegin('  b.mi');
+    FaultSpill;
+    Line('  bl rt_sqrtneg');
+    ColdEnd;
+    Line('  fsqrt ' + R + ', ' + R);
+  end
+  else
+  begin
+    z := '%xmm' + IntToStr(K + 1);
+    Line('  xorpd ' + z + ', ' + z);
+    Line('  ucomisd ' + R + ', ' + z);
+    ColdBegin('  ja');
+    FaultSpill;
+    Line('  call rt_sqrtneg');
+    ColdEnd;
+    Line('  sqrtsd ' + R + ', ' + R);
+  end;
+end;
+
 procedure TEmitter.RealTo(E: PExpr; K: LongInt);
 begin
   RealToD(E, K, K);
@@ -24292,6 +25708,7 @@ end;
   no move from xmm0 into the variable at the end. D is not read by E then. }
 procedure TEmitter.RealToD(E: PExpr; K, D: LongInt);
 var
+  twice: PExpr;
   r, w, rhs, op: string;
   sy: TSym;
 begin
@@ -24328,6 +25745,12 @@ begin
     (E^.Args[0] <> nil) and (TKind(E^.Args[0]^.Typ) <> tykReal) and RealLeaf(E^.Args[0]) then
   begin
     RealToD(E^.Args[0], K, D);
+    Exit;
+  end;
+  if (E^.Kind = ekCall) and (E^.Name = 'rt_sqrt') then
+  begin
+    RealToD(E^.Args[0], K, D);
+    CheckedSqrt(r, K);
     Exit;
   end;
   if RealSign(E) then
@@ -24409,10 +25832,19 @@ begin
   end;
   if (E^.Kind = ekCall) and (E^.Name = 'rt_fma') then
   begin
-    { A * B + C in one instruction (P425): A in K, B in K + 1, C where it lies
-      when it is a place (the instruction takes C from memory on amd64) }
+    { VFMADD213SD reads the second factor from a register, as in
+      Go ssa/_gen/AMD64Ops.go for FMA3. A promoted factor is above
+      the temporary pool and does not need a copy into K + 1.
+      The third operand may still be a memory operand. }
     RealToD(E^.Args[0], K, D);
-    RealTo(E^.Args[1], K + 1);
+    w := '';
+    if (not FArm) and (E^.Args[1]^.Kind = ekVar) then
+      w := RealRhs(E^.Args[1]);
+    if Copy(w, 1, 4) <> '%xmm' then
+    begin
+      RealTo(E^.Args[1], K + 1);
+      w := '%xmm' + IntToStr(K + 1);
+    end;
     rhs := RealRhs(E^.Args[2]);
     if rhs = '' then
     begin
@@ -24425,7 +25857,35 @@ begin
     if FArm then
       Line('  fmadd ' + r + ', ' + r + ', d' + IntToStr(K + 1) + ', ' + rhs)
     else
-      Line('  vfmadd213sd ' + rhs + ', %xmm' + IntToStr(K + 1) + ', ' + r);
+      Line('  vfmadd213sd ' + rhs + ', ' + w + ', ' + r);
+    Exit;
+  end;
+  { Go cmd/compile/internal/ssa/_gen/generic.rules, Mul64F x 2.
+    Addition has the same exact sum before rounding, including -0.
+    Read the nonconstant operand once. SSE2 would need to copy
+    a live source before overwriting it, so keep its memory operand. }
+  if (E^.Bin = boMul) and (FArm or VexOk) and
+    ((E^.L^.Kind = ekReal) and (E^.L^.Typ = TyReal) and
+    (E^.L^.Num = $4000000000000000) or (E^.R^.Kind = ekReal) and
+    (E^.R^.Typ = TyReal) and (E^.R^.Num = $4000000000000000)) then
+  begin
+    if (E^.L^.Kind = ekReal) and (E^.L^.Typ = TyReal) and (E^.L^.Num = $4000000000000000) then
+      twice := E^.R
+    else
+      twice := E^.L;
+    rhs := RealRhs(twice);
+    if FArm and (rhs <> '') then
+      Line('  fadd ' + r + ', ' + rhs + ', ' + rhs)
+    else if VexOk and (Copy(rhs, 1, 4) = '%xmm') then
+      Line('  vaddsd ' + rhs + ', ' + rhs + ', ' + r)
+    else
+    begin
+      RealToD(twice, K, D);
+      if FArm then
+        Line('  fadd ' + r + ', ' + r + ', ' + r)
+      else
+        Line('  addsd ' + r + ', ' + r);
+    end;
     Exit;
   end;
   if VexOk and (Copy(RealRhs(E^.L), 1, 4) = '%xmm') and
@@ -24586,6 +26046,63 @@ begin
   Line('  ' + op + rhs + ', ' + r);
 end;
 
+{ A field or element updated with a product of two register Doubles.
+  EmitAddr does every check once. No call, write or integer temporary
+  intervenes between the load and store. Like Go's indexed MOVSDload
+  and MOVSDstore (ssa/_gen/AMD64Ops.go). Keep the two roundings. }
+function TEmitter.RealUpdate(Dest, E: PExpr): Boolean;
+var
+  mul: PExpr;
+  a, b, op: string;
+
+  { SameExpr compares field offsets and index expressions. Also check
+    the types of their bases so two views with different element
+    widths or lower bounds never share an effective address. }
+  function SameView(X, Y: PExpr): Boolean;
+  begin
+    if (X = nil) or (Y = nil) then Exit(X = Y);
+    Result := (X^.Typ = Y^.Typ) and (X^.Flags = Y^.Flags) and
+      SameView(X^.L, Y^.L) and SameView(X^.R, Y^.R);
+  end;
+
+begin
+  Result := False;
+  if FCheckPtr or FDebug or (Dest = nil) or (E = nil) or
+    ((Dest^.Kind <> ekField) and (Dest^.Kind <> ekIndex) and (Dest^.Kind <> ekDeref)) or
+    (Dest^.Typ <> TyReal) or (LoadTyp(Dest) <> TyReal) or (E^.Typ <> TyReal) or
+    (E^.Kind <> ekBin) or ((E^.Bin <> boAdd) and (E^.Bin <> boSub)) or
+    (E^.L = nil) or (E^.L^.Typ <> TyReal) or not SameExpr(Dest, E^.L) or
+    not SameView(Dest, E^.L) or not RealLeaf(Dest) then Exit;
+  mul := E^.R;
+  if (mul = nil) or (mul^.Kind <> ekBin) or (mul^.Bin <> boMul) or
+    (mul^.Typ <> TyReal) then Exit;
+  a := RealRhs(mul^.L);
+  b := RealRhs(mul^.R);
+  if (a = '') or (b = '') then Exit;
+  if (not FArm) and ((Copy(a, 1, 4) <> '%xmm') or (Copy(b, 1, 4) <> '%xmm')) then Exit;
+  EmitAddr(Dest);
+  if FArm then
+  begin
+    Line('  ldr d0, [x0]');
+    Line('  fmul d1, ' + a + ', ' + b);
+    if E^.Bin = boAdd then
+      Line('  fadd d0, d0, d1')
+    else
+      Line('  fsub d0, d0, d1');
+    Line('  str d0, [x0]');
+  end
+  else
+  begin
+    op := AddrOp('');
+    Line('  movsd ' + op + ', %xmm0');
+    RealTo(mul, 1);
+    Line('  ' + SdOp(E^.Bin) + '%xmm1, %xmm0');
+    Line('  movsd %xmm0, ' + op);
+  end;
+  BufFree(Dest);
+  Result := True;
+end;
+
 { x := a real expression, x a Double variable: worked out in xmm0 and stored from it,
   with no trip through rax. }
 function TEmitter.RealAssign(S: PStmt): Boolean;
@@ -24601,8 +26118,12 @@ begin
     Exit;
   if S^.Dest <> nil then
   begin
-    if (S^.Dest^.Kind <> ekVar) or (S^.Dest^.Typ <> S^.E^.Typ) then
+    if S^.Dest^.Kind <> ekVar then
+    begin
+      Result := RealUpdate(S^.Dest, S^.E);
       Exit;
+    end;
+    if S^.Dest^.Typ <> S^.E^.Typ then Exit;
     nm := S^.Dest^.Name;
   end
   else
@@ -24680,6 +26201,20 @@ begin
         one (an else of it is not an empty else, P305) }
       if S^.E^.Kind = ekVar then
         Line('  movapd %xmm' + IntToStr(v) + ', %xmm' + IntToStr(v));
+      Result := True;
+      Exit;
+    end;
+    { x := (f * x) + b or (f * x) - b. Use the old x for the
+      last read in the product and leave the result in that register.
+      Keep the original argument order and both roundings. }
+    a := S^.E^.L;
+    if VexOk and (S^.E^.Kind = ekBin) and ((S^.E^.Bin = boAdd) or (S^.E^.Bin = boSub)) and
+      (a <> nil) and (a^.Kind = ekBin) and (a^.Bin = boMul) and
+      (RealRhs(a^.R) = w) and (RealRhs(S^.E^.R) <> '') and not ReadsReg(S^.E^.R, sy.Reg) then
+    begin
+      RealTo(a^.L, 0);
+      Line('  vmulsd ' + w + ', %xmm0, ' + w);
+      Line('  ' + SdOp(S^.E^.Bin) + RealRhs(S^.E^.R) + ', ' + w);
       Result := True;
       Exit;
     end;
@@ -26250,32 +27785,14 @@ begin
     begin
       if FArm then
       begin
-        { Only below 0 is outside: Sqrt(-0) is -0 and a NaN stays one
-          (1.0.112). }
-        a := Lab;
         Line('  fmov d0, x0');
-        Line('  fcmp d0, #0.0');
-        ColdBegin('  b.mi');
-        FaultSpill;
-        Line('  bl rt_sqrtneg');
-        ColdEnd;
-        Line(a + ':');
-        Line('  fsqrt d0, d0');
+        CheckedSqrt('d0', 0);
         Line('  fmov x0, d0');
       end
       else
       begin
-        a := Lab;
         Line('  movq %rax, %xmm0');
-        Line('  xorpd %xmm1, %xmm1');
-        Line('  ucomisd %xmm1, %xmm0');
-        Line('  jp ' + a);
-        ColdBegin('  jb');
-        FaultSpill;
-        Line('  call rt_sqrtneg');
-        ColdEnd;
-        Line(a + ':');
-        Line('  sqrtsd %xmm0, %xmm0');
+        CheckedSqrt('%xmm0', 0);
         Line('  movq %xmm0, %rax');
       end;
     end
@@ -37833,7 +39350,7 @@ begin
         b := Lab;
         c := Lab;
         PushLoop(b, c);
-        Line('  jmp ' + c);
+        if not ScanDoubles(S, c, b) then Line('  jmp ' + c);
         AlignLoop;
         Line(a + ':');
         EmitStmt(S^.Body);
@@ -41298,7 +42815,7 @@ end;
   not pay for its loads and stores. }
 function TEmitter.EmitRegion(const L: TStmtArray; A, Z: SizeInt): Boolean;
 var
-  i, j, n, nf, nk, nr, base, need, nfMax, nkMax, kind, k8: LongInt;
+  i, j, n, nf, nk, nr, base, need, nfMax, nkMax, nrMax, kind, k8: LongInt;
   noReal, shallow: Boolean;
   k, mapBase, mapI: SizeInt;
   t: TPromo;
@@ -41386,9 +42903,22 @@ begin
   nf := 0;
   nk := 0;
   nr := 0;
-  { a Double is kept in xmm8 and up only in a region with no vector word and no
-    island (a call takes every xmm register) and not in a straight run (P486) }
-  noReal := Length(FIsles) > 0;
+  { A call clobbers the floating point registers, as in Go's
+    cmd/compile/internal/ssa/_gen/AMD64Ops.go and ARM64Ops.go. Treat a
+    Double like any other caller-saved scalar. IsleStores and IsleBack
+    spill and restore it at the call. Vector expressions still own the
+    high registers. See also cmd/compile/internal/ssa/regalloc.go. }
+  { On SSE2 a scalar operation overwrites its first operand. A
+    value kept across a call then needs a register copy as well as
+    a spill and reload. Keep the memory operand in those regions.
+    AVX and arm64 can name a separate destination. }
+  nrMax := 8;
+  noReal := False;
+  if (not FArm) and not VexOk then
+  begin
+    nrMax := 6;
+    noReal := Length(FIsles) > 0;
+  end;
   { in a try the handler may read a variable at home, which an exception from the
     region (a bounds check) would find as the region began }
   for i := 0 to High(FTryRec) do
@@ -41457,7 +42987,8 @@ begin
     kind := 0;
     if TKind(FPromo[i].Place.Typ) = tykReal then
     begin
-      if (not noReal) and (nr < 6) and ((FPromo[i].Refs >= 2) and (not run) or (FPromo[i].Refs >= 64)) then
+      if (not noReal) and (nr < nrMax) and ((FPromo[i].Refs >= 2) and (not run) or
+        (FPromo[i].Refs >= 64)) and IsleWorth(FPromo[i], False) then
         kind := 3;
     end
     else if run then
@@ -65812,6 +67343,20 @@ begin
     Line('.Lrneg:');
     Line('  .quad -9223372036854775808');
     Line('  .quad -9223372036854775808');
+  end;
+  if FQuotientIndices then
+  begin
+    RoSec('quotientIndices');
+    Line('.balign 16');
+    Line('.LquotientIndices:');
+    Line('  .long 0,1,2,3,4');
+  end;
+  if FLane64 then
+  begin
+    RoSec('lane64');
+    Line('.balign 32');
+    Line('.Llane64:');
+    Line('  .double 0.0, 1.0, 2.0, 3.0');
   end;
   { The first loaded word has fifteen later shifts, the last has none. }
   for i := 1 to 4 do

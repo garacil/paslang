@@ -3232,6 +3232,37 @@ limit. If the range check fails, the scalar loop reports the first invalid
 index in traversal order. The compiler skips these transformations with
 `-debug` or `-checkptr`, or when an alias could observe intermediate writes.
 
+On amd64 with AVX and AVX2, the compiler can also group independent
+operations on `Double` values. Write the scalar loop as usual. The
+compiler checks which values depend on earlier iterations before
+choosing a vector instruction.
+
+* In a forward search such as `while x >= a[j] do Inc(j)`, the compiler
+  can compare four adjacent slice elements at once. The first false
+  comparison stops the search. This also handles a NaN and requires
+  no sorting. A short tail uses the ordinary checked loop. If the
+  search runs off the end, it reports the first invalid index.
+* In a sum of quotients, the compiler can divide four elements together
+  and add the four results to the accumulator in the original order.
+  When it uses 32-bit integer lanes for the divisors, a range proof
+  covers every intermediate. Larger inputs use full-width arithmetic.
+* For independent sequences with a bounded inner loop and an early
+  `Break`, the compiler can evaluate four sequences together. It
+  records each exit and applies the resulting integer updates and
+  calls in sequence. A loop that needs the inner counter at each
+  exit keeps the scalar path.
+* Short runs of updates to adjacent `Double` fields of records can
+  share packed arithmetic. The compiler can group independent square
+  roots when it proves each argument is a sum of squares. A product
+  and a following addition retain their separate roundings.
+
+These transformations require a proof that the accesses are safe and
+that every observable result is preserved. The compiler keeps scalar
+code for unproved cases, for base targets and with `-debug` or
+`-checkptr`. Local `Double` values can stay in registers in a loop that
+contains calls. The compiler saves live values before a call that
+could overwrite their registers and restores them on return.
+
 The compiler can split an innermost `for` into groups of up to 1,024
 iterations to check array bounds at both ends or to process a safe
 range of a pointer walk together. Routines that require cooperative

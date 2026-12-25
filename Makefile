@@ -1581,7 +1581,7 @@ check-sha-sdk: libs
 	objdump -d --no-show-raw-insn --disassemble=p_f.7_pashash15_sha256blockscpu $$bin > $$bin.kernel; \
 	grep -qw sha256rnds2 $$bin.kernel
 
-check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-stringwalk check-unitvar check-chanops check-selectjoin check-signedtodouble check-orderedsum check-exclusivecopy check-affinefill check-parallelfor check-futures check-alignedio check-includetext check-shiftxor check-aggregateidentity check-external check-pasbind $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
+check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk check-gc-policy check-gc-stores check-pointer-walks check-bmi1 check-routine-ids check-foldaway check-forvar check-forgone check-plainfor check-reductions check-stringwalk check-unitvar check-chanops check-selectjoin check-signedtodouble check-realloops check-orderedsum check-quotientrun check-exclusivecopy check-affinefill check-parallelfor check-futures check-alignedio check-includetext check-shiftxor check-aggregateidentity check-external check-pasbind $(BUILDDIR)/qemu-aarch64 $(OUTDIR)/pasdbg
 	@python3 -IB scripts/manual_texi.py --verify
 	@python3 -IB scripts/check_manual.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_messages.py $(OUTDIR)/paslangc $(OUTDIR)/pasdbg $(BUILDDIR)
@@ -6763,6 +6763,14 @@ check-shiftxor: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 .PHONY: check-orderedsum
 check-orderedsum: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_orderedsum.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
+
+.PHONY: check-realloops
+check-realloops: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@python3 -I scripts/check_realloops.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
+
+.PHONY: check-quotientrun
+check-quotientrun: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_quotientrun.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 
 .PHONY: check-signedtodouble
 check-signedtodouble: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)

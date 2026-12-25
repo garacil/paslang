@@ -408,6 +408,24 @@ begin
     r := Self.FoldExpr(E^.R);
     E^.L := l;
     E^.R := r;
+    { The product of two integers of opposite parity is even, also
+      after wrapping. Division by two therefore needs no correction
+      towards zero. Keep both reads and require a private scalar. }
+    if (E^.Bin = boDiv) and (E^.Typ = TyInteger) and (r <> nil) and
+      (r^.Kind = ekInt) and (r^.Num = 2) and (r^.Typ = TyInteger) and
+      (l <> nil) and (l^.Kind = ekBin) and (l^.Bin = boMul) and (l^.Typ = TyInteger) and
+      (l^.L <> nil) and (l^.L^.Kind = ekVar) and (l^.L^.Typ = TyInteger) and
+      (l^.R <> nil) and (l^.R^.Kind = ekBin) and (l^.R^.Typ = TyInteger) and
+      ((l^.R^.Bin = boAdd) or (l^.R^.Bin = boSub)) and
+      (l^.R^.L <> nil) and (l^.R^.L^.Kind = ekVar) and (l^.R^.L^.Typ = TyInteger) and
+      SameId(l^.L^.Name, l^.R^.L^.Name) and
+      (l^.R^.R <> nil) and (l^.R^.R^.Kind = ekInt) and (l^.R^.R^.Typ = TyInteger) and
+      Odd(l^.R^.R^.Num) and CallerLocal(l^.L^.Name) then
+    begin
+      E^.Bin := boSar;
+      E^.R := NewInt(1);
+      Exit;
+    end;
     { P677: ekInt is storage, not proof of integer arithmetic. A real
       comparison has a Boolean result, so check both operands too;
       Rust interpret/operator.rs dispatches on the semantic types. }
@@ -2557,17 +2575,70 @@ var
   a, b, cnt, k, sz: Int64;
   blk, st: PStmt;
   v: PExpr;
-  home: Boolean;
+  home, hasDouble, hasIndex: Boolean;
+
+  { Reserve the larger budget for small arithmetic loops. As in
+    rustc_codegen_llvm/src/back/write.rs prefer unrolling for speed
+    when it exposes fixed offsets and independent arithmetic.
+    Repeating arithmetic on locals alone adds register moves without
+    exposing any adjacent loads or stores. }
+  function NumericExpr(E: PExpr): Boolean;
+  begin
+    if E = nil then Exit(False);
+    if E^.Kind = ekIndex then hasIndex := True;
+    case E^.Kind of
+      ekVar, ekReal, ekInt: Result := True;
+      ekField, ekDeref, ekAddr: Result := NumericExpr(E^.L);
+      ekBin, ekIndex:
+        Result := NumericExpr(E^.L) and NumericExpr(E^.R) and
+          ((E^.Kind = ekIndex) or (E^.Bin in [boAdd, boSub, boMul, boSlash]));
+      ekCall:
+        Result := (E^.Name = 'rt_sqrt') and (Length(E^.Args) = 1) and
+          NumericExpr(E^.Args[0]);
+    else
+      Result := False;
+    end;
+  end;
+
+  function NumericBody(X: PStmt; Depth: LongInt; var HasReal: Boolean): Boolean;
+  var
+    i: SizeInt;
+  begin
+    Result := False;
+    if X = nil then Exit;
+    case X^.Kind of
+      skBlock:
+        begin
+          for i := 0 to High(X^.Stmts) do
+            if not NumericBody(X^.Stmts[i], Depth, HasReal) then Exit;
+          Result := True;
+        end;
+      skFor:
+        Result := (Depth = 0) and NumericExpr(X^.E) and NumericExpr(X^.E2) and
+          NumericBody(X^.Body, 1, HasReal);
+      skAssign:
+        begin
+          if not NumericExpr(X^.E) or ((X^.Dest <> nil) and not NumericExpr(X^.Dest)) then Exit;
+          if X^.E^.Typ = TyReal then HasReal := True
+          else if X^.E^.Kind <> ekAddr then Exit;
+          Result := True;
+        end;
+    end;
+  end;
 begin
   Result := nil;
-  if (S = nil) or (S^.Kind <> skFor) or (S^.E = nil) or (S^.E2 = nil) or
+  if (S = nil) or (S^.Kind <> skFor) then Exit;
+  if (S^.E <> nil) and (S^.E^.Kind = ekBin) and (S^.E^.L <> nil) and
+    (S^.E^.L^.Kind = ekInt) and (S^.E^.R <> nil) and (S^.E^.R^.Kind = ekInt) then
+    S^.E := FoldExpr(S^.E);
+  if (S^.E = nil) or (S^.E2 = nil) or
     (S^.E^.Kind <> ekInt) or (S^.E2^.Kind <> ekInt) or (S^.Body = nil) then
     Exit;
   a := S^.E^.Num;
   b := S^.E2^.Num;
   { P614: prove directional nonemptiness before taking the distance.
     Rust core/iter/range.rs Step::steps_between checks start <= end,
-    then reads wrapping_sub as unsigned. Here only distances 0..3 are
+    then reads wrapping_sub as unsigned. Here only distances 0..4 are
     admitted: a negative Int64 representation is already too large. }
   if S^.Down then
   begin
@@ -2581,12 +2652,17 @@ begin
       Exit;
     cnt := b - a;
   end;
-  if (cnt < 0) or (cnt > 3) then
+  if (cnt < 0) or (cnt > 4) then
     Exit;
   cnt := cnt + 1;
   sz := SizeS(S^.Body);
-  if (sz > 16) or (sz * cnt > 40) then
-    Exit;
+  if (cnt > 4) or (sz > 16) or (sz * cnt > 40) then
+  begin
+    hasDouble := False;
+    hasIndex := False;
+    if (sz > 192) or (sz * cnt > 768) or not NumericBody(S^.Body, 0, hasDouble) or
+      not hasDouble or not hasIndex then Exit;
+  end;
   if not PlainS(S^.Body, '', 0) then
     Exit;
   if WritesName(S^.Body, S^.Name) then

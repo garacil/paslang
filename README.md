@@ -642,10 +642,28 @@ The single-interval XOR measurements include the cost of the timer.
 
 ### Numeric benchmarks on the Ryzen 9 5950X
 
-On 25 December 2026, Paslang with explicit SIMD had the lowest median
-in all four workloads in both series. The table shows median elapsed
-time in **milliseconds** over 24 runs per cell on one logical CPU.
-All four programs produced identical output byte for byte.
+On 25 December 2026, Paslang had the lowest median in all four tests
+in both series with **scalar source in every language**. The compiler
+generated vector instructions for the original Paslang loops.
+We used one calculation thread on CPU 14. The table gives elapsed
+**milliseconds** over 24 runs per cell, including process startup and
+output. We verified all four outputs byte for byte before timing.
+
+| Workload and input | Paslang (scalar source) | Go | Rust | C (GCC) |
+|---|---:|---:|---:|---:|
+| N-body, 5,000,000 steps | **194.12** | 405.45 | 252.25 | 322.47 |
+| Mandelbrot, 3,200 × 3,200 | **193.20** | 686.41 | 706.77 | 681.97 |
+| Spectral norm, n = 2,200 | **172.55** | 263.16 | 258.93 | 258.78 |
+| FASTA, n = 2,500,000 | **205.12** | 358.04 | 329.66 | 355.76 |
+
+[Programs and runner](https://github.com/garacil/paslang/tree/main/scripts/bench/numeric) · [Both series and checks](https://github.com/garacil/paslang/wiki/Numeric-benchmarks) · [384 individual timings](https://raw.githubusercontent.com/wiki/garacil/paslang/numeric-final-ryzen9.csv)
+
+**Earlier compiler with explicit SIMD**
+
+The following comparison used the same inputs and a different Paslang
+program on the [earlier compiler](https://github.com/garacil/paslang/commit/80561925bd8085c44c19cfe7c18e2571e9b86093).
+It used hand-written AVX2 assembly for N-body and `V256` operations for
+the other tests. The other three languages used scalar source.
 
 | Workload and input | Paslang (explicit SIMD) | Go | Rust | C (GCC) |
 |---|---:|---:|---:|---:|
@@ -654,13 +672,9 @@ All four programs produced identical output byte for byte.
 | Spectral norm, n = 2,200 | **67.44** | 265.94 | 261.47 | 261.21 |
 | FASTA, n = 2,500,000 | **132.60** | 359.64 | 331.42 | 359.39 |
 
-The Paslang program uses hand-written AVX2 assembly for N-body and
-`V256` operations for the other three workloads. C, Rust and Go use
-scalar source. Rust generated packed instructions for N-body. The
-original scalar Paslang program won none of the four workloads.
-These results are separate from the 96 comparisons above.
+[384 timings with explicit SIMD](https://raw.githubusercontent.com/wiki/garacil/paslang/numeric-ryzen9.csv) · [Earlier scalar control](https://github.com/garacil/paslang/wiki/Numeric-benchmarks#scalar-control)
 
-[Method, both series and the scalar control](https://github.com/garacil/paslang/wiki/Numeric-benchmarks) · [384 individual timings](https://raw.githubusercontent.com/wiki/garacil/paslang/numeric-ryzen9.csv)
+Both comparisons are separate from the 96 results above.
 
 ### Shared memory on the Ryzen 9 5950X
 
