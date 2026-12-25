@@ -129,6 +129,7 @@ def main():
                     run(cc, *flags, '-c', '-o', work / 'pastls', local)
                     run(cc, '-Fu', work, *flags, '-o', binary, source)
                     run(sys.executable, '-IB', script, *runner, binary, TLS_IDLE_COUNT='0')
+        run(sys.executable, '-IB', 'scripts/check_memfd.py', cc, units, target, *runner)
         # Run the interprocess protocol without a performance campaign.
         # The largest functional stripe fits in a single MiB.
         bench = Path('scripts/bench/shm')

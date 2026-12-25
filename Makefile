@@ -6362,9 +6362,11 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t.got; \
 	done; \
-	$(OUTDIR)/paslangc -Fu $(BUILDDIR) -o $(BUILDDIR)/ex_clock examples/clock.paslang; \
-	$(BUILDDIR)/ex_clock > $(BUILDDIR)/ex_clock.got; \
-	diff -u examples/clock.out $(BUILDDIR)/ex_clock.got; \
+	for t in clock shared; do \
+	  $(OUTDIR)/paslangc -Fu $(BUILDDIR) -o $(BUILDDIR)/ex_$$t examples/$$t.paslang; \
+	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
+	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t.got; \
+	done; \
 	for t in cond once readwrite who workers squares answers reads; do \
 	  $(OUTDIR)/paslangc -o $(BUILDDIR)/ex_$$t examples/pasroutines/$$t.paslang; \
 	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
@@ -8264,9 +8266,11 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t-arm.got; \
 	done; \
-	$(OUTDIR)/paslangc -target arm64 -Fu $(A64DIR) -o $(BUILDDIR)/ex_clock-arm examples/clock.paslang; \
-	timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_clock-arm > $(BUILDDIR)/ex_clock-arm.got; \
-	diff -u examples/clock.out $(BUILDDIR)/ex_clock-arm.got; \
+	for t in clock shared; do \
+	  $(OUTDIR)/paslangc -target arm64 -Fu $(A64DIR) -o $(BUILDDIR)/ex_$$t-arm examples/$$t.paslang; \
+	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \
+	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t-arm.got; \
+	done; \
 	for t in cond once readwrite who workers squares answers reads; do \
 	  $(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/ex_$$t-arm examples/pasroutines/$$t.paslang; \
 	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \

@@ -1,0 +1,212 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program memfd;
+uses passhm, paslinux, sysutils;
+
+const
+  Size = 8193;
+  Last = Size - 1;
+var
+  Workers, Reported: WaitGroup;
+  Before, Address, Done: Integer;
+
+procedure Grow(P: Pointer; Depth: Integer);
+var bytes: array[0..1023] of Byte;
+begin
+  bytes[Depth] := Byte(Depth);
+  if Depth = 0 then
+  begin
+    GcCollect;
+    Yield;
+  end
+  else Grow(P, Depth - 1);
+  if (bytes[Depth] <> Depth) or (Integer(P) <> Address) then Halt(2);
+end;
+
+procedure MoveStack;
+var fd, nr, here: Integer; p: Pointer;
+begin
+  fd := SharedCreate(Size);
+  if fd < 0 then Halt(3);
+  p := SharedMap(fd, Size);
+  if (p = nil) or (OsClose(fd) <> 0) then Halt(4);
+  PByte(p)[Last] := 93;
+  Address := Integer(p);
+  here := 7;
+  Before := Integer(@here);
+  { A collection through this live pointer must never load even
+    one word of the mapping. Restore access before checking it. }
+  if Amd64 = 1 then nr := 10 else nr := 226;
+  if Syscall(nr, p, Size, 0) <> 0 then Halt(5);
+  Grow(p, 96);
+  if (Integer(@here) = Before) or (here <> 7) or (Integer(p) <> Address) then Halt(6);
+  if Syscall(nr, p, Size, 3) <> 0 then Halt(7);
+  if (PByte(p)[Last] <> 93) or (SharedUnmap(p, Size) <> 0) then Halt(8);
+  Workers.Done;
+end;
+
+procedure Reject(Fd, N, Error: Integer);
+var p: Pointer;
+begin
+  p := @Done;
+  if (TrySharedMap(Fd, N, p) <> Error) or (p <> nil) then Halt(9);
+  if SharedMap(Fd, N) <> nil then Halt(10);
+end;
+
+procedure Invalid;
+var fd, nr, tr: Integer; p: Pointer;
+begin
+  if (SharedCreate(0) <> -22) or (SharedCreate(-1) <> -22) or
+     (SharedCreate(High(Integer)) <> -22) then Halt(11);
+  if SharedUnmap(nil, Size) <> -22 then Halt(12);
+  Reject(-1, Size, -9);
+  Reject(0, Size, -22); { The harness supplies a pipe. }
+  fd := SharedCreate(Size);
+  if fd < 0 then Halt(13);
+  if Amd64 = 1 then begin nr := 72; tr := 77; end
+  else begin nr := 25; tr := 46; end;
+  if Syscall(nr, fd, 1, 0) <> 1 then Halt(14);
+  if (Syscall(tr, fd, Size - 1) <> -1) or
+     (Syscall(tr, fd, Size + 1) <> -1) then Halt(15);
+  Reject(fd, 0, -22);
+  Reject(fd, -1, -22);
+  Reject(fd, High(Integer), -22);
+  Reject(fd, Size - 1, -22);
+  Reject(fd, Size + 1, -22);
+  Reject(fd + $100000000, Size, -9);
+  Reject(fd - $100000000, Size, -9);
+  p := SharedMap(fd, Size);
+  if p = nil then Halt(16);
+  if OsClose(fd) <> 0 then Halt(17);
+  Reject(fd, Size, -9);
+  if (SharedUnmap(p, Size - 1) <> -22) or
+     (SharedUnmap(p, High(Integer)) <> -22) or
+     (SharedUnmap(PByte(p) + 4096, Size - 4096) <> -22) then Halt(18);
+  PByte(p)[Last] := 1;
+  if (SharedUnmap(p, Size) <> 0) or (SharedUnmap(p, Size) <> -22) then Halt(19);
+end;
+
+procedure Reuse(Id: Integer);
+var fd, i, n: Integer; a, b: Pointer;
+begin
+  for i := 1 to 32 do
+  begin
+    n := (i - 1) * 257 + 1;
+    fd := SharedCreate(n);
+    if fd < 0 then Halt(20);
+    a := SharedMap(fd, n, (i and 1) = 1);
+    if (TrySharedMap(fd, n, b, (i and 2) = 2) <> 0) or (a = nil) or (a = b) then Halt(21);
+    if (OsClose(fd) <> 0) or (PByte(a)[n - 1] <> 0) then Halt(22);
+    PByte(a)[n - 1] := Byte(Id);
+    Yield;
+    if PByte(b)[n - 1] <> Id then Halt(23);
+    PByte(b)^ := Byte(i);
+    if (SharedUnmap(b, n) <> 0) or (PByte(a)^ <> i) then Halt(24);
+    if SharedUnmap(a, n) <> 0 then Halt(25);
+  end;
+  AtomicAdd(@Done, 1);
+  Workers.Done;
+end;
+
+procedure Gate;
+var line: string;
+begin
+  ReadLn(line);
+  if line <> 'go' then Halt(26);
+end;
+
+procedure Report;
+begin
+  Workers.Wait;
+  if Done <> 8 then Halt(27);
+  WriteLn('ready');
+  Reported.Done;
+end;
+
+procedure Check;
+var i: Integer;
+begin
+  Invalid;
+  Workers.Add(9);
+  pas MoveStack;
+  for i := 1 to 8 do pas Reuse(i);
+  { No input is sent until all workers finish, even on one P. }
+  Reported.Add(1);
+  pas Report;
+  Gate;
+  Reported.Wait;
+end;
+
+procedure Creator;
+var fd: Integer; p: Pointer;
+begin
+  fd := SharedCreate(Size);
+  p := SharedMap(fd, Size);
+  if (p = nil) or ((Integer(p) and 4095) <> 0) then Halt(28);
+  WriteLn(fd, ' ', Integer(p));
+  Gate;
+  if OsClose(fd) <> 0 then Halt(29);
+  PByte(p)[Last] := 41;
+  ShmStore64(p, 1);
+  WriteLn('sent');
+  Gate;
+  if (ShmLoad64(p) <> 2) or (PByte(p)[Last] <> 42) then Halt(30);
+  PByte(p)[Last] := 43;
+  ShmStore64(p, 3);
+  if SharedUnmap(p, Size) <> 0 then Halt(31);
+end;
+
+procedure Peer(Fd, Other: Integer);
+var p, alt: Pointer;
+begin
+  p := SharedMap(Fd, Size);
+  { QEMU can give two guests identical address layouts. Keep that
+    address occupied until the second mapping has been made. }
+  if Integer(p) = Other then
+  begin
+    alt := SharedMap(Fd, Size);
+    if SharedUnmap(p, Size) <> 0 then Halt(32);
+    p := alt;
+  end;
+  if (p = nil) or (Integer(p) = Other) or (OsClose(Fd) <> 0) then Halt(33);
+  WriteLn(Integer(p));
+  Gate;
+  if (ShmLoad64(p) <> 1) or (PByte(p)[Last] <> 41) then Halt(34);
+  PByte(p)[Last] := 42;
+  ShmStore64(p, 2);
+  WriteLn('sent');
+  Gate;
+  if (ParamStr(4) = 'last') and
+     ((ShmLoad64(p) <> 3) or (PByte(p)[Last] <> 43)) then Halt(35);
+  if SharedUnmap(p, Size) <> 0 then Halt(36);
+end;
+
+procedure ZeroDescriptor;
+var fd: Integer; p: Pointer;
+begin
+  if OsClose(0) <> 0 then Halt(38);
+  fd := SharedCreate(1);
+  if fd <> 0 then Halt(39);
+  p := SharedMap(fd, 1);
+  if (p = nil) or (OsClose(fd) <> 0) then Halt(40);
+  if (PByte(p)^ <> 0) or (SharedUnmap(p, 1) <> 0) then Halt(41);
+end;
+
+procedure Limited;
+var i: Integer;
+begin
+  for i := 1 to 32 do
+    if SharedCreate(Size) <> -27 then Halt(37);
+  WriteLn('ready');
+  Gate;
+end;
+
+begin
+  if ParamStr(1) = 'creator' then Creator
+  else if ParamStr(1) = 'peer' then Peer(StrToInt(ParamStr(2)), StrToInt(ParamStr(3)))
+  else if ParamStr(1) = 'zero' then ZeroDescriptor
+  else if ParamStr(1) = 'limit' then Limited
+  else if ParamStr(1) = 'readonly' then Reject(StrToInt(ParamStr(2)), Size, -13)
+  else Check;
+  WriteLn('ok');
+end.

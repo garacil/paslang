@@ -29,6 +29,15 @@ type
     Size: Integer;
   end;
 
+{ SharedCreate returns an owned close-on-exec descriptor or negative
+  errno. Mapping borrows it only for the call. Each successful map
+  owns an independent read/write view. Join its users before unmap.
+  Populate requests best-effort prefaulting for a full traversal. }
+function SharedCreate(Bytes: Integer): Integer;
+function TrySharedMap(Fd, Bytes: Integer; out P: Pointer; Populate: Boolean = False): Integer;
+function SharedMap(Fd, Bytes: Integer; Populate: Boolean = False): Pointer;
+function SharedUnmap(P: Pointer; Bytes: Integer): Integer;
+
 { A name is a single component, optionally preceded by one slash.
   Exclusive creation never resizes another process's mapped file. }
 function ShmCreate(const Name: string; Size, Mode: Integer; out Mapping: TShmView): Integer;
@@ -80,59 +89,117 @@ begin
   Result := Syscall(nr, -100, @path[1], 0);
 end;
 
-function MapFile(const Name: string; Size, Mode: Integer; Creating, ReadOnly: Boolean;
-                 out Mapping: TShmView): Integer;
-var
-  path: string;
-  flags, fd, prot, truncateNr, kind, ignored: Integer;
-  st: array[0..143] of Byte;
+{ Leave room for page rounding even with 64 KiB Linux pages. }
+function ValidSize(Bytes: Integer): Boolean; inline;
 begin
-  Mapping := Default(TShmView);
-  Result := -22;
-  if (Size <= 0) or (Mode < 0) or (Mode > 511) then Exit;
-  path := PathOf(Name);
-  if path = '' then Exit;
-  flags := $80000 or $20000 or $800; { CLOEXEC, NOFOLLOW, NONBLOCK }
-  prot := 1;
-  if not ReadOnly then
-  begin
-    flags := flags or 2;
-    prot := 3;
-  end;
-  if Creating then flags := flags or $40 or $80;
+  Result := (Bytes > 0) and (Bytes <= High(Integer) - 65535);
+end;
+
+function SetSize(Fd, Bytes: Integer): Integer;
+var nr: Integer;
+begin
+  if Amd64 = 1 then nr := 77 else nr := 46;
+  { Like Rust std/sys/fs/unix.rs File::truncate, retry EINTR. }
+  repeat
+    Result := Syscall(nr, Fd, Bytes);
+  until Result <> -4;
+end;
+
+{ Go x/sys/unix/zsyscall_linux.go MemfdCreate and Linux memfd_create(2).
+  Set CLOEXEC atomically. Seal the length before handing out the fd so
+  another holder cannot truncate a page under a live mapping. }
+function SharedCreate(Bytes: Integer): Integer;
+const
+  MfdCloexec = 1;
+  MfdAllowSealing = 2;
+  MfdNoexecSeal = 8;
+  AddSeals = 1033;
+  SealSize = 1 or 2 or 4;  { SEAL, SHRINK, GROW }
+var name: string; nr, fc, fd, ignored: Integer;
+begin
+  if not ValidSize(Bytes) then Exit(-22);
   if Amd64 = 1 then
   begin
-    truncateNr := 77;
-    kind := 24;
+    nr := 319;
+    fc := 72;
   end
   else
   begin
-    truncateNr := 46;
-    kind := 16;
+    nr := 279;
+    fc := 25;
   end;
-  fd := OsOpen(Integer(@path[1]), flags, Mode);
-  if fd < 0 then
+  name := 'paslang'#0;
+  fd := Syscall(nr, @name[1], MfdCloexec or MfdAllowSealing or MfdNoexecSeal);
+  if fd < 0 then Exit(fd);
+  Result := SetSize(fd, Bytes);
+  if Result = 0 then Result := Syscall(fc, fd, AddSeals, SealSize);
+  if Result = 0 then Result := fd
+  else ignored := OsClose(fd);
+end;
+
+{ An mmap may succeed beyond EOF and fault on first use. Check the
+  full descriptor before Linux narrows it to int, then the file.
+  A foreign owner must keep the size stable for the entire view. }
+function MapExisting(Fd, Bytes, Prot: Integer; Populate: Boolean; out P: Pointer): Integer;
+var kind, flags: Integer; st: array[0..143] of Byte;
+begin
+  P := nil;
+  if not ValidSize(Bytes) then Exit(-22);
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  Result := OsFstat(Fd, Integer(@st));
+  if Result <> 0 then Exit;
+  if Amd64 = 1 then kind := 24 else kind := 16;
+  if ((LoadLE32(@st[kind]) and $F000) <> $8000) or
+     (LoadLE64(@st[48]) <> Bytes) then Exit(-22);
+  flags := MapShared;
+  if Populate then flags := flags or MapPopulate;
+  Result := OsMapRegion(Fd, Bytes, Prot, flags, P);
+end;
+
+function TrySharedMap(Fd, Bytes: Integer; out P: Pointer; Populate: Boolean = False): Integer;
+begin
+  Result := MapExisting(Fd, Bytes, 3, Populate, P);
+end;
+
+function SharedMap(Fd, Bytes: Integer; Populate: Boolean = False): Pointer;
+begin
+  TrySharedMap(Fd, Bytes, Result, Populate);
+end;
+
+function SharedUnmap(P: Pointer; Bytes: Integer): Integer;
+begin
+  Result := MemUnmap(P, Bytes);
+end;
+
+function MapFile(const Name: string; Size, Mode: Integer; Creating, ReadOnly: Boolean;
+                 out Mapping: TShmView): Integer;
+var path: string; flags, fd, prot, ignored: Integer;
+begin
+  Mapping := Default(TShmView);
+  Result := -22;
+  if not ValidSize(Size) or (Mode < 0) or (Mode > 511) then Exit;
+  path := PathOf(Name);
+  if path = '' then Exit;
+  flags := OCloexec or $20000 or ONonblock; { NOFOLLOW }
+  prot := 1;
+  if not ReadOnly then
   begin
-    Result := fd;
-    Exit;
+    flags := flags or ORdwr;
+    prot := 3;
   end;
+  if Creating then flags := flags or OCreat or OExcl;
+  fd := OsOpen(Integer(@path[1]), flags, Mode);
+  if fd < 0 then Exit(fd);
   { MAP_SHARED keeps the object alive independently of the descriptor.
     Like Go syscall/syscall_unix.go, always unmap the full original view. }
   try
     if Creating then
-      Result := Syscall(truncateNr, fd, Size)
-    else
     begin
-      Result := OsFstat(fd, Integer(@st));
-      if Result = 0 then
-        if ((LoadLE32(@st[kind]) and $F000) <> $8000) or
-           (LoadLE64(@st[48]) <> Size) then Result := -22;
-    end;
-    if Result = 0 then
-    begin
-      Result := OsMapRegion(fd, Size, prot, 1, Mapping.Data);
-      if Result = 0 then Mapping.Size := Size;
-    end;
+      Result := SetSize(fd, Size);
+      if Result = 0 then Result := OsMapRegion(fd, Size, prot, MapShared, Mapping.Data);
+    end
+    else Result := MapExisting(fd, Size, prot, False, Mapping.Data);
+    if Result = 0 then Mapping.Size := Size;
   finally
     ignored := OsClose(fd);
     if Creating and (Result <> 0) then ignored := ShmUnlink(Name);

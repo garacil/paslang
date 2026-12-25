@@ -85,7 +85,9 @@ and column.
   Each routine owns its connection. Unnamed statements and portals work
   with PgBouncer transaction pooling.
 - **Shared memory.** [`passhm`](docs/MANUAL.md#shared-memory-with-passhm)
-  maps files under `/dev/shm` for readers and writers. Use byte offsets
+  creates anonymous buffers with a sealed size and maps named files
+  under `/dev/shm`. Each process may close its descriptor and keep using
+  its own view until it calls `SharedUnmap`. Use byte offsets
   and length-prefixed strings for existing binary formats. The unit
   also provides atomic operations on aligned 32-bit and 64-bit words.
   `ShmWords64` checks a range once before repeated access.
@@ -741,6 +743,26 @@ interruptions can move it appreciably.
 </details>
 
 [All timings, latency percentiles and samples](https://github.com/garacil/paslang/wiki/Shared-memory) · [Reproduction](scripts/bench/shm/README.md)
+
+#### Anonymous memory with two views
+
+On 25 December 2026, the same Ryzen 9 ran 36 balanced rounds with Go
+1.27.5 and Rust 1.100.1. Each cycle creates a fixed-size memfd, checks
+and maps it twice, closes the descriptor, writes and sums the entire
+buffer in each direction and unmaps both views. All three request
+page population on the first view only. Both views belong to one
+process. Times are **median microseconds per complete cycle**.
+
+| Buffer | Paslang | Go | Rust |
+|---|---:|---:|---:|
+| 4 KiB | **24.41** | 26.17 | 26.61 |
+| 64 KiB | **77.98** | 92.13 | 79.96 |
+| 1 MiB | **919.19** | 1,079.65 | 922.82 |
+
+Paslang led all three medians. At 1 MiB the margin over Rust was
+0.39%, with a lower time in 30 of 36 rounds.
+
+[Reproduce these cycles](scripts/bench/memfd/README.md) · [Round data](https://raw.githubusercontent.com/wiki/garacil/paslang/memfd-ryzen9.csv)
 
 ### Reproducing the benchmarks
 

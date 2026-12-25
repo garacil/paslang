@@ -1,0 +1,77 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program memfdbench;
+uses passhm, paslinux;
+
+function Arg(K: Integer): Integer;
+var err: Integer;
+begin
+  Val(ParamStr(K), Result, err);
+  if (err <> 0) or (Result < 1) then Halt(1);
+end;
+
+{ LLVM uses four vector stores per iteration and four independent
+  accumulators. Finish any short tail using individual words. }
+function Transfer(Src, Dst: PInteger; Words, Value: Integer): Integer;
+type PBlock = ^V256;
+var q, stop: PBlock; v, a, b, c, d: V256; j, whole: Integer;
+begin
+  whole := Words and (-16);
+  v := VSplat64(Value);
+  q := PBlock(Src + whole);
+  stop := PBlock(Src);
+  while q <> stop do
+  begin
+    q := q - 4;
+    q[0] := v;
+    q[1] := v;
+    q[2] := v;
+    q[3] := v;
+  end;
+  for j := whole to Words - 1 do Src[j] := Value;
+  q := PBlock(Dst);
+  stop := PBlock(Dst + whole);
+  a := VSplat64(0);
+  b := a;
+  c := a;
+  d := a;
+  while q <> stop do
+  begin
+    a := VAdd64(a, q[0]);
+    b := VAdd64(b, q[1]);
+    c := VAdd64(c, q[2]);
+    d := VAdd64(d, q[3]);
+    q := q + 4;
+  end;
+  Result := VSum64(VAdd64(VAdd64(a, b), VAdd64(c, d)));
+  for j := whole to Words - 1 do Inc(Result, Dst[j]);
+end;
+
+function Cycle(Bytes, N: Integer): Integer;
+var fd, i, words: Integer; a, b: Pointer;
+begin
+  words := Bytes div 8;
+  Result := 0;
+  for i := 1 to N do
+  begin
+    fd := SharedCreate(Bytes);
+    if fd < 0 then Halt(2);
+    a := SharedMap(fd, Bytes, True);
+    b := SharedMap(fd, Bytes);
+    if (OsClose(fd) <> 0) or (a = nil) or (b = nil) or (a = b) then Halt(3);
+    Inc(Result, Transfer(PInteger(a), PInteger(b), words, i));
+    Inc(Result, Transfer(PInteger(b), PInteger(a), words, i + 1));
+    if (SharedUnmap(b, Bytes) <> 0) or (SharedUnmap(a, Bytes) <> 0) then Halt(4);
+  end;
+end;
+
+var size, steps, total, start, elapsed: Integer;
+begin
+  size := Arg(1);
+  steps := Arg(2);
+  if (size mod 8 <> 0) or (size > 1048576) or (steps > 1000000) then Halt(1);
+  start := Nanotime;
+  total := Cycle(size, steps);
+  elapsed := Nanotime - start;
+  WriteLn(total, ' ', elapsed);
+end.
