@@ -386,24 +386,28 @@ This series is separate from the 96 comparisons above.
 
 On 25 December 2026 each program ran 128 waves of four tasks on four
 Ryzen 9 5950X cores. Each process allocated and read 4,194,304 records
-and produced the same checksum. Elapsed time includes task creation
-and process startup. Each row summarizes 80 launches.
+and produced the same checksum. Elapsed time includes process and task
+startup. Each row summarizes 80 launches.
 
 | Program | Elapsed (ms) | Million records/s | GC p95 (µs) | GC p99 (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| Paslang | **18.58** | **225.73** | **56.87** | **76.26** |
-| C (GCC) | 32.86 | 127.64 | — | — |
-| Go | 34.15 | 122.83 | 80.45 | 123.20 |
-| Rust | 38.01 | 110.33 | — | — |
+| Paslang | **15.11** | **277.64** | **56.19** | **66.55** |
+| C (GCC) | 32.38 | 129.52 | — | — |
+| Go | 34.64 | 121.07 | 68.87 | 92.53 |
+| Rust | 37.53 | 111.76 | — | — |
 
-We summed the global pauses per collection and took each process's
-p95 and p99. The table shows the medians of those values. With fewer
-than 100 cycles per process, p99 was the maximum. C and Rust have no
-tracing GC here. Go had the lower p99 in the first of four series. Compared with the
-previous Paslang build, elapsed time rose 5.20% from 17.66 ms and GC
-p99 fell 75.21% from 307.60 µs. This test is separate from the 96 comparisons.
+Paslang finished first in all four series. Its median elapsed time fell
+12.95% from 17.35 ms in the previous build. Both pause percentiles
+were lower than Go's in every series. The median p99 rose from 64.94 µs
+in the previous build to 66.55 µs. One Paslang process reached 1.97 ms.
 
-[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [All four series and the previous build](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 400 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p886-bursts.csv)
+Each collector sums the global stops per cycle. The table gives the
+medians of the per-process percentiles. With fewer than 100 cycles in
+each process, p99 was its maximum. C and Rust have no tracing GC here.
+A separate control against the build preceding the collector fix gave
+15.31 ms versus 17.33 ms. These runs are separate from the 96 comparisons.
+
+[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [All series, controls and variability](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 800 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p887-bursts.csv)
 
 #### Sixteen routines in deep recursion
 

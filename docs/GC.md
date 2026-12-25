@@ -356,6 +356,16 @@ conservatively, word by word, and does not move what it finds that way.
    the copy-on-write header and writes every character once. Tiny
    allocations still share zeroed slots. Growing a string with
    `SetLength` exposes zero bytes in the newly added range.
+   For a pointer-free `New` of 16 bytes through 32 KiB the compiler
+   selects the size class from the same table used by the allocator.
+   The class entry can advance its P's cursor only for a clean slot
+   within the current run. It runs outside the asynchronous stop
+   ranges. On a miss it jumps to `rt_alloc` with the original size
+   and return address. A collection on refill sees the caller's stack
+   map. A span with no survivors at the last sweep has one free run
+   from its current cursor to the end. Clearing and pacing still
+   apply to that run. See [the boundary and reuse test](../scripts/check_gc_new.py).
+
    With eight or more Ps and a heap goal up to 16 MiB, several
    caches can take disjoint runs from an empty span of objects up
    to 512 bytes. Under the heap lock, a refill reserves about 512

@@ -46,6 +46,15 @@ const
     each its own (amd64 four free registers and four kept, arm64 eight). }
   ShareMinLocals = 9;
 
+  { Shared by the runtime tables and fixed-size New calls. }
+  ClassSizes: array[0..67] of Integer = (
+    0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144,
+    160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416,
+    448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408,
+    1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144,
+    6528, 6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384,
+    18432, 19072, 20480, 21760, 24576, 27264, 28672, 32768);
+
   { Texts of the fatal runtime errors (P86). The runtime writes them to
     standard error with raw system calls, adds " at line N" when the
     faulting or calling pc is inside the program, and exits 1 as every
@@ -676,6 +685,7 @@ type
     FProgProcs: TProcArray; { every routine of the compilation, to find a routine's nested ones }
     FTmpStmts: TStmtArray;
     FSawDump: Boolean;      { CollectNames met a DumpLocals, which reads every local }
+    FNewClasses: array[0..67] of Boolean;  { local noscan entries needed by New }
     FGcTypes: array of LongInt;  { types whose GC descriptor this object file writes (P95a) }
     FGcInst: array of LongInt;   { classes whose instance descriptor it writes }
     FRootWords: array of string; { the GC word of each global, '0' without a pointer (P95b) }
@@ -767,6 +777,9 @@ type
     function GcWordInst(Id: LongInt): string;
     procedure GcArg(const W, Reg: string);
     procedure EmitGcDesc(const Sym, Name: string; Size: LongInt; const W: TGcBits);
+    procedure LoadAllocCache(const Miss: string);
+    procedure EmitNewBlock(Id: LongInt);
+    procedure EmitNewClass(Cls: LongInt);
     procedure EmitGcTypes;
     function NormName(const N: string): string;
     procedure CollectNamesE(E: PExpr; var L: TStrArray);
@@ -7103,6 +7116,122 @@ begin
     LeaS(W, Reg)
   else
     Line('  leaq ' + W + '(%rip), %' + Reg);
+end;
+
+{ Both allocation paths need the current P's mcache in r11 or x11.
+  A thread starting up may have no G, M, P or cache yet. }
+procedure TEmitter.LoadAllocCache(const Miss: string);
+begin
+  if FArm then
+  begin
+    Line('  cbz x28, ' + Miss);
+    Line('  ldr x11, [x28, #32]');
+    Line('  cbz x11, ' + Miss);
+    Line('  ldr x11, [x11, #8]');
+    Line('  cbz x11, ' + Miss);
+    Line('  ldr x11, [x11, #2136]');
+    Line('  cbz x11, ' + Miss);
+  end
+  else
+  begin
+    Line('  testq %r14, %r14');
+    Line('  jz ' + Miss);
+    Line('  movq 32(%r14), %r11');
+    Line('  testq %r11, %r11');
+    Line('  jz ' + Miss);
+    Line('  movq 8(%r11), %r11');
+    Line('  testq %r11, %r11');
+    Line('  jz ' + Miss);
+    Line('  movq 2136(%r11), %r11');
+    Line('  testq %r11, %r11');
+    Line('  jz ' + Miss);
+  end;
+end;
+
+{ Resolve a pointer-free New to its size class here, like Go
+  cmd/compile/internal/ssagen/ssa.go specializedMallocSym and
+  runtime/malloc_generated.go mallocgcSmallNoScanSC*. Keep the exact
+  size argument for rt_alloc, including its persistent allocation path.
+  Tiny objects share slots and scanned objects need pointer maps. }
+procedure TEmitter.EmitNewBlock(Id: LongInt);
+var
+  n, cls: LongInt;
+  gcType, entry: string;
+begin
+  n := TSize(Id);
+  gcType := GcWord(Id);
+  if FArm then Imm('x0', n)
+  else Line('  movq $' + IntToStr(n) + ', %rdi');
+  entry := 'rt_alloc';
+  if (gcType = '0') and (n >= 16) and (n <= ClassSizes[High(ClassSizes)]) then
+  begin
+    cls := 2;
+    while ClassSizes[cls] < n do Inc(cls);
+    FNewClasses[cls] := True;
+    entry := 'pas_new.' + IntToStr(cls);
+  end
+  else if FArm then GcArg(gcType, 'x1')
+  else GcArg(gcType, 'rsi');
+  if FArm then Line('  bl ' + entry)
+  else Line('  call ' + entry);
+end;
+
+{ A leaf outside the caller's asynchronous PC range, just like rt_alloc.
+  This P owns the cursor until the return. Consume only a clean slot.
+  A cache miss or a dirty run goes to rt_alloc without changing the
+  cursor, stack or return PC. That keeps the original call's stack map
+  valid across a refill or a collection. Each object file emits only
+  the classes it uses, in separate sections for the linker's GC. }
+procedure TEmitter.EmitNewClass(Cls: LongInt);
+var
+  k, off: LongInt;
+  entry, slow: string;
+begin
+  k := 2 * Cls + 1;
+  off := 32 + k * 32;
+  entry := 'pas_new.' + IntToStr(Cls);
+  slow := Lab;
+  Line('.pushsection .text.' + entry + ',"ax"');
+  Line('  .p2align 5');
+  Line(entry + ':');
+  LoadAllocCache(slow);
+  if FArm then
+  begin
+    if off <= 504 then
+      Line('  ldp x14, x15, [x11, #' + IntToStr(off) + ']')
+    else
+    begin
+      Line('  ldr x14, [x11, #' + IntToStr(off) + ']');
+      Line('  ldr x15, [x11, #' + IntToStr(off + 8) + ']');
+    end;
+    Line('  add x16, x11, #4096');
+    Line('  ldrb w16, [x16, #' + IntToStr(288 + k) + ']');
+    AddImmArm('x13', 'x14', ClassSizes[Cls]);
+    Line('  cmp x13, x15');
+    Line('  b.hi ' + slow);
+    Line('  cbnz w16, ' + slow);
+    Line('  str x13, [x11, #' + IntToStr(off) + ']');
+    Line('  mov x0, x14');
+    Line('  ret');
+    Line(slow + ':');
+    GcArg('0', 'x1');
+    Line('  b rt_alloc');
+  end
+  else
+  begin
+    Line('  movq ' + IntToStr(off) + '(%r11), %rax');
+    Line('  leaq ' + IntToStr(ClassSizes[Cls]) + '(%rax), %rcx');
+    Line('  cmpq ' + IntToStr(off + 8) + '(%r11), %rcx');
+    Line('  ja ' + slow);
+    Line('  cmpb $0, ' + IntToStr(4384 + k) + '(%r11)');
+    Line('  jne ' + slow);
+    Line('  movq %rcx, ' + IntToStr(off) + '(%r11)');
+    Line('  ret');
+    Line(slow + ':');
+    Line('  xorl %esi, %esi');
+    Line('  jmp rt_alloc');
+  end;
+  Line('.popsection');
 end;
 
 procedure TEmitter.EmitGcDesc(const Sym, Name: string; Size: LongInt; const W: TGcBits);
@@ -38347,9 +38476,7 @@ begin
           td := FTypes[S^.Dest^.Typ];
           if td.Kind <> tykPointer then
             Refuse(ToolText('New requires a pointer'));
-          Imm('x0', TSize(td.Elem));
-          GcArg(GcWord(td.Elem), 'x1');
-          Line('  bl rt_alloc');
+          EmitNewBlock(td.Elem);
           PshK('x0', 1);
           EmitAddr(S^.Dest);
           if NewTrack(S) <> '' then
@@ -39146,9 +39273,7 @@ begin
         td := FTypes[S^.Dest^.Typ];
         if td.Kind <> tykPointer then
           Refuse(ToolText('New requires a pointer'));
-        Line('  movq $' + IntToStr(TSize(td.Elem)) + ', %rdi');
-        GcArg(GcWord(td.Elem), 'rsi');
-        Line('  call rt_alloc');
+        EmitNewBlock(td.Elem);
         PushK('rax', 1);
         EmitAddr(S^.Dest);
         if NewTrack(S) <> '' then
@@ -62796,17 +62921,7 @@ begin
     gives a fresh one (rt_gocall), and the allocation starts again.
     Every register but the result may change. }
   Line('rt_alloc:');
-  Line('  testq %r14, %r14');
-  Line('  jz rt_persistentalloc');
-  Line('  movq 32(%r14), %r11');
-  Line('  testq %r11, %r11');
-  Line('  jz rt_persistentalloc');
-  Line('  movq 8(%r11), %r11');
-  Line('  testq %r11, %r11');
-  Line('  jz rt_persistentalloc');
-  Line('  movq 2136(%r11), %r11');
-  Line('  testq %r11, %r11');
-  Line('  jz rt_persistentalloc');
+  LoadAllocCache('rt_persistentalloc');
   Line('  testq %rdi, %rdi');
   Line('  jz .al_zero');
   { GC word 2 asks for pointer-free storage whose caller overwrites every
@@ -66256,13 +66371,6 @@ end;
 
 function TEmitter.Emit(const Prog: TProgram): string;
 const
-  ClassSizes: array[0..67] of Integer = (
-    0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144,
-    160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416,
-    448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408,
-    1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144,
-    6528, 6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384,
-    18432, 19072, 20480, 21760, 24576, 27264, 28672, 32768);
   { Fully overwritten noscan blocks just past a 4 KiB boundary. A full
     span holds at least eight slots. These are the smallest eight-byte
     strides that fit the first 128 bytes and give the exact slot for all
@@ -66324,6 +66432,7 @@ begin
   FRealC := nil;
   FAbsMask := False;
   FNegMask := False;
+  for i := 0 to High(FNewClasses) do FNewClasses[i] := False;
   FGcTypes := nil;
   FGcInst := nil;
   FRootWords := nil;
@@ -66704,6 +66813,8 @@ begin
     Line('.Ltextend:');
   end;
   Line('.Lcodeend:');
+  for i := 2 to High(FNewClasses) do
+    if FNewClasses[i] then EmitNewClass(i);
   if FArm then
     Line('  .ltorg');
   Line('');
@@ -78671,13 +78782,7 @@ begin
   Line('  ret');
   { rt_alloc as on amd64 (P95a): x0 size, x1 GC word; the block in x0. }
   Line('rt_alloc:');
-  Line('  cbz x28, rt_persistentalloc');
-  Line('  ldr x11, [x28, #32]');
-  Line('  cbz x11, rt_persistentalloc');
-  Line('  ldr x11, [x11, #8]');
-  Line('  cbz x11, rt_persistentalloc');
-  Line('  ldr x11, [x11, #2136]');
-  Line('  cbz x11, rt_persistentalloc');
+  LoadAllocCache('rt_persistentalloc');
   Line('  cbz x0, .al_zero');
   Line('  tst x1, #-3');
   Line('  b.ne .al_scan');
