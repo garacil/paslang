@@ -125,7 +125,10 @@ const
   SysmonMinDelay = 20000;
   SysmonMaxDelay = 10000000;
   SysmonBackoffScans = 50;
+  SysmonProbeWindow = (SysmonBackoffScans - 1) * SysmonMinDelay;
   SysmonPreemptInterval = 10000000;
+  { A bound on polls per stop, independent of the number of wakes. }
+  GcReleasePolls = 512;
   RuntimePBytes = 2176;
   { Keep the initial stack and the first slab of each P small. Deeper
     stacks can share the next mapping with other growths. }
@@ -54038,6 +54041,10 @@ begin
   Line('  je .ml_sp');
   Line('  movl $32, %ebx');
   Line('.ml_sp:');
+  { Like Go runtime/proc.go findRunnable, check for a stop before
+    searching again. This M still owns its spinning count. }
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  jne rt_mloop');
   Line('  call rt_findrunnable');
   Line('  testq %rax, %rax');
   Line('  jnz .ml_run');
@@ -56043,7 +56050,7 @@ begin
   { no routine's record: rt_now stays on this stack (P342) }
   Line('  xorq %r14, %r14');
   { timespec, delay, consecutive scans, next preemption scan, preempt
-    flag and the last syscall generation considered for a long sleep }
+    flag, last syscall generation for a long sleep and probe deadline }
   Line('  subq $64, %rsp');
   Line('  movq $0, 48(%rsp)');
   Line('  movq $' + IntToStr(SysmonMinDelay) + ', 16(%rsp)');
@@ -56123,7 +56130,7 @@ begin
   Line('  movl $0, rt_sysmonnote(%rip)');
   Line('.sm_tick:');
   { A successful retake resets the short scans, as Go's sysmon does.
-    Fifty scans with no handoff precede the exponential backoff. }
+    Back off after the probe window or fifty scans, whichever comes first. }
   Line('  movq 16(%rsp), %rax');
   Line('  movq 24(%rsp), %rcx');
   Line('  cmpq $' + IntToStr(SysmonBackoffScans) + ', %rcx');
@@ -56178,6 +56185,21 @@ begin
   { The short syscall scans must not shorten a running routine's
     preemption interval. The standby poller also keeps its 10 ms age. }
   Line('  call rt_now');
+  { Go runtime/proc.go sysmon budgets 50 short sleeps for 1 ms.
+    Linux can return much later. After the first probe allow at most
+    another 49 intervals on the monotonic clock. Zero scans is an
+    idle wake before the first tick. Only counts 0..50 live here.
+    A successful retake resets the count and rearms the window. }
+  Line('.sm_window:');
+  Line('  cmpb $1, 24(%rsp)');
+  Line('  ja .sm_age');
+  Line('  leaq ' + IntToStr(SysmonProbeWindow) + '(%rax), %rcx');
+  Line('  movq %rcx, 56(%rsp)');
+  Line('.sm_age:');
+  Line('  cmpq 56(%rsp), %rax');
+  Line('  jb .sm_clock');
+  Line('  movb $' + IntToStr(SysmonBackoffScans) + ', 24(%rsp)');
+  Line('.sm_clock:');
   Line('  movq $0, 40(%rsp)');
   Line('  cmpq 32(%rsp), %rax');
   Line('  jb .sm_poll_io');
@@ -63630,25 +63652,37 @@ begin
   Line('rt_gcstopm:');
   Line('  pushq %rbx');
   Line('.gs_top:');
-  Line('  cmpq $0, rt_heapstate+200(%rip)');
-  Line('  je .gs_ret');
-  Line('  movl rt_heapstate+216(%rip), %ebx');
-  Line('  movq $4, 120(%r13)');
-  Line('  lock decq rt_heapstate+208(%rip)');
-  Line('  jnz .gs_wait');
   Line('  leaq rt_heapstate+208(%rip), %rdi');
+  Line('  cmpq $0, -8(%rdi)');
+  Line('  je .gs_ret');
+  Line('  movl 8(%rdi), %ebx');
+  Line('  movq rt_heapstate+520(%rip), %r10');
+  Line('  movq $4, 120(%r13)');
+  Line('  lock decq (%rdi)');
+  Line('  jnz .gs_poll');
   Line('  movq $129, %rsi');
   Line('  movq $1, %rdx');
   Line('  movq $202, %rax');
   Line('  syscall');
+  { Go runtime/lock_spinbit.go favours a short active wait for
+    scheduler handoffs. Poll once per acknowledgement, on multiple
+    CPUs only. Sample the mark epoch before decrementing the count.
+    A new epoch needs rt_gcwork even without a generation change.
+    Linux syscall preserves rdi and r10 across the last M's wake. }
+  Line('.gs_poll:');
+  Line('  cmpq $1, rt_bootcpus(%rip)');
+  Line('  jbe .gs_wait');
+  Line('  movl $' + IntToStr(GcReleasePolls) + ', %ecx');
+  Line('.gs_spin:');
+  Line('  cmpl 8(%rdi), %ebx');
+  Line('  jne .gs_top');
+  Line('  cmpq rt_heapstate+520(%rip), %r10');
+  Line('  jne .gs_wait');
+  Line('  pause');
+  Line('  decl %ecx');
+  Line('  jnz .gs_spin');
   Line('.gs_wait:');
-  Line('  call rt_gcwork');
-  Line('  leaq rt_heapstate+216(%rip), %rdi');
-  Line('  movq $128, %rsi');
-  Line('  movl %ebx, %edx');
-  Line('  xorq %r10, %r10');
-  Line('  movq $202, %rax');
-  Line('  syscall');
+  Line('  call .gs_park');
   Line('  cmpl rt_heapstate+216(%rip), %ebx');
   Line('  je .gs_wait');
   Line('  jmp .gs_top');
@@ -63667,16 +63701,24 @@ begin
   Line('  xorq %rcx, %rcx');
   Line('  lock cmpxchgq %rcx, 120(%r13)');
   Line('  je .gi_ret');
-  Line('  call rt_gcwork');
-  Line('  leaq rt_heapstate+216(%rip), %rdi');
-  Line('  movq $128, %rsi');
-  Line('  movl %ebx, %edx');
-  Line('  xorq %r10, %r10');
-  Line('  movq $202, %rax');
-  Line('  syscall');
+  Line('  call .gs_park');
   Line('  jmp .gi_top');
   Line('.gi_ret:');
   Line('  popq %rbx');
+  Line('  ret');
+  Line('');
+  { Both stopped and idle Ms can help before sleeping on the
+    generation in ebx. Keep the call aligned and pop the expected
+    futex value into its argument register. }
+  Line('.gs_park:');
+  Line('  pushq %rbx');
+  Line('  call rt_gcwork');
+  Line('  popq %rdx');
+  Line('  leaq rt_heapstate+216(%rip), %rdi');
+  Line('  movq $128, %rsi');
+  Line('  xorq %r10, %r10');
+  Line('  movq $202, %rax');
+  Line('  syscall');
   Line('  ret');
   Line('');
   { rt_gcwork: this M (r13), which waits for a cycle to end or sleeps
@@ -74357,6 +74399,9 @@ begin
   Line('  b.eq .ml_sp');
   Line('  mov x19, #32');
   Line('.ml_sp:');
+  { Repeat the stop check between searches as on amd64. }
+  LdS('rt_heapstate+200', 'x9');
+  Line('  cbnz x9, rt_mloop');
   Line('  bl rt_findrunnable');
   Line('  cbnz x0, .ml_run');
   Line('  yield');
@@ -77407,6 +77452,21 @@ begin
   { the poller when no M waits in it and none has looked for 10 ms }
   Line('.sm_poll:');
   Line('  bl rt_now');
+  { Same monotonic probe window and independent preemption deadline. }
+  Line('.sm_window:');
+  Line('  ldr x9, [sp, #24]');
+  Line('  cmp x9, #1');
+  Line('  b.hi .sm_age');
+  Imm('x9', SysmonProbeWindow);
+  Line('  add x9, x0, x9');
+  Line('  str x9, [sp, #56]');
+  Line('.sm_age:');
+  Line('  ldr x9, [sp, #56]');
+  Line('  cmp x0, x9');
+  Line('  b.lo .sm_clock');
+  Imm('x9', SysmonBackoffScans);
+  Line('  str x9, [sp, #24]');
+  Line('.sm_clock:');
   Line('  ldr x9, [sp, #32]');
   Line('  str xzr, [sp, #40]');
   Line('  cmp x0, x9');
@@ -79425,6 +79485,8 @@ begin
   Line('  cbz x9, .ags_ret');
   Line('  add x9, x20, #216');
   Line('  ldar w19, [x9]');
+  Line('  add x14, x20, #520');
+  Line('  ldar x15, [x14]');
   Line('  add x10, x21, #120');
   Line('  mov x12, #4');
   Line('  stlr x12, [x10]');
@@ -79434,7 +79496,7 @@ begin
     Line('  mov x12, #-1');
     Line('  ldaddal x12, x11, [x10]');
     Line('  cmp x11, #1');
-    Line('  b.ne .ags_wait');
+    Line('  b.ne .ags_poll');
   end
   else
   begin
@@ -79443,13 +79505,32 @@ begin
     Line('  sub x11, x11, #1');
     Line('  stlxr w13, x11, [x10]');
     Line('  cbnz w13, .ags_dec');
-    Line('  cbnz x11, .ags_wait');
+    Line('  cbnz x11, .ags_poll');
   end;
   Line('  add x0, x20, #208');
   Line('  mov x1, #129');
   Line('  mov x2, #1');
   Line('  mov x8, #98');
   Line('  svc #0');
+  { As on amd64. Use the scheduler's YIELD hint between acquire
+    loads. We bound observations, not elapsed time as in Go's
+    runtime/asm_arm64.s procyieldAsm. }
+  Line('.ags_poll:');
+  LdS('rt_bootcpus', 'x11');
+  Line('  cmp x11, #1');
+  Line('  b.ls .ags_wait');
+  Line('  mov w12, #' + IntToStr(GcReleasePolls));
+  Line('  add x10, x20, #216');
+  Line('.ags_spin:');
+  Line('  ldar w9, [x10]');
+  Line('  cmp w9, w19');
+  Line('  b.ne .ags_top');
+  Line('  ldar x9, [x14]');
+  Line('  cmp x9, x15');
+  Line('  b.ne .ags_wait');
+  Line('  yield');
+  Line('  subs w12, w12, #1');
+  Line('  b.ne .ags_spin');
   Line('.ags_wait:');
   Line('  bl rt_gcwork');
   Line('  add x0, x20, #216');

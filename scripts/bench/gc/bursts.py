@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import resource
 import shutil
 from statistics import median
 import subprocess
@@ -58,9 +59,15 @@ def build(args, env):
 
 
 def sample(binary, managed, env):
+    # No other child runs between these two snapshots.
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic_ns()
     run = subprocess.run([binary], env=env, capture_output=True, check=True, timeout=60)
     elapsed = time.monotonic_ns() - start
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    usage = (round((after.ru_utime - before.ru_utime) * 1e6),
+             round((after.ru_stime - before.ru_stime) * 1e6),
+             after.ru_nvcsw - before.ru_nvcsw, after.ru_nivcsw - before.ru_nivcsw)
     values = run.stdout.split()
     if run.stderr or len(values) != (5 if managed else 1) or not all(v.isdigit() for v in values):
         raise SystemExit(f"{binary} unexpected output {run.stdout!r} {run.stderr!r}")
@@ -71,7 +78,7 @@ def sample(binary, managed, env):
         count, p95, p99, peak = gc
         if not (0 < count <= 256 and 0 < p95 <= p99 <= peak):
             raise SystemExit(f"{binary} invalid or truncated GC history {gc}")
-    return elapsed, total, *(gc or [""] * 4)
+    return elapsed, total, *(gc or [""] * 4), *usage
 
 
 def main():
@@ -80,7 +87,10 @@ def main():
     parser.add_argument("--previous", required=True, help="published paslangc")
     parser.add_argument("--candidate", default="paslangc")
     parser.add_argument("--go-level", required=True, choices=["v1", "v2", "v3", "v4"])
+    parser.add_argument("--blocks", type=int, default=1, help="balanced A/B pairs of 200 launches")
     args = parser.parse_args()
+    if args.blocks < 1:
+        parser.error("--blocks must be positive")
     args.directory = args.directory.resolve()
     cpus = sorted(os.sched_getaffinity(0))
     cores = {(Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")).read_text()
@@ -96,7 +106,8 @@ def main():
     cpu = next(s.split(":", 1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines()
                if s.startswith("model name"))
     report = dict(utc=datetime.now(timezone.utc).isoformat(), cpu=cpu, kernel=platform.release(),
-                  affinity=cpus, settings=settings, items=ITEMS, expected=EXPECTED, builds=meta)
+                  affinity=cpus, settings=settings, items=ITEMS, expected=EXPECTED, builds=meta,
+                  blocks=args.blocks)
     (args.directory / "run.json").write_text(json.dumps(report, indent=2) + "\n")
     # Two Williams squares for five programs. Each program occupies each
     # position twice per square and precedes each of the others equally.
@@ -107,19 +118,22 @@ def main():
     with (args.directory / "samples.csv").open("x", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["series", "round", "position", "program", "elapsed_ns", "checksum",
-                         "cycles", "p95_ns", "p99_ns", "max_ns"])
-        for series, rows in [("A", orders), ("B", [row[::-1] for row in orders[::-1]])]:
+                         "cycles", "p95_ns", "p99_ns", "max_ns", "user_us", "system_us",
+                         "voluntary", "involuntary", "block"])
+        pair = [("A", orders), ("B", [row[::-1] for row in orders[::-1]])]
+        for index, (series, rows) in enumerate(pair * args.blocks):
+            block = index // 2 + 1
             stats = {name: [] for name in names}
             for number, order in enumerate(rows, 1):
                 for position, name in enumerate(order, 1):
                     values = sample(programs[name], name not in ("rust", "c"), env)
-                    writer.writerow([series, number, position, name, *values])
+                    writer.writerow([series, number, position, name, *values, block])
                     stats[name].append(values)
             stream.flush()
             for name, launches in stats.items():
                 ns = median(r[0] for r in launches)
                 tails = [median(r[i] for r in launches) / 1000 for i in (3, 4)] if launches[0][2] else []
-                print(series, name, f"{ns/1e6:.3f} ms  {ITEMS*1000/ns:.2f} M items/s",
+                print(block, series, name, f"{ns/1e6:.3f} ms  {ITEMS*1000/ns:.2f} M items/s",
                       f"GC p95/p99 {tails[0]:.1f}/{tails[1]:.1f} us" if tails else "GC n/a")
 
 

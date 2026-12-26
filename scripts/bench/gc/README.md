@@ -43,6 +43,21 @@ than 100 cycles p99 equals the maximum. Empty GC fields in C and Rust
 indicate that they have no tracing collector. Throughput uses the median
 elapsed time of complete processes.
 
+For the [longest pauses](https://github.com/garacil/paslang/wiki/Allocation-bursts#longest-cycles),
+add `--blocks 200`. The two series form a block of 200 launches.
+The runner builds each executable once and records 8,000 launches per
+executable. The timer surrounds the child process. The parent samples
+`getrusage(RUSAGE_CHILDREN)` outside that interval, with only one child
+at a time. The differences give user and system CPU time in microseconds
+and the counts of voluntary and involuntary context switches. CPU time
+sums the work of all threads and can exceed elapsed time.
+
+For each program with a collector, sort its 8,000 `max_ns` values
+and take the 7,920th for the 99th percentile across processes. In 99%
+of launches the longest cycle took that long or less. The median of
+`p99_ns` describes a typical launch. Retain the block numbers when resampling so that all programs
+see the same sequence of machine conditions.
+
 ## Cycle pauses
 
 `make -j$(nproc) bench-gc-pauses BENCH_GO_NATIVE_LEVEL=v3` runs the

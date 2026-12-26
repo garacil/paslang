@@ -431,6 +431,21 @@ conservatively, word by word, and does not move what it finds that way.
    `MsStopped` and decrements the count. It samples `HGcGen` between
    those two events, after the request and before the decrement.
    A marking wake or an interrupted wait keeps the M in the same stop.
+
+   A spinning worker checks for a stop before each new search, as in
+   Go's `runtime/proc.go` function `findRunnable`. On multiple CPUs
+   a running worker samples the mark epoch before acknowledging the
+   request. It then checks for release up to 512 times, with a processor
+   hint between checks. A change of generation takes it back to the
+   request check. A new mark epoch sends it straight to `rt_gcwork`.
+   If neither changes, it checks for work and waits on the original
+   futex word. Wakes in the same generation skip the polling loop.
+   On a single CPU the worker goes directly to the helper and futex.
+   The collector still wakes the full group after advancing the
+   generation. A worker that reaches the kernel late sees the changed
+   word and retries. The [controlled test](../scripts/inject_gc_stop.py)
+   covers each transition, including a new stop during the poll.
+
    A refill that sees a stop for collection joins it at the existing
    safe point, even below the heap ceiling. The allocator still runs
    during concurrent marking. An inspection alone does not request

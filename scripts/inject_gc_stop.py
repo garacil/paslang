@@ -95,6 +95,8 @@ setreg(worker, table + 128)
 next_stop(69)
 enter("rt_gcstopm")
 counted(69)  # uninterrupted control
+check(reg("sp") % 16 == 0 if arm else reg("rsp") % 16 == 8,
+      "misaligned stack on entry to rt_gcwork")
 next_stop(70)
 counted(70)  # the worker is still at its first wait when the next stop starts
 put(request, 0)
@@ -216,4 +218,69 @@ visit.delete()
 check([get(masks + 8 * i) for i in range(4)] == [1 << 63, full, 3, 0],
       "lost a neighbour of an already marked range")
 check(seen == [slots[4], slots[5], slots[7]], f"unexpected slow mark visits {seen}")
+# P889. A stop published between two searches must be acknowledged
+# before the next search starts. Give the scheduler a valid M stack.
+setreg(worker, table + 128)
+put(table + 128 + 32, stack - 256)
+put(addr("rt_bootcpus"), 4)
+next_stop(74)
+search = gdb.Breakpoint(f"*{addr('rt_findrunnable'):#x}", internal=True)
+enter(".ml_sp")
+gdb.execute("continue", to_string=True)
+search.delete()
+check(reg("pc") == work and get(states[1]) == 4 and get(left) == 1,
+      "another work search ran before acknowledging the collector")
+
+# The unchanged generation must still reach rt_gcwork (above). Check
+# release, a successor and a marking request while the M is polling.
+poll = addr(".ags_spin" if arm else ".gs_spin")
+point = gdb.Breakpoint(f"*{poll:#x}", internal=True)
+next_stop(75)
+enter("rt_gcstopm")
+resume(poll)
+check(reg(saved) == 75 and get(left) == 1, "wrong generation at first poll")
+next_stop(76)
+resume(poll)
+check(reg(saved) == 76 and get(left) == 1, "failed to join the successor stop")
+put(heap + 520, get(heap + 520) + 1)
+resume(work)
+check(get(left) == 1 and get(states[1]) == 4, "marking counted twice")
+next_stop(77)
+enter("rt_gcstopm")
+resume(poll)
+put(request, 0)
+put(states[1], 0)
+put(generation, 78)
+put(left, 0)
+resume(end)
+# On one CPU go straight to the original helper and futex path.
+put(addr("rt_bootcpus"), 1)
+next_stop(78)
+enter("rt_gcstopm")
+counted(78)
+point.delete()
+
+# P889. Advance the monitor's monotonic clock without sleeping. A
+# wake from idle can precede the first scan. Count 1 restarts the
+# window after a retake. Neither deadline may change the other.
+frame = stack - 512
+clock = addr(".sm_clock")
+boundary = gdb.Breakpoint(f"*{clock:#x}", internal=True)
+put(frame + 32, 10000000)
+put(frame + 56, 0)
+for scans, now, deadline, expected in (
+        (0, 1, 980001, 0), (1, 20000, 1000000, 1),
+        (12, 999999, 1000000, 12), (13, 1000000, 1000000, 50),
+        (50, 1800000, 1000000, 50), (1, 2000000, 2980000, 1),
+        (2, 3100000, 2980000, 50)):
+    put(frame + 24, scans)
+    setreg("sp", frame)
+    setreg("x0" if arm else "rax", now)
+    setreg("pc", addr(".sm_window"))
+    resume(clock)
+    check(get(frame + 56) == deadline and get(frame + 24) == expected,
+          "incorrect monitor probe window")
+    check(get(frame + 32) == 10000000 and reg("x0" if arm else "rax") == now,
+          "probe window changed the preemption clock")
+boundary.delete()
 print("ok collector generations")
