@@ -1352,6 +1352,24 @@ The runtime's routine asks again once it has claimed the cycle, as
 `gcStart` does under its lock, and makes none when the collection has
 been made meanwhile.
 
+Large services also use the coordinator for ordinary young cycles.
+The first collection runs on the allocating routine. After a full
+collection, with at least 4 MiB of survivors and more than one P,
+the default growth allowance covers at least another 4 MiB. The
+allocator can signal the coordinator and return to the request.
+The event covers all allocating Ps. The coordinator checks the
+trigger when it reads the event and again after claiming the cycle.
+If the coordinator cannot start or the notification fails, the
+allocator runs the cycle. The same allocation ceiling applies to
+both kinds of collection.
+
+This policy requires adaptive automatic collections, the default
+percentage and a zero young budget. Explicit configuration through
+`GcConfigure`, stress mode and page pressure keep the previous
+young collection path. `testdata/gcyoungservice.paslang` holds
+a young sweep until the allocating routine releases it and checks
+the generation counts and the contents of both retained arrays.
+
 When all units report pointer stores and more than one P is available,
 even the first full collection can mark beside the program. The
 allocator that requested this cycle still runs it. The barrier and the

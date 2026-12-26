@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -71,7 +72,17 @@ static void *client(void *arg) {
     return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    size_t bytes = 0;
+    unsigned char *cache = NULL;
+    if (argc > 1) {
+        if (argc != 2 || strcmp(argv[1], "--retained")) return 1;
+        bytes = 5 * 1024 * 1024;
+        cache = calloc(bytes, 1);
+        if (!cache) abort();
+        for (size_t j = 0; j < bytes; j += 4096)
+            cache[j] = (j / 4096 + 1) & 255;
+    }
     struct pair pairs[PAIRS];
     pthread_t servers[PAIRS], clients[PAIRS];
     int total = 0;
@@ -87,5 +98,7 @@ int main(void) {
     }
     for (int i = 0; i < PAIRS; i++)
         if (pthread_join(servers[i], NULL)) abort();
+    for (size_t j = 0; j < bytes; j += 4096) total += cache[j];
+    free(cache);
     printf("%d\n", total);
 }

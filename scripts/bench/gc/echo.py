@@ -22,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--reverse', action='store_true', help='reverse the full sequence of launches')
+    parser.add_argument('--retained', action='store_true', help='hold and check a 5 MiB cache across the exchange')
     args = parser.parse_args()
     folder = args.directory.resolve()
     cpus = sorted(os.sched_getaffinity(0))
@@ -33,6 +34,10 @@ def main():
         parser.error('select four physical cores with taskset')
 
     expected = 64 * sum((i & 255) + (i >> 8) for i in range(2000))
+    options = []
+    if args.retained:
+        options.append('--retained')
+        expected += sum((page + 1) & 255 for page in range(5 * 256))
     programs = ['paslang', 'c', 'rust', 'go']
     orders = list(permutations(programs))
     random.Random(892).shuffle(orders)
@@ -47,7 +52,7 @@ def main():
                 env = dict(os.environ, GOMAXPROCS=str(count), PASLANG_MAXPROCS=str(count))
                 for position, name in enumerate(order, 1):
                     before = cpu_us()
-                    run = subprocess.run([folder / 'launch', folder / (name + '-native')],
+                    run = subprocess.run([folder / 'launch', folder / (name + '-native'), *options],
                                          capture_output=True, env=env, timeout=60, check=True)
                     cpu = cpu_us() - before  # Includes the small native launcher.
                     if run.stdout != f'{expected}\n'.encode():

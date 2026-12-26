@@ -80,6 +80,16 @@ func client(c net.Conn, id int, sums []int, finished *sync.WaitGroup) {
 }
 
 func main() {
+	var cache []byte
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "--retained" {
+			os.Exit(1)
+		}
+		cache = make([]byte, 5*1024*1024)
+		for j := 0; j < len(cache); j += 4096 {
+			cache[j] = byte(j/4096 + 1)
+		}
+	}
 	var finished sync.WaitGroup
 	sums := make([]int, pairs)
 	finished.Add(pairs)
@@ -92,6 +102,9 @@ func main() {
 	total := 0
 	for _, sum := range sums {
 		total += sum
+	}
+	for j := 0; j < len(cache); j += 4096 {
+		total += int(cache[j])
 	}
 	fmt.Println(total)
 }

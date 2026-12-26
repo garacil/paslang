@@ -2496,7 +2496,7 @@ end;
 { A single outstanding event covers every allocating P until the worker
   has finished the collection. Like Go runtime/netpoll_epoll.go netpollBreak,
   no scheduler lock is needed to wake the existing poller from an allocator. }
-function RequestMajor(Fd: Integer): Boolean;
+function RequestCycle(Fd: Integer): Boolean;
 var nr, n, one: Integer;
 begin
   Result := True;
@@ -2608,7 +2608,7 @@ end;
 
 { Has the program passed the goal by as much as the goal is past what
   was alive? An allocator goes on up to here beside a collection that
-  runs, and beside a full one it has handed to the routine of the
+  runs, and beside one it has handed to the routine of the
   background collections; past here it takes part. Go's allocators pay
   as they go (runtime/mgcmark.go gcAssistAlloc) and the goroutine that
   crosses the trigger starts the cycle itself (runtime/malloc.go,
@@ -2621,6 +2621,31 @@ begin
   allowance := goal - AtomicLoad(PInt(H0 + HLive)^);
   if allowance < PasDefaultGcMinHeapBytes then allowance := PasDefaultGcMinHeapBytes;
   Result := (allocated > goal) and (allocated - goal >= allowance);
+end;
+
+{ Like Go's gcBgMarkWorker (runtime/mgc.go), let the mutator return
+  to its request while another routine runs the mark. With at least
+  one minimum heap of survivors the ordinary growth allowance covers
+  a full minimum heap too. Keep explicit budgets, stress, the first
+  trace and page pressure on their existing paths. }
+function BackgroundYoung(H0: Integer): Boolean;
+begin
+  Result := CoordinatorEnabled and BackgroundPolicy and AdaptiveMajors and
+    (AtomicLoad(GenAutoMajors) <> 0) and (GenAutoInterval > 0) and
+    (AtomicLoad(ExplicitPolicy) = 0) and (AtomicLoad(YoungTriggerBytes) = 0) and
+    (RdW(H0 + HStressN) = 0) and
+    (AtomicLoad(PInt(H0 + HGcPercent)^) = PasDefaultGcPercent) and
+    (AtomicLoad(PInt(H0 + HLive)^) >= PasDefaultGcMinHeapBytes) and
+    not PagePressure(AtomicLoad(PInt(H0 + HLive)^));
+end;
+
+{ Recheck after a notification and again with the cycle claim held,
+  just as Go rechecks the trigger under startSema in gcStart. }
+function CoordinatorDue(H0: Integer): Boolean;
+var full: Boolean;
+begin
+  Result := (AtomicLoad(PInt(H0 + HGcPercent)^) >= 0) and
+    AllocationDue(H0, full) and (full or BackgroundYoung(H0));
 end;
 
 function GcDue(H0: Integer): Boolean;
@@ -2666,7 +2691,7 @@ begin
   if AtomicLoad(PInt(H0 + HGcPercent)^) < 0 then
     Exit;
   Result := AllocationDue(H0, full);
-  { A full collection that is due goes to the routine of the background
+  { A due full or eligible young cycle goes to the routine of the background
     collections when there is one, and this routine goes on. That one
     needs a thread and a processor, and may wait for them for as long as
     others compute: at the ceiling this routine runs the collection
@@ -2675,14 +2700,14 @@ begin
     24 beside four routines that computed. When there is none yet this routine
     runs it, and says that one was wanted: rt_gccollect makes it after
     that cycle (PasGcCoordinatorDue). }
-  if full then
+  if Result and (full or BackgroundYoung(H0)) then
   begin
     { Start a page-heavy trace on the allocating P as Go does in
       mallocgc. A busy coordinator could otherwise use up the lead. }
     if AdaptiveMajors and (AtomicLoad(YoungTriggerBytes) = 0) and
       PagePressure(AtomicLoad(PInt(H0 + HLive)^)) then Exit(True);
     if AtomicLoad(CoordinatorFdPlusOne) > 0 then
-      Result := not RequestMajor(AtomicLoad(CoordinatorFdPlusOne) - 1) or PastCeiling(H0)
+      Result := not RequestCycle(AtomicLoad(CoordinatorFdPlusOne) - 1) or PastCeiling(H0)
     else
       AtomicStore(CoordinatorWanted, 1);
   end;
@@ -5423,20 +5448,19 @@ begin
   GenAutoInterval := 0;
 end;
 
-{ The routine that runs the full collections asked for in the
+{ The routine that runs the collections asked for in the
   background, for as long as the program runs. rt_gccollect
   makes it a routine of the runtime's own, through rt_passys, when
   PasGcCoordinatorDue gives it a descriptor to wait on: it is not
   among the routines a program counts or numbers and it does not keep
   the program alive. Until it has said where it waits
-  (CoordinatorFdPlusOne), GcDue leaves a full collection to the
+  (CoordinatorFdPlusOne), GcDue leaves a due collection to the
   routine that allocates. No statement of the language makes such a
   routine, and the one that makes a background routine is newer than
   the compiler of the bootstrap seed, which builds this unit
   (scripts/check_bootstrap.sh). }
 procedure PasGcCoordinator(Fd: Integer);
 var n, token, h0: Integer;
-    full: Boolean;
 begin
   CoordinatorG := ProbeCurrentRoutine;
   AtomicStore(CoordinatorFdPlusOne, Fd + 1);
@@ -5452,8 +5476,7 @@ begin
       if n >= 0 then Continue;
     end;
     if n <> 8 then Break;
-    if (AtomicLoad(PInt(h0 + HGcPercent)^) >= 0) and
-       AllocationDue(h0, full) and full then n := GcCollect;
+    if CoordinatorDue(h0) then n := GcCollect;
     AtomicStore(CoordinatorPending, 0);
   end;
   AtomicStore(CoordinatorFdPlusOne, 0);
@@ -5556,8 +5579,8 @@ end;
 
 { Asked by rt_gccollect after each cycle, on the collector's own stack
   and with the cycle's claim still held: is the routine of the
-  background collections to be made now? Once, when a full collection
-  that was due had to be run by a routine that allocates (GcDue wanted
+  background collections to be made now? Once, when a collection
+  eligible for background work had to be run by a routine that allocates (GcDue wanted
   the routine and there was none), in a program with generations and
   more than one P; with one, the routine that allocates always runs
   them. Create the eventfd at the same time as its only user. The
@@ -8312,16 +8335,15 @@ begin
 end;
 
 { Is this cycle the one of the routine of the background collections,
-  and no full one due any more? It asked before it claimed the cycle, and
+  and no eligible cycle due any more? It asked before it claimed the cycle, and
   a routine at the ceiling or a GcCollect may have made the collection in
   between. Go asks again under the lock of the transition (runtime/mgc.go,
   gcStart). With the claim held no other cycle changes the answer. }
 function CoordinatorLate(H0: Integer): Boolean;
-var full: Boolean;
 begin
   Result := False;
   if (CoordinatorG = 0) or (RdW(RdW(RdW(H0 + HGcG) + GM) + MCurG) <> CoordinatorG) then Exit;
-  Result := (AtomicLoad(PInt(H0 + HGcPercent)^) < 0) or not AllocationDue(H0, full) or not full;
+  Result := not CoordinatorDue(H0);
 end;
 
 { One cycle, on the collector's own routine record (rt_gccollect put it

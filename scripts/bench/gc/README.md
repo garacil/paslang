@@ -1364,3 +1364,17 @@ measures wall time in nanoseconds, page faults and peak RSS in KiB.
 CPU time in microseconds includes the small launcher. The
 [wiki](https://github.com/garacil/paslang/wiki/Socket-pairs) gives
 the medians and the raw data.
+
+### Echo with a retained cache (P894)
+
+Use the same builds with `--retained` on both driver invocations.
+Each program allocates a zeroed 5 MiB cache before opening the
+sockets. It writes one byte per 4 KiB page and sums those bytes
+after the replies. The expected sum rises by 163,200 to 16,600,960.
+The cache keeps a live set larger than the minimum heap throughout
+the exchange. With one P, paslang still collects synchronously.
+
+```sh
+taskset -c 11-14 python3 echo.py --retained "$out" > "$out/retained.csv"
+taskset -c 11-14 python3 echo.py --retained --reverse "$out" > "$out/retained-reverse.csv"
+```

@@ -393,6 +393,30 @@ C and Rust used less peak memory, and all three peers incurred
 fewer minor page faults than Paslang.
 [CPU, memory, paired differences and samples](https://github.com/garacil/paslang/wiki/Socket-pairs).
 
+#### Unix socket echo with a retained cache
+
+With a 5 MiB cache, Paslang completed all 96 rounds faster than
+C, Rust and Go. Each program wrote one byte per 4 KiB page before
+opening the sockets and added those bytes to the reply sum at the
+end. The Ryzen 9 5950X ran all 24 program orders per CPU count on
+26 December 2026, then repeated the sequence in reverse. Each cell
+shows the median of 24 runs. All 384 processes returned 16,600,960.
+
+| Series | Cores | Measure | Paslang | C (GCC) | Rust | Go |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| First | 1 | Elapsed (ms) | **1,029.27** | 1,551.27 | 1,532.40 | 1,069.45 |
+| First | 4 | Elapsed (ms) | **248.28** | 373.02 | 369.31 | 287.31 |
+| Reverse | 1 | Elapsed (ms) | **1,038.36** | 1,551.43 | 1,534.79 | 1,069.00 |
+| Reverse | 4 | Elapsed (ms) | **250.49** | 371.96 | 369.97 | 286.85 |
+
+Paslang also used the least CPU time. C and Rust used less peak
+memory. Go incurred the fewest minor faults. With four cores the
+Paslang collector handed off young cycles to its background routine.
+A separate debugger run verified that the allocating routine still
+collected synchronously on one core.
+[Reproduce the comparison](https://github.com/garacil/paslang/tree/main/scripts/bench/gc#echo-with-a-retained-cache-p894) ·
+[Measurements and samples](https://github.com/garacil/paslang/wiki/Socket-pairs#retained-cache).
+
 #### Collector pauses
 
 Each value is in **microseconds** on the same Ryzen 9. We summed the

@@ -1,0 +1,53 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ The allocator that asks for a young cycle is the only routine that
+  can release its sweep. If it runs that cycle itself the sweep gate
+  times out. No elapsed time determines whether the test passes. }
+program gcyoungservice;
+uses pasheap;
+
+const MiB = 1048576;
+var
+  Root, Growth: array of Byte;
+  Before, Full, Young, AfterFull, I: Integer;
+
+procedure Allocate;
+var b: array of Byte;
+begin
+  SetLength(b, MiB div 4);
+  b[High(b)] := 51;
+  if b[High(b)] <> 51 then Halt(1);
+end;
+
+begin
+  { Cross the first goal. Retain more than a full growth allowance
+    in the following young collection to start the coordinator. }
+  SetLength(Root, 5 * MiB);
+  Root[High(Root)] := 72;
+  Allocate;
+  SetLength(Growth, 7 * MiB);
+  Growth[High(Growth)] := 49;
+  Allocate;
+  for I := 1 to 128 do
+  begin
+    if GcProbeCoordinatorFd >= 0 then Break;
+    Allocate;
+  end;
+  if GcProbeCoordinatorFd < 0 then Halt(2);
+  while AtomicLoad(GcpCoordinatorWaits) = 0 do Yield;
+  if GcCollect <> 1 then Halt(3);
+  GcProbeGenerationStages(Before, Full);
+  while HeapStat(7) < HeapStat(2) do Allocate;
+  GcProbeSweep;
+  Allocate;
+  while not GcProbeIsSweeping do Yield;
+  GcProbeSweepContinue;
+  repeat
+    Yield;
+    GcProbeGenerationStages(Young, AfterFull);
+  until Young + AfterFull > Before + Full;
+  if (Young <> Before + 1) or (AfterFull <> Full) then Halt(4);
+  if (Root[High(Root)] <> 72) or (Growth[High(Growth)] <> 49) then Halt(5);
+  if HeapCheck <> 0 then Halt(6);
+  WriteLn('background young sweep ok');
+end.

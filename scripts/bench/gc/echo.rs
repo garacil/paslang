@@ -41,6 +41,15 @@ fn client(mut c: UnixStream, id: usize) -> usize {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut cache = Vec::new();
+    if let Some(flag) = args.next() {
+        assert!(flag == "--retained" && args.next().is_none());
+        cache.resize(5 * 1024 * 1024, 0u8);
+        for (i, slot) in cache.iter_mut().step_by(4096).enumerate() {
+            *slot = (i + 1) as u8;
+        }
+    }
     let mut servers = Vec::new();
     let mut clients = Vec::new();
     for id in 0..PAIRS {
@@ -48,9 +57,12 @@ fn main() {
         servers.push(thread::spawn(move || server(a)));
         clients.push(thread::spawn(move || client(b, id)));
     }
-    let total: usize = clients.into_iter().map(|t| t.join().unwrap()).sum();
+    let mut total: usize = clients.into_iter().map(|t| t.join().unwrap()).sum();
     for t in servers {
         t.join().unwrap();
+    }
+    for &byte in cache.iter().step_by(4096) {
+        total += byte as usize;
     }
     println!("{total}");
 }
