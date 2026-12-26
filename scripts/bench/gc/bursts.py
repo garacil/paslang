@@ -34,6 +34,8 @@ def build(args, env):
         "rust": ("rustc", "-Vv"),
         "go-native": ("go", "version"),
     }
+    if args.controls:
+        compilers.update(p888=(args.controls[0], "-v"), p889=(args.controls[1], "-v"))
     programs = {}
     meta = {}
     for name, (driver, option) in compilers.items():
@@ -81,13 +83,36 @@ def sample(binary, managed, env):
     return elapsed, total, *(gc or [""] * 4), *usage
 
 
+def balanced_orders(names):
+    """Balance positions and immediate predecessors even across rounds."""
+    n = len(names)
+    if n < 3 or n % 2 == 0:
+        raise ValueError("the design requires an odd number of programs")
+    offsets = [0]
+    for step in range(1, n // 2 + 1):
+        offsets.extend((step, -step))
+    # Two Williams squares. Within each, rotate by the final offset so
+    # every round starts with the previous round's last program. These
+    # boundaries supply exactly the missing self-pairs. The offset and
+    # its double are both coprime to odd n. Each square returns to 0.
+    orders = []
+    for stride in (1, 2):
+        rows = [[names[(stride * (j * offsets[-1] + i)) % n] for i in offsets]
+                for j in range(n)]
+        orders.extend(rows)
+        orders.extend(row[::-1] for row in reversed(rows))
+    return orders
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--previous", required=True, help="published paslangc")
     parser.add_argument("--candidate", default="paslangc")
     parser.add_argument("--go-level", required=True, choices=["v1", "v2", "v3", "v4"])
-    parser.add_argument("--blocks", type=int, default=1, help="balanced A/B pairs of 200 launches")
+    parser.add_argument("--controls", nargs=2, metavar=("P888", "P889"),
+                        help="also compile with these two earlier paslangc binaries")
+    parser.add_argument("--blocks", type=int, default=1, help="number of balanced A/B pairs")
     args = parser.parse_args()
     if args.blocks < 1:
         parser.error("--blocks must be positive")
@@ -109,12 +134,8 @@ def main():
                   affinity=cpus, settings=settings, items=ITEMS, expected=EXPECTED, builds=meta,
                   blocks=args.blocks)
     (args.directory / "run.json").write_text(json.dumps(report, indent=2) + "\n")
-    # Two Williams squares for five programs. Each program occupies each
-    # position twice per square and precedes each of the others equally.
     names = list(programs)
-    orders = [[names[(j + i) % 5] for i in (0, 1, 4, 2, 3)] for j in range(5)]
-    orders += [row[::-1] for row in orders]
-    orders *= 2
+    orders = balanced_orders(names)
     with (args.directory / "samples.csv").open("x", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["series", "round", "position", "program", "elapsed_ns", "checksum",

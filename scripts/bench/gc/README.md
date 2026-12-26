@@ -33,9 +33,14 @@ malloc/free, Rust uses threads and Box, Go uses goroutines and Paslang
 uses pasroutines. This includes thread creation, allocation, scheduling,
 release and process overhead. It does not isolate allocator speed.
 
-The runner balances launch positions and neighbours, then reverses the
-series. Each executable runs 20 times per series. The CSV preserves every
-launch. The JSON file records compiler commands, versions, hashes, affinity
+The runner balances launch positions and immediate neighbours, then
+reverses the series. Each round starts with the program that ended the
+previous round. These transitions balance the pairs within rounds. With
+seven programs each ordered pair occurs eight times per block, counting
+the transition to the following block. Only the very first launch lacks
+a predecessor. By default each executable runs 20 times per series with
+five programs. The CSV preserves every launch. The JSON file records
+compiler commands, versions, hashes, affinity
 and runtime settings. The p95 and p99 columns give nanoseconds of total
 stopped time per completed collection, computed separately in each
 process with the same quantile index in Go and Paslang. With fewer
@@ -44,19 +49,29 @@ indicate that they have no tracing collector. Throughput uses the median
 elapsed time of complete processes.
 
 For the [longest pauses](https://github.com/garacil/paslang/wiki/Allocation-bursts#longest-cycles),
-add `--blocks 200`. The two series form a block of 200 launches.
-The runner builds each executable once and records 8,000 launches per
-executable. The timer surrounds the child process. The parent samples
-`getrusage(RUSAGE_CHILDREN)` outside that interval, with only one child
-at a time. The differences give user and system CPU time in microseconds
-and the counts of voluntary and involuntary context switches. CPU time
-sums the work of all threads and can exceed elapsed time.
+use `--blocks 200` with two SDKs. This gives 200 launches per block
+and 8,000 per executable. To repeat P891 with the two extra controls,
+use the P890 SDK as the previous compiler and P891 as the candidate.
+Add these options to the command above.
 
-For each program with a collector, sort its 8,000 `max_ns` values
-and take the 7,920th for the 99th percentile across processes. In 99%
-of launches the longest cycle took that long or less. The median of
-`p99_ns` describes a typical launch. Retain the block numbers when resampling so that all programs
-see the same sequence of machine conditions.
+```sh
+  --controls /path/to/p888/bin/paslangc /path/to/p889/bin/paslangc --blocks 150
+```
+
+With seven programs each series has 28 rounds. A block comprises both
+series and 392 launches. Each program runs 8,400 times. The runner
+builds each executable once. The timer surrounds the child process.
+The parent samples `getrusage(RUSAGE_CHILDREN)` outside that interval,
+with only one child at a time. The differences give user and system CPU
+time in microseconds and the counts of voluntary and involuntary context
+switches. CPU time sums the work of all threads and can exceed elapsed time.
+
+For each program with a collector, sort its `max_ns` values and take
+rank 8,316 of 8,400 (7,920 of 8,000 with two SDKs) for the 99th
+percentile across processes. In 99% of launches the longest cycle took
+that long or less. The median of `p99_ns` describes a typical launch.
+Resample whole blocks with the same draws for each program to preserve
+the pairing.
 
 ## Cycle pauses
 

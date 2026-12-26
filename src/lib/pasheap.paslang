@@ -477,6 +477,8 @@ const
   MsRetaking = 7;
   MsSyscallNoP = 8;
   MsSyscallNoPTaken = 9;
+  { Off the mutator stack until rt_gcstopm claims it again. }
+  MsReleased = 10;
 
   { The guard sysmon writes: no stack pointer is above it, so the next
     prologue or loop head of the routine takes the preemption path. }
@@ -3139,6 +3141,13 @@ begin
           if AtomicCas(PInt(m + MState), MsSyscallNoP, MsSyscallNoPTaken) then
             AtomicAdd(PInt(H0 + HStopWait), -1);
         end
+        else if s = MsReleased then
+        begin
+          { Like an idle M this worker cannot run until it wins the CAS.
+            Reuse its saved stack if another stop wins instead. }
+          if AtomicCas(PInt(m + MState), MsReleased, MsStopped) then
+            AtomicAdd(PInt(H0 + HStopWait), -1);
+        end
         else if s = MsRun then
         begin
           g := RdW(m + MCurG);
@@ -3186,11 +3195,17 @@ end;
   must have sampled the old generation, so it cannot miss its wake. }
 procedure StartTheWorld(H0: Integer);
 var
-  me, allm, n, i, m, s: Integer;
+  me, allm, n, i, m, s, released: Integer;
 begin
   me := RdW(RdW(H0 + HGcG) + GM);
   allm := RdW(H0 + HAllM);
   n := MCount(H0);
+  { P891. Go runtime/proc.go gcstopm gives up its P and stopm
+    reacquires one on return. Our stopped M keeps its P. Keep its
+    stack stopped until the worker actually runs, even across several
+    generations. Older bootstrap runtimes expect a direct release. }
+  if (RdW(H0 + HRtCaps) and 256) <> 0 then released := MsReleased
+  else released := MsRun;
   AtomicStore(PInt(H0 + HGcWaiting)^, 0);
   for i := 0 to n - 1 do
   begin
@@ -3199,7 +3214,7 @@ begin
     begin
       s := RdW(m + MState);
       if s = MsStopped then
-        AtomicStore(PInt(m + MState)^, MsRun)
+        AtomicStore(PInt(m + MState)^, released)
       else if s = MsIdleTaken then
         AtomicStore(PInt(m + MState)^, MsIdle)
       else if s = MsSyscallTaken then

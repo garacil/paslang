@@ -163,6 +163,24 @@ else:
 resume(end)
 check([get(a) for a in states] == [0, 1, 2, 8, 0] and get(generation) == 74 and get(request) == 0,
       "incorrect state after release")
+# P891. A bootstrap runtime above still needs a direct release to
+# running. A current runtime may be asleep until after the next stop.
+put(heap + 504, 8 | 256)
+put(states[4], 4)
+put(request, 1)
+enter("p_f.7_pasheap13_starttheworld")
+resume(end)
+check(get(states[4]) == 10 and get(generation) == 75 and get(request) == 0,
+      "a sleeping worker was published as running")
+enter("p_f.7_pasheap12_stoptheworld")
+resume(end)
+check(get(left) == 0 and [get(a) for a in states] == [0, 5, 6, 9, 4],
+      "successor did not reclaim the released worker exactly once")
+enter("p_f.7_pasheap12_checkstopped")
+resume(end)
+enter("p_f.7_pasheap13_starttheworld")
+resume(end)
+check(get(states[4]) == 10 and get(generation) == 76, "second release lost")
 # Below the allocation ceiling a refill can join a requested collection.
 # An inspection must never initiate an extra collection and a running
 # mark without a stop should allow the program to continue allocating.
@@ -223,6 +241,7 @@ check(seen == [slots[4], slots[5], slots[7]], f"unexpected slow mark visits {see
 setreg(worker, table + 128)
 put(table + 128 + 32, stack - 256)
 put(addr("rt_bootcpus"), 4)
+put(addr("rt_nproc"), 4)
 next_stop(74)
 search = gdb.Breakpoint(f"*{addr('rt_findrunnable'):#x}", internal=True)
 enter(".ml_sp")
@@ -239,6 +258,7 @@ next_stop(75)
 enter("rt_gcstopm")
 resume(poll)
 check(reg(saved) == 75 and get(left) == 1, "wrong generation at first poll")
+check(reg("x12" if arm else "rcx") == 256, "incorrect release poll budget")
 next_stop(76)
 resume(poll)
 check(reg(saved) == 76 and get(left) == 1, "failed to join the successor stop")
@@ -253,11 +273,43 @@ put(states[1], 0)
 put(generation, 78)
 put(left, 0)
 resume(end)
+# P891. Let the collector win twice while this M is still polling
+# the first generation. There is one other M outstanding throughout.
+next_stop(80)
+enter("rt_gcstopm")
+resume(poll)
+put(generation, 82)
+resume(work)
+check(reg(saved) == 82 and get(left) == 1 and get(states[1]) == 4,
+      "reclaimed worker counted a second time")
+put(request, 0)
+put(states[1], 10)
+put(generation, 83)
+put(left, 0)
+resume(end)
+check(get(states[1]) == 0, "parked worker resumed without claiming its state")
+# Let the polling worker win the race instead.
+next_stop(84)
+enter("rt_gcstopm")
+resume(poll)
+put(request, 0)
+put(states[1], 10)
+put(generation, 85)
+put(left, 0)
+resume(end)
+check(get(states[1]) == 0, "polling worker resumed without claiming its state")
+# More Ps than startup CPUs leave no spare core for active waiting.
+put(addr("rt_bootcpus"), 2)
+put(addr("rt_nproc"), 4)
+next_stop(86)
+enter("rt_gcstopm")
+counted(86)
 # On one CPU go straight to the original helper and futex path.
 put(addr("rt_bootcpus"), 1)
-next_stop(78)
+put(addr("rt_nproc"), 1)
+next_stop(87)
 enter("rt_gcstopm")
-counted(78)
+counted(87)
 point.delete()
 
 # P889. Advance the monitor's monotonic clock without sleeping. A

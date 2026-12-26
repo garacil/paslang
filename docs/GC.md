@@ -433,18 +433,31 @@ conservatively, word by word, and does not move what it finds that way.
    A marking wake or an interrupted wait keeps the M in the same stop.
 
    A spinning worker checks for a stop before each new search, as in
-   Go's `runtime/proc.go` function `findRunnable`. On multiple CPUs
-   a running worker samples the mark epoch before acknowledging the
-   request. It then checks for release up to 512 times, with a processor
-   hint between checks. A change of generation takes it back to the
-   request check. A new mark epoch sends it straight to `rt_gcwork`.
-   If neither changes, it checks for work and waits on the original
-   futex word. Wakes in the same generation skip the polling loop.
-   On a single CPU the worker goes directly to the helper and futex.
-   The collector still wakes the full group after advancing the
-   generation. A worker that reaches the kernel late sees the changed
-   word and retries. The [controlled test](../scripts/inject_gc_stop.py)
-   covers each transition, including a new stop during the poll.
+   Go's `runtime/proc.go` function `findRunnable`. Before acknowledging
+   the request the worker samples the mark epoch. It checks for release
+   up to 256 times with a processor hint between checks. A new mark
+   epoch takes it straight to `rt_gcwork`. After the last check it looks
+   for marking work and waits on the generation futex. Wakes in the
+   same generation skip the polling loop. So do workers with one CPU
+   available at startup or more Ps than startup CPUs.
+
+   A change of generation means the worker can try to resume. The
+   collector publishes `MsReleased` (10) for a self-stopped worker
+   before advancing the generation and waking waiters. The worker
+   samples the generation again and tries to change 10 to `MsRun` (0)
+   atomically. If it succeeds, it checks for another request before
+   returning. Until then its saved application stack remains stopped.
+
+   A new stop can claim the same worker by changing 10 to `MsStopped`
+   (4). The collector then decrements the outstanding count itself.
+   The worker that lost the race checks for marking work and waits
+   using the generation it sampled before the attempt. It cannot
+   decrement again. This also covers a worker that sleeps through
+   several stops. If the collector releases it before the wait, the
+   kernel sees a changed generation. A bootstrap runtime without bit
+   8 in `HRtCaps` still receives a direct release to `MsRun`. The
+   [controlled test](../scripts/inject_gc_stop.py) exercises both
+   outcomes of the race and the bootstrap path.
 
    A refill that sees a stop for collection joins it at the existing
    safe point, even below the heap ceiling. The allocator still runs
