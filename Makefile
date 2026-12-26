@@ -6871,6 +6871,9 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  for procs in 1 4; do \
 	    env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=$$procs timeout 60 $$runner $$p; \
 	  done; \
+	  p=$(BUILDDIR)/gclaststop-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gclaststop.paslang; \
+	  env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
 	  p=$(BUILDDIR)/gcheapcheck-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcheapcheck.paslang; \
 	  env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \

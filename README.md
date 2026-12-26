@@ -384,30 +384,31 @@ This series is separate from the 96 comparisons above.
 
 #### Concurrent allocation bursts
 
-On 25 December 2026 each program ran 128 waves of four tasks on four
-Ryzen 9 5950X cores. Each process allocated and read 4,194,304 records
-and produced the same checksum. Elapsed time includes process and task
-startup. Each row summarizes 80 launches.
+On 26 December 2026 each process allocated and read 4,194,304 records
+in 128 waves of four tasks on four Ryzen 9 5950X cores. All programs
+returned the same checksum. Each row summarizes 400 launches, including
+process and task startup.
 
 | Program | Elapsed (ms) | Million records/s | GC p95 (µs) | GC p99 (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| Paslang | **15.11** | **277.64** | **56.19** | **66.55** |
-| C (GCC) | 32.38 | 129.52 | — | — |
-| Go | 34.64 | 121.07 | 68.87 | 92.53 |
-| Rust | 37.53 | 111.76 | — | — |
+| Paslang | **15.32** | **273.71** | **52.20** | **65.71** |
+| Previous Paslang build | 15.47 | 271.05 | 56.80 | 72.94 |
+| C (GCC) | 32.72 | 128.18 | — | — |
+| Go | 33.99 | 123.40 | 74.21 | 105.31 |
+| Rust | 37.94 | 110.54 | — | — |
 
-Paslang finished first in all four series. Its median elapsed time fell
-12.95% from 17.35 ms in the previous build. Both pause percentiles
-were lower than Go's in every series. The median p99 rose from 64.94 µs
-in the previous build to 66.55 µs. One Paslang process reached 1.97 ms.
+Paslang beat C, Go and Rust on elapsed time and Go on both pause
+medians in all 20 series. The collector can now finish marking in the
+same stop as the last batch of roots. Across processes, the 95th
+percentile of the longest cycle fell from 230.46 to 177.66 µs.
+The single highest value rose from 571.69 to 901.24 µs.
 
 Each collector sums the global stops per cycle. The table gives the
 medians of the per-process percentiles. With fewer than 100 cycles in
 each process, p99 was its maximum. C and Rust have no tracing GC here.
-A separate control against the build preceding the collector fix gave
-15.31 ms versus 17.33 ms. These runs are separate from the 96 comparisons.
+These runs are separate from the 96 comparisons.
 
-[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [All series, controls and variability](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 800 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p887-bursts.csv)
+[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [All series, controls and variability](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 4,000 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p888-bursts.csv)
 
 #### Sixteen routines in deep recursion
 

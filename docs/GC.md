@@ -440,6 +440,17 @@ conservatively, word by word, and does not move what it finds that way.
    beside the program counts toward that time. This gives workers a
    chance to fill and use their caches between successive stops.
 
+   The last batch of active stacks can share a stop with mark termination.
+   The collector has already visited parked stacks and traced the card
+   jobs alongside the program. If the batch completes with time left
+   in the pause budget and the collector's grey stack is empty, it goes
+   straight to the final checks. These still revisit globals and late
+   roots, flush the write buffers and check channel transfers. New work
+   sends the collector back to concurrent tracing. The pause includes
+   the whole interval from the original stop request. The
+   [stop count test](../testdata/gclaststop.paslang) keeps a worker
+   running and checks the empty queue, exhausted budget and live graph.
+
    To resume, the collector first withdraws the request, then releases
    the states it owns, then advances the generation and wakes waiters.
    A worker that regains its state cannot count against the old request.
