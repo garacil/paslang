@@ -1330,3 +1330,37 @@ Build as above for x86-64-v3. Set both `PASLANG_MAXPROCS` and
 single-CPU rows and to 0, 2, 4 and 6 for the four-core row. Rotate
 which binary goes first after every round. The CSV records each
 program's second output field in nanoseconds.
+
+## Unix socket echo on one and four physical cores (P892)
+
+Each of 64 clients sends 2,000 messages of 64 bytes over a connected
+Unix stream socket. Its server echoes the bytes it reads. Each client
+waits for the complete reply before sending again. Paslang and Go
+schedule routines. C and Rust use one blocking thread per endpoint.
+C and Rust join both ends. Paslang and Go wait for all clients to finish.
+The client checks the first and last bytes through an aggregate sum.
+The measured interval includes startup, transfer and process exit.
+
+From this directory on the Ryzen 9 5950X, with the compiler on PATH,
+run the following commands. Use four distinct physical cores. The
+largest CPU number in the set supplies the single-core run.
+
+```sh
+out=$(mktemp -d)
+gcc -std=c17 -O2 -o "$out/launch" ../stackgrow/launch.c
+gcc -std=c17 -O3 -march=native -pthread -o "$out/c-native" echo.c
+rustc -O -C target-cpu=native --edition 2021 -o "$out/rust-native" echo.rs
+GOAMD64=v3 go build -trimpath -o "$out/go-native" echo.go
+paslangc -cpu native -tune native -o "$out/paslang-native" echo.paslang
+taskset -c 11-14 python3 echo.py "$out" > "$out/results.csv"
+taskset -c 11-14 python3 echo.py --reverse "$out" > "$out/reverse.csv"
+```
+
+The driver runs all 24 permutations per CPU count, alternating which
+count goes first. The second pass reverses all 192 launches. The
+driver sets the scheduler limits for Go and Paslang to
+the CPU count and checks every output against 16,437,760. The launcher
+measures wall time in nanoseconds, page faults and peak RSS in KiB.
+CPU time in microseconds includes the small launcher. The
+[wiki](https://github.com/garacil/paslang/wiki/Socket-pairs) gives
+the medians and the raw data.

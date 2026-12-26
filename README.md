@@ -231,10 +231,16 @@ two unbuffered channels and one Rust worker thread.
 
 #### Service bursts on loopback
 
+With at least 32 routines waiting for I/O, Paslang now makes one
+extra search for work before the final checks for sleep. This limits
+repeated calls to `epoll_wait` with a zero timeout.
+
 Paslang led Go and Rust in **12 of 12** cases for each of elapsed
 time, peak RSS and minor faults. These 1,152 processes are separate
 from the 96 comparisons above. Each run counts all clients launched.
-The number active at once depends on scheduling.
+The number active at once depends on scheduling. The TCP comparisons
+cover two Paslang builds, Go and Rust. The Unix socket test below
+also includes C.
 
 In a [separate test with every connection held open](https://github.com/garacil/paslang/wiki/Open-connections),
 Paslang led both peers in resident memory and minor faults across
@@ -246,27 +252,29 @@ Each client checks a greeting, a name change, an echo, an unknown
 command and a farewell. A separate writer handles each session.
 Its channel can hold 64 lines. The server counts the quit before sending `bye`.
 
-The Ryzen 9 5950X ran all 24 orders of the four builds on 24 December
+The Ryzen 9 5950X ran all 24 orders of the four builds on 26 December
 2026. Each burst cell shows the median of 24 runs. Time and peak resident
 memory include the clients and server in the same process.
 
 | Profile | Sessions | Measure | Previous Paslang | Paslang | Go | Rust |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| native | 2,000 | Time (ms) | 34.41 | **33.67** | 129.23 | 115.98 |
-| native | 2,000 | Peak (MiB) | 4.66 | **4.63** | 51.34 | 4.96 |
-| native | 2,000 | Minor faults | 925.0 | **720.5** | 1,394.5 | 1,202.5 |
-| native | 10,000 | Time (ms) | 171.83 | **164.78** | 2,232.42 | 4,164.21 |
-| native | 10,000 | Peak (MiB) | 7.38 | **7.19** | 145.30 | 13.23 |
-| native | 10,000 | Minor faults | 1,367.0 | **1,070.0** | 3,248.5 | 3,888.0 |
-| base | 2,000 | Time (ms) | 35.00 | **33.88** | 127.45 | 112.49 |
-| base | 2,000 | Peak (MiB) | 4.68 | **4.58** | 51.11 | 4.89 |
-| base | 2,000 | Minor faults | 904.0 | **720.5** | 1,379.0 | 1,208.5 |
-| base | 10,000 | Time (ms) | 169.69 | **164.64** | 4,178.55 | 4,169.83 |
-| base | 10,000 | Peak (MiB) | 7.25 | **7.24** | 144.45 | 12.99 |
-| base | 10,000 | Minor faults | 1,412.5 | **1,067.5** | 3,267.0 | 3,871.5 |
+| native | 2,000 | Time (ms) | 34.02 | **33.50** | 114.28 | 102.33 |
+| native | 2,000 | Peak (MiB) | **4.58** | 4.59 | 51.12 | 4.96 |
+| native | 2,000 | Minor faults | **707.0** | 708.0 | 1,403.5 | 1,211.5 |
+| native | 10,000 | Time (ms) | 163.81 | **163.37** | 4,162.21 | 4,161.11 |
+| native | 10,000 | Peak (MiB) | **7.18** | 7.20 | 142.53 | 13.14 |
+| native | 10,000 | Minor faults | **1,049.0** | 1,050.5 | 3,635.5 | 3,898.0 |
+| base | 2,000 | Time (ms) | 33.75 | **33.10** | 116.72 | 99.67 |
+| base | 2,000 | Peak (MiB) | **4.57** | 4.59 | 51.31 | 4.96 |
+| base | 2,000 | Minor faults | **698.5** | 717.0 | 1,389.5 | 1,221.5 |
+| base | 10,000 | Time (ms) | 164.27 | **161.64** | 3,178.21 | 4,146.38 |
+| base | 10,000 | Peak (MiB) | **7.18** | 7.19 | 148.65 | 13.35 |
+| base | 10,000 | Minor faults | **1,040.0** | 1,044.0 | 3,286.0 | 3,880.5 |
 
 With native tuning and 10,000 sessions, the median peak was
-7.19 MiB in Paslang and 13.23 MiB in Rust. The open-connection test measures idle sessions separately.
+7.20 MiB in Paslang and 13.14 MiB in Rust. The new build had a lower
+median time than the previous build in all four cases.
+The wiki lists differences for each load and profile.
 
 The 10,000-client burst can fill the TCP accept queue. Elapsed times
 include retries. The [open-connection diagnostic](https://github.com/garacil/paslang/wiki/Open-connections)
@@ -278,16 +286,16 @@ holds all sockets open after the first response.
 
 | Sessions | Measure | Previous Paslang | Paslang | Go | Rust |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 2,000 | RSS (MiB) | 17.40 | **10.03** | 67.13 | 12.92 |
-| 2,000 | Minor faults | 1,233.0 | **737.5** | 1,734.5 | 2,526.0 |
-| 10,000 | RSS (MiB) | 77.20 | **46.57** | 257.49 | 48.06 |
-| 10,000 | Minor faults | 5,559.5 | **3,357.0** | 5,754.0 | 11,648.5 |
+| 2,000 | RSS (MiB) | **10.01** | 11.86 | 66.13 | 12.97 |
+| 2,000 | Minor faults | **743.0** | 748.0 | 1,742.0 | 2,543.0 |
+| 10,000 | RSS (MiB) | 43.21 | **43.20** | 229.65 | 48.11 |
+| 10,000 | Minor faults | 2,602.5 | **2,464.5** | 28,027.5 | 11,658.5 |
 
 These are medians of four native runs with both endpoints still open.
 We checked 4,001 or 20,001 sockets before reading resident memory and
 minor faults. At 10,000 sessions, Paslang used less memory than Rust in 4 of 4 rounds.
-Paslang used 45.32 to 47.67 MiB
-and Rust used 47.90 to 48.06 MiB.
+Paslang used 42.13 to 44.34 MiB
+and Rust used 47.75 to 48.15 MiB.
 [All three services and raw data](https://github.com/garacil/paslang/wiki/Open-connections).
 
 #### Plain HTTP on loopback
@@ -296,28 +304,29 @@ Each client checks three HTTP/1.1 greetings on one connection.
 A final connection checks the JSON counts for requests, connections
 and errors.
 
-The Ryzen 9 5950X ran all 24 orders of the four builds on 24 December
+The Ryzen 9 5950X ran all 24 orders of the four builds on 26 December
 2026. Each burst cell shows the median of 24 runs. Time and peak resident
 memory include the clients and server in the same process.
 
 | Profile | Clients | Measure | Previous Paslang | Paslang | Go | Rust |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| native | 2,000 | Time (ms) | 29.47 | **29.15** | 135.43 | 120.18 |
-| native | 2,000 | Peak (MiB) | **2.67** | 4.65 | 58.52 | 8.05 |
-| native | 2,000 | Minor faults | 1,060.5 | **863.0** | 1,591.5 | 2,404.0 |
-| native | 10,000 | Time (ms) | **146.84** | 147.21 | 1,349.46 | 1,395.73 |
-| native | 10,000 | Peak (MiB) | **5.17** | 7.12 | 164.72 | 23.52 |
-| native | 10,000 | Minor faults | 1,424.5 | **1,098.0** | 3,491.0 | 6,535.0 |
-| base | 2,000 | Time (ms) | **29.32** | 29.47 | 138.86 | 117.25 |
-| base | 2,000 | Peak (MiB) | **4.54** | 4.63 | 58.38 | 8.09 |
-| base | 2,000 | Minor faults | 1,064.0 | **865.0** | 1,631.0 | 2,424.5 |
-| base | 10,000 | Time (ms) | **146.23** | 147.30 | 1,392.80 | 2,176.71 |
-| base | 10,000 | Peak (MiB) | **5.18** | 7.17 | 165.74 | 23.21 |
-| base | 10,000 | Minor faults | 1,447.5 | **1,090.0** | 3,469.0 | 6,450.5 |
+| native | 2,000 | Time (ms) | **28.07** | 28.40 | 128.66 | 107.79 |
+| native | 2,000 | Peak (MiB) | 4.61 | 4.61 | 58.53 | 7.54 |
+| native | 2,000 | Minor faults | 859.5 | **859.0** | 1,643.5 | 2,307.0 |
+| native | 10,000 | Time (ms) | **138.84** | 143.33 | 1,380.37 | 2,137.31 |
+| native | 10,000 | Peak (MiB) | 7.14 | **7.09** | 162.00 | 24.11 |
+| native | 10,000 | Minor faults | **1,052.5** | 1,054.5 | 3,538.5 | 6,676.0 |
+| base | 2,000 | Time (ms) | **28.42** | 28.54 | 126.84 | 104.29 |
+| base | 2,000 | Peak (MiB) | 4.67 | **4.65** | 57.27 | 7.63 |
+| base | 2,000 | Minor faults | 861.0 | **860.0** | 1,599.5 | 2,337.0 |
+| base | 10,000 | Time (ms) | 141.84 | **141.36** | 1,398.75 | 1,386.38 |
+| base | 10,000 | Peak (MiB) | 7.17 | **7.12** | 164.02 | 24.22 |
+| base | 10,000 | Minor faults | **1,053.0** | 1,053.5 | 3,475.5 | 6,705.0 |
 
 With native tuning and 10,000 clients, the median peak was
-7.12 MiB in Paslang and 23.52 MiB in Rust. Compared with the previous build, HTTP used up
-to 1.99 MiB more peak memory. Three median times rose by 0.3% to 0.7%.
+7.09 MiB in Paslang and 24.11 MiB in Rust. The new build had a lower
+median time than the previous build in one of the four cases.
+The wiki lists differences for each load and profile.
 
 The 10,000-client burst can fill the TCP accept queue. Elapsed times
 include retries. The [open-connection diagnostic](https://github.com/garacil/paslang/wiki/Open-connections)
@@ -331,35 +340,58 @@ Each client checks a greeting, fetches an item by ID and posts
 a JSON item on one connection. It checks all three HTTP/1.1 status
 lines and bodies, including the incremented ID.
 
-The Ryzen 9 5950X ran all 24 orders of the four builds on 24 December
+The Ryzen 9 5950X ran all 24 orders of the four builds on 26 December
 2026. Each burst cell shows the median of 24 runs. Time and peak resident
 memory include the clients and server in the same process.
 
 | Profile | Clients | Measure | Previous Paslang | Paslang | Go | Rust |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| native | 2,000 | Time (ms) | 40.82 | **39.09** | 141.54 | 118.18 |
-| native | 2,000 | Peak (MiB) | **5.45** | 7.36 | 58.89 | 8.38 |
-| native | 2,000 | Minor faults | 1,564.0 | **1,135.5** | 1,662.0 | 2,530.5 |
-| native | 10,000 | Time (ms) | 193.86 | **189.12** | 1,386.51 | 2,168.02 |
-| native | 10,000 | Peak (MiB) | **6.35** | 7.53 | 167.35 | 25.76 |
-| native | 10,000 | Minor faults | 2,051.5 | **1,500.5** | 3,519.0 | 6,961.5 |
-| base | 2,000 | Time (ms) | 40.38 | **39.47** | 143.54 | 120.05 |
-| base | 2,000 | Peak (MiB) | **5.43** | 7.33 | 59.70 | 8.66 |
-| base | 2,000 | Minor faults | 1,558.0 | **1,133.0** | 1,675.0 | 2,593.5 |
-| base | 10,000 | Time (ms) | 193.33 | **192.30** | 1,391.25 | 2,178.50 |
-| base | 10,000 | Peak (MiB) | **6.42** | 7.63 | 168.48 | 26.14 |
-| base | 10,000 | Minor faults | 2,028.0 | **1,522.0** | 3,562.5 | 7,105.0 |
+| native | 2,000 | Time (ms) | 38.58 | **38.28** | 131.82 | 108.55 |
+| native | 2,000 | Peak (MiB) | **7.36** | 7.39 | 58.92 | 8.51 |
+| native | 2,000 | Minor faults | **1,095.0** | 1,101.0 | 1,646.0 | 2,482.5 |
+| native | 10,000 | Time (ms) | 185.67 | **184.16** | 1,388.87 | 2,150.62 |
+| native | 10,000 | Peak (MiB) | 7.55 | **7.46** | 162.75 | 26.97 |
+| native | 10,000 | Minor faults | 1,501.5 | **1,438.0** | 3,654.0 | 7,265.0 |
+| base | 2,000 | Time (ms) | **38.24** | 38.28 | 136.02 | 109.69 |
+| base | 2,000 | Peak (MiB) | **7.38** | 7.44 | 58.77 | 8.72 |
+| base | 2,000 | Minor faults | **1,060.5** | 1,121.5 | 1,680.5 | 2,544.5 |
+| base | 10,000 | Time (ms) | 187.08 | **186.51** | 1,369.17 | 1,387.03 |
+| base | 10,000 | Peak (MiB) | **7.47** | 7.52 | 168.56 | 27.47 |
+| base | 10,000 | Minor faults | **1,433.0** | 1,463.0 | 3,556.0 | 7,566.5 |
 
 With native tuning and 10,000 clients, the median peak was
-7.53 MiB in Paslang and 25.76 MiB in Rust. The API used up to 1.91 MiB more
-peak memory than the previous build. All four median times fell.
-With native tuning and 2,000 clients, minor faults fell by 27.4%.
+7.46 MiB in Paslang and 26.97 MiB in Rust. The new build had a lower
+median time than the previous build in three of the four cases.
+The wiki lists differences for each load and profile.
 
 The 10,000-client burst can fill the TCP accept queue. Elapsed times
 include retries. The [open-connection diagnostic](https://github.com/garacil/paslang/wiki/Open-connections)
 holds all sockets open after the first response.
 
 [Reproduce the comparison](scripts/bench/servers/apisrv-rust/README.md) · [Raw samples and Go budget](https://github.com/garacil/paslang/wiki/Json-API)
+
+[A second comparison](https://github.com/garacil/paslang/wiki/Performance-grid#paired-native-runs) alternated the two Paslang builds
+for 120 pairs per load. The first series and this repeat are reported separately.
+
+#### Unix socket echo
+
+Each of 64 clients exchanges 2,000 messages of 64 bytes with a server
+over a Unix socket pair. The Ryzen 9 5950X ran all 24 orders of the
+four programs per core count on 26 December 2026. Each cell gives
+the median of 24 runs. The second series reversed all 192 launches.
+All 384 processes printed 16,437,760.
+
+| Series | Physical cores | Measure | Paslang | C (GCC) | Rust | Go |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| First | 1 | Elapsed (ms) | **1,023.21** | 1,530.11 | 1,514.04 | 1,065.39 |
+| First | 4 | Elapsed (ms) | **247.78** | 370.39 | 366.59 | 288.95 |
+| Reverse | 1 | Elapsed (ms) | **1,022.87** | 1,534.28 | 1,513.95 | 1,065.18 |
+| Reverse | 4 | Elapsed (ms) | **244.86** | 370.94 | 366.70 | 288.88 |
+
+Paslang completed the 128,000 exchanges fastest on both CPU sets.
+C and Rust used less peak memory, and all three peers incurred
+fewer minor page faults than Paslang.
+[CPU, memory, paired differences and samples](https://github.com/garacil/paslang/wiki/Socket-pairs).
 
 #### Collector pauses
 

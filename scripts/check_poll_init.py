@@ -58,6 +58,37 @@ def check_failures(binary, target, launch, link_variant):
         check_run(launch, program, "failure", 1, fatal=True)
 
 
+def check_spin_budget(binary, target, launch, link_variant):
+    # Enter the scheduler's actual budget selection with fixed inputs.
+    # Return its count at the first iteration, before a search can find
+    # work. This also covers one CPU with several runnable workers.
+    asm = binary.with_suffix(".s").read_text()
+    native = target == "amd64"
+    prefix = "" if native else "aarch64-linux-gnu-"
+    for cpus, waiters, expected in ((4, 0, 32), (4, 31, 32), (4, 32, 1),
+                                    (4, 4800, 1), (1, 0, 1), (1, 32, 1)):
+        if native:
+            setup = (f"  movq ${cpus}, rt_bootcpus(%rip)\n"
+                     f"  movq ${waiters}, rt_npollwait(%rip)\n  jmp .ml_spin\n")
+            finish = "  movq %rbx, %rdi\n  jmp rt_exit\n"
+        else:
+            setup = ""
+            for word, value in (("rt_bootcpus", cpus), ("rt_npollwait", waiters)):
+                setup += (f"  adrp x9, {word}\n  add x9, x9, :lo12:{word}\n"
+                          f"  mov x10, #{value}\n  str x10, [x9]\n")
+            setup += "  b .ml_spin\n"
+            finish = "  mov x0, x19\n  b rt_exit\n"
+        entry = asm.index("\n_start:\n") + len("\n_start:\n")
+        loop = asm.index("\n.ml_sp:\n") + len("\n.ml_sp:\n")
+        code = asm[:entry] + setup + asm[entry:loop] + finish + asm[loop:]
+        program = binary.with_name(f"{target}-spin-{cpus}-{waiters}")
+        link_variant(binary, program, prefix, code)
+        got = subprocess.run([*launch, program], capture_output=True, timeout=10)
+        if (got.returncode, got.stdout, got.stderr) != (expected, b"", b""):
+            raise RuntimeError(f"{target}, {cpus} CPUs, {waiters} waiters expected "
+                               f"{expected} searches, got {got.returncode}, {got.stderr!r}")
+
+
 def main():
     compiler, build, qemu = map(lambda value: Path(value).resolve(), sys.argv[1:])
     link_variant = runpy.run_path(str(SCRIPTS / "check_cpu_affinity.py"))["link_variant"]
@@ -73,8 +104,9 @@ def main():
                 for mode in ("cold", "timer", "sockets", "closed"):
                     check_run(launch, binary, mode, procs)
             check_failures(binary, target, launch, link_variant)
+            check_spin_budget(binary, target, launch, link_variant)
             print(f"{target}: cold startup, first timer and concurrent socket waits, "
-                  "closed standard descriptors and all five poller setup failures")
+                  "closed descriptors, poller setup failures and spin budgets")
 
 
 if __name__ == "__main__":

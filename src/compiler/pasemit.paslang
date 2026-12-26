@@ -1605,6 +1605,7 @@ type
     procedure EmitMStack;
     procedure EmitScheduler;
     procedure BranchPollReady(Ready: Boolean; const Target: string);
+    procedure LoadPollToken;
     procedure EmitPasEntry(const Entry, Start, Glob: string);
     procedure EmitPasEntryArm(const Entry, Start, Sfx: string);
     procedure EmitChan;
@@ -53252,6 +53253,24 @@ begin
   end;
 end;
 
+{ Like the events[i].Data load in Go runtime/netpoll_epoll.go. Each
+  poller has checked the index against a batch of at most 16 entries.
+  Linux packs the amd64 token at 12*i+4 and aligns it at 16*i+8 on
+  arm64. Keep the loop index intact across rt_pollwake. }
+procedure TEmitter.LoadPollToken;
+begin
+  if FArm then
+  begin
+    Line('  add x9, sp, x20, lsl #4');
+    Line('  ldr x0, [x9, #8]');
+  end
+  else
+  begin
+    Line('  leal (%r12,%r12,2), %edi');
+    Line('  movq 4(%rsp,%rdi,4), %rdi');
+  end;
+end;
+
 procedure TEmitter.EmitScheduler;
 begin
   { M: 128 bytes. 0 id, 8 p, 16 curg, 32 syssp.
@@ -54166,13 +54185,17 @@ begin
   { rbx counts the rounds: rt_findrunnable keeps its own loop counters
     in r12 and r15, so those would be overwritten (two Ms spun for ever
     in the idle test and the program burned two cores while it waited). }
-  { With a single CPU, make one pass as a spinner. A producer cannot
-    run in parallel. Keep the final look after dropping the count and
-    the idle handoff below, even when the program requested more Ps. }
+  { Go runtime/proc.go findRunnable polls once before stealWork.
+    Here each full search can enter epoll. With many I/O waiters,
+    take one spinning pass as on a single CPU. Keep the initial search,
+    the last look after dropping the count and the idle handoff. The
+    waiter count is only a hint. It need not stay fixed across a pass. }
   Line('.ml_spin:');
-  Line('  movq rt_bootcpus(%rip), %rbx');
-  Line('  cmpq $1, %rbx');
+  Line('  movl $1, %ebx');
+  Line('  cmpq $1, rt_bootcpus(%rip)');
   Line('  je .ml_sp');
+  Line('  cmpq $' + IntToStr(RuntimeIoWaiters) + ', rt_npollwait(%rip)');
+  Line('  jae .ml_sp');
   Line('  movl $32, %ebx');
   Line('.ml_sp:');
   { Like Go runtime/proc.go findRunnable, check for a stop before
@@ -56022,11 +56045,7 @@ begin
   Line('.pwd_ev:');
   Line('  cmpq %rbx, %r12');
   Line('  jge .pwd_ed');
-  Line('  movq %r12, %rax');
-  Line('  movq $12, %rcx');
-  Line('  mulq %rcx');
-  Line('  leaq (%rsp, %rax), %r8');
-  Line('  movq 4(%r8), %rdi');
+  LoadPollToken;
   Line('  call rt_pollwake');
   Line('  incq %r12');
   Line('  jmp .pwd_ev');
@@ -56089,11 +56108,7 @@ begin
   Line('.ip_ev:');
   Line('  cmpq %rbx, %r12');
   Line('  jge .ip_ed');
-  Line('  movq %r12, %rax');
-  Line('  movq $12, %rcx');
-  Line('  mulq %rcx');
-  Line('  leaq (%rsp, %rax), %r8');
-  Line('  movq 4(%r8), %rdi');
+  LoadPollToken;
   Line('  cmpq $1, %rdi');
   Line('  je .ip_drain');
   Line('  cmpq $2, %rdi');
@@ -56154,11 +56169,7 @@ begin
   Line('.np_ev:');
   Line('  cmpq %rbx, %r12');
   Line('  jge .np_ed');
-  Line('  movq %r12, %rax');
-  Line('  movq $12, %rcx');
-  Line('  mulq %rcx');
-  Line('  leaq (%rsp, %rax), %r8');
-  Line('  movq 4(%r8), %rdi');
+  LoadPollToken;
   { the poke (token 1) is for the M asleep in the idle poller: left
     alone, since the eventfd is level-triggered and that M drains it;
     reading it here lost its wake and sync1 hung }
@@ -74539,10 +74550,17 @@ begin
   Line('  cmp x9, #2');
   Line('  b.hs .ml_idle');
   Line('  bl rt_spinup');
+  { Same search budget as amd64. Sample rt_npollwait once, as in
+    EmitPasEntryArm, before entering the loop. }
   Line('.ml_spin:');
-  LdS('rt_bootcpus', 'x19');
-  Line('  cmp x19, #1');
+  Line('  mov x19, #1');
+  LdS('rt_bootcpus', 'x9');
+  Line('  cmp x9, #1');
   Line('  b.eq .ml_sp');
+  LeaS('rt_npollwait', 'x16');
+  Line('  ldar x9, [x16]');
+  Line('  cmp x9, #' + IntToStr(RuntimeIoWaiters));
+  Line('  b.hs .ml_sp');
   Line('  mov x19, #32');
   Line('.ml_sp:');
   { Repeat the stop check between searches as on amd64. }
@@ -76416,9 +76434,7 @@ begin
   Line('.aip_ev:');
   Line('  cmp x20, x19');
   Line('  b.ge .aip_ed');
-  Line('  lsl x9, x20, #4');
-  Line('  add x9, sp, x9');
-  Line('  ldr x0, [x9, #8]');
+  LoadPollToken;
   Line('  cmp x0, #1');
   Line('  b.eq .aip_drain');
   Line('  cmp x0, #2');
@@ -76474,9 +76490,7 @@ begin
   Line('.apwd_ev:');
   Line('  cmp x20, x19');
   Line('  b.ge .apwd_ed');
-  Line('  lsl x9, x20, #4');
-  Line('  add x9, sp, x9');
-  Line('  ldr x0, [x9, #8]');
+  LoadPollToken;
   Line('  bl rt_pollwake');
   Line('  add x20, x20, #1');
   Line('  b .apwd_ev');
@@ -76507,9 +76521,7 @@ begin
   Line('.anp_ev:');
   Line('  cmp x20, x19');
   Line('  b.ge .anp_ed');
-  Line('  lsl x9, x20, #4');
-  Line('  add x9, sp, x9');
-  Line('  ldr x0, [x9, #8]');
+  LoadPollToken;
   Line('  cmp x0, #1');
   Line('  b.eq .anp_nx');
   { the writers' set (P667) }

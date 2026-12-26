@@ -21,7 +21,7 @@ open behind a barrier.
 ## Reproduce the four-program series
 
 Use Linux on a quiet machine. Build the previous revision
-[091dcedf0fc8](https://github.com/garacil/paslang/commit/091dcedf0fc82f334c7c50c317ca65afd84a4010)
+[c7e63bc3cec5](https://github.com/garacil/paslang/commit/c7e63bc3cec5f053dd9c3a143878e11d3ac8737c)
 in a separate tree first. Set `OLD` to that tree's absolute path. Build
 this revision from its root. The following settings match a Ryzen 9 5950X
 with 32 logical CPUs. Use an open-file limit permitted by the host and
