@@ -4457,7 +4457,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	done; \
 	test $$(grep -c 'pshufb\|%ymm' $(BUILDDIR)/vecmore_b.s) -eq 0; \
 	$(OUTDIR)/paslangc -target arm64 -o $(BUILDDIR)/vecmore_a testdata/vecmore.paslang; \
-	for i in 'tbl v' 'sqxtun v' 'sqxtun2 v' 'sqxtn2 v' 'fcmgt v' 'fcmge v' 'uaddlv h18' 'saddlv d18' 'addp d18' 'fsqrt v' 'scvtf v' 'zip1 v' 'zip2 v'; do \
+	for i in 'tbl v' 'sqxtun v' 'sqxtun2 v' 'sqxtn2 v' 'fcmgt v' 'fcmge v' 'uaddlv h18' 'saddlv d18' 'add v16.2d, v16.2d, v17.2d' 'addp d16, v16.2d' 'fmov x0, d16' 'fsqrt v' 'scvtf v' 'zip1 v' 'zip2 v'; do \
 	  grep -qF -e "$$i" $(BUILDDIR)/vecmore_a.s || { echo "vecmore arm lacks $$i"; exit 1; }; \
 	done; \
 	$(OUTDIR)/paslangc -o $(BUILDDIR)/inlineasm_s testdata/inlineasm.paslang; \

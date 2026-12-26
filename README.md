@@ -387,33 +387,33 @@ This series is separate from the 96 comparisons above.
 On 26 December 2026 each process allocated and read 4,194,304 records
 in 128 waves of four tasks on four Ryzen 9 5950X cores. All programs
 returned the same checksum. Each row summarizes 8,000 launches, including
-process and task startup. P888 is the preceding Paslang build.
+process and task startup. P889 is the preceding Paslang build.
 
-| Program | Elapsed (ms) | Million records/s | GC p95 (µs) | GC p99 (µs) |
-| --- | ---: | ---: | ---: | ---: |
-| Paslang | **15.01** | **279.45** | **51.27** | **62.86** |
-| P888 | 15.44 | 271.73 | 51.31 | 64.39 |
-| C (GCC) | 32.42 | 129.37 | — | — |
-| Go | 33.96 | 123.50 | 77.03 | 108.32 |
-| Rust | 37.51 | 111.83 | — | — |
+| Program | Elapsed (ms) | CPU (ms) | Million records/s | GC p95 (µs) | GC p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paslang | **14.00** | **38.42** | **299.70** | **51.29** | 64.06 |
+| P889 | 14.98 | 42.01 | 279.96 | 51.31 | **63.38** |
+| C (GCC) | 32.62 | 107.25 | 128.57 | — | — |
+| Go | 33.99 | 85.63 | 123.39 | 77.38 | 117.45 |
+| Rust | 37.80 | 124.40 | 110.97 | — | — |
 
 Paslang finished ahead of C, Go and Rust in all 8,000 rounds.
-Compared with P888, it finished 2.77% sooner and used 2.22% more
-CPU time across all threads. Median involuntary context switches
-fell from 28 to 17 per process.
+It finished 6.59% sooner than P889 and used 8.54% less CPU time
+across all threads. The compiler kept the allocation result in a
+register, removed a redundant index check and summed four adjacent
+integer fields in pairs.
 
-Each collector sums the global stops per cycle. The table gives
-the medians of the per-process percentiles. Each process recorded
+GC columns show the medians of the per-process percentiles. Each
+collector sums the global stops per cycle. Each process recorded
 fewer than 100 cycles, so its p99 equaled the longest cycle. C and
 Rust have no tracing GC here.
 
-Across processes, the 99th percentile of the longest cycle was
-242.25 µs in Paslang, 246.80 µs in P888 and 306.54 µs in Go.
-The 95% interval for the difference from P888 includes zero.
-The largest individual values were 984.469, 2,868.665 and 1,016.240 µs
-respectively. These runs are separate from the 96 comparisons.
+Go led on the 99th percentile across process maxima at 293.26 µs,
+against 337.45 µs for Paslang and 337.00 µs for P889. Five Paslang
+processes exceeded 1 ms, compared with two for P889 and four for Go.
+These runs are separate from the 96 comparisons.
 
-[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [Uncertainty, CPU time and controls](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 62,000 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p889-bursts.csv)
+[Run the programs](scripts/bench/gc/README.md#concurrent-allocation-bursts) · [Uncertainty, CPU time and controls](https://github.com/garacil/paslang/wiki/Allocation-bursts) · [All 40,000 samples](https://raw.githubusercontent.com/wiki/garacil/paslang/p890-bursts.csv)
 
 #### Sixteen routines in deep recursion
 

@@ -958,6 +958,8 @@ type
     procedure VecSumPairsX(const LowerHalf, Dest: string; Wide: Boolean);
     function VecSumChainX(E: PExpr): Boolean;
     procedure VecReduceX(const Op: string; Sz: LongInt; Vex: Boolean);
+    procedure VecSum64A(Sz: LongInt);
+    function RecordSum(E: PExpr): Boolean;
     function VBase(E: PExpr; B: LongInt): LongInt;
     procedure VNeedE(E: PExpr; var Need: LongInt);
     procedure VNeedS(S: PStmt; var Need: LongInt);
@@ -30871,6 +30873,82 @@ begin
   VecReduceX(op, Sz, Mode = 3);
 end;
 
+{ As in Rust neon/vaddvq_s64 and Go internal/bytealg/indexbyte_arm64.s,
+  combine the lanes before the one scalar transfer. Arm ARM C7.2.2,
+  C7.2.4 and C7.2.157. }
+procedure TEmitter.VecSum64A(Sz: LongInt);
+begin
+  if Sz = 32 then Line('  add v16.2d, v16.2d, v17.2d');
+  Line('  addp d16, v16.2d');
+  Line('  fmov x0, d16');
+end;
+
+{ A chain of four native Integer loads from a single pointer already
+  in a register. Prove the stored widths and byte offsets independently
+  of casts. Integer addition wraps, so pairing the two halves is exact.
+  Use only the vector scratch registers of an ordinary expression.
+  Intel SDM MOVDQU, PADDQ, PSHUFD and MOVQ. Arm ARM C7.2.229. }
+function TEmitter.RecordSum(E: PExpr): Boolean;
+var
+  fields: array[0..3] of PExpr;
+  ptr, node: PExpr;
+  i, off, t: LongInt;
+  sy: TSym;
+  base: string;
+begin
+  Result := False;
+  if not FPromoOn or FCheckPtr or FDebug or FFlat or (FVecTop <> 0) or
+    (Length(FVPromo) <> 0) or (FVecCopy <> 0) then Exit;
+  node := E;
+  for i := 3 downto 1 do
+  begin
+    if (node = nil) or (node^.Kind <> ekBin) or (node^.Bin <> boAdd) or
+      (node^.Typ <> TyInteger) then Exit;
+    fields[i] := node^.R;
+    node := node^.L;
+  end;
+  fields[0] := node;
+  if (node = nil) or (node^.Kind <> ekField) or (node^.L = nil) or
+    (node^.L^.Kind <> ekDeref) then Exit;
+  ptr := node^.L^.L;
+  if not WordVar(ptr, sy) or (sy.Reg = '') or (ptr^.Typ <> sy.Typ) or
+    (TKind(sy.Typ) <> tykPointer) then Exit;
+  t := FTypes[sy.Typ].Elem;
+  off := node^.Off;
+  if (TKind(t) <> tykRecord) or (off < 0) or (off > TSize(t) - 32) or
+    (FArm and ((off > 1008) or ((off and 15) <> 0))) then Exit;
+  for i := 0 to 3 do
+  begin
+    node := fields[i];
+    if (node = nil) or (node^.Kind <> ekField) or (node^.Typ <> TyInteger) or
+      (node^.Off <> off + 8 * i) or (node^.L = nil) or (node^.L^.Kind <> ekDeref) or
+      (node^.L^.Typ <> t) or (node^.L^.L = nil) or (node^.L^.L^.Typ <> sy.Typ) or
+      not SameExpr(node^.L^.L, ptr) or (FieldTypAt(t, node^.Off, node^.Name) <> TyInteger) then Exit;
+  end;
+  if FArm then
+  begin
+    Line('  ldp q16, q17, [' + sy.Reg + ', #' + IntToStr(off) + ']');
+    VecSum64A(32);
+  end
+  else
+  begin
+    base := '(%' + sy.Reg + ')';
+    if VexOk then
+    begin
+      Line('  vmovdqu ' + IntToStr(off) + base + ', %xmm2');
+      Line('  vpaddq ' + IntToStr(off + 16) + base + ', %xmm2, %xmm2');
+      VecReduceX('sum64', 16, True);
+    end
+    else
+    begin
+      Line('  movdqu ' + IntToStr(off) + base + ', %xmm2');
+      Line('  movdqu ' + IntToStr(off + 16) + base + ', %xmm3');
+      VecReduceX('sum64', 32, False);
+    end;
+  end;
+  Result := True;
+end;
+
 procedure TEmitter.VecSinkA(E, Dest: PExpr; Off, Sz: LongInt);
 var
   op, v: string;
@@ -30908,6 +30986,11 @@ begin
     Exit;
   end;
   op := Copy(E^.Name, 5, Length(E^.Name) - 4);
+  if op = 'sum64' then
+  begin
+    VecSum64A(Sz);
+    Exit;
+  end;
   if op = 'sumf32' then
   begin
     if Sz = 32 then Line('  fadd v16.4s, v16.4s, v17.4s');
@@ -30946,14 +31029,9 @@ begin
         Line('  uaddlv h18, ' + v + '.16b');
         Line('  umov w10, v18.h[0]');
       end
-      else if op = 'sums32' then
-      begin
-        Line('  saddlv d18, ' + v + '.4s');
-        Line('  fmov x10, d18');
-      end
       else
       begin
-        Line('  addp d18, ' + v + '.2d');
+        Line('  saddlv d18, ' + v + '.4s');
         Line('  fmov x10, d18');
       end;
       Line('  add x0, x0, x10');
@@ -35601,6 +35679,7 @@ begin
         WordLoad(EmitWordMem(E, 0), LoadTyp(E), 'rax');
       Exit;
     end;
+    if (E^.Kind = ekBin) and (E^.Bin = boAdd) and RecordSum(E) then Exit;
     { a division at the top leaves its value in rax or x0 (P356) }
     FDivTop := E;
     if FArm then
@@ -40815,8 +40894,9 @@ begin
       into its variable's (P400) }
     if FIsleCall[k] = 2 then
     begin
-      for i := 0 to High(S^.E^.Args) do
-        PromoScanE(S^.E^.Args[i], Weight);
+      if S^.Kind = skAssign then
+        for i := 0 to High(S^.E^.Args) do
+          PromoScanE(S^.E^.Args[i], Weight);
       if S^.Dest = nil then
         PromoAdd(S^.Name, True, Weight)
       else
@@ -42633,6 +42713,18 @@ begin
   D := Default(TSym);
   if (S = nil) or FDebug or FCheckPtr then
     Exit;
+  { As in Rust alloc/boxed.rs Box::new, initialize through the returned
+    pointer. Use the same call site, spills and stack map as an assigned
+    call. Aliased destinations and barrier stores keep the full path. }
+  if S^.Kind = skNew then
+  begin
+    if (S^.Dest = nil) or (S^.Dest^.Kind <> ekVar) or
+      not OwnFramePlace(S^.Dest) or not TryFindSym(S^.Dest^.Name, D) or
+      (D.Typ <> S^.Dest^.Typ) or (TKind(D.Typ) <> tykPointer) or
+      not PromoCand(D) or (NewTrack(S) <> '') then Exit;
+    HasD := True;
+    Exit(True);
+  end;
   if S^.Kind = skAssign then
   begin
     e := S^.E;
@@ -42714,7 +42806,12 @@ begin
   SetLength(FScrOff, 0);
   SetLength(FScrK, 0);
   EmitLoc(S^.Line);
-  if S^.Kind = skAssign then
+  if S^.Kind = skNew then
+  begin
+    args := nil;
+    nm := '';
+  end
+  else if S^.Kind = skAssign then
   begin
     nm := S^.E^.Name;
     args := S^.E^.Args;
@@ -42742,7 +42839,10 @@ begin
       if not MaskedArg(args[i], ar, True) and not MoveLeaf(args[i], ar, True, r) then
         Refuse(ToolFormat('a call alone in a region: an argument of %1 is no leaf', [nm]));
     end;
-  CallEntry(nm);
+  if S^.Kind = skNew then
+    EmitNewBlock(FTypes[S^.Dest^.Typ].Elem)
+  else
+    CallEntry(nm);
   if FIsleCall[K] = 2 then
   begin
     j := -1;

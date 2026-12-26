@@ -83,6 +83,33 @@ end.
 """
 
 
+def check_loop(compiler, units, root, target, cpu, runner, env):
+    # A folded limit and an independent allocation leave the induction
+    # fact intact. A register may hold the result until the next safepoint.
+    binary = root / f'newloop-{target}-{cpu}'
+    source = Path(__file__).resolve().parents[1] / 'testdata' / 'newloop.paslang'
+    subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
+                    '-o', binary, source], check=True)
+    for count in ('1', '4'):
+        settings = dict(env, PASLANG_MAXPROCS=count, PASLANG_GCSTRESS='3',
+                        PASLANG_GCVERIFY='1', PASLANG_GCPOISON='1')
+        out = subprocess.check_output([*runner, binary], env=settings, timeout=120)
+        if out != b'ok\n':
+            raise SystemExit(f'{binary} unexpected loop result {out!r}')
+    asm = binary.with_suffix('.s').read_text()
+    body = asm.split('\np_f.0_4_fill:\n', 1)[1].split('.cfi_endproc', 1)[0]
+    after = body.split(' pas_new.4\n', 1)[1]
+    first = next(line.strip() for line in after.splitlines() if line.startswith('  ') and
+                 not line.strip().startswith('.'))
+    direct = r'mov x\d+, x0' if target == 'arm64' else r'movq %rax, %r\w+'
+    if 'rt_boundsfail' in body or not re.fullmatch(direct, first):
+        raise SystemExit(f'{binary} bounds call={"rt_boundsfail" in body}, after New: {first}')
+    packed = 'addp d' if target == 'arm64' else 'paddq '
+    if packed not in body:
+        raise SystemExit(f'{binary} missing packed record sum')
+    print(binary.name, 'ok bounded store, allocation result, packed sum and range faults')
+
+
 def main(compiler, directory, *qemu):
     root = Path(directory)
     source = root / 'gcnew.paslang'
@@ -93,6 +120,7 @@ def main(compiler, directory, *qemu):
         runner = [*qemu, '-cpu', 'cortex-a53' if cpu == 'base' else 'max'] if arm else []
         binary = root / f'gcnew-{target}-{cpu}'
         units = root / 'a64' if arm else root
+        check_loop(compiler, units, root, target, cpu, runner, clean)
         subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
                         '-o', binary, source], check=True)
         for settings in (dict(PASLANG_MAXPROCS='1'),
