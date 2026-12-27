@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run the mailbox programs in all 24 orders. See README.md for builds."""
+"""Run four mailbox programs in all 24 orders or compare two Paslang builds."""
 import argparse
 import csv
 import itertools
@@ -41,7 +41,9 @@ def cpu_us():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--reverse', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--reverse', action='store_true')
+    mode.add_argument('--pairs', type=int, help='alternate previous-native and paslang-native in an even number of pairs')
     args = parser.parse_args()
     directory = args.directory.resolve()
     cpus = os.sched_getaffinity(0)
@@ -52,11 +54,18 @@ def main():
     if len(cpus) != 3 or len(cores) != 3:
         parser.error('select three physical cores with taskset')
     env = dict(os.environ, GOMAXPROCS='3', PASLANG_MAXPROCS='3')
-    orders = list(itertools.permutations(('paslang', 'c', 'rust', 'go')))
-    random.Random(896).shuffle(orders)
-    if args.reverse:
-        orders = [order[::-1] for order in orders[::-1]]
-    stem = 'reverse' if args.reverse else 'first'
+    if args.pairs is not None:
+        if args.pairs <= 0 or args.pairs % 2:
+            parser.error('--pairs requires a positive even count')
+        pair = ('previous', 'paslang')
+        orders = (pair if i % 2 == 0 else pair[::-1] for i in range(args.pairs))
+        stem = 'pairs'
+    else:
+        orders = list(itertools.permutations(('paslang', 'c', 'rust', 'go')))
+        random.Random(896).shuffle(orders)
+        if args.reverse:
+            orders = [order[::-1] for order in orders[::-1]]
+        stem = 'reverse' if args.reverse else 'first'
     checksum = str(expected()).encode()
     with (directory / (stem + '.csv')).open('x') as out, \
             (directory / (stem + '-deposits.csv')).open('x') as samples:

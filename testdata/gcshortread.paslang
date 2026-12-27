@@ -13,6 +13,17 @@ var
   Kept: array[0..15] of string;
   Msg, Reply: string;
   Before, After: TGcStats;
+  Arrived, Resume, Finished: WaitGroup;
+
+procedure Reader(Id: Integer);
+var saved: string;
+begin
+  saved := Kept[Id mod 16];
+  Arrived.Done;
+  Resume.Wait;
+  if (Length(saved) <> 128) or (Ord(saved[1]) <> Id mod 16) then Halt(21);
+  Finished.Done;
+end;
 
 begin
   if not UnixPair(A, B) then Halt(1);
@@ -76,6 +87,38 @@ begin
   end
   else if After.Cycles <> Before.Cycles then Halt(16);
   if Burst[1] <> 75 then Halt(17);
+  { Repeated short reads with many stack roots should not stop every
+    processor at the small service threshold. Check both sides of
+    the extra allowance and keep replies on the waiting stacks. }
+  Arrived.Add(128);
+  Finished.Add(128);
+  Resume.Add(1);
+  for I := 0 to 127 do pas Reader(I);
+  Arrived.Wait;
+  if not UnixPair(A, B) then Halt(22);
+  if GcCollect <> 1 then Halt(23);
+  GcReadStats(Before);
+  Sleep(3);
+  for I := 1 to 10240 do
+  begin
+    if TcpWrite(A, Msg) <> 128 then Halt(24);
+    if TcpRead(B, 128) <> Msg then Halt(25);
+    if I = 4608 then
+    begin
+      GcReadStats(After);
+      if (HeapStat(22) > 1) and (After.Cycles <> Before.Cycles) then Halt(26);
+    end;
+  end;
+  GcReadStats(After);
+  if ParamCount = 0 then
+  begin
+    if After.Cycles <= Before.Cycles then Halt(27);
+  end
+  else if After.Cycles <> Before.Cycles then Halt(28);
+  TcpClose(A);
+  TcpClose(B);
+  Resume.Done;
+  Finished.Wait;
   for I := 0 to High(Slabs) do
   begin
     if (Slabs[I][0] <> I) or (Slabs[I][High(Slabs[I])] <> I + 1) then Halt(18);

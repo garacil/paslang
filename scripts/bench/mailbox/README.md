@@ -17,6 +17,13 @@ per-process medians and paired differences within a round. Report
 the median of the process p99 separately from the pooled p99.
 Retain all runs even when a process takes more than 1.5 seconds.
 
+P898 compares elapsed time, deposit p99 and p99.9, with both
+process and pooled percentiles. Use the same 192 and 48 rounds as
+P897. An additional comparison alternates the current and previous
+Paslang binaries in pairs. Count elapsed times strictly above 1.5 s
+and compare the discordant pairs with a two-sided exact binomial
+test. Keep this experiment separate from the four-language runs.
+
 ## Work
 
 64 Unix stream pairs connect 64 clients to 64 servers. Each pair carries
@@ -82,3 +89,21 @@ within the same round. For a pooled percentile, resample entire rounds,
 keeping the samples of all four languages together. On the measurement
 host CPUs 7–9 span two L3 caches. A separate control uses CPUs 11–13,
 which share one L3 cache. Do not mix their results.
+
+### Comparing two Paslang builds
+
+In another fresh output directory, copy the launcher and
+`paslang-native` built as above. Build the unchanged mailbox source
+with the preceding SDK and the same options as `previous-native`.
+Both binaries use the same driver, CPU set and result checks.
+
+```sh
+taskset -c 7-9 python3 -IB run.py "$out" --pairs 7200
+```
+
+The previous build starts the first pair and the current build
+starts the second. Repeat that order. Each output row identifies
+the pair and position. Use fresh directories for each series.
+The exploratory comparison used 240 and then 1,200 pairs on CPUs
+7–9 and 48 pairs on 11–13. The 7,200 pairs above form an independent
+confirmation set. The user CPU mask stays unchanged throughout.

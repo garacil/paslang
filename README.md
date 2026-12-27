@@ -443,20 +443,25 @@ Pooled percentiles include every deposit, even in slow runs.
 
 | CPU IDs | Measure | Paslang | C (GCC) | Rust | Go |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 7–9 | Elapsed (ms) | **795.03** | 1,112.71 | 1,103.84 | 979.39 |
-| 7–9 | CPU (ms) | **2,300.15** | 3,311.32 | 3,284.55 | 2,537.26 |
-| 7–9 | Peak RSS (MiB) | **6.86** | 7.65 | 8.44 | 18.48 |
-| 7–9 | Minor faults | **263.00** | 1,640.00 | 1,711.50 | 554.00 |
-| 7–9 | Median deposit p99 (ms) | **0.408** | 4.003 | 3.984 | 0.584 |
-| 7–9 | Median deposit p99.9 (ms) | **0.612** | 6.318 | 6.098 | 3.080 |
-| 7–9 | Pooled deposit p99.9 (ms) | **5.702** | 7.408 | 8.109 | 6.042 |
-| 11–13 | Elapsed (ms) | **680.02** | 1,082.33 | 1,069.42 | 816.81 |
-| 11–13 | CPU (ms) | **2,007.09** | 3,226.22 | 3,187.66 | 2,271.76 |
-| 11–13 | Peak RSS (MiB) | **6.86** | 7.65 | 8.48 | 18.49 |
-| 11–13 | Minor faults | **263.00** | 1,641.00 | 1,712.00 | 555.00 |
-| 11–13 | Median deposit p99 (ms) | **0.386** | 4.148 | 3.971 | 0.441 |
-| 11–13 | Median deposit p99.9 (ms) | **0.452** | 6.085 | 6.318 | 1.667 |
-| 11–13 | Pooled deposit p99.9 (ms) | **0.505** | 6.501 | 6.832 | 2.094 |
+| 7–9 | Elapsed (ms) | **774.15** | 1,113.15 | 1,102.90 | 982.62 |
+| 7–9 | CPU (ms) | **2,268.14** | 3,314.41 | 3,281.26 | 2,530.15 |
+| 7–9 | Peak RSS (MiB) | **6.87** | 7.65 | 8.38 | 18.48 |
+| 7–9 | Minor faults | **336.00** | 1,641.00 | 1,711.00 | 554.00 |
+| 7–9 | Median deposit p99 (ms) | **0.393** | 4.035 | 3.975 | 0.588 |
+| 7–9 | Median deposit p99.9 (ms) | **0.492** | 6.230 | 6.260 | 3.093 |
+| 7–9 | Pooled deposit p99.9 (ms) | **5.059** | 7.897 | 7.516 | 6.037 |
+| 11–13 | Elapsed (ms) | **672.82** | 1,083.88 | 1,073.20 | 820.24 |
+| 11–13 | CPU (ms) | **1,989.59** | 3,232.81 | 3,196.91 | 2,277.24 |
+| 11–13 | Peak RSS (MiB) | **6.87** | 7.65 | 8.43 | 18.53 |
+| 11–13 | Minor faults | **334.00** | 1,640.00 | 1,713.00 | 555.00 |
+| 11–13 | Median deposit p99 (ms) | **0.379** | 3.984 | 4.142 | 0.447 |
+| 11–13 | Median deposit p99.9 (ms) | **0.443** | 5.929 | 6.348 | 1.524 |
+| 11–13 | Pooled deposit p99.9 (ms) | **0.485** | 6.709 | 6.774 | 2.269 |
+
+A separate comparison of two Paslang builds used 7,200 pairs on
+CPUs 7–9. The number of runs over 1.5 seconds fell from 130 to 99.
+Median time fell from 793.41 to 772.94 ms. The trade-off was an
+increase from 262 to 336 minor faults per run.
 
 [Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/mailbox) ·
 [Resource use, outliers and samples](https://github.com/garacil/paslang/wiki/Mailbox).
