@@ -1,0 +1,74 @@
+# A mailbox with one writer
+
+This is the public load test for P896. It measures the cost of serving a
+fixed amount of work and the time a client waits when a request also needs
+a second routine to commit it. The primary comparisons are the median
+elapsed time and the median of the process p99.9 deposit latencies. Each
+program also emits every deposit sample so that the tail across whole
+runs can be checked separately. Retain faults, CPU and peak RSS.
+
+## Work
+
+64 Unix stream pairs connect 64 clients to 64 servers. Each pair carries
+75 logical sessions with 1 KiB of state each, 4,800 sessions in all.
+A client sends one 64-byte frame and checks every byte of its 64-byte
+reply before sending the next frame. The server and client each receive
+into a new buffer. Each client repeats 32 batches of 131 operations.
+The type is staggered by client id. For sequence number n starting at
+zero the tag is (n + client id) modulo 131.
+
+* Tags 0 through 79 write one byte to the current session, n modulo 75.
+  The offset is the number of previous visits to this session.
+* Tags 80 through 129 read the preceding byte, or zero on a first visit.
+  These requests follow a write to the same session 75 requests earlier
+  whenever n is at least 75.
+* Tag 130 sends the frame to one shared writer through a 64-entry FIFO.
+  The writer retains the complete frame in an in-memory journal and
+  acknowledges it on the submitting connection's channel. Only then can
+  the server return the reply. At most one deposit per connection can
+  be outstanding. Each client times the full exchange on a monotonic
+  clock, starting before the send and ending after the complete reply.
+
+That gives 163,840 signals, 102,400 reads and 2,048 deposits. It reproduces
+the 640/400/8 traffic mix at saturation. A separate service experiment uses
+4,800 live connections, a rate of eight deposits per second and an external
+clock for arrivals. The two experiments have different latency scales.
+
+The sum includes the final byte of every response and all bytes of the
+journal. It is independent of the order of writes. The Python driver
+calculates the expected bytes from a separate model. The first output
+line must equal 50063706. The next 2,048 lines give deposit times in ns
+in client order, then batch order. The collector policy check executes
+the Paslang program for all four target profiles and checks the result.
+It imposes no performance threshold.
+
+## Reproduce
+
+From this directory on a Ryzen 9 5950X with three physical cores available
+and the native SDK on PATH, use a fresh output directory for each series.
+Keep the machine free of builds, tests and other measurements.
+
+```sh
+out=$(mktemp -d)
+gcc -std=c17 -Wall -Wextra -Werror -O2 -o "$out/launch" ../stackgrow/launch.c
+gcc -std=c17 -Wall -Wextra -Werror -O3 -march=native -pthread -o "$out/c-native" mailbox.c
+rustc -O -C target-cpu=native --edition 2021 -o "$out/rust-native" mailbox.rs
+GOAMD64=v3 go build -trimpath -o "$out/go-native" mailbox.go
+paslangc -cpu native -tune native -o "$out/paslang-native" "$PWD/mailbox.paslang"
+taskset -c 7-9 python3 -IB run.py "$out"
+taskset -c 7-9 python3 -IB run.py "$out" --reverse
+```
+
+The driver checks the topology, sets the Go and Paslang processor counts
+to three and runs each of the 24 orders once, shuffled with seed 896.
+The second command reverses both the rounds and the order in each round.
+In each CSV, the launcher's elapsed time runs from spawn to exit, including
+the final checksum and output. CPU includes the launcher. Peak resident
+memory in KiB and page faults come from wait4. Per-process percentiles
+use the nearest rank rounded up. The companion CSV holds individual times.
+
+Keep all rounds, including outliers. Compare each language against Paslang
+within the same round. For a pooled percentile, resample entire rounds,
+keeping the samples of all four languages together. On the measurement
+host CPUs 7–9 span two L3 caches. A separate control uses CPUs 11–13,
+which share one L3 cache. Do not mix their results.

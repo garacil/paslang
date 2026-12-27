@@ -1,0 +1,135 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program mailbox;
+uses pasnet;
+
+const Pairs = 64; Batches = 32; Requests = 131 * Batches; Width = 64;
+      Entries = Pairs * Batches; Slots = 75 * 1024;
+type TShard = array of Byte;
+var
+  State: array[0..Pairs - 1] of TShard;
+  Journal: array[0..Entries - 1] of string;
+  Queue: chan of string;
+  Ack: array[0..Pairs - 1] of chan of Integer;
+  Finished: WaitGroup;
+  Sums: array[0..Pairs - 1] of Integer;
+  Times: array[0..Pairs - 1, 0..Batches - 1] of Integer;
+  I, J, A, B, Total: Integer;
+
+procedure SendAll(Fd: Integer; const Data: string);
+var sent, n: Integer;
+begin
+  sent := TcpWrite(Fd, Data);
+  if sent <= 0 then Halt(2);
+  while sent < Width do
+  begin
+    n := TcpWrite(Fd, Copy(Data, sent + 1, Width - sent));
+    if n <= 0 then Halt(2);
+    sent := sent + n;
+  end;
+end;
+
+function ReadAll(Fd: Integer): string;
+var part: string;
+begin
+  Result := TcpRead(Fd, Width);
+  while Length(Result) < Width do
+  begin
+    if Result = '' then Halt(3);
+    part := TcpRead(Fd, Width - Length(Result));
+    if part = '' then Halt(3);
+    Result := Result + part;
+  end;
+end;
+
+procedure Writer;
+var n: Integer; item: string;
+begin
+  for n := 0 to Entries - 1 do
+  begin
+    item := Recv(Queue);
+    Journal[n] := item;
+    Send(Ack[Ord(item[3])], Ord(item[1]));
+  end;
+  Finished.Done;
+end;
+
+procedure Server(Fd, Id: Integer);
+var s: string; i, n, k: Integer;
+begin
+  for i := 1 to Requests do
+  begin
+    s := ReadAll(Fd);
+    n := Ord(s[1]) + 256 * Ord(s[2]);
+    k := (n mod 75) * 1024 + n div 75;
+    if Ord(s[4]) = 130 then
+    begin
+      Send(Queue, s);
+      if Recv(Ack[Id]) <> Ord(s[1]) then Halt(4);
+    end
+    else if Ord(s[4]) < 80 then State[Id][k] := Byte(Ord(s[Width]))
+    else if n < 75 then s[Width] := #0
+    else s[Width] := Char(State[Id][k - 1]);
+    SendAll(Fd, s);
+  end;
+  TcpClose(Fd);
+  Finished.Done;
+end;
+
+procedure Client(Fd, Id: Integer);
+var msg, reply: string; n, k, sum, start, count: Integer;
+begin
+  SetLength(msg, Width);
+  for n := 1 to Width do msg[n] := Char((Id * 7 + n) and 255);
+  msg[3] := Char(Id);
+  sum := 0;
+  count := 0;
+  for n := 0 to Requests - 1 do
+  begin
+    k := (n + Id) mod 131;
+    msg[1] := Char(n and 255);
+    msg[2] := Char(n shr 8);
+    msg[4] := Char(k);
+    msg[Width] := Char((n + 3 * Id) and 255);
+    if k = 130 then start := Nanotime;
+    SendAll(Fd, msg);
+    reply := ReadAll(Fd);
+    if k = 130 then
+    begin
+      Times[Id, count] := Nanotime - start;
+      Inc(count);
+    end;
+    if (k >= 80) and (k < 130) then
+      if n < 75 then msg[Width] := #0 else msg[Width] := Char((n - 75 + 3 * Id) and 255);
+    if reply <> msg then Halt(5);
+    sum := sum + Ord(reply[Width]);
+  end;
+  if count <> Batches then Halt(6);
+  Sums[Id] := sum;
+  TcpClose(Fd);
+  Finished.Done;
+end;
+
+begin
+  Queue := MakeChan(Pairs);
+  for I := 0 to Pairs - 1 do
+  begin
+    Ack[I] := MakeChan(1);
+    SetLength(State[I], Slots);
+  end;
+  Finished.Add(Pairs * 2 + 1);
+  pas Writer;
+  for I := 0 to Pairs - 1 do
+  begin
+    if not UnixPair(A, B) then Halt(1);
+    pas Server(A, I);
+    pas Client(B, I);
+  end;
+  Finished.Wait;
+  for I := 0 to Pairs - 1 do Total := Total + Sums[I];
+  for I := 0 to Entries - 1 do
+    for J := 1 to Width do Total := Total + Ord(Journal[I][J]);
+  WriteLn(Total);
+  for I := 0 to Pairs - 1 do
+    for J := 0 to Batches - 1 do WriteLn(Times[I, J]);
+end.

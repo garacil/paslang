@@ -428,6 +428,33 @@ in elapsed time included zero in both cases.
 [Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/gc#unix-socket-echo-on-one-and-four-physical-cores-p892) ·
 [CPU, paired differences and samples](https://github.com/garacil/paslang/wiki/Socket-pairs).
 
+#### Mailbox with one writer
+
+On 27 December 2026 the Ryzen 9 5950X ran a mailbox with one writer.
+64 socket pairs served 4,800 logical sessions. Each process checked
+268,288 replies and a journal of 2,048 deposits. It ran at saturation
+with 80 signals and 50 reads per deposit.
+
+Paslang had the lowest median elapsed time and deposit p99.9 in both
+three-core configurations. The median p99.9 describes a typical process.
+The pooled p99.9 includes every deposit, including those in slow runs.
+CPUs 7–9 span two L3 caches (192 rounds). CPUs 11–13 share one (48 rounds).
+
+| CPU IDs | Measure | Paslang | C (GCC) | Rust | Go |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 7–9 | Elapsed (ms) | **900.30** | 1,111.89 | 1,100.57 | 983.23 |
+| 7–9 | Median deposit p99.9 (ms) | **0.549** | 6.178 | 6.156 | 3.086 |
+| 7–9 | Pooled deposit p99.9 (ms) | **3.215** | 7.777 | 7.804 | 6.012 |
+| 11–13 | Elapsed (ms) | **801.68** | 1,086.62 | 1,073.43 | 827.91 |
+| 11–13 | Median deposit p99.9 (ms) | **0.535** | 6.285 | 6.431 | 2.032 |
+| 11–13 | Pooled deposit p99.9 (ms) | **0.577** | 6.707 | 7.554 | 2.528 |
+
+Go used less CPU. C and Rust used less peak memory, and all three
+had fewer minor faults. Major faults tied at zero.
+
+[Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/mailbox) ·
+[Resource use, outliers and samples](https://github.com/garacil/paslang/wiki/Mailbox).
+
 #### Collector pauses
 
 Each value is in **microseconds** on the same Ryzen 9. We summed the
