@@ -435,22 +435,28 @@ On 27 December 2026 the Ryzen 9 5950X ran a mailbox with one writer.
 268,288 replies and a journal of 2,048 deposits. It ran at saturation
 with 80 signals and 50 reads per deposit.
 
-Paslang had the lowest median elapsed time and deposit p99.9 in both
-three-core configurations. The median p99.9 describes a typical process.
-The pooled p99.9 includes every deposit, including those in slow runs.
-CPUs 7–9 span two L3 caches (192 rounds). CPUs 11–13 share one (48 rounds).
+Paslang had the lowest median elapsed time, CPU time, peak RSS and
+minor fault count in both configurations. Major faults tied at zero.
+CPUs 7–9 span two L3 caches (192 rounds). CPUs 11–13 share one
+(48 rounds). The median p99 and p99.9 describe a typical process.
+Pooled percentiles include every deposit, even in slow runs.
 
 | CPU IDs | Measure | Paslang | C (GCC) | Rust | Go |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 7–9 | Elapsed (ms) | **900.30** | 1,111.89 | 1,100.57 | 983.23 |
-| 7–9 | Median deposit p99.9 (ms) | **0.549** | 6.178 | 6.156 | 3.086 |
-| 7–9 | Pooled deposit p99.9 (ms) | **3.215** | 7.777 | 7.804 | 6.012 |
-| 11–13 | Elapsed (ms) | **801.68** | 1,086.62 | 1,073.43 | 827.91 |
-| 11–13 | Median deposit p99.9 (ms) | **0.535** | 6.285 | 6.431 | 2.032 |
-| 11–13 | Pooled deposit p99.9 (ms) | **0.577** | 6.707 | 7.554 | 2.528 |
-
-Go used less CPU. C and Rust used less peak memory, and all three
-had fewer minor faults. Major faults tied at zero.
+| 7–9 | Elapsed (ms) | **795.03** | 1,112.71 | 1,103.84 | 979.39 |
+| 7–9 | CPU (ms) | **2,300.15** | 3,311.32 | 3,284.55 | 2,537.26 |
+| 7–9 | Peak RSS (MiB) | **6.86** | 7.65 | 8.44 | 18.48 |
+| 7–9 | Minor faults | **263.00** | 1,640.00 | 1,711.50 | 554.00 |
+| 7–9 | Median deposit p99 (ms) | **0.408** | 4.003 | 3.984 | 0.584 |
+| 7–9 | Median deposit p99.9 (ms) | **0.612** | 6.318 | 6.098 | 3.080 |
+| 7–9 | Pooled deposit p99.9 (ms) | **5.702** | 7.408 | 8.109 | 6.042 |
+| 11–13 | Elapsed (ms) | **680.02** | 1,082.33 | 1,069.42 | 816.81 |
+| 11–13 | CPU (ms) | **2,007.09** | 3,226.22 | 3,187.66 | 2,271.76 |
+| 11–13 | Peak RSS (MiB) | **6.86** | 7.65 | 8.48 | 18.49 |
+| 11–13 | Minor faults | **263.00** | 1,641.00 | 1,712.00 | 555.00 |
+| 11–13 | Median deposit p99 (ms) | **0.386** | 4.148 | 3.971 | 0.441 |
+| 11–13 | Median deposit p99.9 (ms) | **0.452** | 6.085 | 6.318 | 1.667 |
+| 11–13 | Pooled deposit p99.9 (ms) | **0.505** | 6.501 | 6.832 | 2.094 |
 
 [Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/mailbox) ·
 [Resource use, outliers and samples](https://github.com/garacil/paslang/wiki/Mailbox).

@@ -682,6 +682,9 @@ var
   MPackedBytes, MPackedCache: Integer;
   { Bytes in single-page spans in the first PMD, under the heap lock. }
   MFirstSmall: Integer;
+  { A sequence of equal, pointer-free slabs starting at the first
+    aligned boundary after the initial small objects. Under HLock. }
+  MSlabPages, MSlabEnd: Integer;
   { First fresh chunk still eligible for advice. Once advised or
     scavenged, a chunk never qualifies a second time. }
   MNextHuge: Integer;
@@ -1806,6 +1809,8 @@ begin
   MPackedBytes := 0;
   MPackedCache := 0;
   MFirstSmall := 0;
+  MSlabPages := 0;
+  MSlabEnd := 0;
   MNextHuge := base;
   SysMadvise(base, MapStep, AdviseNoHugePage);
   WrW(h0 + HTable, base - TableReserve);
@@ -2170,9 +2175,10 @@ end;
 
 { NP pages: the shortest free run that holds them (its rest stays a
   run), else fresh pages. Dirty is 1 when they held something. }
-function AllocRun(H0, NP: Integer; PackedCopy: Boolean; var Dirty: Integer): Integer;
+function AllocRun(H0, NP: Integer; PackedCopy, PlainLarge: Boolean; var Dirty: Integer): Integer;
 var
-  t, i, r, best, m, chunk, cursor, gap, saved: Integer;
+  t, i, r, best, m, chunk, cursor, gap, saved, base, stop: Integer;
+  slab: Boolean;
 begin
   Result := 0;
   Dirty := 0;
@@ -2197,6 +2203,36 @@ begin
     end;
     r := best;
   end;
+  chunk := -MHugePageMask;
+  cursor := RdW(H0 + HCursor);
+  base := RdW(H0 + HBase);
+  { A small header touched in the same PMD forces the rest onto
+    base pages. Keep the clean prefix for other sizes while equal
+    slabs arrive. Only bypass it during startup, never on a failed
+    growth. Do not speculatively map an extra chunk. }
+  if (r <> 0) and (cursor = MSlabEnd) and (cursor < base + 4 * chunk) and
+     (RdW(r + SBase) < base + chunk) and (RdW(r + SNeedZero) = 0) and
+     ((PlainLarge and (NP = MSlabPages)) or
+      ((cursor < MNextHuge) and (NP * PageSize <= MNextHuge - cursor))) then
+  begin
+    Result := AllocPages(H0, NP, PackedCopy);
+    if Result <> 0 then
+    begin
+      MSlabEnd := Result + NP * PageSize;
+      { Use the same density threshold as one large object in
+        AllocPages. Two complete PMDs and at least half the next
+        one have been assigned. Fill its tail before the prefix.
+        Scavenge advances MNextHuge over released holes. }
+      stop := base + 4 * chunk;
+      if (MNextHuge = stop - chunk) and (MSlabEnd >= stop - (chunk shr 1)) and
+         (MSlabEnd < stop) and (stop <= RdW(H0 + HMapEnd)) then
+      begin
+        SysMadvise(MNextHuge, chunk, AdviseHugePage);
+        MNextHuge := stop;
+      end;
+      Exit;
+    end;
+  end;
   if r = 0 then
   begin
     { As in Go runtime/mheap.go, align a fresh large allocation by
@@ -2206,10 +2242,19 @@ begin
       to the next boundary exceeds r. Do not disturb packed spans
       or a tail with advice already set (including released holes).
       Bound the gap, never touch it and retry without it at the cap. }
-    chunk := -MHugePageMask;
-    cursor := RdW(H0 + HCursor);
+    { At least four and at most 32 slabs per PMD. Bound the
+      startup header to an eighth of the first chunk. Only the
+      already mapped prefix is put on the free list. Preserve dense
+      cursor allocation when collection is disabled or configured
+      explicitly, as in the parallel copy and release check. }
+    slab := PlainLarge and MHugeByDefault and (cursor > base) and
+      (RdW(H0 + HGcPercent) = PasDefaultGcPercent) and
+      (RdW(H0 + HStressN) = 0) and (AtomicLoad(ExplicitPolicy) = 0) and
+      (AtomicLoad(YoungTriggerBytes) = 0) and
+      (cursor - base < chunk shr 3) and (NP * PageSize >= chunk shr 5) and
+      (NP * PageSize <= chunk shr 2);
     if not PackedCopy and (chunk <= MapStep div 2) and
-       (MNextHuge <= cursor) and ((NP * PageSize >= MapStep) or
+       (MNextHuge <= cursor) and (slab or (NP * PageSize >= MapStep) or
        ((NP * PageSize and (chunk - 1)) = 0)) then
     begin
       gap := (-cursor and (chunk - 1)) shr PageShift;
@@ -2223,6 +2268,11 @@ begin
           Result := AllocPages(H0, NP + gap, False);
           if Result <> 0 then
           begin
+            if slab then
+            begin
+              MSlabPages := NP;
+              MSlabEnd := Result + (NP + gap) * PageSize;
+            end;
             WrW(r + SState, StRun);
             WrW(r + SBase, cursor);
             WrW(r + SNPages, gap);
@@ -2331,7 +2381,7 @@ begin
   end;
   dirty := 0;
   if gc <> 0 then
-    base := AllocRun(H0, NPages, SC >= PackedEntryStart, dirty)
+    base := AllocRun(H0, NPages, SC >= PackedEntryStart, SC = 1, dirty)
   else
     base := AllocPages(H0, NPages, SC >= PackedEntryStart);
   if base = 0 then
@@ -2541,6 +2591,19 @@ begin
   Result := (pages >= PasDefaultGcMinHeapBytes) and (pages >= Live shr 1);
 end;
 
+{ On small worker pools with more stacks than the short list,
+  the coordinator alone traces the young generation. Reserve
+  headroom for traffic that continues while it visits those roots.
+  Only use automatic pacing on heaps well above the minimum. }
+function ServicePacing(H0, Live: Integer): Boolean;
+begin
+  Result := (Live >= 8 * PasDefaultGcMinHeapBytes) and CoordinatorEnabled and
+    BackgroundPolicy and (RdW(H0 + HNProc) <= 4) and
+    (AtomicLoad(PInt(H0 + HNAllGs)^) > Length(SmallPending)) and
+    (AtomicLoad(ExplicitPolicy) = 0) and (RdW(H0 + HStressN) = 0) and
+    (AtomicLoad(PInt(H0 + HGcPercent)^) = PasDefaultGcPercent);
+end;
+
 { Young reclamation is paced by newly allocated bytes. A full trace is
   paced separately by retained bytes since the last completed full trace.
   Periodically trace even a stable old generation to discover old objects
@@ -2564,6 +2627,10 @@ begin
   if (AtomicLoad(YoungTriggerBytes) = 0) and PagePressure(retained) and
     (retained - live >= PasDefaultGcMinHeapBytes) then Exit(True);
   target := GcGoal(live, AtomicLoad(PInt(H0 + HGcPercent)^), 0);
+  { Young collections retain old objects until a full trace. Charge
+    their growth at half the normal allowance to limit compounding. }
+  if (AtomicLoad(YoungTriggerBytes) = 0) and ServicePacing(H0, live) then
+    target := live + (target - live) div 2;
   if live < High(Integer) - headroom then
   begin
     if target < live + headroom then target := live + headroom;
@@ -2614,6 +2681,11 @@ begin
     (goal = PasDefaultGcMinHeapBytes) and (live < goal div 2) and
     (allocated - live >= (goal - live) shr 1) and
     ((live > 0) or (allocated >= goal * 5 div 8)) and DefaultBurstPolicy(H0) then
+    ordinary := True;
+  { As in Go runtime/mgcpacer.go trigger, keep the goal intact.
+    Leave a quarter of the allowance for allocation during tracing. }
+  if not ordinary and (budget = 0) and AdaptiveMajors and
+    (allocated - live >= (goal - live) div 4 * 3) and ServicePacing(H0, live) then
     ordinary := True;
   if budget = 0 then Result := ordinary
   else Result := allocated - live >= budget;
@@ -2669,26 +2741,31 @@ end;
   cost of tracing, runtime/mgc.go also tests time since a collection.
   After a small read, with few roots and slow growth, recycle before
   a heap minimum of read buffers accumulates. Bound the work and
-  frequency. A burst that outruns this window keeps the ordinary
-  policy. Recheck under the stop, where the full trace is selected. }
+  frequency. A live heap above the minimum can have a large
+  pointer-free population allocated before the first short read.
+  Allow that initial growth, still bounded by half a minimum heap.
+  Recheck under the stop, where the full trace is selected. }
 function SmallTrace(H0: Integer): Boolean;
 var live, growth, tasks, last, procs: Integer;
 begin
   if AtomicLoad(GcpSmallRead) <> 1 then Exit(False);
   live := AtomicLoad(PInt(H0 + HLive)^);
   growth := AtomicLoad(PInt(H0 + HAllocated)^) - live;
-  if (growth < 5 * MarkPerWorker) or (growth >= 12 * MarkPerWorker) or
+  if (growth < 5 * MarkPerWorker) or (growth >= PasDefaultGcMinHeapBytes div 2) or
+     ((growth >= 12 * MarkPerWorker) and (live < PasDefaultGcMinHeapBytes)) or
      (live > 2 * PasDefaultGcMinHeapBytes) then Exit(False);
   { A stop costs more with other processors running. Let the extra
     workers use three more blocks before asking them to stop. }
   procs := RdW(H0 + HNProc);
+  if (AtomicLoad(LastFullScan) > 4 * MarkPerWorker) and (live >= PasDefaultGcMinHeapBytes) and
+     (growth < 16 * MarkPerWorker) then Exit(False);
   if (procs > 8) or ((procs > 1) and (growth < 8 * MarkPerWorker)) then Exit(False);
   tasks := AtomicLoad(PInt(H0 + HNAllGs)^);
   if (tasks > 256) or not AdaptiveMajors or not BackgroundPolicy or
      (GenAutoInterval = 0) or (AtomicLoad(ExplicitPolicy) <> 0) or
      (AtomicLoad(YoungTriggerBytes) <> 0) or (RdW(H0 + HStressN) <> 0) or
      (AtomicLoad(PInt(H0 + HGcPercent)^) <> PasDefaultGcPercent) or
-     (AtomicLoad(LastFullScan) > 4 * MarkPerWorker) or PagePressure(live) then Exit(False);
+     (AtomicLoad(LastFullScan) > 8 * MarkPerWorker) or PagePressure(live) then Exit(False);
   last := AtomicLoad(MajorCompletedAt);
   if last = 0 then last := StartedAt;
   Result := Nanotime - last >= 1000000;
@@ -8029,12 +8106,15 @@ begin
     jobs := 4;
   end;
   { Go runtime/mgcpacer.go budgets a quarter of the Ps for background
-    marking. When a young cycle on the coordinator has more stacks
+    marking. When a cycle on the coordinator has more stacks
     to visit than fit the short list, keep the remaining processors
     available for their wakeups. On up to four Ps the coordinator
     alone fills that budget. Decide before the first root batch.
-    Full and foreground traces can still enlist. }
-  solo := GenMinor and (MMaxWorkers = PasDefaultGcWorkers) and (ProbeCardJobs = 0) and
+    Include full traces when shortening the retention allowance.
+    Foreground collections can still enlist. }
+  solo := (GenMinor or (ServicePacing(H0, RdW(H0 + HLive)) and
+    (AtomicLoad(YoungTriggerBytes) = 0) and AdaptiveMajors)) and
+    (MMaxWorkers = PasDefaultGcWorkers) and (ProbeCardJobs = 0) and
     (RdW(H0 + HNProc) <= 4) and (parkedTotal > Length(SmallPending)) and
     (CoordinatorG <> 0) and (RdW(RdW(RdW(H0 + HGcG) + GM) + MCurG) = CoordinatorG);
   { The diagnostic all-card walk includes old slots in mixed spans.

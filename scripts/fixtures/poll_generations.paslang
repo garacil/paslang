@@ -52,7 +52,7 @@ begin
   Send(Answer, PasIoRead(Fd, @octet, 1, 0));
 end;
 
-procedure CheckReadTurn;
+procedure CheckReadTurn(Early: Boolean);
 var
   oldFd, oldPeer, newFd, newPeer: Integer;
   replies: chan of Integer;
@@ -61,8 +61,25 @@ begin
   Require(UnixPair(oldFd, oldPeer), 'old socketpair failed');
   PollTestFd := oldFd;
   replies := MakeChan(1);
+  AtomicStore(PollTestTurn, 0);
+  AtomicStore(PollTestResumeTurn, 0);
+  if Early then
+  begin
+    { Prime a real EAGAIN then make the second read immediately
+      possible. Only a turn before the syscall can reach the gate. }
+    pas Reader(oldFd, replies);
+    AwaitFlag(PollTestTurn);
+    Require(AtomicLoad(PollTestTurn) = 1, 'a reused number inherited a read hint');
+    WriteByte(oldPeer, 5);
+    AtomicStore(PollTestResumeTurn, 1);
+    Require(Recv(replies) = 1, 'read retry failed');
+    AtomicStore(PollTestTurn, 0);
+    AtomicStore(PollTestResumeTurn, 0);
+    WriteByte(oldPeer, 11);
+  end;
   pas Reader(oldFd, replies);
   AwaitFlag(PollTestTurn);
+  Require(AtomicLoad(PollTestTurn) = 1 + Ord(Early), 'wrong read turn');
   UnixClose(oldFd);
   Require(UnixPair(newFd, newPeer) and (newFd = oldFd), 'descriptor number was not reused');
   WriteByte(newPeer, 23);
@@ -126,6 +143,7 @@ end;
 begin
   CheckPromotedWait;
   CheckWaitAnySetup;
-  CheckReadTurn;
+  CheckReadTurn(False);
+  CheckReadTurn(True);
   WriteLn('ok poll generations');
 end.

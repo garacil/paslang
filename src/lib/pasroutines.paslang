@@ -1582,14 +1582,14 @@ begin
 end;
 
 {$if PASLANG_FULLVERSION >= 1003055}
-function PollReadTurn(Fd: Integer): Integer; forward;
+function PollReadTurn(Fd: Integer; Early: Boolean): Integer; forward;
 {$endif}
 
 { One read: the count, 0 at the end of the stream or for N of 0 or
   less (Go's Read returns at once for an empty buffer), or -errno. }
 function PasIoRead(Fd: Integer; Buf: Pointer; N, Deadline: Integer): Integer;
 var
-  nr: Integer;
+  nr, turn: Integer;
 begin
   Result := 0;
   if N <= 0 then
@@ -1600,16 +1600,20 @@ begin
     nr := 0
   else
     nr := 63;
+{$if PASLANG_FULLVERSION >= 1003055}
+  turn := 0;
+  if (Deadline = 0) and (N <= 512) then turn := PollReadTurn(Fd, True);
+  if turn = -9 then Exit(turn);
+  if turn = -11 then Result := -11
+  else
+{$endif}
   Result := Syscall(nr, Fd, Buf, N);
 {$if PASLANG_FULLVERSION >= 1003055}
-  if (Result = -11) and (Deadline = 0) then
+  if (Result = -11) and (Deadline = 0) and (turn = 0) then
   begin
-    Result := PollReadTurn(Fd);
-    if Result < 0 then Exit;
-    if Result > 0 then
-      Result := Syscall(nr, Fd, Buf, N)
-    else
-      Result := -11;  { no turn, keep EAGAIN for PasIoRetry }
+    turn := PollReadTurn(Fd, False);
+    if turn = -9 then Exit(turn);
+    if turn > 0 then Result := Syscall(nr, Fd, Buf, N);
   end;
 {$endif}
   while PasIoRetry(Result, Fd, 1, Deadline) do
@@ -1900,11 +1904,14 @@ end;
     (dup2 over it, close_range, a close in assembly) takes the
     registration with it, and the routine named in the record would
     keep every later wait of that number behind it for ever.
+  - ReadTurns, the number of short reads that may give local work
+    a turn before the first system call. Protected by Spin and reset
+    on close, like the rest of the state of this generation.
   - Watch, the waits on several descriptors (PasWaitSet) this one is
     part of.
 
   The records are system pages that never go back (mmap), found through
-  three levels by the descriptor's number, a page each, 56 records a
+  three levels by the descriptor's number, a page each, 51 records a
   page; the first 32 descriptors have theirs in the program's own data,
   so a small program maps nothing. They are not the collector's: a
   record names its waiters by token, and the nodes of Head and Watch
@@ -1935,6 +1942,7 @@ type
     Ev0: Integer;
     Head: array[0..1] of PPollNode;
     Watch: PPollNode;
+    ReadTurns: Integer;
   end;
 
 const
@@ -2031,10 +2039,10 @@ end;
   the system gives no page. A page is published once and never taken
   back, and it is all zeros when its address is stored, so a reader
   needs no lock. }
-function PollSlot(P: Integer): Integer;
+function PollSlot(P: Integer; Create: Boolean): Integer;
 begin
   Result := AtomicLoad(PInt64(Pointer(P))^);
-  if Result <> 0 then
+  if (Result <> 0) or not Create then
     Exit;
   SpinLock(@PollTabLock);
   Result := PInt64(Pointer(P))^;
@@ -2061,7 +2069,7 @@ end;
 
 { The record of descriptor Fd, 0 to 2^31 - 1; nil when the system has
   no page for it. }
-function PollRec(Fd: Integer): PPollRec;
+function FindPollRec(Fd: Integer; Create: Boolean): PPollRec;
 var
   p, page: Integer;
 begin
@@ -2073,16 +2081,21 @@ begin
   Result := nil;
   Dec(Fd, 32);
   page := Fd div PollPerPage;
-  p := PollSlot(Integer(@PollTop[page shr 18]));
+  p := PollSlot(Integer(@PollTop[page shr 18]), Create);
   if p = 0 then
     Exit;
-  p := PollSlot(p + ((page shr 9) and 511) * 8);
+  p := PollSlot(p + ((page shr 9) and 511) * 8, Create);
   if p = 0 then
     Exit;
-  p := PollSlot(p + (page and 511) * 8);
+  p := PollSlot(p + (page and 511) * 8, Create);
   if p = 0 then
     Exit;
   Result := PPollRec(Pointer(p + (Fd - page * PollPerPage) * SizeOf(TPollRec)));
+end;
+
+function PollRec(Fd: Integer): PPollRec;
+begin
+  Result := FindPollRec(Fd, True);
 end;
 
 { A hint, like the local queue check in rt_canspin. The running G
@@ -2126,30 +2139,44 @@ end;
   epoll_ctl to find out. On the first EAGAIN without a deadline,
   give queued work one turn instead (Go runtime/proc.go goyield).
   Check the generation across the yield and defer to an existing
-  lead reader. Another EAGAIN goes straight to the normal wait. }
-function PollReadTurn(Fd: Integer): Integer;
+  lead reader. Another EAGAIN goes straight to the normal wait.
+
+  In a request/reply loop the next read often finds the same empty
+  socket. For a bounded number of short reads with a busy local queue,
+  move that one turn before the syscall. Recheck with a normal read
+  every 64 turns so a stream that becomes ready stops yielding. Never
+  create a poll record on speculation. A turn is only a scheduling
+  hint, never a readiness indication. Return 0 for no turn, 1 to read,
+  EBADF for a different generation and EAGAIN to join a new leader. }
+function PollReadTurn(Fd: Integer; Early: Boolean): Integer;
 var
   r: PPollRec;
   gen: Integer;
 begin
   Result := 0;
-  if LocalQueueDepth = 0 then Exit;
+  if Early then
+  begin
+    if LocalQueueDepth < 4 then Exit;
+  end
+  else if LocalQueueDepth = 0 then Exit;
   Fd := PollFd(Fd);
   if Fd < 0 then Exit;
-  r := PollRec(Fd);
+  r := FindPollRec(Fd, not Early);
   if r = nil then Exit;
   SpinLock(@r^.Spin);
-  if (r^.Lead[0] <> 0) or (r^.Closing <> 0) then
+  if (r^.Lead[0] <> 0) or (r^.Closing <> 0) or (Early and (r^.ReadTurns = 0)) then
   begin
     SpinUnlock(@r^.Spin);
     Exit;
   end;
+  if Early then Dec(r^.ReadTurns) else r^.ReadTurns := 64;
   gen := r^.Gen;
   SpinUnlock(@r^.Spin);
   Goyield;
   SpinLock(@r^.Spin);
   if r^.Gen <> gen then Result := -9
-  else if r^.Lead[0] = 0 then Result := 1;
+  else if r^.Lead[0] = 0 then Result := 1
+  else Result := -11;
   SpinUnlock(@r^.Spin);
 end;
 
@@ -2454,6 +2481,7 @@ begin
     Exit;
   SpinLock(@r^.Spin);
   r^.Gen := r^.Gen + 1;
+  r^.ReadTurns := 0;
   r^.Closing := r^.Closing + 1;
   for d := 0 to 1 do
   begin

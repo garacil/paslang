@@ -7,6 +7,16 @@ elapsed time and the median of the process p99.9 deposit latencies. Each
 program also emits every deposit sample so that the tail across whole
 runs can be checked separately. Retain faults, CPU and peak RSS.
 
+P897 compares process CPU, peak RSS and minor page faults on both
+CPU sets while retaining the elapsed and latency comparisons. Run
+both commands on CPUs 7–9 and then on CPUs 11–13 with a fresh
+directory. The first 48 rounds across caches left the pooled p99.9
+uncertain. Repeat the two commands three more times on CPUs 7–9,
+keeping every round for a total of 192 on that layout. Compare
+per-process medians and paired differences within a round. Report
+the median of the process p99 separately from the pooled p99.
+Retain all runs even when a process takes more than 1.5 seconds.
+
 ## Work
 
 64 Unix stream pairs connect 64 clients to 64 servers. Each pair carries

@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
 # GPL version 3 or later. See COPYING.
 
-"""Close and reuse a descriptor at three explicit scheduling boundaries."""
+"""Close and reuse a descriptor at four explicit scheduling boundaries."""
 
 import os
 from pathlib import Path
@@ -31,13 +31,15 @@ implementation
 """)
     # Force just the queue hint. The descriptor checks, scheduler yield
     # and retry are the same as in an uninstrumented build.
-    source = insert(source, "  if LocalQueueDepth = 0 then Exit;",
-                    "  if (Fd <> PollTestFd) and (LocalQueueDepth = 0) then Exit;")
+    source = insert(source, "    if LocalQueueDepth < 4 then Exit;",
+                    "    if (Fd <> PollTestFd) and (LocalQueueDepth < 4) then Exit;")
+    source = insert(source, "  else if LocalQueueDepth = 0 then Exit;",
+                    "  else if (Fd <> PollTestFd) and (LocalQueueDepth = 0) then Exit;")
     turn = "  Goyield;\n  SpinLock(@r^.Spin);"
     source = insert(source, turn, """  Goyield;
   if Fd = PollTestFd then
   begin
-    AtomicStore(PollTestTurn, 1);
+    AtomicStore(PollTestTurn, 1 + Ord(Early));
     while AtomicLoad(PollTestResumeTurn) = 0 do Sleep(1);
   end;
   SpinLock(@r^.Spin);""")
@@ -93,7 +95,7 @@ def main():
                                  capture_output=True, text=True, timeout=30)
         if (outcome.returncode, outcome.stdout, outcome.stderr) != (0, "ok poll generations\n", ""):
             raise RuntimeError(f"{arch} poll generations: {outcome}")
-        print(f"{arch} poll generations: read retry, queued wait and WaitAny setup rejected a reused number")
+        print(f"{arch} poll generations: early read, read retry, queued wait and WaitAny setup rejected a reused number")
 
 
 if __name__ == "__main__":
