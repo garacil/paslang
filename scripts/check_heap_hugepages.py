@@ -157,6 +157,7 @@ begin
   first := Integer(@prefix[0]);
   prefix[0] := 72;
   if ParamCount = 0 then SetLength(whole, Chunk * 2)
+  else if ParamStr(1) = 'tail' then SetLength(whole, Chunk * 2 + Chunk div 2)
   else SetLength(whole, Chunk * 5 + 8192);
   base := Integer(@whole[0]);
   if base mod Chunk <> 0 then Halt(2);
@@ -483,6 +484,16 @@ def check_stack_layout(assembly, unit, arm):
     call = 'bl ' if arm else 'call '
     touch = 'str xzr, [x0, #4096]' if arm else 'movq $0, 4096(%rax)'
     span = assembly.split('\nrt_stackspan:\n')[1].split('\nrt_guard:\n')[0]
+    # Small requests can exhaust several 16 KiB slabs before a shared
+    # mapping pays off. A 128 KiB request should still share at once.
+    # Keep the short allowance for more than eight per-P slabs.
+    limits = (['cmp x9, #384, lsl #12', 'cmp x19, #32, lsl #12',
+               'cmp x9, #32, lsl #12', 'b.lo .ss_private', 'cmp x10, #8', 'b.hi .ss_start']
+              if arm else ['cmpq $1572864, 8(%rdi)', 'cmpq $131072, %rbx',
+                           'cmpq $131072, 8(%rdi)', 'jb .ss_private',
+                           'cmpq $8, rt_nproc(%rip)', 'ja .ss_start'])
+    if not all(op in span.split('.ss_start:')[0] for op in limits):
+        raise RuntimeError('wrong stack arena thresholds')
     for path in (span.split('.ss_take:')[0], span.split('.ss_large:')[1]):
         if path.count(call + 'rt_mmap\n  ' + touch) != 1:
             raise RuntimeError('missing first store in fresh stack mapping')
@@ -581,7 +592,7 @@ def check(compiler, sdk, work, qemu, pmd):
                 probe.write_text(ALIGN_PROGRAM)
                 subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
                                 '-o', aligned, probe], check=True, timeout=90)
-                for args in ([], ['partial']):
+                for args in ([], ['partial'], ['tail']):
                     result = subprocess.run([*launch, aligned, *args], timeout=30, capture_output=True,
                                             env=dict(os.environ, PASLANG_MAXPROCS='1',
                                                      PASLANG_GCVERIFY='1'))

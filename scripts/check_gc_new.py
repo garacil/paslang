@@ -31,6 +31,7 @@ var
   {lines(names)}
   Link: ^TLink;
   Keep: array[0..1023] of ^T32;
+  Slots: array[0..1023] of ^T24;
   I, J: Integer;
   Text, Part: string;
 
@@ -78,6 +79,35 @@ begin
       if Keep[I]^[32] <> 99 then Halt(6);
     end
     else if Keep[I]^[32] <> 77 then Halt(7);
+  {{ Leave gaps of 10, 11 and 21 slots between live guards. The
+    free ranges straddle 256 bytes with different base alignments. }}
+  for I := 0 to High(Slots) do
+  begin
+    New(Slots[I]);
+    for J := 1 to 24 do Slots[I]^[J] := 93;
+  end;
+  for I := 0 to High(Slots) do
+    if (I mod 45 <> 0) and (I mod 45 <> 11) and (I mod 45 <> 23) then
+      Slots[I] := nil;
+  GcCollect;
+  for I := 0 to High(Slots) do
+    if Slots[I] = nil then
+    begin
+      New(Slots[I]);
+      for J := 1 to 24 do
+      begin
+        if Slots[I]^[J] <> 0 then Halt(8);
+        Slots[I]^[J] := 47;
+      end;
+    end;
+  for I := 0 to High(Slots) do
+    for J := 1 to 24 do
+      if (I mod 45 = 0) or (I mod 45 = 11) or (I mod 45 = 23) then
+      begin
+        if Slots[I]^[J] <> 93 then Halt(9);
+      end
+      else if Slots[I]^[J] <> 47 then Halt(10);
+  if HeapCheck <> 0 then Halt(11);
   WriteLn('ok');
 end.
 """
@@ -130,6 +160,17 @@ def main(compiler, directory, *qemu):
             if out != b'ok\n':
                 raise SystemExit(f'{binary} unexpected output {out!r}')
         asm = binary.with_suffix('.s').read_text()
+        if not arm:
+            refill = asm.split('\n.al_rfzero:\n', 1)[1].split('\n.al_large:', 1)[0]
+            wide = 'jmp .al_wide' in asm
+            if wide != ('vpxor %xmm0' in refill) or (cpu == 'base' and wide):
+                raise SystemExit(f'{binary} inconsistent refill paths')
+            if wide and ('cmpq $256, %rcx' not in refill or
+                         refill.count('vmovdqa %ymm0,') != 4 or
+                         refill.count('vmovdqu %ymm0,') != 5 or
+                         'leaq -128(%rdi,%rcx), %rcx' not in refill or
+                         'vzeroupper' not in refill):
+                raise SystemExit(f'{binary} wrong free run clear')
         # In order, the scanned link, its child, the tiny request, the
         # exact/rounded pairs and a large request. Later New calls use
         # the same local leaf, even when storing into a global array.

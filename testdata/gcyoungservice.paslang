@@ -6,10 +6,25 @@
 program gcyoungservice;
 uses pasheap;
 
-const MiB = 1048576;
+const MiB = 1048576; Sleepers = 320; Stride = 1024; Pages = 512;
+type PValue = ^Integer;
 var
   Root, Growth: array of Byte;
+  Slots: array of PValue;
+  Arrived, Resume, Finished: WaitGroup;
+  Claimed, Remaining: Integer;
   Before, Full, Young, AfterFull, I: Integer;
+
+procedure Sleeper(N: Integer);
+var value: PValue;
+begin
+  New(value);
+  value^ := N;
+  Arrived.Done;
+  Resume.Wait;
+  if value^ <> N then Halt(7);
+  Finished.Done;
+end;
 
 procedure Allocate;
 var b: array of Byte;
@@ -35,7 +50,24 @@ begin
   end;
   if GcProbeCoordinatorFd < 0 then Halt(2);
   while AtomicLoad(GcpCoordinatorWaits) = 0 do Yield;
+  if ParamCount > 0 then SetLength(Slots, Pages * Stride);
   if GcCollect <> 1 then Halt(3);
+  if ParamCount > 0 then
+  begin
+    { Leave work on eight distinct old card words and enough newly
+      parked stacks to exceed the short list. Check the pointers
+      reached from the remembered pages and from the parked stacks. }
+    for I := 0 to Pages - 1 do
+    begin
+      New(Slots[I * Stride]);
+      Slots[I * Stride]^ := I + 31;
+    end;
+    Arrived.Add(Sleepers);
+    Finished.Add(Sleepers);
+    Resume.Add(1);
+    for I := 1 to Sleepers do pas Sleeper(I);
+    Arrived.Wait;
+  end;
   GcProbeGenerationStages(Before, Full);
   while HeapStat(7) < HeapStat(2) do Allocate;
   GcProbeSweep;
@@ -48,6 +80,16 @@ begin
   until Young + AfterFull > Before + Full;
   if (Young <> Before + 1) or (AfterFull <> Full) then Halt(4);
   if (Root[High(Root)] <> 72) or (Growth[High(Growth)] <> 49) then Halt(5);
+  if ParamCount > 0 then
+  begin
+    GcProbeParkWork(Claimed, Remaining);
+    if Claimed <= 256 then Halt(8);
+    if HeapStat(14) <> 1 then Halt(9);
+    for I := 0 to Pages - 1 do
+      if Slots[I * Stride]^ <> I + 31 then Halt(10);
+    Resume.Done;
+    Finished.Wait;
+  end;
   if HeapCheck <> 0 then Halt(6);
   WriteLn('background young sweep ok');
 end.

@@ -169,6 +169,11 @@ var
     deadlock check reads it (rt_msleepin): that wait is no reason to
     think anything can still wake. }
   GcpCoordinatorWaits: Integer;
+  { A hint for the pacer, set once after a short network read and
+    reset under the next stop. A negative value suppresses further
+    hints while the scheduler or the set of stacks is large.
+    It carries no pointer or ownership. }
+  GcpSmallRead: Integer;
 
 implementation
 
@@ -590,6 +595,7 @@ var
   HelpPeak: Integer;
   AdaptiveMajors: Boolean;
   MajorBaseline, StressPromotedBytes, MajorCompletedAt, DebtWaits: Integer;
+  LastFullScan, StartedAt: Integer;
   ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
   ProbeBatchLimit, ProbeStopCount, ProbeLongest: Integer;
   SmallPending: array[0..255] of Integer;
@@ -1910,7 +1916,7 @@ begin
     overwrite their slots. If these spans cover at least half the
     preceding chunk, let the next such span fault its new chunk as a
     huge page on the first write. Never advise a chunk beyond that
-    span, or extend the hint on behalf of an ordinary large object. }
+    span. Large allocations have a separate startup limit below. }
   chunk := -MHugePageMask;
   eligibleEnd := newEnd and MHugePageMask;
   { At an exact boundary the last byte still belongs to the previous
@@ -1945,6 +1951,17 @@ begin
       (MFirstSmall >= chunk * 3 div 4) then
       eligibleEnd := oldEnd + chunk;
   end;
+  { Bound early advice to startup. If a single large allocation fills
+    at least two PMDs and half the last one, let that tail share the
+    system huge page policy. As in Go runtime/mgcscavenge.go use
+    density to limit speculation. Extend at most half a PMD beyond
+    the requested span. Never advise past the mapping. }
+  if MHugeByDefault and (chunk <= MapStep div 2) and
+     (oldEnd <= RdW(H0 + HBase) + chunk) and not PackedCopy and
+     (newEnd - oldEnd >= 2 * chunk) and (newEnd - eligibleEnd >= chunk shr 1) and
+     (eligibleEnd + chunk <= RdW(H0 + HMapEnd)) and
+     (eligibleEnd + chunk <= RdW(H0 + HBase) + 2 * MapStep) then
+    Inc(eligibleEnd, chunk);
   if eligibleEnd > MNextHuge then
   begin
     { Go runtime/mem_linux.go also advises complete aligned chunks.
@@ -2192,7 +2209,7 @@ begin
     chunk := -MHugePageMask;
     cursor := RdW(H0 + HCursor);
     if not PackedCopy and (chunk <= MapStep div 2) and
-       (MNextHuge <= cursor) and ((NP * PageSize >= 2 * MapStep) or
+       (MNextHuge <= cursor) and ((NP * PageSize >= MapStep) or
        ((NP * PageSize and (chunk - 1)) = 0)) then
     begin
       gap := (-cursor and (chunk - 1)) shr PageShift;
@@ -2454,8 +2471,8 @@ end;
 
 { The run in entry E is the P's now, counted for the pacing with the
   free slots of word 24 (rt_alloc hands them out uncounted). True when
-  its slots held something and rt_alloc must clear it (rep stosq does it
-  far faster than Move); without the collector nothing is reused. }
+  its slots held something and rt_alloc must clear it before use.
+  Without the collector nothing is reused. }
 function HandOut(H0, Sp, E: Integer): Boolean;
 var
   n: Integer;
@@ -2648,6 +2665,35 @@ begin
     AllocationDue(H0, full) and (full or BackgroundYoung(H0));
 end;
 
+{ Go runtime/mgcpacer.go uses previous scan work to estimate the
+  cost of tracing, runtime/mgc.go also tests time since a collection.
+  After a small read, with few roots and slow growth, recycle before
+  a heap minimum of read buffers accumulates. Bound the work and
+  frequency. A burst that outruns this window keeps the ordinary
+  policy. Recheck under the stop, where the full trace is selected. }
+function SmallTrace(H0: Integer): Boolean;
+var live, growth, tasks, last, procs: Integer;
+begin
+  if AtomicLoad(GcpSmallRead) <> 1 then Exit(False);
+  live := AtomicLoad(PInt(H0 + HLive)^);
+  growth := AtomicLoad(PInt(H0 + HAllocated)^) - live;
+  if (growth < 5 * MarkPerWorker) or (growth >= 12 * MarkPerWorker) or
+     (live > 2 * PasDefaultGcMinHeapBytes) then Exit(False);
+  { A stop costs more with other processors running. Let the extra
+    workers use three more blocks before asking them to stop. }
+  procs := RdW(H0 + HNProc);
+  if (procs > 8) or ((procs > 1) and (growth < 8 * MarkPerWorker)) then Exit(False);
+  tasks := AtomicLoad(PInt(H0 + HNAllGs)^);
+  if (tasks > 256) or not AdaptiveMajors or not BackgroundPolicy or
+     (GenAutoInterval = 0) or (AtomicLoad(ExplicitPolicy) <> 0) or
+     (AtomicLoad(YoungTriggerBytes) <> 0) or (RdW(H0 + HStressN) <> 0) or
+     (AtomicLoad(PInt(H0 + HGcPercent)^) <> PasDefaultGcPercent) or
+     (AtomicLoad(LastFullScan) > 4 * MarkPerWorker) or PagePressure(live) then Exit(False);
+  last := AtomicLoad(MajorCompletedAt);
+  if last = 0 then last := StartedAt;
+  Result := Nanotime - last >= 1000000;
+end;
+
 function GcDue(H0: Integer): Boolean;
 var
   left: Integer;
@@ -2691,6 +2737,7 @@ begin
   if AtomicLoad(PInt(H0 + HGcPercent)^) < 0 then
     Exit;
   Result := AllocationDue(H0, full);
+  if not Result then Exit((AtomicLoad(GcpSmallRead) = 1) and SmallTrace(H0));
   { A due full or eligible young cycle goes to the routine of the background
     collections when there is one, and this routine goes on. That one
     needs a thread and a processor, and may wait for them for as long as
@@ -2700,7 +2747,7 @@ begin
     24 beside four routines that computed. When there is none yet this routine
     runs it, and says that one was wanted: rt_gccollect makes it after
     that cycle (PasGcCoordinatorDue). }
-  if Result and (full or BackgroundYoung(H0)) then
+  if full or BackgroundYoung(H0) then
   begin
     { Start a page-heavy trace on the allocating P as Go does in
       mallocgc. A busy coordinator could otherwise use up the lead. }
@@ -4954,8 +5001,10 @@ end;
   more asks for others (Enlist). Every stopped M
   was woken, and every idle one up to HGcWant, and those with nothing
   spun on Pause until the end. The cycle's M waits for the last worker
-  to leave as a worker waits for blocks: it spins, then sleeps. }
-procedure MarkAll(H0: Integer);
+  to leave as a worker waits for blocks: it spins, then sleeps.
+  A short extra trace uses the calling worker alone. Waking and
+  waiting for helpers can take longer than scanning these roots. }
+procedure MarkAll(H0: Integer; SingleWorker: Boolean);
 var
   me, allm, n, i, w, want, ep, a, spin: Integer;
 begin
@@ -4984,7 +5033,8 @@ begin
     WrW(MWorkers + i * WorkerSize + WCards, 0);
   end;
   MParallel := 0;
-  if (RdW(H0 + HGcWant) > 1) and ((RdW(H0 + HRtCaps) and 2) <> 0) and (MMaxWorkers <> 1) then
+  if not SingleWorker and (RdW(H0 + HGcWant) > 1) and
+     ((RdW(H0 + HRtCaps) and 2) <> 0) and (MMaxWorkers <> 1) then
     MParallel := 1;
   want := 1;
   MMarkBudget := 1;
@@ -5503,6 +5553,7 @@ var h0, sp: Integer;
 begin
   h0 := GcHeapState;
   if (h0 = 0) or (PInt(Capability)^ = 0) then Exit;
+  StartedAt := Nanotime;
   ProbeSteady := True;
   AdaptiveMajors := True;
   ProbeKnowOwnStack := True;
@@ -7105,11 +7156,11 @@ end;
   out of it, before this returns: the caller stops the world next.
   With one worker allowed (PASLANG_GCWORKERS=1, one P) it is
   TraceProbeHeap. }
-procedure TraceProbeShared(H0, W, CardJobs: Integer);
+procedure TraceProbeShared(H0, W, CardJobs: Integer; Solo: Boolean);
 var
   j, a, spin, epoch: Integer;
 begin
-  if not SnapshotActive or (RdW(H0 + HGcWant) <= 1) or ((RdW(H0 + HRtCaps) and 2) = 0) or
+  if Solo or not SnapshotActive or (RdW(H0 + HGcWant) <= 1) or ((RdW(H0 + HRtCaps) and 2) = 0) or
      (MMaxWorkers = 1) then
   begin
     for j := 0 to CardJobs - 1 do
@@ -7410,7 +7461,7 @@ begin
   SubsetRoots := False;
   SubsetGlobals := False;
   OracleGlobals := True;
-  MarkAll(H0);
+  MarkAll(H0, False);
   OracleGlobals := False;
   SubsetRoots := roots;
   SubsetGlobals := globals;
@@ -7944,7 +7995,7 @@ var
   globalRoot, globalEnd, globalWord, scanned, parkedTotal, pending: Integer;
   entries, g, cardJobs: Integer;
   late: TLateStacks;
-  more, parked, captured: Boolean;
+  more, parked, captured, solo: Boolean;
 begin
   allm := RdW(H0 + HAllM);
   me := (RdW(RdW(H0 + HGcG) + GM) - allm) div MRecSize;
@@ -7977,6 +8028,15 @@ begin
     parkedTotal := jobs - 4;
     jobs := 4;
   end;
+  { Go runtime/mgcpacer.go budgets a quarter of the Ps for background
+    marking. When a young cycle on the coordinator has more stacks
+    to visit than fit the short list, keep the remaining processors
+    available for their wakeups. On up to four Ps the coordinator
+    alone fills that budget. Decide before the first root batch.
+    Full and foreground traces can still enlist. }
+  solo := GenMinor and (MMaxWorkers = PasDefaultGcWorkers) and (ProbeCardJobs = 0) and
+    (RdW(H0 + HNProc) <= 4) and (parkedTotal > Length(SmallPending)) and
+    (CoordinatorG <> 0) and (RdW(RdW(RdW(H0 + HGcG) + GM) + MCurG) = CoordinatorG);
   { The diagnostic all-card walk includes old slots in mixed spans.
     Visit both lists before detaching those spans from the allocator. }
   if GenMinor and ProbeForceCards then CheckOldCards(H0, w, False);
@@ -8111,7 +8171,7 @@ begin
       end;
       jobs := 4 + ParkRemaining;
     end;
-    TraceProbeShared(H0, w, cardJobs);
+    TraceProbeShared(H0, w, cardJobs, solo);
     ProbeCardJobs := 0;
     cardJobs := 0;
     traced := traced + Nanotime - started;
@@ -8166,7 +8226,7 @@ begin
       ProbePause(piece);
       started := Nanotime;
       ClaimLateStacks(H0, w, late);
-      TraceProbeShared(H0, w, 0);
+      TraceProbeShared(H0, w, 0, solo);
       traced := traced + Nanotime - started;
       AllowMutators(H0, piece, started);
       Start := Nanotime;
@@ -8279,7 +8339,7 @@ begin
   globals := SubsetGlobals;
   GenMinor := False;
   SubsetGlobals := False;
-  MarkAll(H0);
+  MarkAll(H0, False);
   span := first;
   offset := saved;
   while span <> 0 do
@@ -8353,7 +8413,7 @@ procedure PasGcCycle(H: Pointer);
 var
   h0, t0, t1, firstPause, live, dt, before, oldMark, mark, limit: Integer;
   bucket, slot: Integer;
-  deferred, more, sweepGate, steady, indexDuringMark: Boolean;
+  deferred, more, sweepGate, steady, indexDuringMark, small: Boolean;
 begin
   h0 := Integer(H);
   if CoordinatorLate(h0) then Exit;
@@ -8377,9 +8437,17 @@ begin
     Exit;
   end;
   FlushCaches(h0);
+  small := (ConcurrentProbe = 0) and (WantDeferredSweep = 0) and
+    (AtomicLoad(GenAutoForce) <= MajorsBegun) and SmallTrace(h0);
+  { Skip the extra pacing check on refills in a large service.
+    Reconsider at each stop in case the stack count drops. }
+  if (RdW(h0 + HNProc) > 8) or (RdW(h0 + HNAllGs) > 256) then
+    AtomicStore(GcpSmallRead, -1)
+  else
+    AtomicStore(GcpSmallRead, 0);
   if GenAutoInterval > 0 then
   begin
-    GenMinor := not MajorDue(h0) and (OldCapacity <> 0) and (AtomicLoad(GenAutoForce) <= MajorsBegun);
+    GenMinor := not small and not MajorDue(h0) and (OldCapacity <> 0) and (AtomicLoad(GenAutoForce) <= MajorsBegun);
     if not GenMinor then
     begin
       AtomicStore(MinorsBeforeMajor, GenAutoMinors);
@@ -8391,7 +8459,7 @@ begin
   { PasGcStart installs the barrier and snapshot index before the
     first automatic cycle. Manual probes can still select a stopped
     full collection. A lone P has no parallel mutator. }
-  steady := ProbeSteady and (RdW(h0 + HNProc) > 1) and
+  steady := not small and ProbeSteady and (RdW(h0 + HNProc) > 1) and
     ((BackgroundPolicy and (GenMinor or (GenAutoInterval > 0))) or
      ((GenAutoMajors > 0) and (GenAutoInterval > 0)));
   { As in Go runtime/mgc.go, check the completed mark while all stacks
@@ -8447,7 +8515,7 @@ begin
   end
   else
   begin
-    MarkAll(h0);
+    MarkAll(h0, small);
     MMarkNs := Nanotime - t1;
   end;
   if AuditMinors and GenMinor then ProbeVerifyYoung(h0);
@@ -8507,6 +8575,7 @@ begin
     else
     begin
       if RdW(h0 + HStressN) > 0 then AtomicStore(StressPromotedBytes, 0);
+      AtomicStore(LastFullScan, MLastScan);
       AtomicStore(MajorBaseline, live);
       AtomicStore(MajorCompletedAt, Nanotime);
       AtomicAdd(@GenAutoMajors, 1);

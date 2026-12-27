@@ -1262,8 +1262,8 @@ the snapshot has been traced.
 A young collection marks from stacks, globals and remembered pages.
 At the cut it copies the nonempty words of the dirty-page bitmap. Each
 mark worker can claim a word from the root job queue and scan its set
-bits, up to 64 pages per job. With enough jobs the collector wakes its
-full worker budget. `GcProbeCardWork(Workers, Busiest)` reports how
+bits, up to 64 pages per job. With enough jobs the collector wakes the
+workers budgeted for this cycle. `GcProbeCardWork(Workers, Busiest)` reports how
 many workers scanned remembered pages in the last minor and the largest
 number of pages scanned by one worker. The young collection then sweeps
 the spans containing young objects. A full collection is due when the
@@ -1304,6 +1304,23 @@ collections keep their retained-growth and elapsed-time tests, checked
 at either threshold. A full-only executable keeps its ordinary goal.
 The setting can be changed while other routines allocate. Negative
 values are rejected and leave the previous setting in effect.
+
+A successful stream read requesting at most 512 bytes sets a hint.
+The next stop clears it. With the default automatic policy, a refill
+can run a short full trace after one millisecond since startup or
+the last completed full trace. This requires 160 KiB of growth on
+one P or 256 KiB with multiple Ps. Growth of 384 KiB or more keeps
+ordinary pacing. This leaves bursts on their usual path.
+At most eight Ps and 256 routine records can qualify. The previous
+full scan must have covered at most 128 KiB, with up to 8 MiB live.
+The collector checks again under the stop and uses a single marker.
+It can then reuse holes even when old replies survived one cycle.
+The goal reported by `GcReadStats` stays unchanged.
+
+An explicit `GcConfigure`, a positive young budget, stress mode or
+page pressure disables that trigger. The read still owns its buffer.
+The regression in `testdata/gcshortread.paslang` keeps sixteen replies
+through later reads and compares them after a forced collection.
 
 With the default adaptive policy and at least eight Ps, a live set
 below 2 MiB at the 4 MiB minimum goal leaves half the growth allowance
@@ -1370,13 +1387,22 @@ young collection path. `testdata/gcyoungservice.paslang` holds
 a young sweep until the allocating routine releases it and checks
 the generation counts and the contents of both retained arrays.
 
+On up to four Ps the coordinator uses a single marker for a young
+cycle with more than 256 stacks selected for scanning and the default
+worker budget. This keeps the other Ps available for network wakeups.
+The coordinator decides before the first batch of roots, when it can
+still avoid waking helpers for remembered pages. A full trace or a
+cycle on the allocating P can still enlist helpers. The service test
+also checks the worker count and surviving references with 320 waiting
+routines and pointers from 512 old pages.
+
 When all units report pointer stores and more than one P is available,
 even the first full collection can mark beside the program. The
 allocator that requested this cycle still runs it. The barrier and the
 span index are ready before the first collection. A young
 collection detaches the dirty pages and the changed stack list. The
-collector claims the selected parked stacks one at a time. Idle workers
-and the collector share the page jobs. A write that erases or installs
+collector claims the selected parked stacks one at a time. When the budget allows, idle
+workers and the collector share the page jobs. A write that erases or installs
 a pointer shades that value. Channel transfers shade it on the system
 stack before the receiver can run. A `pas` statement gives the new
 routine a link and two words, and `rt_pas` shades them while a mark

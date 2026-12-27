@@ -172,6 +172,13 @@ ranges retain the scheduler checks in `rt_fillbig`. Arm64 uses paired
 stores and `rt_zerobig`. On either target the frame layout and pointer
 maps stay the same when `ZeroLocals` omits a checked `{$noinit}` array.
 
+`ZeroWide` emits this same AVX loop for dirty runs of at least
+256 bytes in `rt_alloc`. Both a refill and a run from cached free
+bits supply an exact range. Only the free slots can be cleared.
+Shorter refills and base amd64 keep `rep stosq`, and arm64 retains
+paired stores. `scripts/check_gc_new.py` checks zeroes across size
+classes and live neighbours around 240, 264 and 504 byte gaps.
+
 On amd64, `EmitMoveCall` emits `vzeroupper` after a constant bulk
 `Move` beyond the inline AVX limit when no promoted vector is live.
 This avoids paying for a transition to scalar SSE. The shared copier

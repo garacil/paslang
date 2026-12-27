@@ -1827,8 +1827,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: hello links the runtime and the collector alone. The limit was 160000 up to 1.3.106, 157054 measured, and the generations, the mark that runs with the program, their barriers and their audits added 52160 P698. It was 220000 up to 1.3.120, 219678 measured, and the word of a remembered page tested where a young collection reads it added 3386 P726. It was 230000 up to 1.3.124, 228726 measured, and the running stacks read in the stop that ends a young mark added 1821 P733; \
 	: P881 adds 3193 bytes for shared spans and GC pacing, from 238362 to 241555. Keep the same headroom and check the discarded units by name; \
 	: P894 adds 643 bytes for background young cycles, from 243159 to 243802. Keep the 34-byte margin and check every linked unit; \
+	: P895 adds 1672 bytes for pacing, clearing reused runs and page placement, from 243802 to 245474. Keep the 34-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 243836 ] || { echo "hello's text is $$sz bytes, expected less than 243836"; exit 1; }; \
+	[ "$$sz" -lt 245508 ] || { echo "hello's text is $$sz bytes, expected less than 245508"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -6880,12 +6881,25 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcheapcheck.paslang; \
 	  env -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
 	  env -u PASLANG_GCSTRESS PASLANG_GCVERIFY=1 PASLANG_GCPOISON=1 PASLANG_MAXPROCS=4 timeout 60 $$runner $$p diagnostics; \
+	  : P895, small read turnover with live replies and an explicit policy control; \
+	  p=$(BUILDDIR)/gcshortread-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcshortread.paslang; \
+	  for procs in 1 4; do \
+	    for mode in '' manual; do \
+	      env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON -u PASLANG_GCAUDIT \
+	        -u PASLANG_GC_BACKGROUND -u PASLANG_GC_ADAPTIVE -u PASLANG_GC_PROBE_FORCE_SWEEP_STOP \
+	        PASLANG_MAXPROCS=$$procs timeout 60 $$runner $$p $$mode; \
+	    done; \
+	  done; \
 	  : P894, the allocator must be free to release an automatic young sweep; \
 	  p=$(BUILDDIR)/gcyoungservice-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcyoungservice.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON -u PASLANG_GCAUDIT \
 	    -u PASLANG_GC_BACKGROUND -u PASLANG_GC_ADAPTIVE -u PASLANG_GC_PROBE_FORCE_SWEEP_STOP \
 	    PASLANG_MAXPROCS=4 timeout 60 $$runner $$p; \
+	  env -u PASLANG_GCWORKERS -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON -u PASLANG_GCAUDIT \
+	    -u PASLANG_GC_BACKGROUND -u PASLANG_GC_ADAPTIVE -u PASLANG_GC_PROBE_FORCE_SWEEP_STOP \
+	    PASLANG_MAXPROCS=4 timeout 60 $$runner $$p service; \
 	  p=$(BUILDDIR)/gcyoungtrigger-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcyoungtrigger.paslang; \
 	  for procs in 1 4; do \

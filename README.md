@@ -375,47 +375,58 @@ for 120 pairs per load. The first series and this repeat are reported separately
 
 #### Unix socket echo
 
-Each of 64 clients exchanges 2,000 messages of 64 bytes with a server
-over a Unix socket pair. The Ryzen 9 5950X ran all 24 orders of the
-four programs per core count on 26 December 2026. Each cell gives
-the median of 24 runs. The second series reversed all 192 launches.
-All 384 processes printed 16,437,760.
+On 27 December 2026 the Ryzen 9 5950X ran 64 client/server pairs.
+Each client sent 2,000 messages of 64 bytes and waited for each reply.
+In the second workload each process also kept a 5 MiB cache live.
+All 768 processes returned the expected sum, 16,437,760 without
+the cache and 16,600,960 with it.
 
-| Series | Physical cores | Measure | Paslang | C (GCC) | Rust | Go |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| First | 1 | Elapsed (ms) | **1,023.21** | 1,530.11 | 1,514.04 | 1,065.39 |
-| First | 4 | Elapsed (ms) | **247.78** | 370.39 | 366.59 | 288.95 |
-| Reverse | 1 | Elapsed (ms) | **1,022.87** | 1,534.28 | 1,513.95 | 1,065.18 |
-| Reverse | 4 | Elapsed (ms) | **244.86** | 370.94 | 366.70 | 288.88 |
-
-Paslang completed the 128,000 exchanges fastest on both CPU sets.
-C and Rust used less peak memory, and all three peers incurred
-fewer minor page faults than Paslang.
-[CPU, memory, paired differences and samples](https://github.com/garacil/paslang/wiki/Socket-pairs).
-
-#### Unix socket echo with a retained cache
-
-With a 5 MiB cache, Paslang completed all 96 rounds faster than
-C, Rust and Go. Each program wrote one byte per 4 KiB page before
-opening the sockets and added those bytes to the reply sum at the
-end. The Ryzen 9 5950X ran all 24 program orders per CPU count on
-26 December 2026, then repeated the sequence in reverse. Each cell
-shows the median of 24 runs. All 384 processes returned 16,600,960.
+Paslang took the least elapsed time and CPU time, used the least
+peak memory and incurred the fewest minor faults in all 192 rounds.
+All four programs had zero major faults. Each cell below gives the
+median of 24 runs, one per launch order. The repeat reversed the entire
+sequence for each workload.
 
 | Series | Cores | Measure | Paslang | C (GCC) | Rust | Go |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| First | 1 | Elapsed (ms) | **1,029.27** | 1,551.27 | 1,532.40 | 1,069.45 |
-| First | 4 | Elapsed (ms) | **248.28** | 373.02 | 369.31 | 287.31 |
-| Reverse | 1 | Elapsed (ms) | **1,038.36** | 1,551.43 | 1,534.79 | 1,069.00 |
-| Reverse | 4 | Elapsed (ms) | **250.49** | 371.96 | 369.97 | 286.85 |
+| First | 1 | Elapsed (ms) | **1,018.77** | 1,547.18 | 1,535.48 | 1,078.45 |
+| First | 1 | Peak RSS (MiB) | **1.65** | 3.14 | 3.49 | 10.44 |
+| First | 1 | Minor faults | **328.50** | 382.00 | 422.00 | 451.00 |
+| First | 4 | Elapsed (ms) | **247.19** | 372.55 | 370.19 | 290.29 |
+| First | 4 | Peak RSS (MiB) | **1.65** | 2.64 | 3.24 | 12.19 |
+| First | 4 | Minor faults | **343.50** | 398.00 | 425.50 | 520.50 |
+| Reverse | 1 | Elapsed (ms) | **1,009.44** | 1,533.69 | 1,517.52 | 1,066.99 |
+| Reverse | 1 | Peak RSS (MiB) | **1.65** | 2.90 | 3.58 | 10.43 |
+| Reverse | 1 | Minor faults | **309.50** | 377.50 | 423.00 | 451.50 |
+| Reverse | 4 | Elapsed (ms) | **247.35** | 371.18 | 368.19 | 290.77 |
+| Reverse | 4 | Peak RSS (MiB) | **1.65** | 2.59 | 3.22 | 12.19 |
+| Reverse | 4 | Minor faults | **343.50** | 398.00 | 425.00 | 548.50 |
 
-Paslang also used the least CPU time. C and Rust used less peak
-memory. Go incurred the fewest minor faults. With four cores the
-Paslang collector handed off young cycles to its background routine.
-A separate debugger run verified that the allocating routine still
-collected synchronously on one core.
-[Reproduce the comparison](https://github.com/garacil/paslang/tree/main/scripts/bench/gc#echo-with-a-retained-cache-p894) ·
-[Measurements and samples](https://github.com/garacil/paslang/wiki/Socket-pairs#retained-cache).
+#### Unix socket echo with a retained cache
+
+| Series | Cores | Measure | Paslang | C (GCC) | Rust | Go |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| First | 1 | Elapsed (ms) | **1,023.18** | 1,554.08 | 1,535.82 | 1,070.98 |
+| First | 1 | Peak RSS (MiB) | **7.17** | 8.24 | 8.65 | 18.46 |
+| First | 1 | Minor faults | **333.00** | 657.00 | 686.00 | 486.50 |
+| First | 4 | Elapsed (ms) | **251.42** | 372.26 | 370.12 | 290.70 |
+| First | 4 | Peak RSS (MiB) | **6.68** | 7.69 | 8.31 | 18.30 |
+| First | 4 | Minor faults | **339.00** | 657.00 | 683.00 | 523.00 |
+| Reverse | 1 | Elapsed (ms) | **1,013.35** | 1,552.87 | 1,533.48 | 1,072.12 |
+| Reverse | 1 | Peak RSS (MiB) | **7.17** | 8.25 | 8.62 | 16.48 |
+| Reverse | 1 | Minor faults | **338.50** | 657.00 | 685.00 | 488.00 |
+| Reverse | 4 | Elapsed (ms) | **253.37** | 373.48 | 369.77 | 289.31 |
+| Reverse | 4 | Peak RSS (MiB) | **6.67** | 7.70 | 8.31 | 18.33 |
+| Reverse | 4 | Minor faults | **338.00** | 656.00 | 684.50 | 524.00 |
+
+On four cores, Paslang took 247–253 ms and Go took 289–291 ms.
+In a separate four-core comparison with the previous release, median
+peak RSS fell from 6.33 to 1.65 MiB without a cache and from 12.46
+to 6.67 MiB with the cache. Minor faults fell from 2,273 to 346.5
+and from 3,567 to 338.5. The paired 95% intervals for the change
+in elapsed time included zero in both cases.
+[Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/gc#unix-socket-echo-on-one-and-four-physical-cores-p892) ·
+[CPU, paired differences and samples](https://github.com/garacil/paslang/wiki/Socket-pairs).
 
 #### Collector pauses
 

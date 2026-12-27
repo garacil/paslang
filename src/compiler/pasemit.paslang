@@ -1509,6 +1509,7 @@ type
     function OrdJcc(E: PExpr; const Target: string; WhenTrue: Boolean): Boolean;
     procedure StorePlainFrom(const S: TSym; const Src: string);
     procedure SetFrame(const Sym: string; Locals: LongInt);
+    procedure ZeroWide(const LastStart: string);
     procedure ZeroFrame(Off, Bytes: LongInt);
     procedure EmitDivCheck(const R: string);
     function DivFix(E: PExpr): Boolean;
@@ -6916,6 +6917,35 @@ begin
   MapEnd(f);
 end;
 
+{ Go runtime/memclr_amd64.s loop_avx2, four words per step.
+  RDI is the first byte. LastStart addresses the last legal 128-byte
+  start, at least 128 bytes ahead. Cover the first 32 bytes and start
+  at the next aligned word (AMD 56665 section 2.6.2). A step that
+  reaches or passes RCX leaves at most the final 128 bytes, even for
+  an eight-byte-aligned slot. Changes RDI, RCX, YMM0, upper vector
+  lanes and flags. No live vector crosses frame setup or rt_alloc. }
+procedure TEmitter.ZeroWide(const LastStart: string);
+var
+  a: string;
+  k: LongInt;
+begin
+  a := Lab;
+  Line('  vpxor %xmm0, %xmm0, %xmm0');
+  Line('  leaq ' + LastStart + ', %rcx');
+  Line('  vmovdqu %ymm0, (%rdi)');
+  Line('  addq $32, %rdi');
+  Line('  andq $-32, %rdi');
+  Line(a + ':');
+  for k := 0 to 3 do
+    Line('  vmovdqa %ymm0, ' + IntToStr(32 * k) + '(%rdi)');
+  Line('  subq $-128, %rdi');
+  Line('  cmpq %rcx, %rdi');
+  Line('  jb ' + a);
+  for k := 0 to 3 do
+    Line('  vmovdqu %ymm0, ' + IntToStr(32 * k) + '(%rcx)');
+  Line('  vzeroupper');
+end;
+
 { Bytes (a multiple of 8) of the frame from Off up start as zero. Up to
   sixteen words are plain stores: rep stosq costs tens of cycles to
   start, the whole of a small routine (P94). }
@@ -6976,27 +7006,7 @@ begin
   end;
   if (Bytes >= 256) and HasFeat(CpuFeatBit('avx', False)) then
   begin
-    { Go runtime/memclr_amd64.s loop_avx2, four words per step.
-      Cover the first 32 bytes and start at the next aligned word
-      (AMD 56665 section 2.6.2). RCX is the last legal 128-byte
-      start. A step that reaches or passes it leaves at most the
-      final 128 bytes, even for an eight-byte-aligned frame slot.
-      Arguments are home and no promoted vector is live on entry. }
-    a := Lab;
-    Line('  vpxor %xmm0, %xmm0, %xmm0');
-    Line('  leaq ' + IntToStr(Bytes - 128) + '(%rdi), %rcx');
-    Line('  vmovdqu %ymm0, (%rdi)');
-    Line('  addq $32, %rdi');
-    Line('  andq $-32, %rdi');
-    Line(a + ':');
-    for k := 0 to 3 do
-      Line('  vmovdqa %ymm0, ' + IntToStr(32 * k) + '(%rdi)');
-    Line('  subq $-128, %rdi');
-    Line('  cmpq %rcx, %rdi');
-    Line('  jb ' + a);
-    for k := 0 to 3 do
-      Line('  vmovdqu %ymm0, ' + IntToStr(32 * k) + '(%rcx)');
-    Line('  vzeroupper');
+    ZeroWide(IntToStr(Bytes - 128) + '(%rdi)');
     Exit;
   end;
   Line('  movq $' + IntToStr(n) + ', %rcx');
@@ -59764,8 +59774,13 @@ end;
 
 { P545. Like Go's runtime/stack.go stackalloc and mheap.allocManual,
   serve a miss from a larger mapping. Only rt_newstack and the private
-  slabs of rt_newg come here. The first 128 KiB of small requests can
-  use individual mappings, so shallow programs need no large page.
+  slabs of rt_newg come here. Keep small stacks on individual mappings
+  for the first three quarters of an arena. A connection burst can
+  exhaust several slabs and still need much less than a huge page.
+  A single request of at least 128 KiB still starts sharing at once.
+  Each P can fill its own 16 KiB slab, as in Go stackcacherefill.
+  When the first slab per P already exceeds 128 KiB, use the short
+  128 KiB allowance to keep refills from faulting hundreds of pages.
 
   Search for the smallest remaining half that fits. Every slot from
   the requested size up to the one found was empty, so splitting it
@@ -59796,10 +59811,16 @@ begin
     LeaS('rt_stackarena', 'x0');
     Line('  bl rt_lock');
     Line('  ldr x9, [x0, #8]');
-    Line('  cmp x9, #32, lsl #12');
+    Line('  cmp x9, #384, lsl #12');
     Line('  b.hs .ss_start');
     Line('  cmp x19, #32, lsl #12');
     Line('  b.hs .ss_start');
+    Line('  cmp x9, #32, lsl #12');
+    Line('  b.lo .ss_private');
+    LdS('rt_nproc', 'x10');
+    Line('  cmp x10, #8');
+    Line('  b.hi .ss_start');
+    Line('.ss_private:');
     Line('  add x9, x9, x19');
     Line('  str x9, [x0, #8]');
     Line('  bl rt_unlock');
@@ -59864,10 +59885,15 @@ begin
     Line('  movq %rdi, %rbx');
     Line('  leaq rt_stackarena(%rip), %rdi');
     Line('  call rt_lock');
-    Line('  cmpq $131072, 8(%rdi)');
+    Line('  cmpq $1572864, 8(%rdi)');
     Line('  jae .ss_start');
     Line('  cmpq $131072, %rbx');
     Line('  jae .ss_start');
+    Line('  cmpq $131072, 8(%rdi)');
+    Line('  jb .ss_private');
+    Line('  cmpq $8, rt_nproc(%rip)');
+    Line('  ja .ss_start');
+    Line('.ss_private:');
     Line('  addq %rbx, 8(%rdi)');
     Line('  call rt_unlock');
     Line('  movq %rbx, %rdi');
@@ -63399,13 +63425,25 @@ begin
   Line('  jnz .al_rcz');
   Line('  jmp rt_alloc');
   Line('.al_rcr:');
-  Line('  movq %rdi, %r8');
-  Line('  movq %rax, %rdi');
-  Line('  shrq $3, %rcx');
-  Line('  xorl %eax, %eax');
-  Line('  rep stosq');
-  Line('  movq %r8, %rdi');
-  Line('  jmp rt_alloc');
+  if HasFeat(CpuFeatBit('avx', False)) then
+  begin
+    { Match the refill save area and share its loop. This run of
+      slots from the bitmap already passed the 256-byte check. }
+    Line('  pushq %rdi');
+    Line('  pushq %rsi');
+    Line('  movq %rax, %rdi');
+    Line('  jmp .al_wide');
+  end
+  else
+  begin
+    Line('  movq %rdi, %r8');
+    Line('  movq %rax, %rdi');
+    Line('  shrq $3, %rcx');
+    Line('  xorl %eax, %eax');
+    Line('  rep stosq');
+    Line('  movq %r8, %rdi');
+    Line('  jmp rt_alloc');
+  end;
   Line('.al_rfslow:');
   Line('  cmpq 0(%r14), %rsp');
   Line('  jb rt_persistentalloc');
@@ -63455,6 +63493,16 @@ begin
   Line('  movq (%r9), %rdi');
   Line('  movq 8(%r9), %rcx');
   Line('  subq %rdi, %rcx');
+  if HasFeat(CpuFeatBit('avx', False)) then
+  begin
+    { Clear only the free run, up to the first live neighbour. }
+    Line('  cmpq $256, %rcx');
+    Line('  jb .al_short');
+    Line('.al_wide:');
+    ZeroWide('-128(%rdi,%rcx)');
+    Line('  jmp .al_rfagain');
+    Line('.al_short:');
+  end;
   Line('  shrq $3, %rcx');
   Line('  xorl %eax, %eax');
   Line('  rep stosq');
