@@ -1,0 +1,106 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcinlinestore;
+uses pasheap;
+
+{ P903. Each round writes just one kind of reference into old boxes.
+  A neighbouring tracked field must not hide a missing card mark.
+  Return from Fill before the young trace so no local keeps it alive. }
+type
+  PNode = ^TNode;
+  TNode = record V: Integer; end;
+  TValues = array of Integer;
+  TData = record Text: string; Values: TValues; end;
+  TBox = class
+    F: PNode;
+    Text: string;
+    Values: TValues;
+    Data: TData;
+  end;
+
+function Pick(A, B: PNode): PNode;
+begin
+  if A = nil then Result := B else Result := A;
+end;
+
+function PickText(A, B: string): string;
+begin
+  if A = '' then Result := B else Result := A;
+end;
+
+function PickArray(A, B: TValues): TValues;
+begin
+  if Length(A) = 0 then Result := B else Result := A;
+end;
+
+{ The inliner can return the record's place. The direct descriptor
+  results above exercise the ordinary string and slice paths. }
+function PickData(var D: TData): TData;
+begin
+  Result := D;
+end;
+
+procedure Fill(B: TBox; K, Kind: Integer);
+var N: PNode; S: string; A: TValues; D: TData;
+begin
+  case Kind of
+    0: begin
+      New(N);
+      N^.V := K;
+      B.F := Pick(N, nil);
+    end;
+    1: begin
+      SetLength(S, 73);
+      S[73] := Char(K and 255);
+      B.Text := PickText(S, '');
+    end;
+    2: begin
+      SetLength(A, 17);
+      A[16] := K;
+      B.Values := PickArray(A, nil);
+    end;
+    3: begin
+      SetLength(D.Text, 81);
+      D.Text[81] := Char(K and 255);
+      SetLength(D.Values, 11);
+      D.Values[10] := K;
+      B.Data := PickData(D);
+    end;
+  end;
+end;
+
+var
+  Boxes: array[0..199] of TBox;
+  I, K, Kind, Bytes, Dirty, Spans, Alive: Integer;
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  GcProbeMode(False);
+  for I := 0 to High(Boxes) do Boxes[I] := TBox.Create;
+  if GcCollect <> 1 then Halt(2);
+  GcProbeMode(True);
+  GcProbeAuditMinors;
+  for K := 1 to 20 do
+  begin
+    for Kind := 0 to 3 do
+    begin
+      for I := 0 to High(Boxes) do Fill(Boxes[I], K * 1000 + I, Kind);
+      if GcCollect <> 1 then Halt(3);
+      GcProbeWork(Bytes, Dirty, Spans, Alive);
+      if Dirty = 0 then Halt(4);
+    end;
+    for I := 0 to High(Boxes) do
+    begin
+      if Boxes[I].F^.V <> K * 1000 + I then Halt(5);
+      if Length(Boxes[I].Text) <> 73 then Halt(6);
+      if Ord(Boxes[I].Text[73]) <> ((K * 1000 + I) and 255) then Halt(7);
+      if Length(Boxes[I].Values) <> 17 then Halt(8);
+      if Boxes[I].Values[16] <> K * 1000 + I then Halt(9);
+      if Length(Boxes[I].Data.Text) <> 81 then Halt(11);
+      if Ord(Boxes[I].Data.Text[81]) <> ((K * 1000 + I) and 255) then Halt(12);
+      if Length(Boxes[I].Data.Values) <> 11 then Halt(13);
+      if Boxes[I].Data.Values[10] <> K * 1000 + I then Halt(14);
+    end;
+  end;
+  if HeapCheck <> 0 then Halt(10);
+  WriteLn('inline stores ok');
+end.

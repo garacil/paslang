@@ -7002,6 +7002,18 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	    model=max; if [ "$$cpu" = base ]; then model=cortex-a53; fi; \
 	    runner="$(QEMU_A64) -cpu $$model"; units=$(A64DIR); arm=--arm; \
 	  fi; \
+	  : P903, keep the destination barrier on both inlined paths and prove that both calls went away; \
+	  p=$(BUILDDIR)/gcinlinestore-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcinlinestore.paslang; \
+	  if grep -Eq '^  (bl|call) p_f[.]0_(4_pick|8_pickdata)$$' $$p.s; then echo "expected inline stores in $$p.s"; exit 1; fi; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p-0 testdata/gcinlinestore.paslang; \
+	  for exe in $$p $$p-0; do \
+	    for procs in 1 4; do \
+	      env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=$$procs timeout 60 $$runner $$exe > $$exe.got; \
+	      grep -Fxq 'inline stores ok' $$exe.got; \
+	    done; \
+	  done; \
+	  echo "ok inline stores $$profile"; \
 	  p=$(BUILDDIR)/gcstackmove-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackmove.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \

@@ -1140,6 +1140,15 @@ of the value.
   `FillChar` on a destination containing pointers, uses a block
   routine that examines the words it copies or clears.
 
+The parser records the required barrier and the destination address
+type on an assignment. When a function is inlined, `TOpt.InlineAt`
+keeps that assignment and replaces its right side with the returned
+place or the hidden result. Rebuilding the statement without `Track`
+and `TrackTyp` could leave an old object pointing to a reclaimed young
+object. `testdata/gcinlinestore.paslang` promotes the boxes first, then
+checks each kind of field in a separate young collection against a
+full trace.
+
 For a two-word callback or interface, `StoreTo` saves both words before
 evaluating the destination once. Where the address may call a routine,
 a typed slot keeps the pointer visible to the collector and to a stack
@@ -1241,7 +1250,11 @@ The channel can retain the value after the sending routine returns.
 Each unit carries one byte in the current write-barrier section. The
 linker counts those bytes across all linked units. `PasGcStart` enables
 generations when every unit uses the current barriers. A program
-linked with an older unit uses full collections. Stress, poison and
+linked with an older unit uses full collections. The current marker
+is `pasgcunits4`. Units marked `pasgcunits3` may omit barriers after
+inlining. Recompile all units and relink applications after upgrading.
+Replacing the compiler alone cannot correct existing executables.
+Stress, poison and
 verify use the same barriers and concurrent marking. With verify or
 poison enabled, sweeping finishes before the program runs again. Stress
 can promote a span with only a few occupied slots on each refill. It

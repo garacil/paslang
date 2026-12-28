@@ -60,12 +60,16 @@ end.
             subprocess.run([*driver, "-c", "-o", root / "captureunit", unit], cwd=root, check=True)
             assembly = (root / "captureunit.s").read_text()
             marker = re.search(r'^\.section (pasgcunits\w+),"a"$', assembly, re.M)
-            if marker is None:
-                raise RuntimeError(f"{arch} unit lacks a versioned barrier marker")
-            for name, expected in (("current", b"1\n"), ("mixed", b"0\n")):
-                if name == "mixed":
+            if marker is None or marker[1] == "pasgcunits3":
+                raise RuntimeError(f"{arch} unit lacks the marker for complete inline stores")
+            # pasgcunits3 can contain inlined assignments with no write barrier.
+            original = (root / "captureunit.o").read_bytes()
+            for name in (marker[1], "pasgcunits3", "pasgcunits"):
+                expected = b"1\n" if name == marker[1] else b"0\n"
+                if name != marker[1]:
+                    (root / "captureunit.o").write_bytes(original)
                     subprocess.run([objcopy, "--rename-section",
-                                    f"{marker[1]}=pasgcunits", "captureunit.o"],
+                                    f"{marker[1]}={name}", "captureunit.o"],
                                    cwd=root, check=True)
                 program = root / name
                 subprocess.run([*driver, "-Fu", root, "-o", program, source],

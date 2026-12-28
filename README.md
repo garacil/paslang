@@ -533,6 +533,24 @@ This series is separate from the 96 comparisons above.
 
 [Workloads and budget](scripts/bench/gc/README.md#cycle-pauses) · [Timings, memory and raw samples](https://github.com/garacil/paslang/wiki/Collector-pauses)
 
+#### Inlined reference selection
+
+On 28 December 2026 each process selected winners from 4,194,304
+records using four Ryzen 9 5950X cores. All 384 checksums matched.
+Medians below cover 48 balanced rounds per series, including startup.
+
+| Slot storage in Paslang | Paslang (ms) | C (ms) | Rust (ms) | Go (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed local array | **15.76** | 18.26 | 23.26 | 34.38 |
+| Dynamic array | 26.07 | **18.25** | 23.29 | 34.39 |
+
+C, Rust and Go used local stack slots in both series. The dynamic
+Paslang array requires a heap write barrier. Its cost and the remaining
+memory gap are tracked in P904. The fixed version used 9.50 MiB peak
+RSS against 1.65 for C, 2.19 for Rust and 7.97 for Go.
+
+[Reproduce both runs](scripts/bench/gc/inline) · [Samples and GC checks](https://github.com/garacil/paslang/wiki/Inline-stores)
+
 #### Concurrent allocation bursts
 
 On 26 December 2026 each process allocated and read 4,194,304 records
@@ -1049,6 +1067,13 @@ version and distribution details. The maintainer follows up with the
 rights holders.
 
 ## Building
+
+**Upgrade notice for P903.** Rebuild all units and relink applications
+after upgrading. An earlier compiler could omit a write barrier when
+inlining a function that returned a pointer. A young collection could
+then reclaim a live object. The corrected compiler detects older object
+files and selects full collections for mixed builds.
+[Details and verification](https://github.com/garacil/paslang/wiki/Inline-stores)
 
 Obtain the current development sources with Git and record the revision
 when reporting a problem.

@@ -1,0 +1,43 @@
+# Inlined reference selection
+
+Each program runs 128 waves of four tasks. Each task allocates eight
+candidates for each of 1,024 slots and retains the one with the largest
+tag, preferring the later candidate on ties. It reads all four fields
+of each winner in reverse slot order. All 4,194,304 candidates contribute
+to the selection. The Python driver computes the expected result
+independently and checks the exact output of every process.
+
+Build in a fresh directory, then run on four idle physical cores.
+The comparison used CPUs 11–14 on a Ryzen 9 5950X.
+
+```sh
+cd scripts/bench/gc/inline
+out=$(mktemp -d)
+gcc -std=c17 -Wall -Wextra -Werror -O2 -o "$out/launch" ../../stackgrow/launch.c
+gcc -std=c17 -Wall -Wextra -Werror -O3 -march=native -pthread -o "$out/c-native" select.c
+rustc -O -C target-cpu=native --edition 2021 -o "$out/rust-native" select.rs
+GOAMD64=v3 go build -trimpath -o "$out/go-native" select.go
+paslangc -cpu native -tune native -o "$out/paslang-native" "$PWD/select.paslang"
+taskset -c 11-14 python3 -IB run.py "$out"
+```
+
+The timing includes process startup and joining every worker. Each
+program occupies every position equally over all 24 orders and their
+reverse. CPU includes the launcher. Peak RSS and page faults come from
+the child's `wait4` record. The raw samples are in `$out/samples.csv`.
+
+The first experiment used a dynamic array for the Paslang slots. To
+repeat it, use a second output directory and replace the Paslang build
+line with the following commands. Keep the three other programs unchanged.
+
+```sh
+sed -e 's/Slots: array\[0\.\.Batch - 1\] of PItem/Slots: array of PItem/' \
+    -e '/^  for B :=/i\  SetLength(Slots, Batch);' select.paslang > "$out/dynamic.paslang"
+paslangc -cpu native -tune native -o "$out/paslang-native" "$out/dynamic.paslang"
+```
+
+In both builds `Pick` is inlined. The dynamic array needs a write
+barrier. For the fixed local array the emitter proves the destination
+belongs to the current frame. The collector reads those stack slots
+directly. The separate `check-gc-stores` test assigns results into old
+heap objects and compares young collections with a full trace.
