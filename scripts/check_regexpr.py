@@ -22,6 +22,12 @@ for cpu in ('base', 'native' if arch == 'amd64' else 'max'):
         subprocess.run([compiler, '-Fu', build, '-target', arch, '-cpu', cpu,
                         '-checkptr', '-o', binary, data/(case+'.paslang')], check=True)
         oracle = case == 'regexprmodel'
+        if not oracle:
+            env = dict(os.environ, PASLANG_MAXPROCS='1', PASLANG_GC='off', PASLANG_GCSTRESS='0')
+            cold = subprocess.run([*prefix, binary, 'cold'], stdout=subprocess.PIPE,
+                                  timeout=60, check=True, env=env)
+            if cold.stdout != b'cold compile ok\n':
+                raise SystemExit(f'{binary} failed cold compile check')
         want = expected if oracle else (data/(case+'.out')).read_bytes()
         result = subprocess.run([*prefix, binary], input=requests if oracle else b'',
                                 stdout=subprocess.PIPE, timeout=240, check=True,

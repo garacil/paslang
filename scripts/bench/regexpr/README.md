@@ -53,6 +53,26 @@ the program's peak RSS in KiB and minor and major page faults. Each
 program prints its answers before its timed section.
 The CSV retains the SHA-256 of that stream, excluding its final newline.
 
+## Page faults per launch
+
+For P901 the primary measure is the median of `minor` per case. Require
+zero `major` in every sample. These are the child's Linux `wait4` counts
+for the whole process. They include initialization, input, compilation
+and the untimed checks. A minor fault can occur on a page already in
+memory, for example when making a private writable copy.
+
+Run the commands above in a new output directory for each SDK. Keep
+the language order, inputs and number of passes unchanged. Compare
+languages within the same block and check the per-line time, process
+time, CPU time and peak RSS separately. The
+[results and samples](https://github.com/garacil/paslang/wiki/RegExpr)
+include the earlier block and the paired 95% intervals for the new one.
+
+Separately, `scripts/check_regexpr.py` runs the cold compile test in
+a fresh process with one P and automatic collection disabled. The
+40 KiB bound is for heap spans opened by that compilation. The timed
+comparison uses the default collection policy.
+
 ## Separate growth check
 
 ```sh

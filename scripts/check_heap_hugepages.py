@@ -540,10 +540,26 @@ def check_stack_layout(assembly, unit, arm):
         raise RuntimeError(f'unexpected collector root hint shifts {shifts}')
 
 
+def check_heap_start(image):
+    # Inspect the linked storage, independently of THP availability,
+    # demand paging under QEMU and noise in kernel accounting.
+    names = ('gcheapstate', 'mworkers', 'maplo', 'genautointerval',
+             'mhugepagemask', 'probevalueroots', 'probeknowstatic',
+             'probestackindex', 'trackroots', 'adaptivemajors',
+             'startedat', 'backgroundpolicy', 'activecaches', 'snapshotactive',
+             'coordinatorenabled', 'gcprobereads', 'trackglobals',
+             'probestaticwrites', 'spanindex')
+    fields = linked_addresses(image, ['v_pasheap.' + n for n in names])
+    pages = {a // 4096 for a in fields.values()}
+    if len(pages) != 1:
+        raise RuntimeError(f'{image}: collector startup fields occupy {len(pages)} pages')
+
+
 def check_stack_spans(compiler, units, launch, work, target, cpu):
     image = work / f'{target}-stackspan-{cpu}'
     subprocess.run([compiler, '-target', target, '-cpu', cpu, '-Fu', units,
                     '-o', image, 'testdata/stackspan.paslang'], check=True, timeout=90)
+    check_heap_start(image)
     check_stack_layout(image.with_suffix('.s').read_text(), (units / 'pasheap.s').read_text(),
                        target == 'arm64')
     # A larger stack arena must not put the generation read on syscall

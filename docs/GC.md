@@ -389,6 +389,21 @@ conservatively, word by word, and does not move what it finds that way.
    *conservative*, every word checked (`GetMem`, whose type nobody
    knows). Typed blocks up to 512 bytes keep their bits in the span,
    bigger ones a type word, as Go.
+
+   On startup the collector touches a small set of fields, including
+   its stack map bounds, generation settings and the first span index
+   entry. These sit together before the large work arrays. The test
+   in [check_heap_hugepages.py](../scripts/check_heap_hugepages.py)
+   checks their linked addresses in both processor profiles on each
+   architecture.
+
+   Before publishing a new span with an inline pointer bitmap,
+   `NewSpan` writes zero to the first bitmap word. Otherwise the
+   first masked update in `rt_alloc` can fault twice on Linux, first
+   to read the shared zero page and again to obtain a writable page.
+   Each allocation still replaces exactly the bits for its own slot.
+   The initial store runs only on span creation. It never clears bits
+   when a cache takes a run from a span with live objects.
 4. **Roots.** Globals: the compiler writes, for the program and each
    unit, a table of (address, size, pointer bitmap) of its variables in
    a section `pasgcroots`, which the linker gathers
