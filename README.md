@@ -434,38 +434,45 @@ in elapsed time included zero in both cases.
 
 #### Mailbox with one writer
 
-On 27 December 2026 the Ryzen 9 5950X ran a mailbox with one writer.
+On 28 December 2026 a Ryzen 9 5950X ran a mailbox with one writer.
 64 socket pairs served 4,800 logical sessions. Each process checked
-268,288 replies and a journal of 2,048 deposits. It ran at saturation
-with 80 signals and 50 reads per deposit.
+268,288 replies and a journal of 2,048 deposits at saturation.
 
-Paslang had the lowest median elapsed time, CPU time, peak RSS and
-minor fault count in both configurations. Major faults tied at zero.
-CPUs 7–9 span two L3 caches (192 rounds). CPUs 11–13 share one
-(48 rounds). The median p99 and p99.9 describe a typical process.
-Pooled percentiles include every deposit, even in slow runs.
+Paslang used the least CPU per reply and had the lowest median elapsed
+time, peak RSS and minor fault count on both layouts. There were no
+major faults. CPUs 7–9 span two L3 caches (192 rounds). CPUs 11–13
+share one (48 rounds). Median percentiles describe a typical
+process. Pooled percentiles include every deposit, even in slow runs.
 
 | CPU IDs | Measure | Paslang | C (GCC) | Rust | Go |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 7–9 | Elapsed (ms) | **774.15** | 1,113.15 | 1,102.90 | 982.62 |
-| 7–9 | CPU (ms) | **2,268.14** | 3,314.41 | 3,281.26 | 2,530.15 |
-| 7–9 | Peak RSS (MiB) | **6.87** | 7.65 | 8.38 | 18.48 |
-| 7–9 | Minor faults | **336.00** | 1,641.00 | 1,711.00 | 554.00 |
-| 7–9 | Median deposit p99 (ms) | **0.393** | 4.035 | 3.975 | 0.588 |
-| 7–9 | Median deposit p99.9 (ms) | **0.492** | 6.230 | 6.260 | 3.093 |
-| 7–9 | Pooled deposit p99.9 (ms) | **5.059** | 7.897 | 7.516 | 6.037 |
-| 11–13 | Elapsed (ms) | **672.82** | 1,083.88 | 1,073.20 | 820.24 |
-| 11–13 | CPU (ms) | **1,989.59** | 3,232.81 | 3,196.91 | 2,277.24 |
-| 11–13 | Peak RSS (MiB) | **6.87** | 7.65 | 8.43 | 18.53 |
-| 11–13 | Minor faults | **334.00** | 1,640.00 | 1,713.00 | 555.00 |
-| 11–13 | Median deposit p99 (ms) | **0.379** | 3.984 | 4.142 | 0.447 |
-| 11–13 | Median deposit p99.9 (ms) | **0.443** | 5.929 | 6.348 | 1.524 |
-| 11–13 | Pooled deposit p99.9 (ms) | **0.485** | 6.709 | 6.774 | 2.269 |
+| 7–9 | CPU per reply (µs) | **8.468** | 12.362 | 12.235 | 9.524 |
+| 7–9 | Elapsed (ms) | **774.77** | 1,113.68 | 1,103.40 | 984.41 |
+| 7–9 | Peak RSS (MiB) | **6.87** | 7.65 | 8.43 | 18.38 |
+| 7–9 | Minor faults | **340.00** | 1,640.00 | 1,712.00 | 559.00 |
+| 7–9 | Median deposit p99 (ms) | **0.392** | 4.058 | 3.959 | 0.592 |
+| 7–9 | Median deposit p99.9 (ms) | **0.493** | 6.167 | 6.150 | 3.070 |
+| 7–9 | Pooled deposit p99 (ms) | **0.424** | 4.146 | 4.072 | 1.187 |
+| 7–9 | Pooled deposit p99.9 (ms) | **5.698** | 7.556 | 7.590 | 6.048 |
+| 11–13 | CPU per reply (µs) | **7.473** | 12.071 | 11.920 | 8.498 |
+| 11–13 | Elapsed (ms) | **677.63** | 1,086.11 | 1,073.49 | 825.44 |
+| 11–13 | Peak RSS (MiB) | **6.84** | 7.65 | 8.49 | 18.47 |
+| 11–13 | Minor faults | **337.50** | 1,640.00 | 1,712.50 | 554.00 |
+| 11–13 | Median deposit p99 (ms) | **0.380** | 4.092 | 4.062 | 0.455 |
+| 11–13 | Median deposit p99.9 (ms) | **0.426** | 6.378 | 6.113 | 2.080 |
+| 11–13 | Pooled deposit p99 (ms) | **0.388** | 4.157 | 4.059 | 0.458 |
+| 11–13 | Pooled deposit p99.9 (ms) | **0.482** | 6.886 | 6.796 | 2.785 |
 
-A separate comparison of two Paslang builds used 7,200 pairs on
-CPUs 7–9. The number of runs over 1.5 seconds fell from 130 to 99.
-Median time fell from 793.41 to 772.94 ms. The trade-off was an
-increase from 262 to 336 minor faults per run.
+A separate fixed-rate test of the same Paslang service with two SDKs
+kept 4,800 connections open. At 8 deposits per second, mean CPU per
+reply fell from 212.45 µs in P896 to 208.40 µs in P899.
+At 128 it fell from 243.02 to 241.05 µs. Both tests included
+640 signals and 400 reads per second, JSON and a persistent journal.
+C, Rust and Go ran the public saturation test above.
+
+Compared separately with P901, P899 used 2.3% less CPU per reply at
+8 deposits/s. The CPU change at 128/s was inconclusive. Minor page
+faults per window increased at both rates. P900 tracks that cost.
 
 [Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/mailbox) ·
 [Resource use, outliers and samples](https://github.com/garacil/paslang/wiki/Mailbox).

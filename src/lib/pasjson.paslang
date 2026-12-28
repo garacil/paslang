@@ -29,12 +29,12 @@
   for null; nothing writes a document once parsed, so any number of
   routines read one at once. A parse checks the text is UTF-8 (passtr's
   kernel), runs the structural scan below over it to count what the
-  document needs, reserves it once at that size and fills it as the
-  scan runs again, a window of 64 KiB at a time, under a state machine
-  with an explicit stack of the open containers (no recursion, so the
-  10000 levels Go takes need no stack): Go's encoding/json/v2 strictness
-  (jsontext/state.go, decode.go, jsonwire/decode.go) and its errors,
-  their offsets, pointers and reasons as Go's SyntacticError gives them.
+  document needs and reserves it once at that size. The parser reuses
+  the resulting index for texts up to 64 KiB and scans larger texts
+  again one window at a time. It keeps open containers on an explicit
+  stack, so 10000 levels need no recursion. It follows the strictness
+  of Go's encoding/json/v2 (jsontext/state.go, decode.go, jsonwire/decode.go)
+  and its SyntacticError offsets, pointers and reasons.
   The writer is Go's jsonwire (AppendQuote, AppendFloat, CompareUTF16)
   in two passes, the size and then the bytes. Plain, a parser that reads
   a byte at a time, is the one the tests hold the other to, block for
@@ -4306,7 +4306,7 @@ begin
     { Reserve a short stack for small documents. Each push still
       checks the depth and refreshes fb after growth. }
     if n < 128 then SetLength(P.St, 2)
-    else SetLength(P.St, 16);
+    else SetLength(P.St, 4);
   end;
   fb := @P.St[0];
   fsz := SizeOf(TJFrame);
@@ -4800,8 +4800,6 @@ begin
   Result := x xor (x shr 32);
 end;
 
-{ The whole parse: stage 1 counts, the document reserved once, stage 1
-  again a window at a time under stage 2. }
 { ---- the writer ---- }
 
 type
@@ -6233,8 +6231,8 @@ end;
 { The document of the text S, nil and E on an error: the UTF-8 check
   (the first byte that is not I-JSON's, which an error after it gives
   way to), stage 1 over the whole text to count what the document
-  needs, the document reserved once at that size, then stage 1 again a
-  window at a time under stage 2; Plain reads a byte at a time instead.
+  needs, the document reserved once at that size. Only a text larger
+  than one window needs a second scan. Plain reads a byte at a time.
   A text past MaxBytes, or past 4 GiB - 1 (the index holds 32-bit
   places, as simdjson's), is refused before it is read. }
 { The places stage 1 writes for a window of a text of N bytes: the
@@ -6245,6 +6243,43 @@ begin
   if N > JsonWin then
     N := JsonWin;
   Result := ((N + 63) and not 63) + 8;
+end;
+
+{ A single window keeps the positions from the counting pass. As in Go
+  encoding/json/jsontext/decode.go, start with a short buffer and grow
+  when needed. A long string can occupy a whole window with just two
+  positions. Give dense documents the full bound on the first growth.
+  Only the final block may include padding. Leave eight spare positions
+  for the last vector store even when continuing after a previous block. }
+function IndexDocument(T: PByte; N: Int64; var Scan: TPasJsonScan; var Idx: TJsonPlaces): Int64;
+var
+  at, room, want: Int64;
+begin
+  { Three blocks plus one position per eight bytes. The fixed part
+    keeps small records in one call and the proportional part bounds
+    the number of calls on longer strings. }
+  want := 192 + (N shr 3);
+  if want > N then want := N;
+  want := IdxRoom(want);
+  if Length(Idx) < want then SetLength(Idx, want);
+  Result := 0;
+  at := 0;
+  while at < N do
+  begin
+    room := (Length(Idx) - Result - 8) and not 63;
+    if room = 0 then
+    begin
+      SetLength(Idx, IdxRoom(N));
+      room := N - at;
+    end;
+    if room >= N - at then
+    begin
+      Result := Result + PasJsonIndex(@T[at], N - at, Scan, @Idx[Result], at);
+      Exit;
+    end;
+    Result := Result + PasJsonIndexBlocks(@T[at], room shr 6, Scan, @Idx[Result], at);
+    at := at + room;
+  end;
 end;
 
 { The text T[0..N-1] parsed where it lies, with the places of Idx, which
@@ -6281,29 +6316,28 @@ begin
     p.Bad := -1
   else
     p.Bad := PasUtf8Valid(p.T, p.N, True);
-  if Length(Idx) < IdxRoom(N) then
-    SetLength(Idx, IdxRoom(N));
-  p.Idx := Idx;
   PasJsonScanStart(scan);
-  at := 0;
-  while at < p.N do
+  if not Plain and (N <= JsonWin) then
   begin
-    take := p.N - at;
-    if Plain then
+    p.NIdx := IndexDocument(T, N, scan, Idx);
+    p.Done0 := N;
+  end
+  else
+  begin
+    if Length(Idx) < IdxRoom(N) then
+      SetLength(Idx, IdxRoom(N));
+    at := 0;
+    while at < N do
     begin
-      if take > JsonWin then
-        take := JsonWin;
-      PasJsonIndexPlain(@p.T[at], take, scan, @p.Idx[0], at);
-    end
-    else if take > JsonWin then
-    begin
-      take := JsonWin;
-      PasJsonIndexBlocks(@p.T[at], take shr 6, scan, @p.Idx[0], at);
-    end
-    else
-      PasJsonIndex(@p.T[at], take, scan, @p.Idx[0], at);
-    at := at + take;
+      take := N - at;
+      if take > JsonWin then take := JsonWin;
+      if Plain then PasJsonIndexPlain(@T[at], take, scan, @Idx[0], at)
+      else if at + take < N then PasJsonIndexBlocks(@T[at], take shr 6, scan, @Idx[0], at)
+      else PasJsonIndex(@T[at], take, scan, @Idx[0], at);
+      at := at + take;
+    end;
   end;
+  p.Idx := Idx;
   size := JsonHead + scan.Nodes * 16 + scan.Bytes + 9 * scan.Scalars + 8;
   SetLength(p.Doc, size);
   p.D := @p.Doc[0];
@@ -10876,16 +10910,21 @@ end;
 { A string's node and its characters, 01h before them: a name or a
   value. The characters are UTF-8 without noncharacters (I-JSON,
   RFC 7493 2.1), as a parse takes them. }
+function StringWord(P: PByte; N: Int64): Int64;
+begin
+  if PasUtf8Valid(P, N, True) >= 0 then
+    BFail('a string that is not UTF-8 without noncharacters');
+  Result := JtStr or (N shl 8);
+  if PasJsonEscIndex(P, N, False) < 0 then
+    Result := Result or JfNoEsc;
+end;
+
 procedure BStrNode(var B: TJsonBuild; P: PByte; N: Int64);
 var
   w: Int64;
 begin
-  if PasUtf8Valid(P, N, True) >= 0 then
-    BFail('a string that is not UTF-8 without noncharacters');
+  w := StringWord(P, N);
   BRoom(B, 1, N + 1);
-  w := JtStr or (N shl 8);
-  if PasJsonEscIndex(P, N, False) < 0 then
-    w := w or JfNoEsc;
   B.Ar[B.NA] := 1;
   if N > 0 then
     Move(P^, B.Ar[B.NA + 1], N);
@@ -11196,51 +11235,55 @@ type
   ~; False when P is no pointer. '' has none. }
 function PtrTokens(const P: string; out T: TJStrs): Boolean;
 var
-  i, n, k: Int64;
+  i, n, k, first, len, src, dst: Int64;
   tok: string;
 begin
   T := nil;
   Result := True;
   n := Length(P);
-  if n = 0 then
-    Exit;
-  if P[1] <> '/' then
-  begin
-    Result := False;
-    Exit;
-  end;
+  if n = 0 then Exit;
+  if P[1] <> '/' then Exit(False);
+  { Split once per token as in Go encoding/json/jsontext/state.go
+    Pointer.Tokens. Decode escapes into a single exact-sized string. }
+  k := 1;
+  for i := 2 to n do
+    if P[i] = '/' then k := k + 1;
+  SetLength(T, k);
   i := 2;
-  tok := '';
-  while True do
+  for k := 0 to High(T) do
   begin
-    if (i > n) or (P[i] = '/') then
+    first := i;
+    len := 0;
+    while (i <= n) and (P[i] <> '/') do
     begin
-      k := Length(T);
-      SetLength(T, k + 1);
-      T[k] := tok;
-      tok := '';
-      if i > n then
-        Break;
-      i := i + 1;
-    end
-    else if P[i] = '~' then
-    begin
-      if (i < n) and (P[i + 1] = '0') then
-        tok := tok + '~'
-      else if (i < n) and (P[i + 1] = '1') then
-        tok := tok + '/'
-      else
+      if P[i] = '~' then
       begin
-        Result := False;
-        Exit;
+        i := i + 1;
+        if (i > n) or ((P[i] <> '0') and (P[i] <> '1')) then Exit(False);
       end;
-      i := i + 2;
-    end
-    else
-    begin
-      tok := tok + P[i];
+      len := len + 1;
       i := i + 1;
     end;
+    if len = i - first then
+      T[k] := Copy(P, first, len)
+    else
+    begin
+      tok := '';
+      SetLength(tok, len);
+      src := first;
+      for dst := 1 to len do
+      begin
+        if P[src] <> '~' then tok[dst] := P[src]
+        else
+        begin
+          src := src + 1;
+          if P[src] = '0' then tok[dst] := '~' else tok[dst] := '/';
+        end;
+        src := src + 1;
+      end;
+      T[k] := tok;
+    end;
+    i := i + 1;
   end;
 end;
 
@@ -11321,31 +11364,68 @@ begin
   Result := cur;
 end;
 
-{ The document of J's value with its nodes At to At+Del-1 taken out and
-  Ins's nodes put there, one copy of each run (CopyRun, BCopyOut): the
-  containers at Chain (places from J) spans of Ins's nodes less Del
-  longer, the last of them Count more members or elements, and no
-  longer flat (JfFlat) when Cont says a container goes in. }
-function Splice(J: PJNode; At, Del: Int64; var Ins: TJsonBuild; const Chain: TJPlaces;
-  Count: Int64; Cont: Boolean): json;
+{ Replace Del nodes of J at At. The value is already a run of nodes.
+  Size it alongside the two surviving runs and copy each straight into
+  the new document, even when V is inside J. Count is the change in
+  the parent's length. A removal inserts nothing, a nil value inserts
+  JSON null. Only a new object member needs a name, possibly empty. }
+function Splice(J: PJNode; At, Del: Int64; V: PJNode; const Chain: TJPlaces;
+  Count: Int64; const Name: string): json;
 var
-  span, arena, i, a, total, delta: Int64;
+  span, arena, i, a, total, delta, added, w, dest: Int64;
   d: PByte;
   nd: PJNode;
+  named: Boolean;
 begin
   span := NodeSpan(J);
-  delta := Ins.NN - Del;
+  named := (Count = 1) and ((NodeAdd(J, Chain[High(Chain)])^.W0 and 7) = JtObj);
+  arena := 0;
+  added := 0;
+  if Count >= 0 then
+  begin
+    if V = nil then added := 1
+    else
+    begin
+      added := NodeSpan(V);
+      for i := 0 to added - 1 do
+        arena := arena + ArenaOf(NodeAdd(V, i));
+    end;
+  end;
+  if named then
+  begin
+    w := StringWord(PByte(Pointer(Name)), Length(Name));
+    arena := arena + 1 + Length(Name);
+  end;
+  delta := Ord(named) + added - Del;
   total := span + delta;
-  arena := Ins.NA;
   for i := 0 to At - 1 do
     arena := arena + ArenaOf(NodeAdd(J, i));
   for i := At + Del to span - 1 do
     arena := arena + ArenaOf(NodeAdd(J, i));
   d := NewDoc(total, arena);
-  a := JsonHead + total * 16;
-  a := CopyRun(d, 0, J, At, a);
-  a := BCopyOut(Ins, d, At, 0, Ins.NN, a);
-  a := CopyRun(d, At + Ins.NN, NodeAdd(J, At + Del), span - At - Del, a);
+  a := CopyRun(d, 0, J, At, JsonHead + total * 16);
+  dest := At;
+  if named then
+  begin
+    nd := PJNode(@d[JsonHead + dest * 16]);
+    nd^.W0 := w;
+    nd^.W1 := (a + 1) - (JsonHead + dest * 16);
+    d[a] := 1;
+    if Length(Name) > 0 then Move(Name[1], d[a + 1], Length(Name));
+    a := a + 1 + Length(Name);
+    dest := dest + 1;
+  end;
+  if added > 0 then
+  begin
+    if V = nil then
+    begin
+      nd := PJNode(@d[JsonHead + dest * 16]);
+      nd^.W0 := JtNull;
+      nd^.W1 := 0;
+    end
+    else a := CopyRun(d, dest, V, added, a);
+  end;
+  a := CopyRun(d, dest + added, NodeAdd(J, At + Del), span - At - Del, a);
   for i := 0 to High(Chain) do
   begin
     nd := PJNode(@d[JsonHead + Chain[i] * 16]);
@@ -11353,7 +11433,7 @@ begin
     if i = High(Chain) then
     begin
       nd^.W0 := nd^.W0 + (Count shl 8);
-      if Cont then
+      if (V <> nil) and ((V^.W0 and 7) >= JtArr) then
         nd^.W0 := nd^.W0 and not Int64(JfFlat);
     end;
   end;
@@ -11380,8 +11460,6 @@ var
   par, tgt: PJNode;
   last: string;
   idx, n, at, del, cnt: Int64;
-  ins: TJsonBuild;
-  cont: Boolean;
 begin
   if not PtrTokens(P, t) then
     PtrFail(J, P, 1);
@@ -11398,9 +11476,6 @@ begin
   if par = nil then
     PtrFail(J, P, 2);
   last := t[High(t)];
-  ins := Default(TJsonBuild);
-  BReset(ins);
-  cont := (V <> nil) and ((V^.W0 and 7) >= JtArr);
   n := par^.W0 shr 8;
   if (par^.W0 and 7) = JtObj then
   begin
@@ -11409,20 +11484,17 @@ begin
     begin
       if tgt = nil then
         PtrFail(J, P, 2);
-      Result := Splice(J, PlaceOf(J, tgt) - 1, 1 + NodeSpan(tgt), ins, chain, -1, False);
+      Result := Splice(J, PlaceOf(J, tgt) - 1, 1 + NodeSpan(tgt), nil, chain, -1, last);
       Exit;
     end;
     if tgt <> nil then
     begin
-      BJson(ins, V);
-      Result := Splice(J, PlaceOf(J, tgt), NodeSpan(tgt), ins, chain, 0, cont);
+      Result := Splice(J, PlaceOf(J, tgt), NodeSpan(tgt), V, chain, 0, last);
       Exit;
     end;
     if Mode = EdReplace then
       PtrFail(J, P, 2);
-    BStrNode(ins, PByte(Pointer(last)), Length(last));
-    BJson(ins, V);
-    Result := Splice(J, PlaceOf(J, par) + NodeSpan(par), 0, ins, chain, 1, cont);
+    Result := Splice(J, PlaceOf(J, par) + NodeSpan(par), 0, V, chain, 1, last);
     Exit;
   end;
   idx := PtrIndex(last);
@@ -11432,18 +11504,16 @@ begin
     PtrFail(J, P, 2);
   if idx = n then
   begin
-    BJson(ins, V);
-    Result := Splice(J, PlaceOf(J, par) + NodeSpan(par), 0, ins, chain, 1, cont);
+    Result := Splice(J, PlaceOf(J, par) + NodeSpan(par), 0, V, chain, 1, last);
     Exit;
   end;
   tgt := ItemOf(par, idx);
   at := PlaceOf(J, tgt);
   if Remove then
   begin
-    Result := Splice(J, at, NodeSpan(tgt), ins, chain, -1, False);
+    Result := Splice(J, at, NodeSpan(tgt), nil, chain, -1, last);
     Exit;
   end;
-  BJson(ins, V);
   if Mode = EdAdd then
   begin
     del := 0;
@@ -11454,7 +11524,7 @@ begin
     del := NodeSpan(tgt);
     cnt := 0;
   end;
-  Result := Splice(J, at, del, ins, chain, cnt, cont);
+  Result := Splice(J, at, del, V, chain, cnt, last);
 end;
 
 { J's value as a document of its own (P207): a subtree copied keeps its

@@ -738,10 +738,16 @@ an offset or a size:
   step.
 
 The block is reserved once, at the size the structural scan counts
-(P202: the nodes, the bytes of the strings and the other scalars), so
-nothing grows while the parse runs; a text holds at most 4 GiB less a
-byte, the scan's places being 32 bits, as simdjson's. A `json` in a
-variable keeps the whole document alive through its interior pointer
+(P202). The scan counts nodes and the bytes of strings and other
+scalars. Text is limited to 4 GiB less one byte because positions
+are 32 bits wide. For input up to 64 KiB the parser keeps the positions
+from this first scan. It starts with a short index and expands it
+to the full bound if the text has many structural characters. Longer
+documents reuse one window and refill the index while parsing.
+The [window test](../testdata/jsonwindow.paslang) checks growth and the
+memory used to parse and edit messages with long strings.
+
+A `json` variable keeps the whole document alive through its interior pointer
 (the collector finds the block from any address in it, GC.md 2.3). A
 json goes only where a json goes: no conversion either way, `=` and
 `<>` compare JSON values, and `j as T` sees its bytes. It is no key of a

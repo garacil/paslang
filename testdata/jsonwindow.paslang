@@ -1,0 +1,70 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program jsonwindow;
+uses sysutils, pasheap;
+
+{ Single-window JSON messages with a long string need few positions.
+  Use the bytes charged to spans with collection off. Allow slack for
+  partially filled spans and the last batch. }
+var
+  Text, Dense, Prefix: string;
+  J, K, Doc, Body, R: json;
+  Before, After: TGcStats;
+  I: Integer;
+begin
+  if not GcConfigure(-1, 0) then Halt(1);
+  Text := '{"id":7,"to":{"name":"alice"},"body":"' + StringOfChar('x', 1600) + '"}';
+  GcReadStats(Before);
+  for I := 1 to 1024 do J := JsonParse(Text);
+  GcReadStats(After);
+  if JsonEncode(J) <> Text then Halt(2);
+  if After.Cycles <> Before.Cycles then Halt(3);
+  if After.AllocatedBytes - Before.AllocatedBytes > 6 * 1024 * 1024 then Halt(8);
+
+  { Many positions force growth. Cross the parser stack's first
+    allocation and put a quoted escape across the index boundary. }
+  Dense := '[[[[[0';
+  for I := 1 to 500 do Dense := Dense + ',1';
+  Dense := Dense + ']]]]]';
+  K := JsonParse(Dense);
+  if JsonEncode(K) <> Dense then Halt(4);
+  for I := -1 to 1 do
+  begin
+    Prefix := StringOfChar('x', 65536 + I - 4);
+    if JsonEncode(JsonParse('"' + Prefix + '\n"')) <> '"' + Prefix + '\n"' then Halt(5);
+    Prefix := StringOfChar('x', 65536 + I - 1);
+    if JsonEncode(JsonParse('"' + Prefix + '\n"')) <> '"' + Prefix + '\n"' then Halt(6);
+  end;
+  if JsonEncode(J) <> Text then Halt(7);
+  { Replacing a subtree copies it once into the result. A builder
+    holding a second copy would more than double the byte charge. }
+  Doc := JsonParse('{"head":true,"body":null,"end":0}');
+  Body := JsonParse('{"n":1.25,"data":["' + StringOfChar('x', 1600) + '",false]}');
+  GcReadStats(Before);
+  for I := 1 to 1024 do
+    R := JsonSet(Doc, '/body', Body);
+  GcReadStats(After);
+  if (R['body'] <> Body) or (After.Cycles <> Before.Cycles) then Halt(9);
+  if After.AllocatedBytes - Before.AllocatedBytes > 3 * 1024 * 1024 then Halt(10);
+  if JsonEncode(Doc) <> '{"head":true,"body":null,"end":0}' then Halt(11);
+
+  { An empty key, an escaped key and a source inside the replaced
+    range. A nil value still inserts a null, including in an array. }
+  Doc := JsonParse('{"a/b":{"x~y":[null,{"k":42}]},"end":true}');
+  R := JsonSet(Doc, '/a~1b/x~0y', Doc['a/b']['x~y'][1]);
+  R := JsonSet(R, '/', Doc['a/b']['x~y'][0]);
+  if JsonEncode(R) <> '{"a/b":{"x~y":{"k":42}},"end":true,"":null}' then Halt(12);
+  R := JsonSet(Doc, '/a~1b/x~0y/-', JsonParse('null'));
+  if JsonEncode(R) <> '{"a/b":{"x~y":[null,{"k":42},null]},"end":true}' then Halt(13);
+  R := JsonSet(R, '/~01', JsonParse('{}'));
+  R := JsonSet(R, '/~01/~0', Body);
+  if R['~1']['~'] <> Body then Halt(14);
+  try
+    R := JsonSet(Doc, '/bad~', Body);
+    Halt(15);
+  except
+    on E: EJsonError do
+      if E.Kind <> jeSyntax then Halt(16);
+  end;
+  WriteLn('json window ok');
+end.

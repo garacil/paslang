@@ -24,6 +24,32 @@ Paslang binaries in pairs. Count elapsed times strictly above 1.5 s
 and compare the discordant pairs with a two-sided exact binomial
 test. Keep this experiment separate from the four-language runs.
 
+P899 measures CPU per verified response. Divide `cpu_us` by 268,288
+for each launch before comparing the four languages. Repeat the
+192 and 48 rounds above and report each layout separately. Check
+elapsed time, peak RSS, page faults and deposit tails as for P898.
+
+A separate fixed-rate experiment compares builds of the same Paslang
+service on loopback. Keep 4,800 connections open, send 640 signals and
+400 reads per second, then add 8 or 128 deposits per second on an
+external schedule. Measure process CPU across each window and divide
+by the number of verified replies. Use 96 seconds at the lower rate
+and 12 seconds at the higher rate after two seconds of warmup. Pair
+whole windows when resampling. This experiment includes JSON and a
+persistent journal. The public programs below use binary frames and
+an in-memory journal.
+
+The comparison with P896 used eight pairs at 8 deposits/s. The first
+12 pairs at 128 deposits/s gave a 95% interval of −4.247 to +0.052
+µs per reply. We added two complete blocks at the same rate and
+retained all 36 pairs. Resample pairs 10,000 times with seed 899.
+Report mean CPU per reply, mean final RSS, minor faults per window
+and the pooled p99 and p99.9 of each class of reply. Keep the
+additional controls against P901 separate. Two pairs at each rate
+gave mixed CPU results and higher minor fault counts. We retained
+them and expanded the control to four pairs at the lower rate and
+twelve at the higher rate.
+
 ## Work
 
 64 Unix stream pairs connect 64 clients to 64 servers. Each pair carries

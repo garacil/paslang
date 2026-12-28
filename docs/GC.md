@@ -510,6 +510,17 @@ conservatively, word by word, and does not move what it finds that way.
    an interior pointer (`@r.f`, `PChar` arithmetic) finds its object
    through the span table; a word that is not inside an allocated object
    is ignored.
+
+   For a slot of up to 512 bytes, `ScanObj` reads one 64-bit bitmap
+   word, or two if the slot crosses a word boundary. It masks out
+   neighbouring slots and visits the set bits in address order.
+   `ScanTiled` handles repeated type descriptors, including ranges
+   starting inside an element. It limits each mask to the rest of the
+   map word, element and requested range. A contiguous array of
+   pointers uses the existing range scanner. The work counters still
+   charge the full range. The [slot test](../testdata/gcslotmaps.paslang)
+   keeps leaves live across young and full collections, including
+   slots spanning two words and records spanning dirty pages.
 7. **Sweep.** Lazily, span by span, when an `mcache` needs a span of
    that class, and whatever is left before the next cycle. An empty span
    goes back to `mheap`. Pages that stay free are returned to the kernel

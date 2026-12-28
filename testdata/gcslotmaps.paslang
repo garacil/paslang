@@ -1,0 +1,101 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcslotmaps;
+uses pasheap;
+
+{ Exercise both edges of an inline slot, all 64 bits of a full slot
+  and a repeated descriptor whose stride is prime to 64 and 512.
+  No reference to a leaf survives on the stack of the collector. }
+const Count = 521;
+type
+  PLeaf = ^TLeaf;
+  TLeaf = record Value, Check: Integer; end;
+  PShort = ^TShort;
+  TShort = record First: PLeaf; Tag: Integer; Last: PLeaf; end;
+  PFull = ^TFull;
+  TFull = array[0..63] of PLeaf;
+  TLong = record
+    First: PLeaf;
+    Pad: array[1..62] of Integer;
+    Left, Right: PLeaf;
+    Gap: array[65..129] of Integer;
+    Last: PLeaf;
+  end;
+
+var
+  Small: array of PShort;
+  Full: array of PFull;
+  Large: array of TLong;
+  I, Pass, Scan, Dirty, Spans, OldBytes: Integer;
+
+function Leaf(N: Integer): PLeaf;
+var P: PLeaf;
+begin
+  New(P);
+  P^.Value := N;
+  P^.Check := not N;
+  Result := P;
+end;
+
+procedure Check(P: PLeaf; N: Integer);
+begin
+  if (P = nil) or (P^.Value <> N) or (P^.Check <> not N) then Halt(1);
+end;
+
+procedure Fill(Offset: Integer);
+var J, K, N: Integer;
+begin
+  for J := 0 to Count - 1 do
+  begin
+    N := Offset + 100 * J;
+    Small[J]^.First := Leaf(N);
+    Small[J]^.Tag := N;
+    Small[J]^.Last := Leaf(N + 1);
+    for K := 0 to 63 do Full[J]^[K] := Leaf(N + 2 + K);
+    Large[J].First := Leaf(N + 66);
+    Large[J].Left := Leaf(N + 67);
+    Large[J].Right := Leaf(N + 68);
+    Large[J].Last := Leaf(N + 69);
+  end;
+end;
+
+procedure Verify(Offset: Integer);
+var J, K, N: Integer;
+begin
+  for J := 0 to Count - 1 do
+  begin
+    N := Offset + 100 * J;
+    Check(Small[J]^.First, N);
+    if Small[J]^.Tag <> N then Halt(2);
+    Check(Small[J]^.Last, N + 1);
+    for K := 0 to 63 do Check(Full[J]^[K], N + 2 + K);
+    Check(Large[J].First, N + 66);
+    Check(Large[J].Left, N + 67);
+    Check(Large[J].Right, N + 68);
+    Check(Large[J].Last, N + 69);
+  end;
+end;
+
+begin
+  if not GcConfigure(-1, 0) then Halt(3);
+  SetLength(Small, Count);
+  SetLength(Full, Count);
+  SetLength(Large, Count);
+  for I := 0 to Count - 1 do
+  begin
+    New(Small[I]);
+    New(Full[I]);
+  end;
+  GcProbeAuditMinors;
+  for Pass := 0 to 3 do
+  begin
+    GcProbeMode(Odd(Pass));
+    Fill(Pass * 100000);
+    if GcCollect <> 1 then Halt(4);
+    GcProbeWork(Scan, Dirty, Spans, OldBytes);
+    if Odd(Pass) and (Dirty = 0) then Halt(5);
+    Verify(Pass * 100000);
+    if HeapCheck <> 0 then Halt(6);
+  end;
+  WriteLn('heap slot maps ok');
+end.

@@ -11,6 +11,9 @@ ScanObj, ScanFrame) call MarkIn, the rest of the marking, themselves. In
 1.3.120 each word of a dirty page cost a call of MarkPtr and one of
 TraceSpan to learn that it pointed to an old object.
 
+P899: both heap map readers must step directly to the next set bit,
+including on baseline CPUs. ScanFrame already uses this operation.
+
 usage: check_gc_mark_inplace.py pasheap.s [pasheap.s ...]
   the heap unit's assembly for each machine (build/pasheap.s, build/a64/pasheap.s)
 """
@@ -43,7 +46,8 @@ def routines(text):
 
 
 def check(path):
-    found = routines(Path(path).read_text())
+    text = Path(path).read_text()
+    found = routines(text)
     if procedure_symbol('pasheap', 'ScanRange') not in found:
         sys.exit(f'check_gc_mark_inplace: {path}: not the heap unit\'s assembly')
     for name in IN_PLACE:
@@ -57,6 +61,12 @@ def check(path):
             sys.exit(f'check_gc_mark_inplace: {path}: no routine {name}')
         if REST not in found[symbol]:
             sys.exit(f'check_gc_mark_inplace: {path}: {name} does not call MarkIn itself')
+    for name in ('ScanObj', 'ScanTiled'):
+        symbol = procedure_symbol('pasheap', name)
+        body = text.split(symbol + ':', 1)[1].split('\np_f.', 1)[0]
+        if not (re.search(r'^\s*(?:bsfq|tzcntq|ctz)\s', body, re.M) or
+                (re.search(r'^\s*rbit\s+x', body, re.M) and re.search(r'^\s*clz\s+x', body, re.M))):
+            sys.exit(f'check_gc_mark_inplace: {path}: {name} does not skip clear map bits')
     return len(found)
 
 

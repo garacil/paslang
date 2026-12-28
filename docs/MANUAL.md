@@ -7806,11 +7806,14 @@ still there for whoever reads it:
 | `JsonMergePatch(j, patch)` | RFC 7396's merge of `patch` into `j`: a null takes a member out, an object merges, anything else replaces |
 | `JsonClone(j)` | `j`'s value as a document of its own, which keeps the one it came from alive no longer |
 
-An edit is one copy of the document with the change spliced in, its
-containers' counts and spans made again; a merge writes its result
-through a builder with a stack of its own, so nothing recurses however
-deep the documents are (`testdata/jsonbuild`, `testdata/jsonmod`, which
-holds RFC 6902's and RFC 7396's examples).
+When you replace a field with a `json` value, the edit copies that
+value directly into the new document. It can come from the very field
+being replaced. For example, `JsonSet(j, '/body', j['body'][0])` replaces
+a nonempty array with its first element and leaves `j` unchanged.
+The edit updates the counts and spans of the enclosing containers.
+A merge uses a builder with an explicit stack. Both operations work
+without recursion. See `testdata/jsonwindow`, `testdata/jsonbuild` and
+the examples from RFC 6902 and RFC 7396 in `testdata/jsonmod`.
 
 ### Streams
 

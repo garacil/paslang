@@ -4141,7 +4141,8 @@ end;
   words the descriptor's element marks, the element repeated. }
 procedure ScanTiled(W, A, NWords, Typ, J0: Integer);
 var
-  ew, i, j, v, b, e, oldLo, oldHi: Integer;
+  ew, i, j, v, b, e, oldLo, oldHi, take, offset: Integer;
+  bits: QWord;
 begin
   if Typ = 0 then
     Exit;
@@ -4155,15 +4156,34 @@ begin
   ew := PInt(Typ)^ div 8;
   if ew <= 0 then
     Exit;
+  { A repeated pointer has no gaps. Give it the same straight walk
+    as a conservative range, including the old-span cache. }
+  if (ew = 1) and ((A and 7) = 0) and ((PInt(Typ + 16)^ and 1) <> 0) then
+  begin
+    ScanRange(W, A, A + NWords * 8);
+    Exit;
+  end;
   PInt(W + WScan)^ := PInt(W + WScan)^ + NWords * 8;
   { J0 is the word of the element at A: an oblet starts inside one. }
   j := J0 mod ew;
   oldLo := 0;
   oldHi := 0;
-  for i := 0 to NWords - 1 do
+  { As in Go runtime/mbitmap.go typePointers.next and nextFast,
+    visit set bits only. The first map word can start partway through
+    an element. Stop at each map word, element and range boundary.
+    A dirty page or oblet need not end with a complete element. }
+  while NWords > 0 do
   begin
-    if ((PInt(Typ + 16 + (j shr 6) * 8)^ shr (j and 63)) and 1) = 1 then
+    offset := j and 63;
+    take := 64 - offset;
+    if take > ew - j then take := ew - j;
+    if take > NWords then take := NWords;
+    bits := (PInt(Typ + 16 + (j shr 6) * 8)^ shr offset) and
+      ((-1) shr (64 - take));
+    while bits <> 0 do
     begin
+      i := TrailingZeros(bits);
+      bits := bits and (bits - 1);
       v := PInt(A + i * 8)^;
       if (v >= b) and (v < e) then
       begin
@@ -4171,9 +4191,10 @@ begin
         MarkWord(W, v, oldLo, oldHi);
       end;
     end;
-    j := j + 1;
-    if j = ew then
-      j := 0;
+    A := A + take * 8;
+    NWords := NWords - take;
+    j := j + take;
+    if j = ew then j := 0;
   end;
 end;
 
@@ -4470,6 +4491,7 @@ end;
 function ScanObj(W, Obj: Integer): Integer;
 var
   sp, esz, hb, bit0, i, v, words, b, e, k, base, size, n, o: Integer;
+  bits: QWord;
 begin
   Result := 1;
   sp := TraceSpan(Obj);
@@ -4528,17 +4550,25 @@ begin
   bit0 := (Obj - PInt(sp + SBase)^) shr 3;
   words := esz shr 3;
   PInt(W + WScan)^ := PInt(W + WScan)^ + esz;
-  for i := 0 to words - 1 do
+  { MaxHeapBits is 512 bytes, so one slot needs at most 64 bits.
+    Like Go runtime/mbitmap.go heapBitsSmallForAddr, read a second
+    map word only for a straddling slot. Mask out both neighbours
+    before reading any field. For 64 words the final shift is zero. }
+  hb := hb + (bit0 shr 6) * 8;
+  k := bit0 and 63;
+  bits := PInt(hb)^ shr k;
+  if k + words > 64 then
+    bits := bits or (PInt(hb + 8)^ shl (64 - k));
+  bits := bits and ((-1) shr (64 - words));
+  while bits <> 0 do
   begin
-    k := bit0 + i;
-    if ((PInt(hb + (k shr 6) * 8)^ shr (k and 63)) and 1) = 1 then
+    i := TrailingZeros(bits);
+    bits := bits and (bits - 1);
+    v := PInt(Obj + i * 8)^;
+    if (v >= b) and (v < e) then
     begin
-      v := PInt(Obj + i * 8)^;
-      if (v >= b) and (v < e) then
-      begin
-        if ProbeFindEdge then ProbeOldEdge(v, Obj + i * 8);
-        MarkPtr(W, v);
-      end;
+      if ProbeFindEdge then ProbeOldEdge(v, Obj + i * 8);
+      MarkPtr(W, v);
     end;
   end;
 end;
