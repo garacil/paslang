@@ -29,6 +29,23 @@ for each launch before comparing the four languages. Repeat the
 192 and 48 rounds above and report each layout separately. Check
 elapsed time, peak RSS, page faults and deposit tails as for P898.
 
+P900 checks how often a launch takes more than 1.5 seconds and
+whether minor page faults fall. Run the 192 and 48 rounds above,
+followed by 192 and 48 alternating pairs against P903. Count the
+slow launches in each experiment separately. Compare the median
+of paired differences, resampling whole rounds or whole pairs
+10,000 times with seed 900. For pooled latencies, resample the
+rounds and keep all 2,048 deposits from each selected process.
+Use nearest ranks. Retain the elapsed, CPU, peak RSS and latency
+comparisons on each layout.
+
+The first 192 pairs on CPUs 7–9 had five slow P903 launches and
+none in P900. The two-sided exact test on discordant pairs gave
+p = 0.0625. Another 192 pairs gave two and one. A separate set
+of 768 pairs then tested the reduction. Keep the results of all
+three sets and report the last set separately. The control on
+CPUs 11–13 has 48 pairs.
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an
@@ -49,6 +66,16 @@ additional controls against P901 separate. Two pairs at each rate
 gave mixed CPU results and higher minor fault counts. We retained
 them and expanded the control to four pairs at the lower rate and
 twelve at the higher rate.
+
+P900 runs the same service with P901, P903 and the current SDK.
+Each block contains the six possible orders of the three builds.
+The first block at 8 deposits per second showed higher signal and
+read p99 against P903. The first two blocks at 128 left CPU per
+reply against P901 uncertain. We doubled both samples, keeping
+every window for a total of two and four blocks respectively. Verify
+every reply, including successful storage, and resample whole
+triples 10,000 times with seed 900. Report latency by operation
+and distinguish final RSS from peak RSS at saturation.
 
 ## Work
 

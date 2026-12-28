@@ -17146,6 +17146,15 @@ goal. Executables linked for full-only collection use their ordinary
 goal throughout. `GcConfigure(-1, ...)` disables automatic collections
 at either threshold.
 
+The default policy also accounts for the cost of scanning stacks.
+After short stream reads, a small heap can reuse read buffers early.
+For example, with 4 to 8 MiB live and several processors, the extra
+allowance for a short trace is 6 KiB per routine record up to 1 MiB.
+Larger services can start a young collection closer to the goal and
+trace retained objects sooner. These decisions affect when the
+collector runs. The reported goal and ownership of read results
+stay the same. See [Collector pacing](GC.md) for the conditions.
+
 `GcReadStats` fills a `TGcStats` without allocating. `Percent`,
 `MinHeapBytes` and `GoalBytes` describe the current policy and goal.
 `AllocatedBytes` includes the last cycle's live bytes plus slots

@@ -449,12 +449,20 @@ conservatively, word by word, and does not move what it finds that way.
 
    A spinning worker checks for a stop before each new search, as in
    Go's `runtime/proc.go` function `findRunnable`. Before acknowledging
-   the request the worker samples the mark epoch. It checks for release
-   up to 256 times with a processor hint between checks. A new mark
-   epoch takes it straight to `rt_gcwork`. After the last check it looks
-   for marking work and waits on the generation futex. Wakes in the
-   same generation skip the polling loop. So do workers with one CPU
-   available at startup or more Ps than startup CPUs.
+   the request the worker samples the mark epoch. With two to four Ps, a
+   worker that stops itself or returns from a captured system call
+   with its P offers its turn to Linux with `sched_yield`. This lets
+   the collector run while the worker remains runnable. It reduces
+   the chance that workers wake together on one CPU. The runtime
+   leaves the user's CPU mask unchanged. In a larger pool only the
+   self-stopping worker polls, using a processor hint.
+
+   Both loops allow up to 256 attempts. A new mark epoch sends a
+   self-stopped worker to `rt_gcwork`. After the last attempt it checks
+   for marking work and waits on the generation futex. A returning
+   syscall keeps its result and waits without joining the mark. A
+   wake in the same generation cannot renew the allowance. A single
+   P, a single startup CPU or more Ps than startup CPUs skip polling.
 
    A change of generation means the worker can try to resume. The
    collector publishes `MsReleased` (10) for a self-stopped worker
@@ -1346,20 +1354,26 @@ values are rejected and leave the previous setting in effect.
 
 A successful stream read requesting at most 512 bytes sets a hint.
 The next stop clears it. With the default automatic policy, a refill
-can run a short full trace after one millisecond since startup or
-the last completed full trace. This requires 160 KiB of growth on
-one P or 256 KiB with multiple Ps. Growth of 384 KiB or more keeps
-ordinary pacing. This leaves bursts on their usual path.
-At most eight Ps and 256 routine records can qualify. The previous
-full scan must have covered at most 128 KiB, with up to 8 MiB live.
-The collector checks again under the stop and uses a single marker.
-It can then reuse holes even when old replies survived one cycle.
-The goal reported by `GcReadStats` stays unchanged.
+can run a short full trace after at least one millisecond since
+startup or the last completed full trace. It reuses slots even when
+some earlier replies survived. The collector checks the conditions
+again under the stop and uses a single marker.
 
-An explicit `GcConfigure`, a positive young budget, stress mode or
-page pressure disables that trigger. The read still owns its buffer.
-The regression in `testdata/gcshortread.paslang` keeps sixteen replies
-through later reads and compares them after a forced collection.
+* With fewer than 4 MiB live, growth must reach 160 KiB on one P
+  or 256 KiB with multiple Ps and stay below 384 KiB.
+* From 4 through 8 MiB live, growth can approach 2 MiB. On multiple
+  Ps the lower bound is the larger of 256 KiB and 6 KiB per routine
+  record, with the latter term capped at 1 MiB. This allows for the
+  cost of visiting stacks while other workers are stopped. If the
+  last full scan exceeded 128 KiB, growth must also reach 512 KiB.
+
+At most eight Ps, 256 routine records and a previous full scan of
+at most 256 KiB qualify. Explicit configuration, a positive young
+budget, stress mode or page pressure disables this trigger. A due
+ordinary collection always takes priority. The reported goal stays
+unchanged. Each read owns its result. The regression in
+`testdata/gcshortread.paslang` keeps replies across collections and
+checks the allowance with 128 parked readers.
 
 With the default adaptive policy and at least eight Ps, a live set
 below 2 MiB at the 4 MiB minimum goal leaves half the growth allowance
@@ -1425,6 +1439,17 @@ percentage and a zero young budget. Explicit configuration through
 young collection path. `testdata/gcyoungservice.paslang` holds
 a young sweep until the allocating routine releases it and checks
 the generation counts and the contents of both retained arrays.
+
+With at most four Ps, more than 256 routine records and at least
+32 MiB live, automatic service pacing treats short-lived allocations
+and retained objects separately. Refills can trigger a young cycle
+seven eighths of the way from live bytes to the goal. Old objects
+remain charged until a full trace, even after their last reference
+is gone. When checking for a full trace the collector allows one
+third of the normal growth above the last full trace's live bytes,
+subject to the minimum growth allowance. This limits the memory
+touched by successive young cycles. Explicit policies retain their
+own thresholds.
 
 On up to four Ps the coordinator uses a single marker for a young
 cycle with more than 256 stacks selected for scanning and the default

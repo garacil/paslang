@@ -252,6 +252,8 @@ check(reg("pc") == work and get(states[1]) == 4 and get(left) == 1,
 
 # The unchanged generation must still reach rt_gcwork (above). Check
 # release, a successor and a marking request while the M is polling.
+put(addr("rt_bootcpus"), 8)
+put(addr("rt_nproc"), 8)
 poll = addr(".ags_spin" if arm else ".gs_spin")
 point = gdb.Breakpoint(f"*{poll:#x}", internal=True)
 next_stop(75)
@@ -298,6 +300,65 @@ put(generation, 85)
 put(left, 0)
 resume(end)
 check(get(states[1]) == 0, "polling worker resumed without claiming its state")
+point.delete()
+
+# P900. A small pool gives the collector a turn without surrendering
+# a worker to the same futex wake. Check both kinds of stopped worker.
+put(addr("rt_bootcpus"), 4)
+put(addr("rt_nproc"), 4)
+handoff = addr(".agr_yield" if arm else ".gr_yield")
+point = gdb.Breakpoint(f"*{handoff:#x}", internal=True)
+budget = "x12" if arm else "rsi"
+next_stop(90)
+enter("rt_gcstopm")
+resume(handoff)
+check(reg(budget) == 256 and get(left) == 1, "wrong handoff allowance")
+resume(handoff)
+check(reg(budget) == 255, "yield reset the allowance")
+put(heap + 520, get(heap + 520) + 1)
+resume(work)
+check(get(left) == 1 and get(states[1]) == 4, "missed marking during handoff")
+next_stop(91)
+enter("rt_gcstopm")
+resume(handoff)
+put(request, 0)
+put(states[1], 10)
+put(generation, 92)
+put(left, 0)
+resume(end)
+check(get(states[1]) == 0, "handoff skipped claim of released worker")
+
+# Simulate a syscall returning with its P while the collector owns it.
+# Stop before the syscall epilogue needs the real caller's saved frame.
+retry = ".asy_x" if arm else ".sy_x"
+park = addr(".asy_gcpark" if arm else ".sy_gcpark")
+done = addr(".asy_ok" if arm else ".sy_ok")
+stops = [gdb.Breakpoint(f"*{a:#x}", internal=True) for a in (park, done)]
+put(generation, 93)
+put(states[1], 6)
+setreg(saved, 7341)
+enter(retry)
+resume(handoff)
+check(reg(budget) == 256, "missing syscall handoff")
+setreg(budget, 1)
+resume(park)
+check(reg(budget) == 0 and reg(saved) == 7341, "lost result during yield")
+# A wake with the same generation stays on the slow path. Resume
+# immediately after FUTEX_WAIT as if it returned EINTR.
+op = "svc" if arm else "syscall"
+kernel = next(i for i in inferior.architecture().disassemble(park, count=10)
+              if i["asm"].startswith(op))
+setreg("pc", kernel["addr"] + kernel["length"])
+resume(park)
+put(states[1], 2)
+put(generation, 94)
+resume(done)
+check(get(states[1]) == 0 and reg(saved) == 7341, "syscall result lost")
+put(states[1], 9)
+enter(retry)
+resume(park)
+for stop in stops:
+    stop.delete()
 # More Ps than startup CPUs leave no spare core for active waiting.
 put(addr("rt_bootcpus"), 2)
 put(addr("rt_nproc"), 4)
@@ -335,4 +396,55 @@ for scans, now, deadline, expected in (
     check(get(frame + 32) == 10000000 and reg("x0" if arm else "rax") == now,
           "probe window changed the preemption clock")
 boundary.delete()
+
+# P900. Separate the trigger for young allocations from the limit on
+# retained old bytes. The two thresholds use different live counts.
+# Keep the time trigger inactive throughout this boundary test.
+mib = 1024 * 1024
+live = 96 * mib
+full = table + 4096
+put(full, 0)
+put(gc + 184, 1)
+setreg("x28" if arm else "r14", gc)
+put(heap + 112, 4)
+put(heap + 144, 257)
+put(heap + 248, 2 * live)
+put(heap + 256, 100)
+put(heap + 272, live)
+put(heap + 280, 0)
+for field in ("backgroundpolicy", "coordinatorenabled", "adaptivemajors",
+              "genautointerval", "genautomajors"):
+    put(addr("v_pasheap." + field), 1)
+put(addr("v_pasheap.gcminheapbytes"), 4 * mib)
+put(addr("v_pasheap.majorcompletedat"), (1 << 63) - 1)
+put(addr("v_pasheap.majorbaseline"), live)
+
+
+def due(growth, young, major):
+    put(heap + 240, live + growth)
+    enter("p_f.7_pasheap13_allocationdue")
+    setreg("x1" if arm else "rsi", full)
+    resume(end)
+    check((reg("x0" if arm else "rax") & 1) == young,
+          f"wrong young trigger for {growth} bytes")
+    check(get(full) == major, f"wrong full trigger for {growth} bytes")
+
+
+due(84 * mib - 1, False, False)
+due(84 * mib, True, False)
+# With 96 MiB retained, a baseline of 72 MiB leaves exactly one
+# third of that baseline in growth. The next retained byte is over.
+put(addr("v_pasheap.majorbaseline"), 72 * mib)
+due(84 * mib, True, False)
+put(heap + 272, live + 1)
+due(84 * mib, True, True)
+# Outside automatic service pacing even this much growth is allowed.
+for at, value in ((heap + 144, 256), (heap + 112, 5),
+                  (addr("v_pasheap.explicitpolicy"), 1)):
+    old = get(at)
+    put(at, value)
+    due(84 * mib, False, False)
+    due(96 * mib, True, False)
+    put(at, old)
+
 print("ok collector generations")

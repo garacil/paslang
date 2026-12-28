@@ -63865,6 +63865,13 @@ begin
   { Like Go runtime/proc.go canSpin, avoid occupying a CPU that
     another worker needs. A stop has no runnable local work. }
   Line('.gs_poll:');
+  Line('  cmpq $4, rt_nproc(%rip)');
+  Line('  ja .gs_active');
+  Line('  movl %ebx, %edx');
+  Line('  call .gr_poll');
+  Line('  jne .gs_claim');
+  Line('  jmp .gs_wait');
+  Line('.gs_active:');
   Line('  movq rt_bootcpus(%rip), %rax');
   Line('  cmpq $1, %rax');
   Line('  jbe .gs_wait');
@@ -63911,6 +63918,35 @@ begin
   Line('  popq %rbx');
   Line('  ret');
   Line('');
+  { P900. Small worker pools can resume together on a single CPU
+    after a futex wake. Keep the M runnable and offer its turn to
+    the collector as in Go runtime/lock_spinbit.go and sys_linux_amd64.s
+    osyield. Do this only when every P fits, once per generation.
+    edx holds the generation and r10 the mark epoch. SYSCALL overwrites
+    rax, rcx and r11, leaving esi for the budget. Return NE on release.
+    Check the epoch on every pass so marking can start without release. }
+  Line('.gr_poll:');
+  Line('  movq rt_nproc(%rip), %rax');
+  Line('  cmpq $1, %rax');
+  Line('  jbe .gr_return');
+  Line('  cmpq $4, %rax');
+  Line('  ja .gr_return');
+  Line('  cmpq rt_bootcpus(%rip), %rax');
+  Line('  ja .gr_return');
+  Line('  movl $' + IntToStr(GcReleasePolls) + ', %esi');
+  Line('.gr_yield:');
+  Line('  cmpl rt_heapstate+216(%rip), %edx');
+  Line('  jne .gr_ret');
+  Line('  cmpq rt_heapstate+520(%rip), %r10');
+  Line('  jne .gr_return');
+  Line('  movl $24, %eax');
+  Line('  syscall');
+  Line('  decl %esi');
+  Line('  jnz .gr_yield');
+  Line('.gr_return:');
+  Line('  cmpl rt_heapstate+216(%rip), %edx');
+  Line('.gr_ret:');
+  Line('  ret');
   { Both stopped and idle Ms can help before sleeping on the
     generation in ebx. Keep the call aligned and pop the expected
     futex value into its argument register. }
@@ -64209,13 +64245,24 @@ begin
   Line('  je .sy_retaking');
   Line('  cmpq $8, %rax');
   Line('  je .sy_detached');
+  { A returning syscall with a P can also be held by the collector.
+    Keep the result in rbx. A spurious wake cannot renew the budget. }
   Line('.sy_gcwait:');
+  Line('  cmpq $6, %rax');
+  Line('  jne .sy_gcpark');
+  Line('  movq rt_heapstate+520(%rip), %r10');
+  Line('  movl %r12d, %edx');
+  Line('  call .gr_poll');
+  Line('  jne .sy_x');
+  Line('.sy_gcpark:');
   Line('  leaq rt_heapstate+216(%rip), %rdi');
   Line('  movq $128, %rsi');
   Line('  movl %r12d, %edx');
   Line('  xorq %r10, %r10');
   Line('  movq $202, %rax');
   Line('  syscall');
+  Line('  cmpl rt_heapstate+216(%rip), %r12d');
+  Line('  je .sy_gcpark');
   Line('  jmp .sy_x');
   Line('.sy_retaking:');
   Line('  pause');
@@ -79722,6 +79769,14 @@ begin
     loads. We bound observations, not elapsed time as in Go's
     runtime/asm_arm64.s procyieldAsm. }
   Line('.ags_poll:');
+  LdS('rt_nproc', 'x11');
+  Line('  cmp x11, #4');
+  Line('  b.hi .ags_active');
+  Line('  mov w2, w19');
+  Line('  bl .agr_poll');
+  Line('  b.ne .ags_claim');
+  Line('  b .ags_wait');
+  Line('.ags_active:');
   LdS('rt_bootcpus', 'x11');
   Line('  cmp x11, #1');
   Line('  b.ls .ags_wait');
@@ -79762,6 +79817,37 @@ begin
   Line('.ags_ret:');
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
+  Line('  ret');
+  { As in .gr_poll. Go sys_linux_arm64.s osyield uses x8 and svc.
+    w2 holds the generation, x15 the epoch and w12 the budget.
+    Pair each read with the collector's release as in Go
+    internal/runtime/atomic/atomic_arm64.s Load and Load64. }
+  Line('.agr_poll:');
+  Line('  add x10, x20, #216');
+  LdS('rt_nproc', 'x11');
+  Line('  cmp x11, #1');
+  Line('  b.ls .agr_return');
+  Line('  cmp x11, #4');
+  Line('  b.hi .agr_return');
+  LdS('rt_bootcpus', 'x12');
+  Line('  cmp x12, x11');
+  Line('  b.lo .agr_return');
+  Line('  mov w12, #' + IntToStr(GcReleasePolls));
+  Line('.agr_yield:');
+  Line('  ldar w9, [x10]');
+  Line('  cmp w9, w2');
+  Line('  b.ne .agr_ret');
+  Line('  ldar x9, [x14]');
+  Line('  cmp x9, x15');
+  Line('  b.ne .agr_return');
+  Line('  mov x8, #124');
+  Line('  svc #0');
+  Line('  subs w12, w12, #1');
+  Line('  b.ne .agr_yield');
+  Line('.agr_return:');
+  Line('  ldar w9, [x10]');
+  Line('  cmp w9, w2');
+  Line('.agr_ret:');
   Line('  ret');
   { rt_gcidle as on amd64: x21 the M; x19, x20 kept. }
   Line('rt_gcidle:');
@@ -80028,14 +80114,28 @@ begin
   Line('  b.eq .asy_detached');
   Line('  cmp x11, #7');
   Line('  b.eq .asy_retaking');
+  { See .sy_gcwait. End the exclusive sequence before yielding.
+    The saved syscall result in x19 survives both kernel calls. }
   Line('.asy_wait:');
   Line('  clrex');
+  Line('  cmp x11, #6');
+  Line('  b.ne .asy_gcpark');
+  Line('  add x14, x20, #520');
+  Line('  ldar x15, [x14]');
+  Line('  mov w2, w22');
+  Line('  bl .agr_poll');
+  Line('  b.ne .asy_x');
+  Line('.asy_gcpark:');
   Line('  add x0, x20, #216');
   Line('  mov x1, #128');
   Line('  mov w2, w22');
   Line('  mov x3, xzr');
   Line('  mov x8, #98');
   Line('  svc #0');
+  Line('  add x9, x20, #216');
+  Line('  ldar w9, [x9]');
+  Line('  cmp w9, w22');
+  Line('  b.eq .asy_gcpark');
   Line('  b .asy_x');
   Line('.asy_retaking:');
   Line('  clrex');

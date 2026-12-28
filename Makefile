@@ -1834,8 +1834,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P897 adds 2241 bytes for slab placement, collector pacing and short reads, from 245474 to 247715. Keep the 34-byte margin and check every linked unit; \
 	: P898 adds 144 bytes for the stack allowance on short reads, from 247715 to 247859. Keep the 34-byte margin and check every linked unit; \
 	: P899 adds 532 bytes for the two bitmap walks, from 247866 to 248398. Keep the remaining 27-byte margin and check every linked unit; \
+	: P900 adds 160 bytes for worker handoff and heap pacing, from 248398 to 248558. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 248425 ] || { echo "hello's text is $$sz bytes, expected less than 248425"; exit 1; }; \
+	[ "$$sz" -lt 248585 ] || { echo "hello's text is $$sz bytes, expected less than 248585"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
