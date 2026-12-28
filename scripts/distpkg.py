@@ -99,6 +99,17 @@ Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
 License: GPL-3+ and BSD-3-clause
 Comment: The SysUtils notice is reproduced in NOTICE. Keep LICENSE-GO.
 
+Files: src/lib/regexpr.paslang testdata/regexprmodel.*.gz
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2009-2026 The Go Authors
+License: GPL-3+ and BSD-3-clause
+
+Files: src/lib/pasreunicode.paslang
+Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+ 2009-2026 The Go Authors
+ 1991-2026 Unicode, Inc.
+License: GPL-3+ and BSD-3-clause and Unicode-3.0
+
 Files: src/lib/passtr.paslang
 Copyright: 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
  2009 The Go Authors

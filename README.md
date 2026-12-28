@@ -142,6 +142,10 @@ and column.
   encoding, checked byte helpers and secure random/time-prefixed UUIDs.
   The manual describes ownership, error handling and compatibility for each
   family. [SysUtils](docs/MANUAL.md#18-sysutils)
+- **[Regular expressions](docs/MANUAL.md#regular-expressions).** Compile
+  a UTF-8 pattern once in `RegExpr` and share it across pasroutines.
+  Find numbered or named captures, replace matches with `$1` templates
+  and split text. Search time is linear in input length for a fixed pattern.
 - **A debugger inside the executable.** A program compiled with `-debug`
   carries its own debugger: `./prog --debug-mode` runs it into a console
   on its terminal, stopped before its first statement, with gdb's short
@@ -465,6 +469,29 @@ increase from 262 to 336 minor faults per run.
 
 [Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/mailbox) ·
 [Resource use, outliers and samples](https://github.com/garacil/paslang/wiki/Mailbox).
+
+#### Regular expressions on log lines
+
+On 28 December 2026 we ran four precompiled searches on the Ryzen 9
+5950X. The table gives **median nanoseconds per line** over 24 rounds
+on CPU 14. Each process searched 2,048 synthetic ASCII lines 1,024 times.
+Before timing, every program printed its answers for comparison. The
+timed loops also verified the total. Lower is better.
+
+| Search | Paslang | C (PCRE2 JIT) | Rust | Go | Time saved vs fastest peer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Literal | **12.68** | 28.45 | 18.70 | 91.36 | 32.2% |
+| Classes | **16.61** | 33.14 | 58.82 | 129.60 | 49.9% |
+| Alternation | **23.45** | 65.39 | 28.63 | 2,242.23 | 18.1% |
+| Month, day and time captures | **19.79** | 35.32 | 85.15 | 218.15 | 44.0% |
+
+These patterns exercise the fixed-width paths. Results for arbitrary
+patterns, Unicode text and replacement can differ. Paslang also had
+the lowest median CPU time and peak RSS in all four cases. Go had
+fewer median minor faults on classes and alternation.
+
+[Programs and commands](https://github.com/garacil/paslang/tree/main/scripts/bench/regexpr) ·
+[Patterns, resource use and samples](https://github.com/garacil/paslang/wiki/RegExpr).
 
 #### Collector pauses
 

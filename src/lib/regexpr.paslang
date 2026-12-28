@@ -1,0 +1,1713 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+
+  paslang is free software: you can redistribute it and/or modify it
+  under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  paslang is distributed in the hope that it will be useful, but
+  WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  General Public License for more details.
+
+  Under Section 7 of GPL version 3, you are granted additional
+  permissions described in the paslang Runtime Library Exception,
+  version 1.0, in the file COPYING.RUNTIME.
+
+  You should have received a copy of the GNU General Public License
+  along with paslang.  If not, see <https://www.gnu.org/licenses/>. }
+
+{ An immutable regular expression. The parser and the ordering of the
+  Thompson program follow Go regexp/syntax (parse, compile, simplify)
+  and regexp/exec.go (see LICENSE-GO). Positions are byte indices into
+  the original string, starting at one. Start=0 means nonparticipation.
+  A participating empty capture has a positive Start and Count=0. }
+unit RegExpr;
+
+interface
+
+type
+  TRegSpan = record
+    Start, Count: Integer;
+  end;
+  TRegMatch = array of TRegSpan;
+  TRegMatches = array of TRegMatch;
+  TRegStrings = array of string;
+
+  TReInstruction = record
+    Op, Arg, Target: Integer;
+  end;
+  TReRange = record
+    Lo, Hi: Integer;
+  end;
+  TReRanges = array of TReRange;
+  TReClass = record
+    Small: array[0..127] of Byte;
+    Ranges: TReRanges;
+  end;
+  TReArm = record
+    Prefix: string;
+    Tail: TReRanges;
+    Head, Middle, Last, Following: Integer;
+    Size: Integer;
+  end;
+  TReHeader = class
+    Spans: TRegMatch;
+    Count: Integer;
+    Exact: Boolean;
+    Lo, Width: array[0..127] of Byte;
+  end;
+  TRegExpr = class
+  private
+    FCode: array of TReInstruction;
+    FClasses: array of TReClass;
+    FNames: TRegStrings;
+    FHeader: TReHeader;
+    FEntry: Integer;
+    FEmpty: Boolean;
+    FPrefix: string;
+    FLiteral, FAnchored: Boolean;
+    FCount, FMinimum, FOffset: Integer;
+    FBucket: array[0..255] of Byte;
+    FArms: array[0..2] of TReArm;
+    FFirst: array[0..2] of V256;
+    FSecond, FMask: V256;
+    function Fixed(const S: string; FromIndex: Integer; out Size: Integer): Integer;
+  public
+    function Match(const S: string): Boolean;
+    function Find(const S: string; out M: TRegMatch): Boolean;
+    { The caller owns M exclusively. Its storage may be overwritten. }
+    function FindInto(const S: string; var M: TRegMatch): Boolean;
+    function FindLongest(const S: string; out M: TRegMatch): Boolean;
+    function FindAll(const S: string): TRegMatches;
+    function GroupIndex(const Name: string): Integer;
+    function Replace(const S, Template: string): string;
+    function SplitString(const S: string): TRegStrings;
+  end;
+
+{ Nil and an explanation on syntax or resource errors. Options are
+  written in the pattern, e.g. (?is) or (?i:one|two). }
+function CompileRegExpr(const Pattern: string; out Error: string): TRegExpr;
+function RegGroup(const S: string; const M: TRegMatch; Index: Integer): string;
+
+implementation
+
+uses sysutils, pasmime, pascodec, pasreunicode;
+
+const
+  opAccept = 0;
+  opRune = 1;
+  opClass = 2;
+  opAny = 3;
+  opDot = 4;
+  opBegin = 5;
+  opEnd = 6;
+  opLine = 7;
+  opEol = 8;
+  opWord = 9;
+  opNonWord = 10;
+  opSave = 11;
+  opFork = 12;
+  ndSeq = 13;
+  ndAlt = 14;
+  ndCapture = 15;
+  ndRepeat = 16;
+
+  flFold = 1;
+  flLine = 2;
+  flDot = 4;
+  flLazy = 8;
+  MaxRune = $10FFFF;
+  MaxProgram = 3355443;
+  MaxBounds = 33554432;
+
+type
+  { Lists are stored last first. This lets a sequence compile directly
+    against its continuation, including the exit of a counted repeat. }
+  TReNode = class
+    Kind, Arg, Least, Most, Product, Height, Cost: Integer;
+    Lazy, Nullable: Boolean;
+    Child, Prev: TReNode;
+  end;
+  TReParser = class
+    Re: TRegExpr;
+    Pattern, Problem: string;
+    At, Flags, Depth, Bounds: Integer;
+    Quoted, CachedNeg, CachedFold: Boolean;
+    CachedKey: string;
+    CachedIndex, Used: Integer;
+    procedure Fail(const Reason: string);
+    function Peek: Char;
+    function Take: Integer;
+    function Escape: Integer;
+    function Special(var A: TReRanges; Bracket: Boolean): Boolean;
+    function MakeClass(var A: TReRanges; Neg: Boolean): TReNode;
+    function Brackets: TReNode;
+    function Literal(R: Integer): TReNode;
+    function Group: TReNode;
+    function Expression: TReNode;
+    function Quantifier(out Least, Most: Integer): Boolean;
+    function Emit(Op, Arg, Target: Integer): Integer;
+    function Build(Node: TReNode; Dest: Integer): Integer;
+  end;
+
+function WordRune(R: Integer): Boolean;
+begin
+  Result := ((R >= 48) and (R <= 57)) or ((R >= 65) and (R <= 90)) or
+            ((R >= 97) and (R <= 122)) or (R = 95);
+end;
+
+function NewNode(Kind, Arg: Integer): TReNode;
+begin
+  Result := TReNode.Create;
+  Result.Kind := Kind;
+  Result.Arg := Arg;
+  Result.Product := 1;
+  Result.Cost := 1;
+  Result.Height := 1;
+  Result.Nullable := Kind > opDot;
+end;
+
+procedure TReParser.Fail(const Reason: string);
+begin
+  if Problem = '' then Problem := Reason + ' at byte ' + IntToStr(At);
+end;
+
+function TReParser.Peek: Char;
+begin
+  if At > Length(Pattern) then Exit(#0);
+  Result := Pattern[At];
+end;
+
+function TReParser.Take: Integer;
+var N: Integer;
+begin
+  if At > Length(Pattern) then
+  begin
+    Fail('missing character');
+    Exit(0);
+  end;
+  Result := Utf8Next(Pattern, At, N);
+  Inc(At, N);
+end;
+
+function HexValue(C: Char): Integer;
+begin
+  case C of
+    '0'..'9': Result := Ord(C) - 48;
+    'a'..'f': Result := Ord(C) - 87;
+    'A'..'F': Result := Ord(C) - 55;
+  else
+    Result := -1;
+  end;
+end;
+
+function TReParser.Escape: Integer;
+var C: Char; I, V: Integer; Braced: Boolean;
+begin
+  Inc(At);
+  Result := 0;
+  if At > Length(Pattern) then
+  begin
+    Fail('trailing backslash');
+    Exit;
+  end;
+  C := Peek;
+  Inc(At);
+  case C of
+    'a': Result := 7;
+    'f': Result := 12;
+    't': Result := 9;
+    'n': Result := 10;
+    'r': Result := 13;
+    'v': Result := 11;
+    '0'..'7':
+      begin
+        Result := Ord(C) - 48;
+        if (C <> '0') and not (Peek in ['0'..'7']) then Fail('unsupported backreference');
+        for I := 1 to 2 do
+        begin
+          if not (Peek in ['0'..'7']) then Break;
+          Result := Result * 8 + Ord(Peek) - 48;
+          Inc(At);
+        end;
+      end;
+    'x':
+      begin
+        Braced := Peek = '{';
+        if Braced then Inc(At);
+        I := 0;
+        while At <= Length(Pattern) do
+        begin
+          V := HexValue(Peek);
+          if V < 0 then Break;
+          Result := Result * 16 + V;
+          if Result > MaxRune then
+          begin
+            Fail('invalid code point');
+            Exit(0);
+          end;
+          Inc(At);
+          Inc(I);
+          if not Braced and (I = 2) then Exit;
+        end;
+        if Braced and (I > 0) and (Peek = '}') then Inc(At)
+        else Fail('invalid hexadecimal escape');
+      end;
+  else
+    if (Ord(C) >= 128) or (WordRune(Ord(C)) and (C <> '_')) then
+      Fail('unsupported escape');
+    Result := Ord(C);
+  end;
+end;
+
+procedure AddRange(var A: TReRanges; Lo, Hi: Integer);
+var R: TReRange;
+begin
+  if Lo > Hi then Exit;
+  R.Lo := Lo;
+  R.Hi := Hi;
+  A := Append(A, R);
+end;
+
+{ A range's simple case closure, using only the code points with
+  nontrivial orbits from unicode/letter.go SimpleFold. }
+procedure FoldRange(var A: TReRanges; Lo, Hi: Integer; Fold: Boolean);
+var I, R, F: Integer;
+begin
+  AddRange(A, Lo, Hi);
+  if not Fold then Exit;
+  I := ReFoldLower(Lo);
+  while ReFoldKey(I) <= Hi do
+  begin
+    R := ReFoldKey(I);
+    F := ReFoldNext(I);
+    while F <> R do
+    begin
+      if (F < Lo) or (F > Hi) then AddRange(A, F, F);
+      F := ReFoldNext(ReFoldLower(F));
+    end;
+    Inc(I);
+  end;
+end;
+
+procedure Sift(var A: TReRanges; I, N: Integer);
+var K: Integer; R: TReRange;
+begin
+  R := A[I];
+  while 2*I + 1 < N do
+  begin
+    K := 2*I + 1;
+    if (K+1 < N) and (A[K].Lo < A[K+1].Lo) then Inc(K);
+    if A[K].Lo <= R.Lo then Break;
+    A[I] := A[K];
+    I := K;
+  end;
+  A[I] := R;
+end;
+
+procedure Normalize(var A: TReRanges; Neg: Boolean);
+var I, N, Start: Integer; R: TReRange; B: TReRanges;
+begin
+  for I := Length(A) div 2 - 1 downto 0 do Sift(A, I, Length(A));
+  for I := High(A) downto 1 do
+  begin
+    R := A[0];
+    A[0] := A[I];
+    A[I] := R;
+    Sift(A, 0, I);
+  end;
+  N := 0;
+  for I := 0 to High(A) do
+    if (N > 0) and (A[I].Lo <= A[N-1].Hi + 1) then
+    begin
+      if A[I].Hi > A[N-1].Hi then A[N-1].Hi := A[I].Hi;
+    end
+    else
+    begin
+      A[N] := A[I];
+      Inc(N);
+    end;
+  SetLength(A, N);
+  if not Neg then Exit;
+  Start := 0;
+  for I := 0 to N-1 do
+  begin
+    AddRange(B, Start, A[I].Lo - 1);
+    Start := A[I].Hi + 1;
+  end;
+  AddRange(B, Start, MaxRune);
+  A := B;
+end;
+
+function InRanges(const A: TReRanges; R: Integer): Boolean;
+var L, H, M: Integer;
+begin
+  L := 0;
+  H := Length(A);
+  while L < H do
+  begin
+    M := (L+H) shr 1;
+    if R < A[M].Lo then H := M
+    else if R > A[M].Hi then L := M+1
+    else Exit(True);
+  end;
+  Result := False;
+end;
+
+function PropertyKey(const S: string): string;
+var I, N: Integer; C: Char;
+begin
+  SetLength(Result, Length(S));
+  N := 0;
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    if C in [' ', '-', '_'] then Continue;
+    if C in ['A'..'Z'] then C := Char(Ord(C)+32);
+    if not (C in ['a'..'z','0'..'9']) then Exit('');
+    Inc(N);
+    Result[N] := C;
+  end;
+  SetLength(Result, N);
+end;
+
+function TReParser.Special(var A: TReRanges; Bracket: Boolean): Boolean;
+var Key: string; Neg: Boolean; C: Char; J, K, L, H: Integer; Part: TReRanges;
+begin
+  Result := False;
+  if At >= Length(Pattern) then Exit;
+  C := Pattern[At+1];
+  Neg := False;
+  if Bracket and (Peek = '[') and (C = ':') then
+  begin
+    K := Pos(':]', Pattern, At+2);
+    if K = 0 then Exit;
+    Inc(At, 2);
+    Neg := Peek = '^';
+    if Neg then Inc(At);
+    Key := ':' + Copy(Pattern, At, K-At);
+    At := K+2;
+  end
+  else if Peek = '\' then
+  begin
+    if C in ['d','w','s','D','W','S'] then
+    begin
+      Neg := C in ['D','W','S'];
+      Key := '/' + Char(Ord(C) or 32);
+      Inc(At, 2);
+    end
+    else if C in ['p','P'] then
+    begin
+      Neg := C = 'P';
+      Inc(At, 2);
+      if Peek = '{' then
+      begin
+        Inc(At);
+        K := Pos('}', Pattern, At);
+        if K = 0 then
+        begin
+          Fail('unclosed Unicode property');
+          Exit(True);
+        end;
+        if Peek = '^' then
+        begin
+          Neg := not Neg;
+          Inc(At);
+        end;
+        Key := PropertyKey(Copy(Pattern, At, K-At));
+        At := K+1;
+      end
+      else
+      begin
+        Key := PropertyKey(Copy(Pattern, At, 1));
+        Inc(At);
+      end;
+    end
+    else Exit;
+  end
+  else Exit;
+  Result := True;
+  if not ReProperty(Key, L, H) then
+  begin
+    Fail('unknown character class');
+    Exit;
+  end;
+  Inc(Bounds, H-L);
+  if Bounds > MaxBounds then
+  begin
+    Fail('too many character ranges');
+    Exit;
+  end;
+  if not Bracket and (CachedIndex >= 0) and (CachedKey = Key) and (CachedNeg = Neg) and
+    (CachedFold = ((Flags and flFold) <> 0)) then
+  begin
+    A := Re.FClasses[CachedIndex].Ranges;
+    Exit;
+  end;
+  J := L;
+  while J < H do
+  begin
+    FoldRange(Part, ReBound(J), ReBound(J+1), (Flags and flFold) <> 0);
+    Inc(J, 2);
+  end;
+  if Neg then Normalize(Part, True);
+  if Bracket then A := Append(A, Part)
+  else
+  begin
+    A := Part;
+    CachedKey := Key;
+    CachedNeg := Neg;
+    CachedFold := (Flags and flFold) <> 0;
+    CachedIndex := Length(Re.FClasses);
+  end;
+end;
+
+function TReParser.MakeClass(var A: TReRanges; Neg: Boolean): TReNode;
+var C: TReClass; I, J: Integer;
+begin
+  Normalize(A, Neg);
+  if Length(A) = 1 then
+  begin
+    if A[0].Lo = A[0].Hi then Exit(NewNode(opRune, A[0].Lo));
+    if (A[0].Lo = 0) and (A[0].Hi = MaxRune) then Exit(NewNode(opAny, 0));
+  end;
+  C.Ranges := A;
+  for I := 0 to High(A) do
+  begin
+    if A[I].Lo >= 128 then Break;
+    J := A[I].Lo;
+    while (J <= A[I].Hi) and (J < 128) do
+    begin
+      C.Small[J] := 1;
+      Inc(J);
+    end;
+  end;
+  Result := NewNode(opClass, Length(Re.FClasses));
+  Re.FClasses := Append(Re.FClasses, C);
+end;
+
+function TReParser.Brackets: TReNode;
+var A: TReRanges; Neg, First: Boolean; Lo, Hi: Integer;
+begin
+  Inc(At);
+  Neg := Peek = '^';
+  if Neg then Inc(At);
+  First := True;
+  while (Problem = '') and (At <= Length(Pattern)) and (First or (Peek <> ']')) do
+  begin
+    First := False;
+    if Special(A, True) then Continue;
+    if Peek = '\' then Lo := Escape else Lo := Take;
+    Hi := Lo;
+    if (Peek = '-') and (At < Length(Pattern)) and (Pattern[At+1] <> ']') then
+    begin
+      Inc(At);
+      if Peek = '\' then Hi := Escape else Hi := Take;
+      if Lo > Hi then Fail('reversed character range');
+    end;
+    FoldRange(A, Lo, Hi, (Flags and flFold) <> 0);
+  end;
+  if Peek <> ']' then Fail('unclosed character class') else Inc(At);
+  Result := MakeClass(A, Neg);
+end;
+
+function TReParser.Literal(R: Integer): TReNode;
+var A: TReRanges;
+begin
+  if (Flags and flFold) = 0 then Exit(NewNode(opRune, R));
+  FoldRange(A, R, R, True);
+  Result := MakeClass(A, False);
+end;
+
+function TReParser.Group: TReNode;
+var Saved, Mask, J, Num: Integer; Capturing, Minus, Changed: Boolean;
+    Name: string; Child: TReNode;
+begin
+  Result := nil;
+  Saved := Flags;
+  Inc(At);
+  Capturing := Peek <> '?';
+  if not Capturing then
+  begin
+    Inc(At);
+    if (Peek = 'P') and (At < Length(Pattern)) and (Pattern[At+1] = '<') then Inc(At);
+    if Peek = '<' then
+    begin
+      Inc(At);
+      J := At;
+      while WordRune(Ord(Peek)) do Inc(At);
+      if (J = At) or (Peek <> '>') then
+      begin
+        Fail('invalid group name or unsupported lookbehind');
+        Exit;
+      end;
+      Name := Copy(Pattern, J, At-J);
+      Inc(At);
+      Capturing := True;
+    end
+    else
+    begin
+      Minus := False;
+      Changed := False;
+      while not (Peek in [':', ')']) do
+      begin
+        case Peek of
+          'i': Mask := flFold;
+          's': Mask := flDot;
+          'm': Mask := flLine;
+          'U': Mask := flLazy;
+          '-':
+            begin
+              if Minus then
+              begin
+                Fail('repeated minus in options');
+                Exit;
+              end;
+              Minus := True;
+              Changed := False;
+              Inc(At);
+              Continue;
+            end;
+        else
+          Fail('unsupported group or option');
+          Exit;
+        end;
+        Changed := True;
+        if Minus then Flags := Flags and not Mask else Flags := Flags or Mask;
+        Inc(At);
+      end;
+      if Minus and not Changed then Fail('missing option');
+      Inc(At);
+      if Pattern[At-1] = ')' then Exit;
+    end;
+  end;
+  if Depth >= 999 then
+  begin
+    Fail('pattern nested too deeply');
+    Exit;
+  end;
+  Num := 0;
+  if Capturing then
+  begin
+    Num := Length(Re.FNames);
+    Re.FNames := Append(Re.FNames, Name);
+  end;
+  Inc(Depth);
+  Child := Expression;
+  Dec(Depth);
+  if Peek <> ')' then Fail('missing closing parenthesis') else Inc(At);
+  Flags := Saved;
+  if not Capturing then Exit(Child);
+  Result := NewNode(ndCapture, Num);
+  Result.Child := Child;
+  Result.Nullable := Child.Nullable;
+  Result.Cost := Child.Cost + 2;
+  Result.Height := Child.Height + 1;
+  Result.Product := Child.Product;
+end;
+
+function DecimalCount(const S: string; var I: Integer): Integer;
+begin
+  Result := -1;
+  if (I > Length(S)) or not (S[I] in ['0'..'9']) then Exit;
+  if (S[I] = '0') and (I < Length(S)) and (S[I+1] in ['0'..'9']) then Exit;
+  Result := 0;
+  while (I <= Length(S)) and (S[I] in ['0'..'9']) do
+  begin
+    if Result <= 1000 then Result := Result * 10 + Ord(S[I]) - 48;
+    Inc(I);
+  end;
+end;
+
+function TReParser.Quantifier(out Least, Most: Integer): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  Least := 0;
+  Most := -1;
+  case Peek of
+    '*': Least := 0;
+    '+': Least := 1;
+    '?': Most := 1;
+    '{':
+      begin
+        I := At+1;
+        Least := DecimalCount(Pattern, I);
+        if Least < 0 then Exit;
+        Most := Least;
+        if (I <= Length(Pattern)) and (Pattern[I] = ',') then
+        begin
+          Inc(I);
+          Most := -1;
+          if (I <= Length(Pattern)) and (Pattern[I] <> '}') then
+          begin
+            Most := DecimalCount(Pattern, I);
+            if Most < 0 then Exit;
+          end;
+        end;
+        if (I > Length(Pattern)) or (Pattern[I] <> '}') then Exit;
+        if (Least > 1000) or (Most > 1000) or ((Most >= 0) and (Most < Least)) then
+          Fail('invalid repeat count');
+        At := I;
+      end;
+  else
+    Exit;
+  end;
+  Inc(At);
+  Result := True;
+end;
+
+procedure PrependNode(List, Item: TReNode);
+begin
+  Item.Prev := List.Child;
+  if List.Kind = ndAlt then
+  begin
+    if List.Child <> nil then Inc(List.Cost);
+    List.Nullable := List.Nullable or Item.Nullable;
+  end
+  else List.Nullable := List.Nullable and Item.Nullable;
+  List.Child := Item;
+  Inc(List.Cost, Item.Cost);
+  List.Height := Max(List.Height, Item.Height + 1);
+  List.Product := Max(List.Product, Item.Product);
+end;
+
+function FinishList(List: TReNode): TReNode;
+var Item: TReNode;
+begin
+  if (List.Child <> nil) and (List.Child.Prev = nil) then Exit(List.Child);
+  { A quantifier replaced the last operand in place. Recompute the
+    sequence properties once, including nullable optional operands. }
+  if List.Kind = ndSeq then
+  begin
+    Item := List.Child;
+    List.Nullable := True;
+    List.Product := 1;
+    while Item <> nil do
+    begin
+      List.Nullable := List.Nullable and Item.Nullable;
+      List.Product := Max(List.Product, Item.Product);
+      Item := Item.Prev;
+    end;
+  end;
+  Result := List;
+end;
+
+function TReParser.Expression: TReNode;
+var Alts, Seq, N, Old: TReNode; A: TReRanges; C: Char; LastRepeat: Boolean;
+    Least, Most, Copies: Integer;
+begin
+  Alts := NewNode(ndAlt, 0);
+  Alts.Nullable := False;
+  Alts.Cost := 0;
+  repeat
+    Seq := NewNode(ndSeq, 0);
+    Seq.Cost := 0;
+    LastRepeat := False;
+    while (At <= Length(Pattern)) and (Problem = '') do
+    begin
+      C := Peek;
+      if not Quoted and (C in ['|',')']) then Break;
+      if (C = '\') and (At < Length(Pattern)) and
+        ((Quoted and (Pattern[At+1] = 'E')) or
+        (not Quoted and (Pattern[At+1] = 'Q'))) then
+      begin
+        Quoted := not Quoted;
+        Inc(At, 2);
+        LastRepeat := False;
+        Continue;
+      end;
+      if (not Quoted) and Quantifier(Least, Most) then
+      begin
+        Old := Seq.Child;
+        if (Old = nil) or LastRepeat then
+        begin
+          Fail('missing or repeated quantifier operand');
+          Break;
+        end;
+        N := NewNode(ndRepeat, 0);
+        N.Lazy := (Flags and flLazy) <> 0;
+        if Peek = '?' then
+        begin
+          N.Lazy := not N.Lazy;
+          Inc(At);
+        end;
+        N.Child := Old;
+        N.Least := Least;
+        N.Most := Most;
+        N.Height := Old.Height+1;
+        N.Nullable := (Least = 0) or Old.Nullable;
+        { syntax/parse.go repeatIsValid. A star does not cancel the
+          product inside it. Only an exact zero removes its operand. }
+        Copies := Max(Least, Most);
+        if Most < 0 then Copies := Max(1, Least);
+        N.Product := Old.Product * Copies;
+        if (N.Product > 1000) or (Problem <> '') then
+        begin
+          Fail('invalid nested repeat count');
+          Break;
+        end;
+        if Most < 0 then N.Cost := Copies*Old.Cost + 1 + Ord(Least = 0)
+        else N.Cost := Max(1, Most*Old.Cost + Most-Least);
+        Seq.Child := Old.Prev;
+        Old.Prev := nil;
+        Dec(Seq.Cost, Old.Cost);
+        LastRepeat := True;
+      end
+      else
+      begin
+        LastRepeat := False;
+        if Quoted then N := Literal(Take) else
+        case C of
+          '(': N := Group;
+          '[': N := Brackets;
+          '.':
+            begin
+              Inc(At);
+              if (Flags and flDot) <> 0 then N := NewNode(opAny, 0)
+              else N := NewNode(opDot, 0);
+            end;
+          '^', '$':
+            begin
+              Inc(At);
+              if C = '^' then N := NewNode(opBegin, 0) else N := NewNode(opEnd, 0);
+              if (Flags and flLine) <> 0 then Inc(N.Kind, 2);
+            end;
+          '\':
+            begin
+              A := nil;
+              if Special(A, False) then
+              begin
+                if (Problem = '') and (CachedIndex >= 0) and (CachedIndex < Length(Re.FClasses)) then
+                  N := NewNode(opClass, CachedIndex)
+                else
+                begin
+                  N := MakeClass(A, False);
+                  if N.Kind <> opClass then CachedIndex := -1;
+                end;
+              end
+              else if (At < Length(Pattern)) and (Pattern[At+1] in ['A','z','b','B']) then
+              begin
+                case Pattern[At+1] of
+                  'A': N := NewNode(opBegin, 0);
+                  'z': N := NewNode(opEnd, 0);
+                  'b': N := NewNode(opWord, 0);
+                  'B': N := NewNode(opNonWord, 0);
+                end;
+                Inc(At, 2);
+              end
+              else N := Literal(Escape);
+            end;
+        else
+          N := Literal(Take);
+        end;
+      end;
+      if N = nil then Continue;
+      PrependNode(Seq, N);
+      if (Seq.Cost > MaxProgram) or (N.Height > 1000) then Fail('pattern too large');
+    end;
+    PrependNode(Alts, FinishList(Seq));
+    if Alts.Cost > MaxProgram then Fail('pattern too large');
+    if (Peek <> '|') or (Problem <> '') then Break;
+    Inc(At);
+  until False;
+  Result := FinishList(Alts);
+end;
+
+function TReParser.Emit(Op, Arg, Target: Integer): Integer;
+var Ins: TReInstruction;
+begin
+  Ins.Op := Op;
+  Ins.Arg := Arg;
+  Ins.Target := Target;
+  Result := Used;
+  Inc(Used);
+  Re.FCode[Result] := Ins;
+end;
+
+function TReParser.Build(Node: TReNode; Dest: Integer): Integer;
+var T: TReNode; I, Body, Loop, N: Integer;
+begin
+  Result := Dest;
+  case Node.Kind of
+    ndSeq, ndAlt:
+      begin
+        T := Node.Child;
+        while T <> nil do
+        begin
+          if Node.Kind = ndSeq then Result := Build(T, Result)
+          else if T = Node.Child then Result := Build(T, Dest)
+          else
+          begin
+            Body := Build(T, Dest);
+            Result := Emit(opFork, Result, Body);
+          end;
+          T := T.Prev;
+        end;
+      end;
+    ndCapture:
+      begin
+        Body := Emit(opSave, Node.Arg*2+1, Dest);
+        Body := Build(Node.Child, Body);
+        Result := Emit(opSave, Node.Arg*2, Body);
+      end;
+    ndRepeat:
+      begin
+        N := Node.Least;
+        if Node.Most < 0 then
+        begin
+          Loop := Emit(opFork, Dest, Dest);
+          Body := Build(Node.Child, Loop);
+          if Node.Lazy then Re.FCode[Loop].Arg := Body
+          else Re.FCode[Loop].Target := Body;
+          if N > 0 then
+          begin
+            Result := Body;
+            Dec(N);
+          end
+          else if not Node.Child.Nullable then Result := Loop
+          { An empty trip through a star must still save its captures.
+            As in syntax/compile.go, use a separate entry choice. }
+          else if Node.Lazy then Result := Emit(opFork, Body, Dest)
+          else Result := Emit(opFork, Dest, Body);
+        end
+        else for I := Node.Most downto N+1 do
+        begin
+          Body := Build(Node.Child, Result);
+          if Node.Lazy then Result := Emit(opFork, Body, Dest)
+          else Result := Emit(opFork, Dest, Body);
+        end;
+        for I := 1 to N do Result := Build(Node.Child, Result);
+      end;
+  else
+    Result := Emit(Node.Kind, Node.Arg, Dest);
+  end;
+end;
+
+{ Select short, fixed runs with a literal prefix followed by contiguous
+  ASCII ranges. This also handles fixed counted repetitions after
+  expansion. Each arm is contiguous and must reach accept. A fork in a
+  run (including any loop) sends the whole pattern to the ordered NFA.
+  Compare pairs as in PCRE2 scan_prefix and Rust memchr packedpair.
+  Go internal/bytealg/index_amd64.s checks full blocks at both ends.
+  These are ordinary Pascal vector operations on both target machines. }
+function AddArm(Re: TRegExpr; PC: Integer): Boolean;
+var A: TReArm; Ins: TReInstruction; R: TReRange;
+    K: Integer;
+begin
+  Result := False;
+  if Re.FCount = 3 then Exit;
+  while (PC <> 0) and (A.Size < 128) do
+  begin
+    Ins := Re.FCode[PC];
+    if (Ins.Op = opRune) and (Ins.Arg < 128) and (Length(A.Tail) = 0) then
+      A.Prefix := A.Prefix + Char(Ins.Arg)
+    else if Ins.Op = opClass then
+    begin
+      if Length(Re.FClasses[Ins.Arg].Ranges) <> 1 then Exit;
+      R := Re.FClasses[Ins.Arg].Ranges[0];
+      if R.Hi >= 128 then Exit;
+      A.Tail := Append(A.Tail, R);
+    end
+    else Exit;
+    Inc(A.Size);
+    PC := Ins.Target;
+  end;
+  if (PC <> 0) or (Length(A.Prefix) < 2) then Exit;
+  { Short comparisons use overlapping complete words from the two
+    ends. A 17 to 24 byte prefix needs one additional word inside. }
+  K := Length(A.Prefix);
+  if (K >= 8) and (K <= 24) then
+  begin
+    A.Head := PInt64(@A.Prefix[1])^;
+    A.Last := PInt64(@A.Prefix[K-7])^;
+    if K > 16 then A.Middle := PInt64(@A.Prefix[9])^;
+  end
+  else if (K >= 4) and (K < 8) then
+  begin
+    A.Head := PUInt32(@A.Prefix[1])^;
+    A.Last := PUInt32(@A.Prefix[K-3])^;
+  end;
+  K := Re.FCount;
+  Re.FArms[K] := A;
+  Inc(Re.FCount);
+  Re.FOffset := Min(Re.FOffset, Length(A.Prefix)-1);
+  Re.FMinimum := Min(Re.FMinimum, A.Size);
+  Result := True;
+end;
+
+procedure PrepareFilter(Re: TRegExpr);
+var PC, K, C: Integer;
+begin
+  PC := Re.FEntry;
+  Re.FMinimum := 129;
+  Re.FOffset := 129;
+  while Re.FCode[PC].Op = opFork do
+  begin
+    if not AddArm(Re, Re.FCode[PC].Target) then
+    begin
+      Re.FCount := 0;
+      Exit;
+    end;
+    PC := Re.FCode[PC].Arg;
+  end;
+  if not AddArm(Re, PC) then
+  begin
+    Re.FCount := 0;
+    Exit;
+  end;
+  { Link equal initials in source order. The vector filter for
+    alternatives compares sums modulo 256, so every survivor must
+    still pass the full prefix and range checks in VerifyAt. }
+  for K := Re.FCount-1 downto 0 do
+  begin
+    C := Ord(Re.FArms[K].Prefix[1]);
+    Re.FArms[K].Following := Re.FBucket[C];
+    Re.FBucket[C] := Byte(K+1);
+  end;
+  Re.FSecond := VSplat8(Ord(Re.FArms[0].Prefix[Re.FOffset+1]));
+  Re.FMask := VSplat8(255);
+  if (Re.FCount = 1) and (Length(Re.FArms[0].Tail) > 0) then
+  begin
+    { Keep only the high bits common to every byte of the range. }
+    C := Re.FArms[0].Tail[0].Lo xor Re.FArms[0].Tail[0].Hi;
+    while (C and (C+1)) <> 0 do C := C or (C+1);
+    Inc(Re.FOffset);
+    Re.FMask := VSplat8(255-C);
+    Re.FSecond := VSplat8(Re.FArms[0].Tail[0].Lo and (255-C));
+  end;
+  for K := 0 to 2 do
+  begin
+    C := K mod Re.FCount;
+    if Re.FCount = 1 then Re.FFirst[K] := VSplat8(Ord(Re.FArms[C].Prefix[1]))
+    else
+      Re.FFirst[K] := VSplat8(Ord(Re.FArms[C].Prefix[1])+Ord(Re.FArms[C].Prefix[Re.FOffset+1]));
+  end;
+end;
+
+type
+  PReBlock = ^V256;
+
+function VerifyAt(P: PByte; Available: Integer; const A: TReArm): Boolean;
+var J, N, X: Integer;
+begin
+  N := Length(A.Prefix);
+  if Available < A.Size then Exit(False);
+  if (N >= 8) and (N <= 24) then
+  begin
+    if PInt64(P)^ <> A.Head then Exit(False);
+    if PInt64(@P[N-8])^ <> A.Last then Exit(False);
+    if (N > 16) and (PInt64(@P[8])^ <> A.Middle) then Exit(False);
+  end
+  else if (N >= 4) and (N < 8) then
+  begin
+    if PUInt32(P)^ <> A.Head then Exit(False);
+    if PUInt32(@P[N-4])^ <> A.Last then Exit(False);
+  end
+  else if CompareByte(P[0], A.Prefix[1], N) <> 0 then Exit(False);
+  for J := 0 to High(A.Tail) do
+  begin
+    X := P[N+J];
+    if (X < A.Tail[J].Lo) or (X > A.Tail[J].Hi) then Exit(False);
+  end;
+  Result := True;
+end;
+
+{ Returns the leftmost start, breaking ties in source order. The last
+  block may overlap its predecessor but never reads beyond the string.
+  Only ASCII lead bytes enter the filter, so every hit starts a rune. }
+function TRegExpr.Fixed(const S: string; FromIndex: Integer; out Size: Integer): Integer;
+var I, J, K, Last, Bits: Integer; A, B: PReBlock; H: V256; Bytes: PByte;
+begin
+  Result := 0;
+  Last := Length(S) - FMinimum;
+  I := FromIndex-1;
+  if Last < I then Exit;
+  Bytes := @S[1];
+  Dec(Last, 31);
+  repeat
+    if I > Last then Bits := (1 shl (Last+32-I))-1
+    else
+    begin
+      A := PReBlock(@Bytes[I]);
+      B := PReBlock(@Bytes[I+FOffset]);
+      if FCount = 1 then
+        Bits := VMoveMask8(VAnd(VCmpEq8(A^, FFirst[0]), VCmpEq8(VAnd(B^, FMask), FSecond)))
+      else
+      begin
+        H := VAdd8(A^, B^);
+        Bits := VMoveMask8(VOr(VOr(VCmpEq8(H, FFirst[0]), VCmpEq8(H, FFirst[1])),
+          VCmpEq8(H, FFirst[2])));
+      end;
+    end;
+    while Bits <> 0 do
+    begin
+      J := I + TrailingZeros(Bits);
+      if FCount = 1 then K := 1 else K := FBucket[Bytes[J]];
+      while K > 0 do
+      begin
+        Dec(K);
+        if VerifyAt(@Bytes[J], Length(S)-J, FArms[K]) then
+        begin
+          Size := FArms[K].Size;
+          Exit(J+1);
+        end;
+        K := FArms[K].Following;
+      end;
+      Bits := Bits and (Bits-1);
+    end;
+    if I >= Last then Break;
+    I := Min(I+32, Last);
+  until False;
+end;
+
+{ A fixed-width subset of Go regexp/onepass.go and Rust regex-automata
+  dfa/onepass.rs. For a sequence anchored at the start of the input,
+  with only single ASCII intervals, all save locations are constants.
+  Retain the last save for repeated groups and zero for absent ones.
+  Any ambiguous edge, context test or variable-width rune uses the NFA. }
+procedure PrepareHeader(Re: TRegExpr);
+var PC, I, K: Integer; H: TReHeader; Ins: TReInstruction; R: TReRange;
+begin
+  PC := Re.FCode[Re.FEntry].Target;
+  I := 0;
+  while PC <> 0 do
+  begin
+    Ins := Re.FCode[PC];
+    if (Ins.Op = opEnd) and (Ins.Target = 0) then Break;
+    if Ins.Op <> opSave then
+    begin
+      if I >= 128 then Exit;
+      if Ins.Op = opRune then
+      begin
+        if Ins.Arg >= 128 then Exit;
+      end
+      else if Ins.Op = opClass then
+      begin
+        if Length(Re.FClasses[Ins.Arg].Ranges) <> 1 then Exit;
+        if Re.FClasses[Ins.Arg].Ranges[0].Hi >= 128 then Exit;
+      end
+      else Exit;
+      Inc(I);
+    end;
+    PC := Ins.Target;
+  end;
+  H := TReHeader.Create;
+  H.Count := I;
+  H.Exact := PC <> 0;
+  SetLength(H.Spans, Length(Re.FNames));
+  H.Spans[0].Start := 1;
+  H.Spans[0].Count := I;
+  FillChar(H.Width[0], Length(H.Width), 255);
+  PC := Re.FCode[Re.FEntry].Target;
+  I := 0;
+  while PC <> 0 do
+  begin
+    Ins := Re.FCode[PC];
+    if Ins.Op = opEnd then Break;
+    if Ins.Op = opSave then
+    begin
+      K := Ins.Arg shr 1;
+      if (Ins.Arg and 1) = 0 then H.Spans[K].Start := I+1
+      else H.Spans[K].Count := I+1-H.Spans[K].Start;
+    end
+    else
+    begin
+      if Ins.Op = opRune then
+      begin
+        H.Lo[I] := Byte(Ins.Arg);
+        H.Width[I] := 0;
+      end
+      else
+      begin
+        R := Re.FClasses[Ins.Arg].Ranges[0];
+        H.Lo[I] := Byte(R.Lo);
+        H.Width[I] := Byte(R.Hi-R.Lo);
+      end;
+      Inc(I);
+    end;
+    PC := Ins.Target;
+  end;
+  Re.FHeader := H;
+end;
+
+{ A byte is in [lo,hi] iff its unsigned wrapping distance from lo
+  is at most hi-lo. The padding accepts every byte. Only load a
+  full vector from the input when all its bytes are accessible. }
+function HeaderMatches(H: TReHeader; const S: string): Boolean;
+type PBlock = ^V128;
+var I, N, Bad: Integer; P, L, W: PBlock; Bytes: PByte;
+begin
+  N := H.Count;
+  if (Length(S) < N) or (H.Exact and (Length(S) <> N)) then Exit(False);
+  if Length(S) < 16 then
+  begin
+    for I := 0 to N-1 do
+      if ((Ord(S[I+1])-H.Lo[I]) and 255) > H.Width[I] then Exit(False);
+    Exit(True);
+  end;
+  Bytes := @S[1];
+  I := 0;
+  repeat
+    P := PBlock(@Bytes[I]);
+    L := PBlock(@H.Lo[I]);
+    W := PBlock(@H.Width[I]);
+    Bad := VMoveMask8(VCmpGtU8(VSub8(P^, L^), W^));
+    if Bad <> 0 then Exit(False);
+    if I+16 >= N then Break;
+    I := Min(I+16, N-16);
+  until False;
+  Result := True;
+end;
+
+function CompileRegExpr(const Pattern: string; out Error: string): TRegExpr;
+var P: TReParser; Root: TReNode; I, R: Integer; Re: TRegExpr; Prefix: TStringBuilder;
+begin
+  Result := nil;
+  Error := '';
+  if not Utf8Valid(Pattern) then
+  begin
+    Error := 'invalid UTF-8 in pattern';
+    Exit;
+  end;
+  P := TReParser.Create;
+  Re := TRegExpr.Create;
+  Re.FEmpty := Pattern = '';
+  SetLength(Re.FNames, 1);
+  P.Pattern := Pattern;
+  P.Re := Re;
+  P.CachedIndex := -1;
+  P.At := 1;
+  Root := P.Expression;
+  if P.At <= Length(Pattern) then P.Fail('unexpected closing parenthesis');
+  if Root.Height > 1000 then P.Fail('pattern nested too deeply');
+  Error := P.Problem;
+  if Error <> '' then Exit;
+  SetLength(Re.FCode, Root.Cost+1);
+  P.Emit(opAccept, 0, 0);
+  Re.FEntry := P.Build(Root, 0);
+  SetLength(Re.FCode, P.Used);
+  I := Re.FEntry;
+  Re.FAnchored := Re.FCode[I].Op = opBegin;
+  if Re.FCode[I].Op = opRune then Prefix := TStringBuilder.Create(64);
+  while Re.FCode[I].Op = opRune do
+  begin
+    R := Re.FCode[I].Arg;
+    if (R = $FFFD) or ((R >= $D800) and (R <= $DFFF)) then Break;
+    Prefix.AddRune(R);
+    I := Re.FCode[I].Target;
+  end;
+  if Prefix <> nil then Re.FPrefix := Prefix.ToString;
+  Re.FLiteral := I = 0;
+  if Re.FAnchored then PrepareHeader(Re) else PrepareFilter(Re);
+  Result := Re;
+end;
+
+type
+  TReInts = array of Integer;
+  TReThread = record
+    PC: Integer;
+    Saved: TReInts;
+  end;
+  TReQueue = array of TReThread;
+  TReSearch = class
+    Re: TRegExpr;
+    Text: string;
+    Seen, Work, Slots, Best: TReInts;
+    Q, NextQ: TReQueue;
+    Visited: array of Byte;
+    Epoch, Width, Steps, Cursor, Previous: Integer;
+    Longest, Predicate: Boolean;
+    constructor Create(Expr: TRegExpr; const S: string; Need: Integer; PreferLong: Boolean);
+    function Run(FromIndex: Integer): Boolean;
+    function Advance: Boolean;
+    procedure Captures(var M: TRegMatch);
+  end;
+
+constructor TReSearch.Create(Expr: TRegExpr; const S: string; Need: Integer; PreferLong: Boolean);
+var N: Integer;
+begin
+  Re := Expr;
+  Text := S;
+  Width := Need;
+  Cursor := 1;
+  Predicate := Need = 0;
+  Longest := PreferLong;
+  SetLength(Best, Need);
+  if (Re.FHeader <> nil) or Re.FLiteral or ((Re.FCount > 0) and (not Longest or (Re.FCount = 1))) then Exit;
+  N := Length(Re.FCode);
+  SetLength(Seen, N);
+  { Each fork defers one branch and each save defers one restoration.
+    Seen bounds the number of these operations per input position. }
+  SetLength(Work, 2*N+1);
+  SetLength(Slots, Need);
+  SetLength(Q, N);
+  SetLength(NextQ, N);
+end;
+
+function CanConsume(Re: TRegExpr; Op, Arg, R: Integer): Boolean;
+begin
+  if R < 0 then Exit(False);
+  case Op of
+    opRune: Result := R = Arg;
+    opAny: Result := True;
+    opDot: Result := R <> 10;
+  else
+    if R < 128 then Result := Re.FClasses[Arg].Small[R] <> 0
+    else Result := InRanges(Re.FClasses[Arg].Ranges, R);
+  end;
+end;
+
+function AssertAt(Op: Integer; const S: string; I, R: Integer): Boolean;
+var Left: Integer;
+begin
+  { All boundary predicates distinguish only ASCII. A continuation
+    byte on the left has the same classification as its full rune. }
+  Left := -1;
+  if I > 1 then Left := Ord(S[I-1]);
+  case Op of
+    opBegin: Result := I = 1;
+    opEnd: Result := R < 0;
+    opLine: Result := (I = 1) or (Left = 10);
+    opEol: Result := (R < 0) or (R = 10);
+    opWord: Result := WordRune(Left) <> WordRune(R);
+  else
+    Result := WordRune(Left) = WordRune(R);
+  end;
+end;
+
+{ Go regexp/exec.go's ordered state sets. Consume straight into the
+  following queue. At each position the first arrival at an instruction
+  has priority, regardless of its captures. No program recursion and no
+  input rewinding. Only paths ahead of an accept can improve its result. }
+function TReSearch.Run(FromIndex: Integer): Boolean;
+var Active, Pending, K, PC, I, R, Size, SP, Op, Arg, Index, Bit: Integer;
+    Tmp: TReQueue; Ins: TReInstruction;
+begin
+  Result := False;
+  I := FromIndex;
+  if Re.FAnchored and (I > 1) then Exit;
+  if Re.FHeader <> nil then
+  begin
+    if not HeaderMatches(Re.FHeader, Text) then Exit;
+    for K := 0 to Width div 2-1 do
+    begin
+      Best[K*2] := Re.FHeader.Spans[K].Start;
+      Best[K*2+1] := Best[K*2]+Re.FHeader.Spans[K].Count;
+    end;
+    Exit(True);
+  end;
+  if (Re.FCount > 0) and (not Longest or (Re.FCount = 1)) then
+  begin
+    I := Re.Fixed(Text, I, Size);
+    if I = 0 then Exit;
+    Best[0] := I;
+    Best[1] := I+Size;
+    Exit(True);
+  end;
+  if Re.FLiteral then
+  begin
+    if Re.FPrefix <> '' then I := Pos(Re.FPrefix, Text, I);
+    if I = 0 then Exit;
+    if not Predicate then
+    begin
+      Best[0] := I;
+      Best[1] := I + Length(Re.FPrefix);
+    end;
+    Exit(True);
+  end;
+  Active := 0;
+  while I <= Length(Text)+1 do
+  begin
+    if Active = 0 then
+    begin
+      if Result or (Re.FAnchored and (I > 1)) then Break;
+      if Re.FPrefix <> '' then
+      begin
+        I := Pos(Re.FPrefix, Text, I);
+        if I = 0 then Break;
+      end;
+    end;
+    Size := 1;
+    if I > Length(Text) then R := -1
+    else
+    begin
+      R := Ord(Text[I]);
+      if R >= 128 then R := Utf8Next(Text, I, Size);
+    end;
+    Inc(Epoch);
+    Inc(Steps);
+    Pending := 0;
+    K := 0;
+    while K <= Active do
+    begin
+      if K = Active then
+      begin
+        if Result then Break;
+        PC := Re.FEntry;
+        if Width > 0 then
+        begin
+          FillChar(Slots[0], Width*SizeOf(Integer), 0);
+          Slots[0] := I;
+        end;
+      end
+      else
+      begin
+        PC := Q[K].PC;
+        if Width > 0 then
+        begin
+          if Longest and Result and (Q[K].Saved[0] > Best[0]) then
+          begin
+            Inc(K);
+            Continue;
+          end;
+          Move(Q[K].Saved[0], Slots[0], Width*SizeOf(Integer));
+        end;
+      end;
+      Inc(K);
+      SP := 1;
+      Work[0] := PC;
+      while SP > 0 do
+      begin
+        Dec(SP);
+        PC := Work[SP];
+        if PC < 0 then
+        begin
+          Dec(SP);
+          Slots[-PC] := Work[SP];
+          Continue;
+        end;
+        while Seen[PC] <> Epoch do
+        begin
+          Seen[PC] := Epoch;
+          Ins := Re.FCode[PC];
+          Op := Ins.Op;
+          Arg := Ins.Arg;
+          if Op = opAccept then
+          begin
+            if Predicate then Exit(True);
+            if not Result or (Slots[0] < Best[0]) or
+              ((Slots[0] = Best[0]) and (I > Best[1])) then
+            begin
+              Move(Slots[0], Best[0], Width*SizeOf(Integer));
+              Best[1] := I;
+            end;
+            Result := True;
+            if not Longest then
+            begin
+              K := Active+1;
+              SP := 0;
+            end;
+            Break;
+          end;
+          if Op <= opDot then
+          begin
+            if CanConsume(Re, Op, Arg, R) then
+            begin
+              if Length(Visited) > 0 then
+              begin
+                Index := (I-1)*Length(Seen) + PC;
+                Bit := 1 shl (Index and 7);
+                Index := Index shr 3;
+                if (Visited[Index] and Bit) <> 0 then Break;
+                Visited[Index] := Byte(Visited[Index] or Bit);
+              end;
+              NextQ[Pending].PC := Ins.Target;
+              if Width > 0 then
+              begin
+                if Length(NextQ[Pending].Saved) = 0 then SetLength(NextQ[Pending].Saved, Width);
+                Move(Slots[0], NextQ[Pending].Saved[0], Width*SizeOf(Integer));
+              end;
+              Inc(Pending);
+            end;
+            Break;
+          end;
+          if Op = opFork then
+          begin
+            Work[SP] := Arg;
+            Inc(SP);
+          end
+          else if Op = opSave then
+          begin
+            if Arg < Width then
+            begin
+              Work[SP] := Slots[Arg];
+              Work[SP+1] := -Arg;
+              Inc(SP, 2);
+              Slots[Arg] := I;
+            end;
+          end
+          else if not AssertAt(Op, Text, I, R) then Break;
+          PC := Ins.Target;
+        end;
+      end;
+    end;
+    Tmp := Q;
+    Q := NextQ;
+    NextQ := Tmp;
+    Active := Pending;
+    Inc(I, Size);
+  end;
+end;
+
+function TReSearch.Advance: Boolean;
+var Size, Start, Stop: Integer;
+begin
+  Result := False;
+  while Cursor <= Length(Text)+1 do
+  begin
+    { A successful short alternative can leave a long, failed search
+      ahead of it. Repeating that search for every match is quadratic.
+      After two input lengths use one bit per byte and instruction as in
+      regexp/backtrack.go. At or beyond the last match end every earlier
+      consumption is known to have failed, since it outranked that match.
+      Such a state never has to consume there again. Only the ordered
+      search uses this cache, never longest-match or concurrent calls. }
+    if (Steps > 2*Length(Text)) and (Length(Visited) = 0) then
+      SetLength(Visited, (Length(Text)*Length(Seen)+7) shr 3);
+    if not Run(Cursor) then Exit;
+    Start := Best[0];
+    Stop := Best[1];
+    Cursor := Stop;
+    if Start = Stop then
+    begin
+      Size := 1;
+      if Cursor <= Length(Text) then Utf8Next(Text, Cursor, Size);
+      Inc(Cursor, Size);
+      if Start = Previous then Continue;
+    end;
+    Previous := Stop;
+    Exit(True);
+  end;
+end;
+
+procedure TReSearch.Captures(var M: TRegMatch);
+var J: Integer;
+begin
+  if Length(M) <> Width div 2 then SetLength(M, Width div 2);
+  for J := 0 to High(M) do
+  begin
+    M[J].Start := Best[J*2];
+    M[J].Count := Best[J*2+1] - Best[J*2];
+  end;
+end;
+
+function TRegExpr.Match(const S: string): Boolean;
+var Search: TReSearch; Size, Last, Middle, I, J, K, Index: Integer;
+    Bytes: PByte; A, B: PReBlock;
+begin
+  { For a single fixed run with 32 to 96 possible starts, three
+    independent masks cover the whole input with no loop. The starts
+    of adjacent blocks are at most 32 bytes apart. Verify the first
+    candidate and resume immediately after it on a false positive. }
+  if FCount = 1 then
+  begin
+    Last := Length(S)-FMinimum-31;
+    if (Last >= 0) and (Last <= 64) then
+    begin
+      Bytes := @S[1];
+      Middle := Last shr 1;
+      A := PReBlock(Bytes);
+      B := PReBlock(@Bytes[FOffset]);
+      I := VMoveMask8(VAnd(VCmpEq8(A^, FFirst[0]), VCmpEq8(VAnd(B^, FMask), FSecond)));
+      A := PReBlock(@Bytes[Middle]);
+      B := PReBlock(@Bytes[Middle+FOffset]);
+      J := VMoveMask8(VAnd(VCmpEq8(A^, FFirst[0]), VCmpEq8(VAnd(B^, FMask), FSecond)));
+      A := PReBlock(@Bytes[Last]);
+      B := PReBlock(@Bytes[Last+FOffset]);
+      K := VMoveMask8(VAnd(VCmpEq8(A^, FFirst[0]), VCmpEq8(VAnd(B^, FMask), FSecond)));
+      if (I or J or K) = 0 then Exit(False);
+      if I <> 0 then Index := TrailingZeros(I)
+      else if J <> 0 then Index := Middle + TrailingZeros(J)
+      else Index := Last + TrailingZeros(K);
+      if VerifyAt(@Bytes[Index], Length(S)-Index, FArms[0]) then Exit(True);
+      Exit(Fixed(S, Index+2, Size) <> 0);
+    end;
+  end;
+  if FCount > 0 then Exit(Fixed(S, 1, Size) <> 0);
+  if FHeader <> nil then Exit(HeaderMatches(FHeader, S));
+  if FLiteral then Exit((FPrefix = '') or (Pos(FPrefix, S) > 0));
+  Search := TReSearch.Create(Self, S, 0, False);
+  Result := Search.Run(1);
+end;
+
+function TRegExpr.Find(const S: string; out M: TRegMatch): Boolean;
+begin
+  M := nil;
+  Result := FindInto(S, M);
+end;
+
+function TRegExpr.FindInto(const S: string; var M: TRegMatch): Boolean;
+var Search: TReSearch; N: Integer;
+begin
+  if FHeader <> nil then
+  begin
+    Result := HeaderMatches(FHeader, S);
+    if Result then
+    begin
+      N := Length(FHeader.Spans);
+      if Length(M) <> N then SetLength(M, N);
+      Move(FHeader.Spans[0], M[0], N*SizeOf(TRegSpan));
+    end
+    else M := nil;
+    Exit;
+  end;
+  Search := TReSearch.Create(Self, S, Length(FNames)*2, False);
+  Result := Search.Run(1);
+  if Result then Search.Captures(M) else M := nil;
+end;
+
+function TRegExpr.FindLongest(const S: string; out M: TRegMatch): Boolean;
+var Search: TReSearch;
+begin
+  M := nil;
+  Search := TReSearch.Create(Self, S, Length(FNames)*2, True);
+  Result := Search.Run(1);
+  if Result then Search.Captures(M);
+end;
+
+function TRegExpr.FindAll(const S: string): TRegMatches;
+var Search: TReSearch; M: TRegMatch;
+begin
+  Result := nil;
+  Search := TReSearch.Create(Self, S, Length(FNames)*2, False);
+  while Search.Advance do
+  begin
+    M := nil;
+    Search.Captures(M);
+    Result := Append(Result, M);
+  end;
+end;
+
+function TRegExpr.GroupIndex(const Name: string): Integer;
+var I: Integer;
+begin
+  Result := -1;
+  if Name <> '' then
+    for I := 1 to High(FNames) do
+      if FNames[I] = Name then Exit(I);
+end;
+
+function RegGroup(const S: string; const M: TRegMatch; Index: Integer): string;
+begin
+  if (Index < 0) or (Index >= Length(M)) or (M[Index].Start = 0) then Exit('');
+  Result := Copy(S, M[Index].Start, M[Index].Count);
+end;
+
+function TRegExpr.SplitString(const S: string): TRegStrings;
+var Search: TReSearch; First, Last: Integer;
+begin
+  Result := nil;
+  if (S = '') and not FEmpty then Exit(Append(Result, ''));
+  Search := TReSearch.Create(Self, S, 2, False);
+  First := 1;
+  Last := 1;
+  while Search.Advance do
+  begin
+    Last := Search.Best[0];
+    if Search.Best[1] > 1 then Result := Append(Result, Copy(S, First, Last-First));
+    First := Search.Best[1];
+  end;
+  if Last <> Length(S)+1 then Result := Append(Result, Copy(S, First, Length(S)+1-First));
+end;
+
+function NameRune(R: Integer; const Key: string): Boolean;
+var L, H, M: Integer;
+begin
+  if not ReProperty(Key, L, H) then Exit(False);
+  while L < H do
+  begin
+    M := ((L+H) shr 2)*2;
+    if R < ReBound(M) then H := M
+    else if R > ReBound(M+1) then L := M+2
+    else Exit(True);
+  end;
+  Result := False;
+end;
+
+{ Go regexp/regexp.go extract and expand. The longest name wins,
+  so braces separate a numeric reference from following letters. }
+procedure ExpandTemplate(B: TStringBuilder; Search: TReSearch; const Template: string);
+var I, J, K, N, Num, R, Size: Integer; Braced, Numeric: Boolean; Name: string;
+begin
+  I := 1;
+  while I <= Length(Template) do
+  begin
+    J := Pos('$', Template, I);
+    if J = 0 then
+    begin
+      B.AddText(Copy(Template, I, Length(Template)-I+1));
+      Break;
+    end;
+    if I < J then B.AddText(Copy(Template, I, J-I));
+    I := J+1;
+    if (I <= Length(Template)) and (Template[I] = '$') then
+    begin
+      B.AddChar('$');
+      Inc(I);
+      Continue;
+    end;
+    Braced := (I <= Length(Template)) and (Template[I] = '{');
+    J := I;
+    if Braced then Inc(J);
+    K := J;
+    Num := 0;
+    Numeric := True;
+    while K <= Length(Template) do
+    begin
+      R := Utf8Next(Template, K, Size);
+      if not WordRune(R) and ((R < 128) or
+        (not NameRune(R, 'l') and not NameRune(R, 'nd'))) then Break;
+      if (R < 48) or (R > 57) or (Num >= 100000000) then Numeric := False;
+      if Numeric then Num := Num*10 + R-48;
+      Inc(K, Size);
+    end;
+    if (K = J) or (Braced and ((K > Length(Template)) or (Template[K] <> '}'))) then
+    begin
+      B.AddChar('$');
+      Continue;
+    end;
+    I := K;
+    if Braced then Inc(I);
+    if not Numeric or ((K > J+1) and (Template[J] = '0')) then
+    begin
+      Name := Copy(Template, J, K-J);
+      Num := -1;
+      for N := 1 to High(Search.Re.FNames) do
+        if (Search.Re.FNames[N] = Name) and (Search.Best[2*N] > 0) then
+        begin
+          Num := N;
+          Break;
+        end;
+    end;
+    if (Num >= 0) and (Num < Search.Width div 2) then
+    begin
+      J := Search.Best[2*Num];
+      if J > 0 then B.AddText(Copy(Search.Text, J, Search.Best[2*Num+1]-J));
+    end;
+  end;
+end;
+
+function TRegExpr.Replace(const S, Template: string): string;
+var Search: TReSearch; B: TStringBuilder; First, Need: Integer; Expand: Boolean;
+begin
+  Need := 2;
+  Expand := Pos('$', Template) > 0;
+  if Expand then Need := Length(FNames)*2;
+  Search := TReSearch.Create(Self, S, Need, False);
+  if not Search.Advance then Exit(S);
+  B := TStringBuilder.Create(Length(S));
+  First := 1;
+  repeat
+    if First < Search.Best[0] then B.AddText(Copy(S, First, Search.Best[0]-First));
+    if Expand then ExpandTemplate(B, Search, Template)
+    else B.AddText(Template);
+    First := Search.Best[1];
+  until not Search.Advance;
+  if First <= Length(S) then B.AddText(Copy(S, First, Length(S)+1-First));
+  Result := B.ToString;
+end;
+
+end.

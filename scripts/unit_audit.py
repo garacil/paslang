@@ -36,6 +36,7 @@ TOK = re.compile(r"\{[^}]*\}|\(\*.*?\*\)|//[^\n]*|'(?:[^'\n]|'')*'|#\$[0-9A-Fa-f
 
 # words that name a unit in a script's file name or in the registry, besides the unit's own name
 ALIAS = {
+    'pasreunicode': ['regexpr'], 'regexpr': ['regexpr'],
     'pasflate': ['flate', 'deflate', 'gzip', 'zlib'], 'paszip': ['zip'], 'pasxml': ['xml'], 'pasjson': ['json'],
     'pasurl': ['url'], 'pasmime': ['mime', 'mail'], 'passmtp': ['smtp', 'mail'], 'pasimap': ['imap', 'mail'],
     'pashttp': ['http'], 'httpclient': ['http_client', 'httpcli'], 'httpserver': ['http_gosrv', 'httpsystemd', 'servers', 'apisrv'],

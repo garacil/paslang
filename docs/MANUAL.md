@@ -8972,6 +8972,90 @@ starts at 1. `Pos` searches with the processor's vectors (AVX2, SSE2 or
 NEON) for the first byte and compares the rest 64 bytes at a time, as
 Go's `strings.Index` does (`docs/KERNELS.md`).
 
+### Regular expressions
+
+Use `RegExpr` to compile a UTF-8 pattern once. A successful
+`CompileRegExpr(Pattern, Error)` returns a `TRegExpr` and clears
+`Error`. A malformed pattern returns `nil` and an explanation.
+The collector owns the expression. Pass it to any number of
+pasroutines. Each search keeps its own cursor and captures.
+
+```pascal
+program tickets;
+uses RegExpr;
+var Re: TRegExpr; M: TRegMatch; S, Error: string;
+begin
+  Re := CompileRegExpr('(?i)^[-*•]\s+(?:ticket|issue)\s+(\d{1,6})$', Error);
+  if Re = nil then Halt(1);
+  S := '• Ticket 42';
+  if Re.Find(S, M) then WriteLn(RegGroup(S, M, 1));
+  WriteLn(Re.Replace(S, 'id=$1'));
+end.
+```
+
+prints
+
+```
+42
+id=42
+```
+
+Pascal passes a backslash through
+unchanged. Group zero is the whole match. Each `TRegSpan` has a
+one-based byte `Start` and a byte `Count` for `Copy`. A missing
+group has `Start = 0`. An empty participating group has a positive
+`Start` and `Count = 0`. For example, with `(a)?()` on an empty
+string, group one is missing and group two starts at byte one.
+
+| Method | Result |
+|---|---|
+| `Match(S)` | Boolean search anywhere. Use `\A` and `\z` to require the entire input. |
+| `Find(S, M)` | The first start and the first successful alternative there. Returns False and clears M on failure. |
+| `FindInto(S, M)` | Same result as `Find`. Reuses the caller’s `TRegMatch` storage when possible. |
+| `FindLongest(S, M)` | The longest match at the first start. Ties follow pattern order. |
+| `GroupIndex(Name)` | First group with this name, or −1. Use the index with the same expression's match. |
+| `FindAll(S)` | A `TRegMatches` slice of nonoverlapping matches, including captures. |
+| `Replace(S, Template)` | Replace all matches. Use `$0`, `$1`, `$name` or `${1}x` before a literal x. `$1x` reads the whole name 1x. Unknown or absent groups expand to the empty string. `$$` writes one dollar. |
+| `SplitString(S)` | The `TRegStrings` slice between matches. Captured separators are omitted. The language reserves `Split` for trees. |
+
+Each call to `Find` returns independent captures. To reuse a result
+buffer in a loop, call `FindInto` with an exclusively owned variable.
+Earlier aliases of that slice can see its contents change. Give each
+pasroutine its own buffer. A failed search clears the result.
+
+Repeated searches ignore an empty match immediately following a
+match and advance a whole character after an empty result. Dot and
+bracket classes consume one Unicode scalar. A malformed input byte
+acts as U+FFFD. Malformed UTF-8 in the pattern is an error.
+
+The grammar follows Go's `regexp`. It includes concatenation,
+alternation, `(...)`, `(?:...)`, `(?P<name>...)` and `(?<name>...)`.
+Use `*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`. Add `?` for a lazy
+repeat. Counted bounds and nested count products cannot exceed
+1,000. Options include Unicode simple case folding (`i`), line
+anchors (`m`), dot including newline (`s`) and inverted greed (`U`).
+Write `(?is)` to change options or `(?i-s:...)` to scope them.
+By default `^` and `$` refer to the start and end of the text.
+
+The word tests `\b` and `\B` use ASCII letters, digits and underscore.
+`\d`, `\w`, `\s` and their uppercase complements follow Go's ASCII
+definitions. In particular `\s` includes space, tab, LF, CR and form
+feed. For non-ASCII letters use `\pL`. POSIX classes such as
+`[[:digit:]]`, Unicode categories and scripts such as `\p{Greek}`
+and `\P{Lu}`, hex and octal escapes and `\Q...\E` are supported.
+Lookaround and backreferences are rejected at compilation.
+
+For a fixed pattern the ordered automaton takes linear time in
+the input plus the output size. Each instruction runs at most once
+at a character boundary within one search. For overlapping failed
+suffixes in repeated searches, a local bitmap avoids repeating
+work after two input lengths. This can take one bit per byte per
+instruction. A single search needs only the program's state queues
+and capture storage. Limit input and output sizes when serving
+untrusted data. See `testdata/regexprtest.paslang` for examples.
+
+### String digests
+
 The hash words take a string and give its digest as a string of bytes
 (`Hex(s)` writes any string as lowercase hex): `Md5`, `Sha1`, `Sha224`,
 `Sha256`, `Sha384`, `Sha512`, `Sha3_224`, `Sha3_256`, `Sha3_384` and
@@ -16777,6 +16861,11 @@ and a year Free Pascal takes as a `Word` is an `Integer`, as §20 says of
 the dates too.
 
 ## 19. The runtime model
+
+The `RegExpr` unit (§14) uses the Free Pascal unit name. Its compiled
+object has no mutable last-match state. This lets several pasroutines
+share one expression without locking. Captures belong to the caller
+and the ordered automaton bounds work on untrusted input.
 
 When standard error matches the journal socket in `JOURNAL_STREAM`,
 fatal runtime diagnostics start with `<2>`. Uncaught exceptions and

@@ -1090,6 +1090,8 @@ LIB_UNITS := \
 	src/lib/pashttp.paslang \
 	src/lib/httpclient.paslang \
 	src/lib/pasmime.paslang \
+	src/lib/pasreunicode.paslang \
+	src/lib/regexpr.paslang \
 	src/lib/passmtp.paslang \
 	src/lib/pasimap.paslang \
 	src/lib/httpserver.paslang \
@@ -1592,6 +1594,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -IB scripts/check_rotbounds.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_vfma.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_static_tail.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
+	@python3 -IB scripts/check_regexpr.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_recframe.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(BUILDDIR) amd64
 	@python3 -IB scripts/check_dist.py --offline
@@ -6367,7 +6370,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t.got; \
 	done; \
-	for t in clock shared; do \
+	for t in clock shared tickets; do \
 	  $(OUTDIR)/paslangc -Fu $(BUILDDIR) -o $(BUILDDIR)/ex_$$t examples/$$t.paslang; \
 	  $(BUILDDIR)/ex_$$t > $(BUILDDIR)/ex_$$t.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t.got; \
@@ -7156,6 +7159,7 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	@python3 -IB scripts/check_rotbounds.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_vfma.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_static_tail.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
+	@python3 -IB scripts/check_regexpr.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_recframe.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_service_units.py $(OUTDIR)/paslangc $(A64DIR) arm64 $(QEMU_A64)
 	@python3 -I scripts/check_notices.py --units $(CORE_UNITS) $(LIB_UNITS)
@@ -8311,7 +8315,7 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t-arm.got; \
 	done; \
-	for t in clock shared; do \
+	for t in clock shared tickets; do \
 	  $(OUTDIR)/paslangc -target arm64 -Fu $(A64DIR) -o $(BUILDDIR)/ex_$$t-arm examples/$$t.paslang; \
 	  timeout 60 $(QEMU_A64) $(BUILDDIR)/ex_$$t-arm > $(BUILDDIR)/ex_$$t-arm.got; \
 	  diff -u examples/$$t.out $(BUILDDIR)/ex_$$t-arm.got; \
