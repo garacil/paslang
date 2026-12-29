@@ -115,13 +115,13 @@ def main():
             subprocess.run([compiler, "-target", target, "-cpu", "base", "-Fu", units,
                             "-o", binary, SCRIPTS / "fixtures/poll_init.paslang"], check=True)
             for procs in (1, 4):
-                for mode in ("cold", "timer", "sockets", "closed"):
+                for mode in ("cold", "timer", "sockets", "closed", "unused", "short"):
                     check_run(launch, binary, mode, procs)
             check_busy_queue(binary, target, launch, link_variant)
             check_failures(binary, target, launch, link_variant)
             check_spin_budget(binary, target, launch, link_variant)
             print(f"{target}: cold startup, first timer and concurrent socket waits, "
-                  "closed descriptors, poller setup failures, busy queue progress and spin budgets")
+                  "closed descriptors, first stack after a short read, poller setup failures, busy queue progress and spin budgets")
 
 
 if __name__ == "__main__":

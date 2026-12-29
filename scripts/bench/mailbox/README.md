@@ -55,6 +55,17 @@ separate. Repeat the fixed-rate experiment below with P903, P902
 and the current SDK. Compare resource use against the pre-P900
 service and report read and deposit tails independently.
 
+P907 keeps the P905 workloads and uses P905 as the previous build.
+Compare 1,152 alternating pairs on CPUs 7–9 and 48 on CPUs 11–13,
+independent of the four-language series. Across caches require
+a reduction in peak RSS, minor faults and per-process deposit p99.9
+with the upper end of each paired 95% interval below zero. Keep the
+1.5 s limit for every candidate launch. Check CPU and elapsed time
+against P902 separately. In the fixed-rate experiment use 12 pairs
+against P903 per rate, alternating which build runs first. Report
+CPU per reply, final RSS, minor faults and each response distribution.
+Resample whole pairs 10,000 times with seed 900.
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an

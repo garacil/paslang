@@ -26,6 +26,7 @@ def instrument(source):
 var
   PollTestFd, PollTestLeader, PollTestQueued, PollTestPromoted, PollTestResume: Integer;
   PollTestSetup, PollTestResumeSetup, PollTestTurn, PollTestResumeTurn: Integer;
+  PollTestTurns: Integer;
 
 implementation
 """)
@@ -39,8 +40,9 @@ implementation
     source = insert(source, turn, """  Goyield;
   if Fd = PollTestFd then
   begin
+    AtomicAdd(@PollTestTurns, 1);
     AtomicStore(PollTestTurn, 1 + Ord(Early));
-    while AtomicLoad(PollTestResumeTurn) = 0 do Sleep(1);
+    while AtomicLoad(PollTestResumeTurn) < AtomicLoad(PollTestTurns) do Sleep(1);
   end;
   SpinLock(@r^.Spin);""")
     lead = "      Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);"
@@ -95,7 +97,7 @@ def main():
                                  capture_output=True, text=True, timeout=30)
         if (outcome.returncode, outcome.stdout, outcome.stderr) != (0, "ok poll generations\n", ""):
             raise RuntimeError(f"{arch} poll generations: {outcome}")
-        print(f"{arch} poll generations: early read, read retry, queued wait and WaitAny setup rejected a reused number")
+        print(f"{arch} poll generations: early read, both read retries, queued wait and WaitAny setup rejected a reused number")
 
 
 if __name__ == "__main__":

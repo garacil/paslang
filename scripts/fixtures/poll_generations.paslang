@@ -52,7 +52,7 @@ begin
   Send(Answer, PasIoRead(Fd, @octet, 1, 0));
 end;
 
-procedure CheckReadTurn(Early: Boolean);
+procedure CheckReadTurn(Early, StillEmpty: Boolean);
 var
   oldFd, oldPeer, newFd, newPeer: Integer;
   replies: chan of Integer;
@@ -61,6 +61,7 @@ begin
   Require(UnixPair(oldFd, oldPeer), 'old socketpair failed');
   PollTestFd := oldFd;
   replies := MakeChan(1);
+  AtomicStore(PollTestTurns, 0);
   AtomicStore(PollTestTurn, 0);
   AtomicStore(PollTestResumeTurn, 0);
   if Early then
@@ -73,17 +74,27 @@ begin
     WriteByte(oldPeer, 5);
     AtomicStore(PollTestResumeTurn, 1);
     Require(Recv(replies) = 1, 'read retry failed');
+    AtomicStore(PollTestTurns, 0);
     AtomicStore(PollTestTurn, 0);
     AtomicStore(PollTestResumeTurn, 0);
-    WriteByte(oldPeer, 11);
+    if not StillEmpty then WriteByte(oldPeer, 11);
   end;
   pas Reader(oldFd, replies);
   AwaitFlag(PollTestTurn);
   Require(AtomicLoad(PollTestTurn) = 1 + Ord(Early), 'wrong read turn');
+  if StillEmpty then
+  begin
+    { No byte followed the early yield. Close while the reader gives
+      queued work its last turn before joining the poller. }
+    AtomicStore(PollTestTurn, 0);
+    AtomicStore(PollTestResumeTurn, 1);
+    AwaitFlag(PollTestTurn);
+    Require(AtomicLoad(PollTestTurns) = 2, 'missing retry after early turn');
+  end;
   UnixClose(oldFd);
   Require(UnixPair(newFd, newPeer) and (newFd = oldFd), 'descriptor number was not reused');
   WriteByte(newPeer, 23);
-  AtomicStore(PollTestResumeTurn, 1);
+  AtomicStore(PollTestResumeTurn, 2);
   Require(Recv(replies) = -9, 'read retry followed a reused descriptor');
   Require((PasIoRead(newFd, @octet, 1, Nanotime + 100000000) = 1) and (octet = 23),
     'read retry consumed the replacement byte');
@@ -143,7 +154,8 @@ end;
 begin
   CheckPromotedWait;
   CheckWaitAnySetup;
-  CheckReadTurn(False);
-  CheckReadTurn(True);
+  CheckReadTurn(False, False);
+  CheckReadTurn(True, False);
+  CheckReadTurn(True, True);
   WriteLn('ok poll generations');
 end.
