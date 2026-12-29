@@ -129,6 +129,10 @@ const
   SysmonPreemptInterval = 10000000;
   { A bound on polls per stop, independent of the number of wakes. }
   GcReleasePolls = 256;
+  { P905. Short stops can exhaust 256 scheduler yields and put the
+    whole pool to sleep together. Allow more turns only on the small
+    pool path with no idle worker. Keep active spinning unchanged. }
+  GcHandoffYields = 1024;
   RuntimePBytes = 2176;
   { Keep the initial stack and the first slab of each P small. Deeper
     stacks can share the next mapping with other growths. }
@@ -53879,6 +53883,20 @@ begin
   Line('  subq $1, 96(%r13)');
   Line('  jns .fr_local');
   Line('  movq $60, 96(%r13)');
+  { P905. Apply the fairness check in Go runtime/proc.go findRunnable
+    to descriptor waiters too. A steady stream of local yields can
+    prevent the poll before stealing until the monitor intervenes.
+    Try one nonblocking batch and still check the global queue first.
+    Like findRunnable, skip this probe when an idle M is polling.
+    The deadline and waiter count are only hints. Acquire the poller
+    before using it. }
+  Line('  cmpq $0, rt_polluntil(%rip)');
+  Line('  jne .fr_global');
+  Line('  cmpq $0, rt_npollwait(%rip)');
+  Line('  je .fr_global');
+  BranchPollReady(False, '.fr_global');
+  Line('  call rt_netpoll0');
+  Line('.fr_global:');
   Line('  cmpq $0, rt_ghead(%rip)');
   Line('  je .fr_local');
   Line('  call rt_globget');
@@ -53896,8 +53914,13 @@ begin
   Line('  testq %rax, %rax');
   Line('  jnz .fr_done');
   Line('.fr_steal:');
-  { the poller first (1.1.1): a routine a descriptor woke goes to this
-    P's runnext and is taken here, before this M steals from another }
+  { A descriptor can supply runnext before stealing. Skip repeated
+    probes during a spin or while an idle M polls. The last search
+    after dropping the spin count and the idle poll cover races. }
+  Line('  cmpq $0, 56(%r13)');
+  Line('  jne .fr_steal0');
+  Line('  cmpq $0, rt_polluntil(%rip)');
+  Line('  jne .fr_steal0');
   BranchPollReady(False, '.fr_steal0');
   Line('  call rt_netpoll0');
   Line('  movq 8(%r13), %rdi');
@@ -56154,8 +56177,8 @@ begin
   Line('  popq %rbx');
   Line('  ret');
   Line('');
-  { A look at the poller without waiting (1.1.1): from an M whose
-    queues ran dry, before it steals, and from sysmon when no M has
+  { A look at the poller without waiting (1.1.1): on a fairness pass,
+    before stealing when queues run dry, and from sysmon when no M has
     looked for 10 ms, as Go's findrunnable and sysmon do. Under a burst
     that kept every M busy with runnable routines nobody polled, the
     routines the descriptors woke stayed parked, and a datagram
@@ -63956,6 +63979,9 @@ begin
   Line('  cmpq rt_bootcpus(%rip), %rax');
   Line('  ja .gr_return');
   Line('  movl $' + IntToStr(GcReleasePolls) + ', %esi');
+  Line('  cmpq $0, rt_nidle(%rip)');
+  Line('  jne .gr_yield');
+  Line('  movl $' + IntToStr(GcHandoffYields) + ', %esi');
   Line('.gr_yield:');
   Line('  cmpl rt_heapstate+216(%rip), %edx');
   Line('  jne .gr_ret');
@@ -74347,6 +74373,16 @@ begin
   Line('  b.pl .fr_cnt');
   Line('  mov x9, #60');
   Line('  str x9, [x21, #96]');
+  { As on amd64, take one batch unless an idle M is polling.
+    These relaxed hints publish no data and govern no wakeup. }
+  LdS('rt_polluntil', 'x9');
+  Line('  cbnz x9, .fr_global');
+  LeaS('rt_npollwait', 'x16');
+  Line('  ldar x9, [x16]');
+  Line('  cbz x9, .fr_global');
+  BranchPollReady(False, '.fr_global');
+  Line('  bl rt_netpoll0');
+  Line('.fr_global:');
   LdS('rt_ghead', 'x0');
   Line('  cbz x0, .fr_local');
   Line('  bl rt_globget');
@@ -74364,6 +74400,10 @@ begin
   Line('  bl rt_globgetbatch');
   Line('  cbnz x0, .fr_done');
   Line('.fr_steal:');
+  Line('  ldr x9, [x21, #56]');
+  Line('  cbnz x9, .fr_steal0');
+  LdS('rt_polluntil', 'x9');
+  Line('  cbnz x9, .fr_steal0');
   BranchPollReady(False, '.fr_steal0');
   Line('  bl rt_netpoll0');
   Line('  ldr x0, [x21, #8]');
@@ -79876,6 +79916,9 @@ begin
   Line('  cmp x12, x11');
   Line('  b.lo .agr_return');
   Line('  mov w12, #' + IntToStr(GcReleasePolls));
+  LdS('rt_nidle', 'x9');
+  Line('  cbnz x9, .agr_yield');
+  Line('  mov w12, #' + IntToStr(GcHandoffYields));
   Line('.agr_yield:');
   Line('  ldar w9, [x10]');
   Line('  cmp w9, w2');

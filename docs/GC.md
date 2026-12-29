@@ -457,7 +457,11 @@ conservatively, word by word, and does not move what it finds that way.
    leaves the user's CPU mask unchanged. In a larger pool only the
    self-stopping worker polls, using a processor hint.
 
-   Both loops allow up to 256 attempts. A new mark epoch sends a
+   The small pool allows up to 1,024 scheduler yields per stop when
+   all workers are busy and 256 when any worker is idle. A
+   short stop can outlast 256 yields, forcing workers to sleep just
+   before release. Larger pools retain the 256 processor hints.
+   A new mark epoch sends a
    self-stopped worker to `rt_gcwork`. After the last attempt it checks
    for marking work and waits on the generation futex. A returning
    syscall keeps its result and waits without joining the mark. A

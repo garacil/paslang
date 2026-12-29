@@ -46,6 +46,15 @@ of 768 pairs then tested the reduction. Keep the results of all
 three sets and report the last set separately. The control on
 CPUs 11–13 has 48 pairs.
 
+P905 checks a busy scheduler with the same four programs, round
+counts and metrics. In a separate series run 1,152 alternating pairs
+on CPUs 7–9 and 48 on CPUs 11–13 against P902. Require every current
+launch to finish within 1.5 s and lower paired CPU across caches.
+Resample whole pairs as for P900. Keep instrumented scheduler runs
+separate. Repeat the fixed-rate experiment below with P903, P902
+and the current SDK. Compare resource use against the pre-P900
+service and report read and deposit tails independently.
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an

@@ -58,6 +58,20 @@ def check_failures(binary, target, launch, link_variant):
         check_run(launch, program, "failure", 1, fatal=True)
 
 
+def check_busy_queue(binary, target, launch, link_variant):
+    # Disable only the monitor's fallback poll. The scheduler must
+    # service a ready descriptor even with a nonempty local queue.
+    asm = binary.with_suffix(".s").read_text()
+    start = asm.index("\n.sm_poll_io:\n") + len("\n.sm_poll_io:\n")
+    finish = asm.index("\n.sm_chk:\n", start)
+    if asm[start:finish].count("rt_netpoll0") != 1:
+        raise RuntimeError(f"{target}: missing monitor poll")
+    program = binary.with_name(f"{target}-busy")
+    prefix = "" if target == "amd64" else "aarch64-linux-gnu-"
+    link_variant(binary, program, prefix, asm[:start] + asm[finish:])
+    check_run(launch, program, "busy", 1)
+
+
 def check_spin_budget(binary, target, launch, link_variant):
     # Enter the scheduler's actual budget selection with fixed inputs.
     # Return its count at the first iteration, before a search can find
@@ -103,10 +117,11 @@ def main():
             for procs in (1, 4):
                 for mode in ("cold", "timer", "sockets", "closed"):
                     check_run(launch, binary, mode, procs)
+            check_busy_queue(binary, target, launch, link_variant)
             check_failures(binary, target, launch, link_variant)
             check_spin_budget(binary, target, launch, link_variant)
             print(f"{target}: cold startup, first timer and concurrent socket waits, "
-                  "closed descriptors, poller setup failures and spin budgets")
+                  "closed descriptors, poller setup failures, busy queue progress and spin budgets")
 
 
 if __name__ == "__main__":

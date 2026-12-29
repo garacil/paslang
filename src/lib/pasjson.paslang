@@ -5231,12 +5231,15 @@ begin
 end;
 
 { The value at Root written into O, with no recursion: a stack of the
-  open containers, each with its next child. }
+  open containers, each with its next child. Keep the current frame
+  local as in Go encoding/json/jsontext/state.go (stateMachine.Last).
+  Only a nested container needs space for suspended parents. }
 procedure PutValue(O: PJOut; Root: PJNode);
 var
-  st: array of TJWFrame;
+  top: TJWFrame;
+  parents: array of TJWFrame;
   depth, c, k: Int64;
-  nd, v, nm: PJNode;
+  nd, v, nm, prev: PJNode;
   inorder, slow, hit: Boolean;
   sh, si: Int64;
 begin
@@ -5246,13 +5249,13 @@ begin
   begin
     if depth > 0 then
     begin
-      if not st[depth - 1].First then
+      if not top.First then
         PutB(O, 44);
-      st[depth - 1].First := False;
+      top.First := False;
       if O^.Pretty then
         PutLine(O, depth);
-      nd := st[depth - 1].Next;
-      if st[depth - 1].Obj then
+      nd := top.Next;
+      if top.Obj then
       begin
         PutStr(O, StrBytes(nd), StrLen(nd), (nd^.W0 and JfNoEsc) <> 0);
         PutB(O, 58);
@@ -5277,39 +5280,54 @@ begin
           PutB(O, 123);
         if c > 0 then
         begin
-          if depth >= Length(st) then
-            SetLength(st, Length(st) * 2 + 8);
-          st[depth].Box := v;
-          st[depth].Left := c;
-          st[depth].First := True;
-          st[depth].Obj := (v^.W0 and 7) = JtObj;
-          st[depth].Next := NodeAdd(v, 1);
-          st[depth].Sorted := False;
-          st[depth].SI := 0;
-          { RFC 8785's order: the names into a region of O^.Names, used
-            only when they are not in order already }
-          if O^.Canon and st[depth].Obj and (c > 1) then
+          if depth > 0 then
           begin
-            if O^.NTop + 2 * c > Length(O^.Names) then
-            begin
-              SetLength(O^.Names, (O^.NTop + 2 * c) * 2);
-              SetLength(O^.Keys, (O^.NTop + 2 * c) * 2);
-              SetLength(O^.Slow, (O^.NTop + 2 * c) * 2);
-              SetLength(O^.Orig, (O^.NTop + 2 * c) * 2);
-            end;
-            nm := NodeAdd(v, 1);
+            if depth > Length(parents) then
+              SetLength(parents, Length(parents) * 2 + 4);
+            parents[depth - 1] := top;
+          end;
+          top.Box := v;
+          top.Left := c;
+          top.First := True;
+          top.Obj := (v^.W0 and 7) = JtObj;
+          top.Next := NodeAdd(v, 1);
+          top.Sorted := False;
+          top.SI := 0;
+          top.SBase := 0;
+          { Check RFC 8785 order as in mustReorderObjectsFromDecoder
+            in Go encoding/json/jsontext/value.go. The tape lets us
+            defer all sort storage until the first inversion. }
+          if O^.Canon and top.Obj and (c > 1) then
+          begin
+            prev := top.Next;
             inorder := True;
-            for k := 0 to c - 1 do
+            for k := 1 to c - 1 do
             begin
-              O^.Names[O^.NTop + k] := nm;
-              O^.Keys[O^.NTop + k] := NameKey(nm, slow);
-              O^.Slow[O^.NTop + k] := slow;
-              if (k > 0) and inorder and not KeyLess(O, O^.NTop + k - 1, O^.NTop + k) then
+              nm := NodeAdd(prev, 1 + NodeSpan(NodeAdd(prev, 1)));
+              if not NameLess(prev, nm) then
+              begin
                 inorder := False;
-              nm := NodeAdd(nm, 1 + NodeSpan(NodeAdd(nm, 1)));
+                Break;
+              end;
+              prev := nm;
             end;
             if not inorder then
             begin
+              if O^.NTop + 2 * c > Length(O^.Names) then
+              begin
+                SetLength(O^.Names, (O^.NTop + 2 * c) * 2);
+                SetLength(O^.Keys, (O^.NTop + 2 * c) * 2);
+                SetLength(O^.Slow, (O^.NTop + 2 * c) * 2);
+                SetLength(O^.Orig, (O^.NTop + 2 * c) * 2);
+              end;
+              nm := NodeAdd(v, 1);
+              for k := 0 to c - 1 do
+              begin
+                O^.Names[O^.NTop + k] := nm;
+                O^.Keys[O^.NTop + k] := NameKey(nm, slow);
+                O^.Slow[O^.NTop + k] := slow;
+                nm := NodeAdd(nm, 1 + NodeSpan(NodeAdd(nm, 1)));
+              end;
               { an object with the names of one sorted before, in the same
                 order (arrays of objects of a few shapes): its order }
               sh := -1;
@@ -5350,9 +5368,9 @@ begin
                   O^.Shapes[sh].Perm[k] := O^.Orig[O^.NTop + k];
                 O^.Shapes[sh].N := c;
               end;
-              st[depth].Sorted := True;
-              st[depth].SBase := O^.NTop;
-              st[depth].Next := O^.Names[O^.NTop];
+              top.Sorted := True;
+              top.SBase := O^.NTop;
+              top.Next := O^.Names[O^.NTop];
               O^.NTop := O^.NTop + c;
             end;
           end;
@@ -5368,24 +5386,26 @@ begin
     { the value is written: close the containers it ends }
     while depth > 0 do
     begin
-      st[depth - 1].Left := st[depth - 1].Left - 1;
-      if st[depth - 1].Left > 0 then
+      top.Left := top.Left - 1;
+      if top.Left > 0 then
       begin
-        if st[depth - 1].Sorted then
+        if top.Sorted then
         begin
-          st[depth - 1].SI := st[depth - 1].SI + 1;
-          st[depth - 1].Next := O^.Names[st[depth - 1].SBase + st[depth - 1].SI];
+          top.SI := top.SI + 1;
+          top.Next := O^.Names[top.SBase + top.SI];
         end
         else
-          st[depth - 1].Next := NodeAdd(v, NodeSpan(v));
+          top.Next := NodeAdd(v, NodeSpan(v));
         Break;
       end;
       depth := depth - 1;
       if O^.Pretty then
         PutLine(O, depth);
-      v := st[depth].Box;
-      if st[depth].Sorted then
-        O^.NTop := st[depth].SBase;
+      v := top.Box;
+      if top.Sorted then
+        O^.NTop := top.SBase;
+      if depth > 0 then
+        top := parents[depth - 1];
       if (v^.W0 and 7) = JtArr then
         PutB(O, 93)
       else
