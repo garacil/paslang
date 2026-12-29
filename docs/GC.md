@@ -680,9 +680,20 @@ releases only its own range. The collector still uses each routine's
 individual stack bounds. The reservation and the order of the first
 store and guard are checked by `scripts/check_heap_hugepages.py`.
 
-After a stack reaches 32 KiB, the next growth can skip directly to
-4 MiB (P752). The runtime takes this path when the caller has more
-than the saved frame pointer and return PC. The distance from the
+A stack of at most 32 KiB with at most 16 KiB in use can grow directly
+to 64 KiB. The prologue's low address indicates whether the pending
+frame needs more than 32 KiB and fits within 64 KiB, including the
+guard. The runtime treats that address as a hint and never reads
+through it. The prologue repeats its check after every move. A large
+local table can thus fit without three intermediate copies or a
+shared 2 MiB mapping. On arm64 the hint travels in `x1` after the
+argument is saved. A check that returns without moving the stack,
+because the routine holds a runtime lock, reloads that argument.
+`scripts/check_nopre.py` compares the argument and preserved registers
+across that return on both targets.
+
+Otherwise a stack at 32 KiB can skip directly to 4 MiB (P752).
+The runtime takes this path when the caller has more than the saved frame pointer and return PC. The distance from the
 saved stack pointer to the caller's frame pointer exceeds 16 bytes
 on both targets. A forced move keeps its size. A larger call can
 still grow the stack again when its prologue retries.
@@ -1156,6 +1167,26 @@ and `TrackTyp` could leave an old object pointing to a reclaimed young
 object. `testdata/gcinlinestore.paslang` promotes the boxes first, then
 checks each kind of field in a separate young collection against a
 full trace.
+
+For a private table of references, `TOpt.PrivateSlots` can also prove
+that both the slots and their records belong to the current frame.
+It accepts a fixed local table or a single constant initial resize.
+Each update fully initializes a fresh record of integer fields and an
+inlined decision keeps either that record or the current entry.
+After the producer, only a loop reading scalar fields may use the
+table. A retained pointer, a shared table, a partial initialization
+or another use outside these loops prevents the transformation.
+
+The frame holds a typed pointer table, one record per slot and a
+temporary candidate, together at most 64 KiB. When the candidate wins,
+the compiler copies its value into the corresponding row and stores
+that row's address. The previous entry remains unchanged on a loss.
+The existing stack maps cover every live reference when the stack
+moves. The emitter still checks the final destination of the store.
+A heap array can become old during `New`, even immediately after
+`SetLength`. Its age at creation cannot justify removing a barrier.
+`testdata/gcprivateslots.paslang` checks both storage paths, including
+an alias surviving the producer and a channel send in a select arm.
 
 For a two-word callback or interface, `StoreTo` saves both words before
 evaluating the destination once. Where the address may call a routine,

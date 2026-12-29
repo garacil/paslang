@@ -62527,6 +62527,9 @@ begin
   Line('  movq %rax, 16(%r14)');
   Line('  movl $1, %edi');
   Line('.ms_grow:');
+  { The caller's RSI is already saved. Pass StackCompare's low
+    address as a size hint only. The caller retries its check. }
+  Line('  movq %r11, %rsi');
   Line('  movq 32(%r14), %r11');
   Line('  movq 32(%r11), %rsp');
   Line('  xorq %rbp, %rbp');
@@ -62630,6 +62633,22 @@ begin
   { After three growths, avoid repeated copies and general map walks.
     A caller with only a link and return PC already has the cheap P870
     walk. Its FP is 16 bytes above the saved SP on both machines. }
+  { P904. As in Go runtime/stack.go newstack, include the live bytes
+    and the pending frame. When at most 16 KiB are live, go directly
+    to 64 KiB if the check would fail at 32 KiB and fit at 64 KiB.
+    The guard is 4224 bytes above the base. One unsigned comparison
+    tests [top - 61312, top - 28544). A stale hint (e.g. a loop poll)
+    can only choose a larger stack. Never dereference the hint. }
+  Line('  cmpq $32768, %rdi');
+  Line('  ja .ns_regular');
+  Line('  leaq -16384(%r13), %rax');
+  Line('  cmpq %rax, %r15');
+  Line('  jb .ns_depth');
+  Line('  leaq -61312(%r13), %rax');
+  Line('  subq %rax, %rsi');
+  Line('  cmpq $32768, %rsi');
+  Line('  jb .ns_shallow');
+  Line('.ns_depth:');
   Line('  cmpq $32768, %rdi');
   Line('  jne .ns_regular');
   Line('  leaq 16(%r15), %rax');
@@ -62642,6 +62661,9 @@ begin
   Line('  movq %rax, %rbx');
   Line('  movl $4194304, %esi');
   Line('  jmp .ns_have');
+  Line('.ns_shallow:');
+  Line('  movl $65536, %edi');
+  Line('  jmp .ns_sz');
   Line('.ns_regular:');
   { Like Go's runtime/stack.go newstack, skip intermediate copies
     and leave a forced move at its old size. Here we grow by two
@@ -78161,6 +78183,10 @@ begin
   Line('  str x8, [x28, #128]');
   Line('  str x27, [x28, #248]');
   Line('  str x30, [x28, #240]');
+  { Save StackCompare's hint after saving the argument in x1. The
+    growth and a preempted routine's restart reload x1 with the other
+    arguments. .ms_nopre reloads it alone. }
+  Line('  mov x1, x9');
   Line('  mov x9, sp');
   Line('  str x9, [x28, #40]');
   Line('  str x29, [x28, #56]');
@@ -78231,11 +78257,13 @@ begin
   Line('  mov x28, xzr');
   Line('  bl rt_globput');
   Line('  b rt_yieldwake');
-  { the registers are still in themselves; their words go, as on amd64
-    (P363) }
+  { The other registers are still in themselves. x1 took StackCompare's
+    hint (P904) and comes back from its word, as rcx and rax do on
+    amd64. Then the words go (P363). }
   Line('.ms_nopre:');
   Line('  mov w9, #1');
   Line('  str w9, [x28, #188]');
+  Line('  ldr x1, [x28, #80]');
   Line('  stp xzr, xzr, [x28, #72]');
   Line('  stp xzr, xzr, [x28, #88]');
   Line('  stp xzr, xzr, [x28, #104]');
@@ -78257,9 +78285,21 @@ begin
   Line('  mov x21, x0');
   Line('  sub x0, x22, x20');
   Line('  cbnz x21, .ns_same');
+  { P904. Same live byte and unsigned hint tests as on amd64. }
+  Line('  cmp x0, #8, lsl #12');
+  Line('  b.hi .ns_regular');
+  Line('  ldr x9, [x28, #40]');
+  Line('  sub x10, x22, #4, lsl #12');
+  Line('  cmp x9, x10');
+  Line('  b.lo .ns_depth');
+  Line('  sub x10, x22, #15, lsl #12');
+  Line('  add x10, x10, #128');
+  Line('  sub x10, x1, x10');
+  Line('  cmp x10, #8, lsl #12');
+  Line('  b.lo .ns_shallow');
+  Line('.ns_depth:');
   Line('  cmp x0, #8, lsl #12');
   Line('  b.ne .ns_regular');
-  Line('  ldr x9, [x28, #40]');
   Line('  ldr x10, [x28, #56]');
   Line('  add x9, x9, #16');
   Line('  cmp x10, x9');
@@ -78270,6 +78310,9 @@ begin
   Line('  cbz x19, .ns_regular');
   Line('  mov x21, #4194304');
   Line('  b .ns_have');
+  Line('.ns_shallow:');
+  Line('  mov x0, #65536');
+  Line('  b .ns_sz');
   Line('.ns_regular:');
   { Same growth interval and forced-move rule as on amd64. }
   Line('  lsl x0, x0, #1');

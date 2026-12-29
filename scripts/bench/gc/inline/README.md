@@ -13,7 +13,7 @@ The comparison used CPUs 11–14 on a Ryzen 9 5950X.
 ```sh
 cd scripts/bench/gc/inline
 out=$(mktemp -d)
-gcc -std=c17 -Wall -Wextra -Werror -O2 -o "$out/launch" ../../stackgrow/launch.c
+gcc -std=c17 -Wall -Wextra -Werror -O2 -DPRIVATE_RSS -o "$out/launch" ../../stackgrow/launch.c
 gcc -std=c17 -Wall -Wextra -Werror -O3 -march=native -pthread -o "$out/c-native" select.c
 rustc -O -C target-cpu=native --edition 2021 -o "$out/rust-native" select.rs
 GOAMD64=v3 go build -trimpath -o "$out/go-native" select.go
@@ -26,6 +26,16 @@ program occupies every position equally over all 24 orders and their
 reverse. CPU includes the launcher. Peak RSS and page faults come from
 the child's `wait4` record. The raw samples are in `$out/samples.csv`.
 
+On Linux, glibc's `posix_spawn` shares the launcher's address space
+until exec. The kernel retains the old high water mark in the child's
+resource usage. In the first P904 experiment even an empty static C
+program reported a median near 1.65 MiB. `-DPRIVATE_RSS` uses `fork`
+and `execv` for all four programs. This creates a separate address
+space before exec. Include the launch cost and report its page faults
+as measured. To reproduce the earlier series, omit `-DPRIVATE_RSS`.
+For the additional static C comparison, add `-static` to the command
+that builds `select.c` and use the same launcher for all four binaries.
+
 The first experiment used a dynamic array for the Paslang slots. To
 repeat it, use a second output directory and replace the Paslang build
 line with the following commands. Keep the three other programs unchanged.
@@ -36,8 +46,23 @@ sed -e 's/Slots: array\[0\.\.Batch - 1\] of PItem/Slots: array of PItem/' \
 paslangc -cpu native -tune native -o "$out/paslang-native" "$out/dynamic.paslang"
 ```
 
-In both builds `Pick` is inlined. The dynamic array needs a write
-barrier. For the fixed local array the emitter proves the destination
-belongs to the current frame. The collector reads those stack slots
-directly. The separate `check-gc-stores` test assigns results into old
-heap objects and compares young collections with a full trace.
+The Paslang sources use the same inlined selection. With P904 the
+compiler proves that each slot and its selected record can stay in
+the worker's frame in both builds. Every candidate still goes through
+the selection. Only a winning record is copied into its slot. C and
+Rust release discarded objects individually. Go allocates the pointer
+table in the worker's frame and the records on the heap.
+
+To check the fallback, build with `-inline 0` or run
+`make -j$(nproc) ARM64=yes check-gc-stores` from the build directory.
+The tests also cover an array shared through an alias, a retained
+candidate, a partly initialized record and a reference sent through
+a channel. The generated code for these heap arrays must keep the
+write barrier even when the selector was inlined.
+
+The P904 comparison uses the median of each program's 48 samples.
+For each rival and metric, subtract its measurement from Paslang's
+in the same round. Resample the 48 paired differences with replacement
+10,000 times (NumPy default_rng with seed 903) and report the 2.5th
+and 97.5th percentiles of the median. Lower is better for time, CPU,
+peak RSS and minor faults. Report major faults separately.

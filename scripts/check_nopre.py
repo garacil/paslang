@@ -9,8 +9,10 @@ collector's stress, so its heap's slow paths run through rt_gocall with
 the lock count up; scripts/inject_nopre.py, under gdb (QEMU's stub on
 arm64, as scripts/check_syscalls.py does), sets the guard there to the
 stop's value, rt_morestack returns by .ms_nopre, and every word it saved
-in the record must be 0 at that return. The program's output must not
-change.
+in the record must be 0 at that return. The arguments and the preserved
+registers must be those of rt_morestack's entry (P904: on arm64 x1
+carries the size hint into rt_newstack and came back changed). The
+program's output must not change.
 
 usage: check_nopre.py compiler build qemu
 """
@@ -62,7 +64,7 @@ for target in ("amd64", "arm64"):
                     process.communicate()
     text = out.decode(errors="replace")
     line = next((l for l in text.splitlines() if l.startswith("nopre: ")), None)
-    if line is None or line.startswith("nopre: 0 stops") or not line.endswith("words left: []"):
+    if line is None or line.startswith("nopre: 0 stops") or not line.endswith("words left: [], registers changed: []"):
         raise SystemExit(f"check_nopre {target}: {line or text[-2000:]}")
     if expected not in guest:
         raise SystemExit(f"check_nopre {target}: the program said {guest[-400:]!r}")

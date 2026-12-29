@@ -1835,8 +1835,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P898 adds 144 bytes for the stack allowance on short reads, from 247715 to 247859. Keep the 34-byte margin and check every linked unit; \
 	: P899 adds 532 bytes for the two bitmap walks, from 247866 to 248398. Keep the remaining 27-byte margin and check every linked unit; \
 	: P900 adds 160 bytes for worker handoff and heap pacing, from 248398 to 248558. Keep the 27-byte margin and check every linked unit; \
+	: P904 adds 32 bytes for growing a shallow stack to the pending frame, from 248558 to 248590. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 248585 ] || { echo "hello's text is $$sz bytes, expected less than 248585"; exit 1; }; \
+	[ "$$sz" -lt 248617 ] || { echo "hello's text is $$sz bytes, expected less than 248617"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -5619,7 +5620,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: records with methods and properties across a unit, and their private members, P165; \
 	sh scripts/check_scoped_types.sh "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	python3 scripts/check_syscalls.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
-	: a stop asked for while a runtime lock is held leaves no saved register in the routine record, P363; \
+	: a stop asked for while a runtime lock is held leaves no saved register in the routine record, P363, and returns every argument register unchanged, P904; \
 	python3 scripts/check_nopre.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: a routine made while the other thread is on its way to sleep is run by it, P727; \
 	python3 -I scripts/check_runnext.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
@@ -7015,6 +7016,18 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	    done; \
 	  done; \
 	  echo "ok inline stores $$profile"; \
+	  : P904, prove local storage and exercise the heap fallbacks under promotion; \
+	  p=$(BUILDDIR)/gcprivateslots-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcprivateslots.paslang; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p-0 testdata/gcprivateslots.paslang; \
+	  python3 -I scripts/check_privateslots.py $$p.s $$p-0.s; \
+	  for exe in $$p $$p-0; do \
+	    for procs in 1 4; do \
+	      env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=$$procs timeout 60 $$runner $$exe > $$exe.got; \
+	      grep -Fxq 'private slots ok' $$exe.got; \
+	    done; \
+	  done; \
+	  echo "ok private slots $$profile"; \
 	  p=$(BUILDDIR)/gcstackmove-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -inline 0 -Fu $$units -o $$p testdata/gcstackmove.paslang; \
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCVERIFY -u PASLANG_GCAUDIT PASLANG_MAXPROCS=4 timeout 300 $$runner $$p > $$p.got; \

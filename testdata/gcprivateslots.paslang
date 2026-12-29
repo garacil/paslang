@@ -1,0 +1,192 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program gcprivateslots;
+uses pasheap;
+
+type
+  PEntry = ^TEntry;
+  TEntry = record Score, Value: Integer; end;
+  TTable = array of PEntry;
+
+function Choose(Old, Fresh: PEntry): PEntry;
+begin
+  if Old = nil then Result := Fresh
+  else if Old^.Score < Fresh^.Score then Result := Old
+  else Result := Fresh;
+end;
+
+function Grow(Depth: Integer): Integer;
+begin
+  if Depth = 0 then Exit(GcProbeFullCollect);
+  Result := Grow(Depth - 1) + 1;
+end;
+
+{ Ties replace the previous value. Move this frame and collect while
+  the only references to the selected records are in the table. }
+procedure Dynamic;
+var A: TTable; P: PEntry; I, J, Sum: Integer;
+begin
+  SetLength(A, 97);
+  for J := 0 to 4 do
+    for I := 0 to 96 do
+    begin
+      New(P);
+      P^.Score := J mod 3;
+      P^.Value := I + J;
+      A[I] := Choose(A[I], P);
+    end;
+  if Grow(1024) <> 1025 then Halt(1);
+  Sum := 0;
+  for I := 96 downto 0 do
+  begin
+    P := A[I];
+    Inc(Sum, P^.Score + P^.Value);
+  end;
+  if Sum <> 97 * 51 then Halt(2);
+end;
+
+procedure Fixed;
+var A: array[0..66] of PEntry; P: PEntry; I, J, Sum: Integer;
+begin
+  for J := 0 to 2 do
+    for I := 0 to 66 do
+    begin
+      New(P);
+      P^.Value := I - J;
+      P^.Score := (I + J) mod 2;
+      A[I] := Choose(A[I], P);
+    end;
+  Sum := 0;
+  for I := 0 to 66 do
+  begin
+    P := A[I];
+    Inc(Sum, P^.Value);
+  end;
+  if Sum <> 67 * 33 - 34 * 2 - 33 then Halt(3);
+end;
+
+{ An alias outlives the producer. With a zero heap goal, allocation
+  itself can promote the table before the last reference is stored. }
+function Shared: TTable;
+var A, Alias: TTable; P: PEntry; I: Integer; Before, After: TGcStats;
+begin
+  SetLength(A, 512);
+  Alias := A;
+  GcReadStats(Before);
+  if not GcConfigure(0, 0) then Halt(4);
+  for I := 0 to 511 do
+  begin
+    New(P);
+    P^.Score := I;
+    P^.Value := I + 17;
+    A[I] := Choose(A[I], P);
+  end;
+  GcReadStats(After);
+  if After.Cycles = Before.Cycles then Halt(5);
+  if not GcConfigure(-1, 0) then Halt(6);
+  Result := Alias;
+end;
+
+{ Even a constant-size table with no alias can become old before a
+  store. Keep the final candidate distinct from the chosen record. }
+procedure Retained;
+var A: TTable; P: PEntry; I, J: Integer;
+begin
+  SetLength(A, 67);
+  for J := 0 to 1 do
+    for I := 0 to 66 do
+    begin
+      New(P);
+      P^.Score := J;
+      P^.Value := I;
+      A[I] := Choose(A[I], P);
+    end;
+  if (P = A[66]) or (P^.Score <> 1) or (A[66]^.Score <> 0) then Halt(7);
+end;
+
+procedure Replace(var A: TTable);
+var I: Integer; P: PEntry;
+begin
+  for I := 0 to 511 do
+  begin
+    New(P);
+    P^.Score := -1;
+    P^.Value := 1000 - I;
+    A[I] := Choose(A[I], P);
+  end;
+end;
+
+{ A select operand publishes a pointer after an otherwise private
+  traversal. The receiver must still be able to read it on return. }
+procedure Publish(Outbox: chan of PEntry);
+var A: TTable; P: PEntry; I, Sum: Integer;
+begin
+  SetLength(A, 97);
+  for I := 0 to 96 do
+  begin
+    New(P);
+    P^.Score := I;
+    P^.Value := 96 - I;
+    A[I] := Choose(A[I], P);
+  end;
+  Sum := 0;
+  for I := 0 to 96 do
+  begin
+    P := A[I];
+    Inc(Sum, P^.Value);
+  end;
+  if Sum <> 97 * 48 then Halt(15);
+  select
+    Send(Outbox, A[5]): ;
+  end;
+end;
+
+{ A missing field must start at zero even if there are as many
+  assignments as fields. }
+procedure Partial;
+var A: TTable; P: PEntry; I, Sum: Integer;
+begin
+  SetLength(A, 97);
+  for I := 0 to 96 do
+  begin
+    New(P);
+    P^.Score := I;
+    P^.Score := 2 * I;
+    A[I] := Choose(A[I], P);
+  end;
+  Sum := 0;
+  for I := 0 to 96 do
+  begin
+    P := A[I];
+    Inc(Sum, P^.Value);
+  end;
+  if Sum <> 0 then Halt(16);
+end;
+
+var Outbox: chan of PEntry; Found: PEntry;
+    Kept: TTable; I, Scan, Dirty, Spans, Alive: Integer;
+begin
+  if not GcConfigure(-1, 0) then Halt(8);
+  Dynamic;
+  Fixed;
+  Retained;
+  Partial;
+  Outbox := MakeChan(1);
+  Publish(Outbox);
+  if Grow(512) <> 513 then Halt(17);
+  Found := Recv(Outbox);
+  if (Found^.Value <> 91) or (Found^.Score <> 5) then Halt(18);
+  GcProbeMode(False);
+  Kept := Shared;
+  GcProbeAuditMinors;
+  GcProbeMode(True);
+  if GcCollect <> 1 then Halt(9);
+  for I := 0 to 511 do if Kept[I]^.Value <> I + 17 then Halt(10);
+  Replace(Kept);
+  if GcCollect <> 1 then Halt(11);
+  GcProbeWork(Scan, Dirty, Spans, Alive);
+  if Dirty = 0 then Halt(12);
+  for I := 0 to 511 do if Kept[I]^.Value <> 1000 - I then Halt(13);
+  if HeapCheck <> 0 then Halt(14);
+  WriteLn('private slots ok');
+end.

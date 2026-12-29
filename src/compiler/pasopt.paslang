@@ -201,6 +201,11 @@ type
     function ScratchIndex(E: PExpr; Count: Int64): Boolean;
     function ForwardScratch(Put, Get: PStmt; Count: Int64): Boolean;
     procedure StackScratch(Body: PStmt);
+    function SlotLocal(E: PExpr): LongInt;
+    function SlotRead(E, Fresh, Old: PExpr): Boolean;
+    function SlotChoice(S: PStmt; Fresh, Old, Selected: PExpr): Boolean;
+    function SlotConsumer(S: PStmt; Table, Fresh: PExpr; out Base: PExpr): Boolean;
+    procedure PrivateSlots(Body: PStmt);
     procedure ScopeCopies(Body: PStmt);
     function FillPrefix(S: PStmt; const Counter: string): Boolean;
     function FirstByte(E: PExpr): PExpr;
@@ -4905,6 +4910,264 @@ begin
   for i := 0 to High(bases) do bases[i]^.Typ := fixed;
 end;
 
+{ P904. Go cmd/compile/internal/escape/escape.go requires both a
+  nonescaping address and a lifetime that does not cross a reuse of
+  its storage. A private table can keep one record per slot if every
+  update chooses between that slot and a completely initialized fresh
+  record, and no other pointer can observe the displaced value. }
+function TOpt.SlotLocal(E: PExpr): LongInt;
+var i: LongInt; d: TVarDecl;
+begin
+  Result := -1;
+  if (E = nil) or (E^.Kind <> ekVar) or SameId(E^.Name, 'result') or
+    SameId(E^.Name, FProcs[FCur].Name) or Reached(E^.Name) then Exit;
+  for i := 0 to High(FProcs[FCur].Locals) do
+  begin
+    d := FProcs[FCur].Locals[i];
+    if SameId(E^.Name, d.Name) and (d.Typ = E^.Typ) and (d.Sym = '') and
+      (d.Init = '') and (d.NoInitAt = '') and not d.Ext and not d.Pub and not d.Alias then Exit(i);
+  end;
+end;
+
+{ Only scalar reads, with pointer observations limited to a field or
+  a nil test. No calls, address conversions or implicit publications. }
+function TOpt.SlotRead(E, Fresh, Old: PExpr): Boolean;
+var base: PExpr;
+begin
+  Result := False;
+  if (E = nil) or (Length(E^.Args) <> 0) then Exit;
+  case E^.Kind of
+    ekInt: Result := True;
+    ekVar: Result := IsIntId(E^.Typ) and not Named(E, Fresh^.Name) and
+      ((Old = nil) or not Named(E, Old^.Name));
+    ekField:
+      begin
+        if (E^.Typ <> TyInteger) or (E^.L^.Kind <> ekDeref) or
+          (E^.L^.Typ <> FProg^.Types[Fresh^.Typ].Elem) then Exit;
+        base := E^.L^.L;
+        Result := (base^.Typ = Fresh^.Typ) and (Named(base, Fresh^.Name) or
+          ((Old <> nil) and Named(base, Old^.Name)));
+      end;
+    ekUn: Result := SlotRead(E^.L, Fresh, Old);
+    ekBin:
+      if (Old <> nil) and (E^.Bin in [boEq, boNe]) and
+        (((E^.R^.Kind = ekNil) and Named(E^.L, Old^.Name)) or
+         ((E^.L^.Kind = ekNil) and Named(E^.R, Old^.Name))) then Result := True
+      else Result := SlotRead(E^.L, Fresh, Old) and SlotRead(E^.R, Fresh, Old);
+  end;
+end;
+
+{ An inlined selection must return one of its two inputs on every
+  path, without changing either one or retaining an alias. }
+function TOpt.SlotChoice(S: PStmt; Fresh, Old, Selected: PExpr): Boolean;
+begin
+  Result := False;
+  if S = nil then Exit;
+  case S^.Kind of
+    skBlock: Result := (Length(S^.Stmts) = 1) and SlotChoice(S^.Stmts[0], Fresh, Old, Selected);
+    skIf: Result := SlotRead(S^.E, Fresh, Old) and
+      SlotChoice(S^.ThenSt, Fresh, Old, Selected) and SlotChoice(S^.ElseSt, Fresh, Old, Selected);
+    skAssign: Result := Named(S^.Dest, Selected^.Name) and (S^.Dest^.Typ = Fresh^.Typ) and
+      (S^.E <> nil) and (S^.E^.Typ = Fresh^.Typ) and
+      (Named(S^.E, Fresh^.Name) or Named(S^.E, Old^.Name)) and (S^.Track = '');
+  end;
+end;
+
+{ After the producer the only permitted use is fetching a slot into
+  the same local and reading integer fields. Check unrelated statements
+  with NamesS, including all select operands and arm bodies. }
+function TOpt.SlotConsumer(S: PStmt; Table, Fresh: PExpr; out Base: PExpr): Boolean;
+var i: LongInt; st: PStmt;
+begin
+  Result := False;
+  if (S = nil) or (S^.Kind <> skFor) or (S^.E^.Kind <> ekInt) or
+    (S^.E2^.Kind <> ekInt) or (S^.Body = nil) or (S^.Body^.Kind <> skBlock) or
+    (Length(S^.Body^.Stmts) < 2) then Exit;
+  st := S^.Body^.Stmts[0];
+  if (st = nil) or (st^.Kind <> skAssign) or not Named(st^.Dest, Fresh^.Name) or
+    (st^.Dest^.Typ <> Fresh^.Typ) or (st^.E = nil) or (st^.E^.Kind <> ekIndex) or
+    (st^.E^.Typ <> Fresh^.Typ) or not Named(st^.E^.L, Table^.Name) or
+    (st^.E^.L^.Typ <> Table^.Typ) or (st^.Track <> '') or
+    not Named(st^.E^.R, S^.Name) or (st^.E^.R^.Typ <> TyInteger) then Exit;
+  Base := st^.E^.L;
+  for i := 1 to High(S^.Body^.Stmts) do
+  begin
+    st := S^.Body^.Stmts[i];
+    if (st = nil) or not (st^.Kind in [skAssign, skInc, skDec]) or
+      not PrivateInteger(st^.Dest) or not SlotRead(st^.E, Fresh, nil) or
+      (NameUses(st^.E, Table^.Name) <> 0) then Exit;
+  end;
+  Result := True;
+end;
+
+procedure TOpt.PrivateSlots(Body: PStmt);
+var
+  init, pass, block, alloc, choice, get, put, st, save, take: PStmt;
+  table, fresh, old, selected, index, useBase, temp, rows, row: PExpr;
+  start, i, newAt, slot, t, rec, fixed, storage, fields: LongInt;
+  count, written: Int64;
+  layout: TTypeDef;
+begin
+  if (FMax <= 0) or (Body = nil) or (Body^.Kind <> skBlock) or
+    (Length(Body^.Stmts) < 2) or (FProcs[FCur].Nest <> 0) or
+    (Length(FNested[FCur]) <> 0) or (Length(FProcs[FCur].Shared) <> 0) or
+    (Length(FProcs[FCur].Pins) <> 0) then Exit;
+  start := 0;
+  init := Body^.Stmts[0];
+  if (init <> nil) and (init^.Kind = skCall) and (init^.Name = 'rt_setlength') then start := 1;
+  pass := Body^.Stmts[start];
+  while (pass <> nil) and (pass^.Kind = skFor) and (pass^.E^.Kind = ekInt) and
+    (pass^.E2^.Kind = ekInt) and (pass^.Body <> nil) and (pass^.Body^.Kind = skFor) do
+    pass := pass^.Body;
+  if (pass = nil) or (pass^.Kind <> skFor) or (pass^.E^.Kind <> ekInt) or
+    (pass^.E2^.Kind <> ekInt) or (pass^.Body = nil) or (pass^.Body^.Kind <> skBlock) then Exit;
+  block := pass^.Body;
+  newAt := High(block^.Stmts);
+  if newAt < 2 then Exit;
+  choice := block^.Stmts[newAt];
+  if (choice = nil) or (choice^.Kind <> skBlock) or (Length(choice^.Stmts) <> 3) then Exit;
+  get := choice^.Stmts[0];
+  put := choice^.Stmts[2];
+  if (get = nil) or (get^.Kind <> skAssign) or (get^.Dest = nil) or
+    (get^.E = nil) or (get^.E^.Kind <> ekIndex) or (get^.Track <> '') or
+    (put = nil) or (put^.Kind <> skAssign) or (put^.E = nil) or
+    (put^.Dest = nil) or (put^.Dest^.Kind <> ekIndex) then Exit;
+  table := put^.Dest^.L;
+  index := put^.Dest^.R;
+  t := table^.Typ;
+  if (TypKind(t) <> tykArray) or not Named(index, pass^.Name) or
+    not PrivateInteger(index) or not Named(get^.E^.L, table^.Name) or
+    (get^.E^.L^.Typ <> t) or (get^.E^.R^.Typ <> TyInteger) or
+    not Named(get^.E^.R, pass^.Name) then Exit;
+  slot := SlotLocal(table);
+  if slot < 0 then Exit;
+  for i := 0 to High(FProcs[FCur].Locals) do if FProcs[FCur].Locals[i].Alias then Exit;
+  if start = 1 then
+  begin
+    if (Length(init^.Args) <> 2) or (init^.Args[0]^.Kind <> ekAddr) or
+      not Named(init^.Args[0]^.L, table^.Name) or (init^.Args[0]^.L^.Typ <> t) or
+      (init^.Args[1]^.Kind <> ekInt) or
+      not IsIntId(init^.Args[1]^.Typ) or (FProg^.Types[t].Hi >= FProg^.Types[t].Lo) then Exit;
+    count := init^.Args[1]^.Num;
+  end
+  else
+  begin
+    if (FProg^.Types[t].Lo <> 0) or (FProg^.Types[t].Hi < 0) then Exit;
+    count := FProg^.Types[t].Hi + 1;
+  end;
+  if (count <= 0) or (pass^.E^.Num < 0) or (pass^.E^.Num >= count) or
+    (pass^.E2^.Num < 0) or (pass^.E2^.Num >= count) then Exit;
+
+  { Fully overwrite every word before the selection, independent of
+    the old record. The original New zero is then unobservable. }
+  i := FProg^.Types[t].Elem;
+  if TypKind(i) <> tykPointer then Exit;
+  rec := FProg^.Types[i].Elem;
+  if TypKind(rec) <> tykRecord then Exit;
+  layout := FProg^.Types[rec];
+  fields := Length(layout.Fields);
+  if (fields < 1) or (fields > 8) or (layout.Size <> 8 * fields) or
+    (count > (65536 - layout.Size) div (layout.Size + 8)) then Exit;
+  for i := 0 to fields - 1 do
+    if (layout.Fields[i].Off <> i * 8) or (layout.Fields[i].Typ <> TyInteger) then Exit;
+  newAt := newAt - fields - 1;
+  if newAt < 0 then Exit;
+  alloc := block^.Stmts[newAt];
+  if (alloc = nil) or (alloc^.Kind <> skNew) or (SlotLocal(alloc^.Dest) < 0) then Exit;
+  fresh := alloc^.Dest;
+  if (fresh^.Typ <> FProg^.Types[t].Elem) or (get^.E^.Typ <> fresh^.Typ) or
+    (put^.Dest^.Typ <> fresh^.Typ) then Exit;
+  old := get^.Dest;
+  selected := put^.E;
+  if (old^.Kind <> ekVar) or (selected^.Kind <> ekVar) or
+    (Copy(old^.Name, 1, 4) <> 'inl.') or (Copy(selected^.Name, 1, 4) <> 'inl.') or
+    (SlotLocal(old) < 0) or (SlotLocal(selected) < 0) or SameId(old^.Name, selected^.Name) or
+    SameId(old^.Name, fresh^.Name) or SameId(selected^.Name, fresh^.Name) or
+    NamesS(choice^.Stmts[1], table^.Name) or
+    (old^.Typ <> fresh^.Typ) or (selected^.Typ <> fresh^.Typ) or
+    not SlotChoice(choice^.Stmts[1], fresh, old, selected) then Exit;
+  for i := 0 to newAt - 1 do
+  begin
+    st := block^.Stmts[i];
+    if (st = nil) or (st^.Kind <> skAssign) or not PrivateInteger(st^.Dest) or
+      not SafeArg(st^.E) or NamesS(st, table^.Name) or NamesS(st, fresh^.Name) then Exit;
+  end;
+  written := 0;
+  for i := newAt + 1 to newAt + fields do
+  begin
+    st := block^.Stmts[i];
+    if (st = nil) or (st^.Kind <> skAssign) or (st^.Dest = nil) or
+      (st^.Dest^.Kind <> ekField) or (st^.Dest^.L^.Kind <> ekDeref) or
+      (st^.Dest^.L^.Typ <> rec) or not Named(st^.Dest^.L^.L, fresh^.Name) or
+      (st^.Dest^.L^.L^.Typ <> fresh^.Typ) or (st^.Dest^.Typ <> TyInteger) or
+      (st^.Dest^.Off < 0) or (st^.Dest^.Off >= layout.Size) or
+      (st^.Dest^.Off mod 8 <> 0) or not SlotRead(st^.E, fresh, nil) or
+      (NameUses(st^.E, fresh^.Name) <> 0) or (NameUses(st^.E, table^.Name) <> 0) then Exit;
+    written := written or (1 shl (st^.Dest^.Off div 8));
+  end;
+  if written <> (1 shl fields) - 1 then Exit;
+  useBase := nil;
+  for i := start + 1 to High(Body^.Stmts) do
+  begin
+    st := Body^.Stmts[i];
+    if NamesS(st, table^.Name) or NamesS(st, fresh^.Name) then
+    begin
+      if (useBase <> nil) or not SlotConsumer(st, table, fresh, useBase) then Exit;
+      if (st^.E^.Num < 0) or (st^.E^.Num >= count) or
+        (st^.E2^.Num < 0) or (st^.E2^.Num >= count) then Exit;
+    end;
+  end;
+  if useBase = nil then Exit;
+
+  { Commit only after the proof. As in Go walk/builtin.go walkMakeSlice,
+    the unobservable descriptor becomes a fixed, zeroed local. Keep its
+    typed stack map across calls, including a move of this frame. }
+  if start = 1 then
+  begin
+    fixed := Length(FProg^.Types);
+    SetLength(FProg^.Types, fixed + 1);
+    FProg^.Types[fixed].Kind := tykArray;
+    FProg^.Types[fixed].Elem := fresh^.Typ;
+    FProg^.Types[fixed].Hi := count - 1;
+    FProg^.Types[fixed].Size := count * 8;
+    FProg^.Procs[FCur].Locals[slot].Typ := fixed;
+    table^.Typ := fixed;
+    get^.E^.L^.Typ := fixed;
+    useBase^.Typ := fixed;
+    Body^.Stmts[0] := nil;
+  end;
+  storage := Length(FProg^.Types);
+  SetLength(FProg^.Types, storage + 1);
+  FProg^.Types[storage].Kind := tykArray;
+  FProg^.Types[storage].Elem := rec;
+  FProg^.Types[storage].Hi := count - 1;
+  FProg^.Types[storage].Size := count * layout.Size;
+  Inc(FN);
+  FMayAddr[FCur + 1] := True;
+  temp := Hidden('candidate', rec);
+  rows := Hidden('records', storage);
+  { Keep the existing selection, including its tie behaviour. A win
+    copies one whole value to the row and points the slot there. A
+    loss leaves both untouched. The scratch address never enters the
+    table. OwnFramePlace decides the barrier for the original store. }
+  alloc^.Kind := skAssign;
+  alloc^.E := NewAddr(CloneE(temp));
+  alloc^.E^.Typ := fresh^.Typ;
+  row := NewIndex(rows, CloneE(index), rec);
+  take := NewStmt(skIf);
+  take^.Line := put^.Line;
+  take^.E := NewBin(boEq, put^.E, CloneE(fresh));
+  take^.ThenSt := NewStmt(skBlock);
+  save := AddStmt(take^.ThenSt, NewStmt(skAssign));
+  save^.Line := put^.Line;
+  save^.Dest := CloneE(row);
+  save^.E := temp;
+  put^.E := NewAddr(row);
+  put^.E^.Typ := fresh^.Typ;
+  AddStmt(take^.ThenSt, put);
+  choice^.Stmts[2] := take;
+end;
+
 { A complete ascending pass of independent Copy operations into a fresh
   dynamic array. Like Go's escape/assign.go, reason about the destination
   before moving storage out of the traced heap. No application address
@@ -5743,6 +6006,7 @@ begin
         FCur := LongInt(i);
         if not Prog.CheckPtr then
         begin
+          PrivateSlots(Prog.Procs[i].Body);
           StackScratch(Prog.Procs[i].Body);
           ScopeReads(Prog.Procs[i].Body);
         end;

@@ -538,21 +538,35 @@ This series is separate from the 96 comparisons above.
 
 #### Inlined reference selection
 
-On 28 December 2026 each process selected winners from 4,194,304
-records using four Ryzen 9 5950X cores. All 384 checksums matched.
-Medians below cover 48 balanced rounds per series, including startup.
+Each run selected winners from 4,194,304 records on four Ryzen 9 5950X
+cores. P904 lets a worker keep its private table and winning records in
+its own frame. With a dynamic array the median fell from 25.95 to 6.36 ms.
+The compiler keeps the original heap stores and write barriers when it
+cannot prove that the records stay private.
 
-| Slot storage in Paslang | Paslang (ms) | C (ms) | Rust (ms) | Go (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| Fixed local array | **15.76** | 18.26 | 23.26 | 34.38 |
-| Dynamic array | 26.07 | **18.25** | 23.29 | 34.39 |
+Medians from 29 December 2026 include startup and all four workers.
+Only the Paslang source changes between dynamic and fixed slots.
 
-C, Rust and Go used local stack slots in both series. The dynamic
-Paslang array requires a heap write barrier. Its cost and the remaining
-memory gap are tracked in P904. The fixed version used 9.50 MiB peak
-RSS against 1.65 for C, 2.19 for Rust and 7.97 for Go.
+| Slots | Metric | Paslang | C | Rust | Go |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Dynamic | Elapsed (ms) | **6.36** | 18.29 | 23.37 | 34.37 |
+| Dynamic | CPU (ms) | **18.34** | 52.39 | 68.82 | 87.13 |
+| Dynamic | Peak RSS (KiB) | **520** | 1,676 | 2,224 | 10,158 |
+| Dynamic | Minor faults | **113** | 159 | 182 | 3,321.5 |
+| Fixed | Elapsed (ms) | **5.70** | 18.33 | 23.38 | 34.26 |
+| Fixed | CPU (ms) | **18.43** | 52.43 | 68.54 | 86.67 |
+| Fixed | Peak RSS (KiB) | **520** | 1,688 | 2,224 | 10,176 |
+| Fixed | Minor faults | **112** | 159 | 181 | 3,418 |
 
-[Reproduce both runs](scripts/bench/gc/inline) · [Samples and GC checks](https://github.com/garacil/paslang/wiki/Inline-stores)
+A second pair of series used statically linked C. Dynamic selection
+took 5.87 ms against 16.07 for C, 23.38 for Rust and 34.38 for Go.
+Minor faults were 111, 117, 182 and 3,309 respectively. All 768 outputs
+matched across the four series of 48 balanced rounds. Paslang had lower
+medians for all four metrics in every series. The 520 KiB peak matches
+the median for a minimal child under the same launcher, which limits
+the precision of the memory comparison.
+
+[Reproduce the comparison](scripts/bench/gc/inline) · [All series, samples and GC checks](https://github.com/garacil/paslang/wiki/Inline-stores)
 
 #### Concurrent allocation bursts
 
