@@ -9,11 +9,24 @@ import sys
 
 def check(path, inline):
     text = Path(path).read_text()
-    for name in ("dynamic", "fixed", "shared", "retained", "replace", "publish", "partial"):
+    for name in ("dynamic", "fixed", "shared", "retained", "replace", "publish", "partial",
+                 "stream", "ordered", "large", "observed"):
         label = f"p_f.0_{len(name)}_{name}:\n"
         body = text.split(label, 1)[1].split(".cfi_endproc", 1)[0]
-        calls = set(re.findall(r"^  (?:call|bl) (\S+)$", body, re.M))
-        private = inline and name in ("dynamic", "fixed")
+        sequence = re.findall(r"^  (?:call|bl) (\S+)$", body, re.M)
+        calls = set(sequence)
+        if name in ("stream", "ordered", "observed"):
+            # Stream materializes only the final winner before the
+            # fallback. The other two must never enter a fused path.
+            if "rt_setlength" not in calls:
+                sys.exit(f"{path} {name} lost its heap fallback")
+            prefix = sequence[:sequence.index("rt_setlength")]
+            allocs = [c for c in prefix if c == "rt_alloc" or c.startswith("pas_new.")]
+            if len(allocs) != int(inline and name == "stream") or "rt_gcstorep" in prefix:
+                sys.exit(f"{path} {name} has unexpected fast path {prefix}")
+            if name == "stream" and sequence.count("rt_gcstorep") != 2:
+                sys.exit(f"{path} missing fallback or publication barrier")
+        private = inline and name in ("dynamic", "fixed", "large")
         heap = any(c == "rt_alloc" or c.startswith("pas_new.") for c in calls)
         if heap == private:
             sys.exit(f"{path} {name} has unexpected allocation calls {calls}")

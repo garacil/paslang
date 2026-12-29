@@ -66,3 +66,35 @@ in the same round. Resample the 48 paired differences with replacement
 10,000 times (NumPy default_rng with seed 903) and report the 2.5th
 and 97.5th percentiles of the median. Lower is better for time, CPU,
 peak RSS and minor faults. Report major faults separately.
+
+## Tables sized at run time
+
+P906 uses the four sources under `runtime/`. Each program takes a slot
+count and a flag deciding whether to retain a winner. In the first case
+the count is 1,024 and the flag is zero. In the second the count is
+12,288 (96 KiB of pointers) and each task publishes the winner of
+slot zero. After all 128 waves, the parent reads all four fields of
+each of the 512 retained records and adds them to the total.
+
+Run from this directory. Use the same binaries for both cases and
+separate output directories for their raw samples.
+
+```sh
+out=$(mktemp -d)
+gcc -std=c17 -Wall -Wextra -Werror -O2 -DPRIVATE_RSS -o "$out/launch" ../../stackgrow/launch.c
+gcc -std=c17 -Wall -Wextra -Werror -O3 -march=native -pthread -o "$out/c-native" runtime/select.c
+rustc -O -C target-cpu=native --edition 2021 -o "$out/rust-native" runtime/select.rs
+GOAMD64=v3 go build -trimpath -o "$out/go-native" runtime/select.go
+paslangc -cpu native -tune native -o "$out/paslang-native" "$PWD/runtime/select.paslang"
+mkdir "$out/kept"
+cp "$out/launch" "$out/"*-native "$out/kept/"
+taskset -c 11-14 python3 -IB run.py "$out" 1024 0
+taskset -c 11-14 python3 -IB run.py "$out/kept" 12288 1
+```
+
+The driver checks every result against an independent calculation
+using the period of the tag. Expected totals are 1108298170368 and
+158630601172224. Keep the 48 balanced rounds and paired intervals
+described above for each case. Compare elapsed time, peak RSS and
+minor faults separately and report CPU and major faults. Repeat the
+fixed and constant-resize controls, including statically linked C.

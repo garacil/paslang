@@ -1172,25 +1172,37 @@ object. `testdata/gcinlinestore.paslang` promotes the boxes first, then
 checks each kind of field in a separate young collection against a
 full trace.
 
-For a private table of references, `TOpt.PrivateSlots` can also prove
-that both the slots and their records belong to the current frame.
-It accepts a fixed local table or a single constant initial resize.
-Each update fully initializes a fresh record of integer fields and an
+For a private table of references, `TOpt.PrivateSlots` checks that
+each update fully initializes a fresh record of integer fields. An
 inlined decision keeps either that record or the current entry.
-After the producer, only a loop reading scalar fields may use the
-table. A retained pointer, a shared table, a partial initialization
-or another use outside these loops prevents the transformation.
+An alias to the table, a retained candidate during selection, a
+partial initialization or an unrecognized use prevents the rewrite.
 
-The frame holds a typed pointer table, one record per slot and a
+For a fixed local table or a single constant initial resize, the
+frame can hold a typed pointer table, one record per slot and a
 temporary candidate, together at most 64 KiB. When the candidate wins,
 the compiler copies its value into the corresponding row and stores
 that row's address. The previous entry remains unchanged on a loss.
 The existing stack maps cover every live reference when the stack
-moves. The emitter still checks the final destination of the store.
+moves. This path requires that no reference escapes.
+
+For a run-time count or a larger table, `TOpt.FuseSlots` can combine
+independent updates with an immediate reverse scan. It checks that
+both loops cover the same slots, the first update always supplies a
+winner and the only running total belongs to the scan. Each slot
+now sees all its candidates in the original order before the scan
+reads its winner. The candidate and winner occupy two typed records
+in the frame. The producer's optional scalar temporary must be dead
+after the loops. A later observation of the last winner requires a
+fresh heap copy before any publication. A variable count that is
+nonpositive or overflows the byte size takes the original path.
+
+The emitter still checks the final destination of the store.
 A heap array can become old during `New`, even immediately after
 `SetLength`. Its age at creation cannot justify removing a barrier.
-`testdata/gcprivateslots.paslang` checks both storage paths, including
-an alias surviving the producer and a channel send in a select arm.
+`testdata/gcprivateslots.paslang` checks the storage paths, including
+an alias surviving the producer, a channel send in a select arm,
+a loop-carried dependency and the identity of published winners.
 
 For a two-word callback or interface, `StoreTo` saves both words before
 evaluating the destination once. Where the address may call a routine,

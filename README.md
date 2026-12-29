@@ -568,6 +568,29 @@ the precision of the memory comparison.
 
 [Reproduce the comparison](scripts/bench/gc/inline) · [All series, samples and GC checks](https://github.com/garacil/paslang/wiki/Inline-stores)
 
+#### Reference tables sized at run time
+
+With P906, the compiler can process a private table one slot at a
+time when updates are independent and an immediate reverse scan
+reads every winner. If the last reference is used after the scan,
+the compiler copies its record to the heap before publication.
+An alias that exposes the table keeps the ordinary heap path.
+
+Each case ran 48 balanced rounds on the same four cores. The second
+case keeps a reference from each of the 512 tasks until all tasks
+have joined. The pointer table alone would occupy 96 KiB per task.
+
+| Slots | Metric | Paslang | C | Rust | Go |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1,024 | Elapsed (ms) | **6.47** | 18.31 | 23.20 | 37.83 |
+| 1,024 | Peak RSS (KiB) | **520** | 1,944 | 2,292 | 10,208 |
+| 1,024 | Minor faults | **86** | 159 | 174 | 3,128.5 |
+| 12,288 | Elapsed (ms) | **55.15** | 134.84 | 161.37 | 647.73 |
+| 12,288 | Peak RSS (KiB) | **520** | 3,992 | 4,596 | 22,838 |
+| 12,288 | Minor faults | **104** | 784 | 799 | 93,750 |
+
+[Programs and method](scripts/bench/gc/inline#tables-sized-at-run-time) · [Raw samples and paired intervals](https://github.com/garacil/paslang/wiki/Runtime-slots)
+
 #### Concurrent allocation bursts
 
 On 26 December 2026 each process allocated and read 4,194,304 records

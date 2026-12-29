@@ -204,7 +204,11 @@ type
     procedure StackScratch(Body: PStmt);
     function SlotLocal(E: PExpr): LongInt;
     function SlotRead(E, Fresh, Old: PExpr): Boolean;
-    function SlotChoice(S: PStmt; Fresh, Old, Selected: PExpr): Boolean;
+    function SlotScalar(E: PExpr): Boolean;
+    function SlotLimit(E, Count: PExpr): Boolean;
+    function SlotChoice(S: PStmt; Fresh, Old, Selected: PExpr; Independent: Boolean): Boolean;
+    procedure FuseSlots(Body, Pass, Alloc, Choice: PStmt; Table, Fresh, Old, Count: PExpr;
+      Start, NewAt, Rec: LongInt);
     function SlotConsumer(S: PStmt; Table, Fresh: PExpr; out Base: PExpr): Boolean;
     procedure PrivateSlots(Body: PStmt);
     procedure ScopeCopies(Body: PStmt);
@@ -5133,14 +5137,14 @@ end;
 
 { An inlined selection must return one of its two inputs on every
   path, without changing either one or retaining an alias. }
-function TOpt.SlotChoice(S: PStmt; Fresh, Old, Selected: PExpr): Boolean;
+function TOpt.SlotChoice(S: PStmt; Fresh, Old, Selected: PExpr; Independent: Boolean): Boolean;
 begin
   Result := False;
   if S = nil then Exit;
   case S^.Kind of
-    skBlock: Result := (Length(S^.Stmts) = 1) and SlotChoice(S^.Stmts[0], Fresh, Old, Selected);
-    skIf: Result := SlotRead(S^.E, Fresh, Old) and
-      SlotChoice(S^.ThenSt, Fresh, Old, Selected) and SlotChoice(S^.ElseSt, Fresh, Old, Selected);
+    skBlock: Result := (Length(S^.Stmts) = 1) and SlotChoice(S^.Stmts[0], Fresh, Old, Selected, Independent);
+    skIf: Result := SlotRead(S^.E, Fresh, Old) and (not Independent or SlotScalar(S^.E)) and
+      SlotChoice(S^.ThenSt, Fresh, Old, Selected, Independent) and SlotChoice(S^.ElseSt, Fresh, Old, Selected, Independent);
     skAssign: Result := Named(S^.Dest, Selected^.Name) and (S^.Dest^.Typ = Fresh^.Typ) and
       (S^.E <> nil) and (S^.E^.Typ = Fresh^.Typ) and
       (Named(S^.E, Fresh^.Name) or Named(S^.E, Old^.Name)) and (S^.Track = '');
@@ -5154,9 +5158,8 @@ function TOpt.SlotConsumer(S: PStmt; Table, Fresh: PExpr; out Base: PExpr): Bool
 var i: LongInt; st: PStmt;
 begin
   Result := False;
-  if (S = nil) or (S^.Kind <> skFor) or (S^.E^.Kind <> ekInt) or
-    (S^.E2^.Kind <> ekInt) or (S^.Body = nil) or (S^.Body^.Kind <> skBlock) or
-    (Length(S^.Body^.Stmts) < 2) then Exit;
+  if (S = nil) or (S^.Kind <> skFor) or (S^.Body = nil) or
+    (S^.Body^.Kind <> skBlock) or (Length(S^.Body^.Stmts) < 2) then Exit;
   st := S^.Body^.Stmts[0];
   if (st = nil) or (st^.Kind <> skAssign) or not Named(st^.Dest, Fresh^.Name) or
     (st^.Dest^.Typ <> Fresh^.Typ) or (st^.E = nil) or (st^.E^.Kind <> ekIndex) or
@@ -5174,12 +5177,181 @@ begin
   Result := True;
 end;
 
+{ P906. Interchange only independent updates. SlotRead already proved
+  each field access and each nil test. Exclude calls, traps and reads
+  of mutable nonlocal scalars from the reordered expressions. }
+function TOpt.SlotScalar(E: PExpr): Boolean;
+begin
+  Result := False;
+  if (E = nil) or (Length(E^.Args) <> 0) then Exit;
+  case E^.Kind of
+    ekInt, ekField: Result := True;
+    ekVar: Result := PrivateInteger(E);
+    ekBin:
+      if (E^.Bin in [boEq, boNe]) and
+        ((E^.L^.Kind = ekNil) or (E^.R^.Kind = ekNil)) then Result := True
+      else Result := (E^.Bin in [boAdd, boSub, boMul, boAnd, boOr, boXor,
+        boEq, boNe, boLt, boGt, boLe, boGe]) and SlotScalar(E^.L) and SlotScalar(E^.R);
+  end;
+end;
+
+{ The parser hoists the upper limit of the ascending producer,
+  but the descending consumer has the same expression as its start. }
+function TOpt.SlotLimit(E, Count: PExpr): Boolean;
+begin
+  Result := (E <> nil) and (E^.Kind = ekBin) and (E^.Bin = boSub) and
+    (E^.Typ = TyInteger) and Named(E^.L, Count^.Name) and (E^.L^.Typ = TyInteger) and
+    (E^.R^.Kind = ekInt) and (E^.R^.Num = 1);
+end;
+
+{ One complete pass per slot followed by an immediate reverse read.
+  As in Go cmd/compile/internal/walk/builtin.go walkMakeSlice, guard
+  variable sizes before specializing. Unlike a bounded stack array,
+  the reduction needs just two records regardless of the row count.
+  No address can outlive its storage (escape/escape.go). A final
+  observed winner is copied into a fresh heap object before any use. }
+procedure TOpt.FuseSlots(Body, Pass, Alloc, Choice: PStmt; Table, Fresh, Old, Count: PExpr;
+  Start, NewAt, Rec: LongInt);
+var
+  outer, resetSum, readback, decide, first, step, branch, slow, fast, inner, save, take: PStmt;
+  sum, base, candidate, winner, x: PExpr;
+  i: LongInt;
+  keep: Boolean;
+begin
+  if (Length(Body^.Stmts) < Start + 3) or (NewAt > 1) then Exit;
+  if (Count^.Kind = ekInt) and (Count^.Num > High(Int64) div 8) then Exit;
+  outer := Body^.Stmts[Start];
+  resetSum := Body^.Stmts[Start + 1];
+  readback := Body^.Stmts[Start + 2];
+  if (outer^.Kind <> skFor) or outer^.Down or (outer^.E^.Kind <> ekInt) or
+    (outer^.E2^.Kind <> ekInt) or (outer^.E^.Num > outer^.E2^.Num) or
+    not PrivateInteger(NewVar(outer^.Name, TyInteger)) or SameId(outer^.Name, Pass^.Name) or
+    Pass^.Down or (Pass^.E^.Num <> 0) or (resetSum = nil) or (resetSum^.Kind <> skAssign) or
+    not PrivateInteger(resetSum^.Dest) or (resetSum^.E^.Kind <> ekInt) or (resetSum^.Track <> '') or
+    (readback = nil) or (readback^.Kind <> skFor) or not readback^.Down or
+    not SameId(readback^.Name, Pass^.Name) or (readback^.E2^.Kind <> ekInt) or
+    (readback^.E2^.Num <> 0) or not SlotConsumer(readback, Table, Fresh, base) then Exit;
+  sum := resetSum^.Dest;
+  if NamesS(outer, sum^.Name) then Exit;
+  if Count^.Kind = ekVar then
+  begin
+    if SameId(sum^.Name, Count^.Name) or not SlotLimit(readback^.E, Count) or
+      WritesName(outer, Count^.Name) then Exit;
+  end
+  else if (outer^.Body <> Pass) or (Pass^.E2^.Num <> Count^.Num - 1) or
+    (readback^.E^.Kind <> ekInt) or (readback^.E^.Num <> Count^.Num - 1) then Exit;
+
+  { No loop-carried scalar except the consumer's own accumulator.
+    The optional prefix defines a temporary before its first read.
+    Its final value can change when visiting slots in reverse. }
+  x := nil;
+  if NewAt = 1 then
+  begin
+    step := Pass^.Body^.Stmts[0];
+    x := step^.Dest;
+    if (SlotLocal(x) < 0) or SameId(x^.Name, Pass^.Name) or SameId(x^.Name, outer^.Name) or
+      (NameUses(step^.E, x^.Name) <> 0) or not SlotRead(step^.E, Fresh, nil) or
+      not SlotScalar(step^.E) or NamesS(readback, x^.Name) then Exit;
+  end;
+  for i := NewAt + 1 to High(Pass^.Body^.Stmts) - 1 do
+    if not SlotScalar(Pass^.Body^.Stmts[i]^.E) then Exit;
+  decide := Choice^.Stmts[1];
+  while decide^.Kind = skBlock do decide := decide^.Stmts[0];
+  { SlotChoice checked every branch. On an empty slot the first
+    action must take Fresh without dereferencing the nil winner. }
+  if (decide^.Kind <> skIf) or (decide^.E^.Kind <> ekBin) or (decide^.E^.Bin <> boEq) or
+    not Named(decide^.E^.L, Old^.Name) or (decide^.E^.R^.Kind <> ekNil) then Exit;
+  first := decide^.ThenSt;
+  while first^.Kind = skBlock do first := first^.Stmts[0];
+  if (first^.Kind <> skAssign) or not Named(first^.E, Fresh^.Name) then Exit;
+  for i := 1 to High(readback^.Body^.Stmts) do
+  begin
+    step := readback^.Body^.Stmts[i];
+    if not Named(step^.Dest, sum^.Name) or not SlotScalar(step^.E) or
+      (NameUses(step^.E, outer^.Name) <> 0) then Exit;
+  end;
+  keep := False;
+  for i := Start + 3 to High(Body^.Stmts) do
+  begin
+    step := Body^.Stmts[i];
+    if NamesS(step, Table^.Name) or ((x <> nil) and NamesS(step, x^.Name)) then Exit;
+    if NamesS(step, Fresh^.Name) then keep := True;
+  end;
+
+  { Leave the original resize and loops intact for empty, negative
+    and oversized inputs. Do not copy any following publication. }
+  fast := NewStmt(skBlock);
+  branch := fast;
+  if Count^.Kind = ekVar then
+  begin
+    slow := NewStmt(skBlock);
+    FMapFrom := nil;
+    FMapTo := nil;
+    for i := 0 to Start + 2 do AddStmt(slow, CopyS(Body^.Stmts[i]));
+    branch := NewStmt(skIf);
+    branch^.E := NewBin(boAnd, NewBin(boGt, CloneE(Count), NewInt(0)),
+      NewBin(boLe, CloneE(Count), NewInt(High(Int64) div 8)));
+    branch^.ThenSt := fast;
+    branch^.ElseSt := slow;
+  end;
+  Inc(FN);
+  FMayAddr[FCur + 1] := True;
+  candidate := Hidden('candidate', Rec);
+  winner := Hidden('winner', Rec);
+  Alloc^.Kind := skAssign;
+  Alloc^.E := NewAddr(CloneE(candidate));
+  Alloc^.E^.Typ := Fresh^.Typ;
+  Choice^.Stmts[0] := nil;
+  take := NewStmt(skIf);
+  take^.E := NewBin(boEq, Choice^.Stmts[2]^.E, CloneE(Fresh));
+  take^.ThenSt := NewStmt(skBlock);
+  save := AddStmt(take^.ThenSt, NewStmt(skAssign));
+  save^.Dest := CloneE(winner);
+  save^.E := candidate;
+  save := AddStmt(take^.ThenSt, NewStmt(skAssign));
+  save^.Dest := CloneE(Old);
+  save^.E := NewAddr(CloneE(winner));
+  save^.E^.Typ := Fresh^.Typ;
+  Choice^.Stmts[2] := take;
+
+  { Keep the consumer's order, the order of updates within each
+    slot and both counted loops with their cooperative polls. }
+  outer^.Body := Pass^.Body;
+  inner := NewStmt(skBlock);
+  save := AddStmt(inner, NewStmt(skAssign));
+  save^.Dest := CloneE(Old);
+  save^.E := NewNil;
+  AddStmt(inner, outer);
+  save := readback^.Body^.Stmts[0];
+  save^.E := CloneE(Old);
+  AddStmt(inner, readback^.Body);
+  readback^.Body := inner;
+  AddStmt(fast, resetSum);
+  AddStmt(fast, readback);
+  if keep then
+  begin
+    { Leave every subsequent use, including its original barrier,
+      untouched. Only this last value can still be observed. }
+    save := AddStmt(fast, NewStmt(skNew));
+    save^.Line := Alloc^.Line;
+    save^.Dest := CloneE(Fresh);
+    save := AddStmt(fast, NewStmt(skAssign));
+    save^.Dest := NewDeref(CloneE(Fresh), Rec);
+    save^.E := winner;
+  end;
+  Body^.Stmts[0] := branch;
+  for i := 1 to Start + 2 do Body^.Stmts[i] := nil;
+end;
+
 procedure TOpt.PrivateSlots(Body: PStmt);
 var
   init, pass, block, alloc, choice, get, put, st, save, take: PStmt;
   table, fresh, old, selected, index, useBase, temp, rows, row: PExpr;
   start, i, newAt, slot, t, rec, fixed, storage, fields: LongInt;
   count, written: Int64;
+  size: PExpr;
+  bound: PStmt;
+  stream: Boolean;
   layout: TTypeDef;
 begin
   if (FMax <= 0) or (Body = nil) or (Body^.Kind <> skBlock) or
@@ -5190,11 +5362,25 @@ begin
   init := Body^.Stmts[0];
   if (init <> nil) and (init^.Kind = skCall) and (init^.Name = 'rt_setlength') then start := 1;
   pass := Body^.Stmts[start];
-  while (pass <> nil) and (pass^.Kind = skFor) and (pass^.E^.Kind = ekInt) and
+  size := nil;
+  if (start = 1) and (Length(init^.Args) = 2) and PrivateInteger(init^.Args[1]) then
+  begin
+    size := init^.Args[1];
+    if (pass = nil) or (pass^.Kind <> skFor) or (pass^.Body = nil) or
+      (pass^.Body^.Kind <> skBlock) or (Length(pass^.Body^.Stmts) <> 2) then Exit;
+    bound := pass^.Body^.Stmts[0];
+    pass := pass^.Body^.Stmts[1];
+    if (bound = nil) or (bound^.Kind <> skAssign) or (bound^.Dest = nil) or
+      (bound^.Dest^.Kind <> ekVar) or (Copy(bound^.Dest^.Name, 1, 7) <> 'for.lim') or
+      (pass = nil) or (pass^.Kind <> skFor) or not Named(pass^.E2, bound^.Dest^.Name) then Exit;
+    if not SlotLimit(bound^.E, size) then Exit;
+  end;
+  while (size = nil) and (pass <> nil) and (pass^.Kind = skFor) and (pass^.E^.Kind = ekInt) and
     (pass^.E2^.Kind = ekInt) and (pass^.Body <> nil) and (pass^.Body^.Kind = skFor) do
     pass := pass^.Body;
   if (pass = nil) or (pass^.Kind <> skFor) or (pass^.E^.Kind <> ekInt) or
-    (pass^.E2^.Kind <> ekInt) or (pass^.Body = nil) or (pass^.Body^.Kind <> skBlock) then Exit;
+    ((size = nil) and (pass^.E2^.Kind <> ekInt)) or (pass^.Body = nil) or
+    (pass^.Body^.Kind <> skBlock) then Exit;
   block := pass^.Body;
   newAt := High(block^.Stmts);
   if newAt < 2 then Exit;
@@ -5220,17 +5406,17 @@ begin
   begin
     if (Length(init^.Args) <> 2) or (init^.Args[0]^.Kind <> ekAddr) or
       not Named(init^.Args[0]^.L, table^.Name) or (init^.Args[0]^.L^.Typ <> t) or
-      (init^.Args[1]^.Kind <> ekInt) or
+      ((size = nil) and (init^.Args[1]^.Kind <> ekInt)) or
       not IsIntId(init^.Args[1]^.Typ) or (FProg^.Types[t].Hi >= FProg^.Types[t].Lo) then Exit;
-    count := init^.Args[1]^.Num;
+    if size = nil then count := init^.Args[1]^.Num else count := 0;
   end
   else
   begin
     if (FProg^.Types[t].Lo <> 0) or (FProg^.Types[t].Hi < 0) then Exit;
     count := FProg^.Types[t].Hi + 1;
   end;
-  if (count <= 0) or (pass^.E^.Num < 0) or (pass^.E^.Num >= count) or
-    (pass^.E2^.Num < 0) or (pass^.E2^.Num >= count) then Exit;
+  if (size = nil) and ((count <= 0) or (pass^.E^.Num < 0) or (pass^.E^.Num >= count) or
+    (pass^.E2^.Num < 0) or (pass^.E2^.Num >= count)) then Exit;
 
   { Fully overwrite every word before the selection, independent of
     the old record. The original New zero is then unobservable. }
@@ -5240,8 +5426,8 @@ begin
   if TypKind(rec) <> tykRecord then Exit;
   layout := FProg^.Types[rec];
   fields := Length(layout.Fields);
-  if (fields < 1) or (fields > 8) or (layout.Size <> 8 * fields) or
-    (count > (65536 - layout.Size) div (layout.Size + 8)) then Exit;
+  if (fields < 1) or (fields > 8) or (layout.Size <> 8 * fields) then Exit;
+  stream := (size <> nil) or (count > (65536 - layout.Size) div (layout.Size + 8));
   for i := 0 to fields - 1 do
     if (layout.Fields[i].Off <> i * 8) or (layout.Fields[i].Typ <> TyInteger) then Exit;
   newAt := newAt - fields - 1;
@@ -5259,7 +5445,7 @@ begin
     SameId(old^.Name, fresh^.Name) or SameId(selected^.Name, fresh^.Name) or
     NamesS(choice^.Stmts[1], table^.Name) or
     (old^.Typ <> fresh^.Typ) or (selected^.Typ <> fresh^.Typ) or
-    not SlotChoice(choice^.Stmts[1], fresh, old, selected) then Exit;
+    not SlotChoice(choice^.Stmts[1], fresh, old, selected, stream) then Exit;
   for i := 0 to newAt - 1 do
   begin
     st := block^.Stmts[i];
@@ -5280,6 +5466,12 @@ begin
     written := written or (1 shl (st^.Dest^.Off div 8));
   end;
   if written <> (1 shl fields) - 1 then Exit;
+  if stream then
+  begin
+    if size = nil then size := NewInt(count);
+    FuseSlots(Body, pass, alloc, choice, table, fresh, old, size, start, newAt, rec);
+    Exit;
+  end;
   useBase := nil;
   for i := start + 1 to High(Body^.Stmts) do
   begin
@@ -5287,7 +5479,8 @@ begin
     if NamesS(st, table^.Name) or NamesS(st, fresh^.Name) then
     begin
       if (useBase <> nil) or not SlotConsumer(st, table, fresh, useBase) then Exit;
-      if (st^.E^.Num < 0) or (st^.E^.Num >= count) or
+      if (st^.E^.Kind <> ekInt) or (st^.E2^.Kind <> ekInt) or
+        (st^.E^.Num < 0) or (st^.E^.Num >= count) or
         (st^.E2^.Num < 0) or (st^.E2^.Num >= count) then Exit;
     end;
   end;
