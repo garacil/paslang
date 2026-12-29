@@ -146,7 +146,8 @@ type
     function SplitCall(E: PExpr): Boolean;
     function Word8(T: LongInt): Boolean;
     function SplitAt(S: PStmt): PStmt;
-    function SplitS(S: PStmt): PStmt;
+    function SplitS(S: PStmt; InBlock: Boolean = False): PStmt;
+    procedure ShareQuotients(Blk: PStmt);
     function OwnContinue(S: PStmt; Loops: LongInt): Boolean;
     function LoopAt(S: PStmt): PStmt;
     function InlineS(S: PStmt): PStmt;
@@ -3359,7 +3360,168 @@ begin
   Result := blk;
 end;
 
-function TOpt.SplitS(S: PStmt): PStmt;
+{ P902. Go's ssa/_gen/generic.rules expands Mod64 into x - (x div d)*d,
+  then ssacompile/cse.go shares equivalent values under dominance.
+  Here the proof lasts only through straight-line assignments. Index
+  each pair by its private word and divisor, and end its lifetime after
+  the assignment that writes the word. No speculative load through an
+  alias, no moved call, no change to the checks in the surrounding tree. }
+procedure TOpt.ShareQuotients(Blk: PStmt);
+type
+  TPair = record
+    Op: PExpr;
+    First, Last: SizeInt;
+    Both, Closed: Boolean;
+  end;
+var
+  pairs: array of TPair;
+  i, j, k, n: SizeInt;
+  st, def: PStmt;
+  resultList: TStmtArray;
+
+  function Matches(E, Op: PExpr): Boolean;
+  begin
+    Result := (E <> nil) and (E^.Kind = ekBin) and (E^.Typ = TyInteger) and
+      (E^.Bin in [boDiv, boMod]) and Named(E^.L, Op^.L^.Name) and
+      (E^.L^.Typ = TyInteger) and (E^.R <> nil) and (E^.R^.Kind = ekInt) and
+      (E^.R^.Num = Op^.R^.Num);
+  end;
+
+  function Dividend(E: PExpr): Boolean;
+  begin
+    if FCur >= 0 then Exit(PrivateInteger(E));
+    Result := (E <> nil) and (E^.Kind = ekVar) and (E^.Typ = TyInteger) and
+      MainOwned(E^.Name) and not Reached(E^.Name);
+  end;
+
+  procedure Collect(E: PExpr);
+  var p: SizeInt;
+  begin
+    if E = nil then Exit;
+    if (E^.Kind = ekBin) and (E^.Typ = TyInteger) and (E^.Bin in [boDiv, boMod]) and
+      (E^.R <> nil) and (E^.R^.Kind = ekInt) and (E^.R^.Num <> 0) and
+      (E^.R^.Num <> 1) and (E^.R^.Num <> -1) and Dividend(E^.L) then
+    begin
+      for p := High(pairs) downto 0 do
+        if not pairs[p].Closed and Matches(E, pairs[p].Op) then
+        begin
+          pairs[p].Last := i;
+          if pairs[p].Op^.Bin <> E^.Bin then pairs[p].Both := True;
+          Exit;
+        end;
+      p := Length(pairs);
+      SetLength(pairs, p + 1);
+      pairs[p].Op := E;
+      pairs[p].First := i;
+      pairs[p].Last := i;
+      Exit;
+    end;
+    Collect(E^.L);
+    Collect(E^.R);
+  end;
+
+  { Distribute a constant stride as LLVM does in the mailbox loop.
+    (x - q*d)*s + q = x*s + q*(1 - d*s) in word arithmetic. The
+    two products can start independently of each other. }
+  function Strided(A, B, Op, Q: PExpr): PExpr;
+  var stride: Int64;
+  begin
+    Result := nil;
+    if not Matches(B, Op) or (B^.Bin <> boDiv) or (A = nil) or
+      (A^.Kind <> ekBin) or (A^.Bin <> boMul) or (A^.Typ <> TyInteger) or
+      not Matches(A^.L, Op) or (A^.L^.Bin <> boMod) or
+      (A^.R = nil) or (A^.R^.Kind <> ekInt) then Exit;
+    stride := A^.R^.Num;
+    Result := NewBin(boAdd, NewBin(boMul, CloneE(Op^.L), NewInt(stride)),
+      NewBin(boMul, CloneE(Q), NewInt(1 - Op^.R^.Num * stride)));
+  end;
+
+  procedure Rewrite(var E: PExpr; Op, Q: PExpr);
+  var scaled: PExpr;
+  begin
+    if E = nil then Exit;
+    if Matches(E, Op) then
+    begin
+      if E^.Bin = boDiv then E := CloneE(Q)
+      else E := NewBin(boSub, E^.L, NewBin(boMul, CloneE(Q), E^.R));
+      Exit;
+    end;
+    if (E^.Kind = ekBin) and (E^.Typ = TyInteger) and (E^.Bin = boAdd) then
+    begin
+      scaled := Strided(E^.L, E^.R, Op, Q);
+      if scaled = nil then scaled := Strided(E^.R, E^.L, Op, Q);
+      if scaled <> nil then
+      begin
+        E := scaled;
+        Exit;
+      end;
+    end;
+    Rewrite(E^.L, Op, Q);
+    Rewrite(E^.R, Op, Q);
+  end;
+
+begin
+  pairs := nil;
+  for i := 0 to High(Blk^.Stmts) do
+  begin
+    st := Blk^.Stmts[i];
+    if st = nil then Continue;
+    if (st^.Kind = skAssign) and (st^.Track = '') and (st^.Dest <> nil) and
+      (st^.Dest^.Kind = ekVar) and (st^.Dest^.Typ = TyInteger) and Pure(st^.E) then
+    begin
+      Collect(st^.E);
+      for j := High(pairs) downto 0 do
+        if Named(st^.Dest, pairs[j].Op^.L^.Name) then pairs[j].Closed := True;
+    end
+    else
+      for j := High(pairs) downto 0 do pairs[j].Closed := True;
+  end;
+  n := 0;
+  for j := 0 to High(pairs) do
+    if pairs[j].Both then Inc(n);
+  if n = 0 then Exit;
+  if FCur < 0 then
+  begin
+    for j := 0 to High(FProg^.Vars) do
+      if FProg^.Vars[j].Alias then Exit;
+  end
+  else
+    for j := 0 to High(FProcs[FCur].Locals) do
+      if FProcs[FCur].Locals[j].Alias then Exit;
+  SetLength(resultList, Length(Blk^.Stmts) + n);
+  n := 0;
+  j := 0;
+  for i := 0 to High(Blk^.Stmts) do
+  begin
+    while (j < Length(pairs)) and (pairs[j].First = i) do
+    begin
+      if pairs[j].Both then
+      begin
+        Inc(FN);
+        def := NewStmt(skAssign);
+        def^.Line := Blk^.Stmts[i]^.Line;
+        def^.Dest := Hidden('quotient', TyInteger);
+        def^.E := CloneE(pairs[j].Op);
+        def^.E^.Bin := boDiv;
+        resultList[n] := def;
+        Inc(n);
+        for k := i to pairs[j].Last do
+        begin
+          st := Blk^.Stmts[k];
+          if st = nil then Continue;
+          st^.E := CloneE(st^.E);
+          Rewrite(st^.E, pairs[j].Op, def^.Dest);
+        end;
+      end;
+      Inc(j);
+    end;
+    resultList[n] := Blk^.Stmts[i];
+    Inc(n);
+  end;
+  Blk^.Stmts := resultList;
+end;
+
+function TOpt.SplitS(S: PStmt; InBlock: Boolean): PStmt;
 var
   i: SizeInt;
   r: PStmt;
@@ -3371,11 +3533,23 @@ begin
   S^.ElseSt := SplitS(S^.ElseSt);
   S^.Body := SplitS(S^.Body);
   for i := 0 to High(S^.Stmts) do
-    S^.Stmts[i] := SplitS(S^.Stmts[i]);
+    S^.Stmts[i] := SplitS(S^.Stmts[i], S^.Kind = skBlock);
   for i := 0 to High(S^.Arms) do
     S^.Arms[i].Body := SplitS(S^.Arms[i].Body);
   for i := 0 to High(S^.Sels) do
     S^.Sels[i].Body := SplitS(S^.Sels[i].Body);
+  if S^.Kind = skBlock then ShareQuotients(S)
+  else if not InBlock and (S^.Kind = skAssign) and (S^.E <> nil) and
+    (S^.E^.Kind = ekBin) then
+  begin
+    { A single loop body or branch has no enclosing statement list. }
+    r := NewStmt(skBlock);
+    r^.Line := S^.Line;
+    AddStmt(r, S);
+    ShareQuotients(r);
+    if Length(r^.Stmts) > 1 then Exit(r);
+  end;
+  if FCur < 0 then Exit;
   r := SplitAt(S);
   if r <> nil then
     Result := r;
@@ -6023,7 +6197,10 @@ begin
   { P345: the main block's own globals let their values go after their
     last use }
   if (not Prog.IsUnit) and (not Prog.Debug) and (not FAnyAsm) then
+  begin
+    Prog.Body := SplitS(Prog.Body);
     DropDead(Prog.Body);
+  end;
 end;
 
 procedure Optimize(var Prog: TProgram);

@@ -6780,8 +6780,9 @@ check-realloops: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
 	@python3 -I scripts/check_realloops.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 
 .PHONY: check-quotientrun
-check-quotientrun: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
+check-quotientrun: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	@python3 -IB scripts/check_quotientrun.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
+	@python3 -IB scripts/check_divrem.py $(OUTDIR)/paslangc $(BUILDDIR) $(A64DIR) $(QEMU_A64)
 
 .PHONY: check-signedtodouble
 check-signedtodouble: $(OUTDIR)/paslangc core core-arm64 $(QEMU_A64)
