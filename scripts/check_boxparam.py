@@ -94,7 +94,7 @@ def main():
         plain += len(stores)
     publish = body(lines, "p_f.0_7_publish")
     tracked_pairs = [m.group(1) for m in map(CALL.match, publish)
-                     if m and m.group(1) != "rt_morestack"]
+                     if m and m.group(1) not in ("rt_morestack", "rt_morestackpoll")]
     if tracked_pairs != ["rt_gcstorep"] * 3:
         bad.append(f"Publish: expected one pointer store per pair, got {tracked_pairs}")
     if bad:

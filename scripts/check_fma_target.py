@@ -162,8 +162,9 @@ def expected_output(source):
 
 
 # Linked-address decoding below follows the reviewed emitter's actual
-# addressing and two-word function-value ABI. Only exact rt_morestack is
-# an arithmetic runtime boundary; no unresolved arithmetic transfer passes.
+# addressing and two-word function-value ABI. Only exact rt_morestack and
+# its loop entry rt_morestackpoll (P723) are an arithmetic runtime
+# boundary; no unresolved arithmetic transfer passes.
 # See pasemit LeaS/LdS3195+, CpuHas27224+, ekProcPtr29008+/30012+ and
 # EmitStackCheck41320+; GNU objdump(1) --syms defines the symbol rows.
 # Width/clobber review: Intel SDM1 3.4.1.1/Table3-2, 7.3.7.1/Table7-3,
@@ -177,7 +178,7 @@ import re
 _ENTRY = re.compile(r"^\s*([0-9a-fA-F]+) <([^>]+)>:$")
 _INSTRUCTION = re.compile(r"^\s*([0-9a-fA-F]+):\s+(\S+)(?:\s+(.*))?$")
 _HEX = re.compile(r"[0-9a-fA-F]+")
-_RUNTIME_BOUNDARY = frozenset(("rt_morestack",))
+_RUNTIME_BOUNDARY = frozenset(("rt_morestack", "rt_morestackpoll"))
 
 
 def functions(text):

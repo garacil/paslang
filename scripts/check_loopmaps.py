@@ -306,7 +306,7 @@ def object_maps(elf, calls, ordered, inline):
         expected = calls[name]
         require(len(expected) >= 3 and expected[0][1] == 'rt_morestack',
                 name + ': missing prologue/body/cooperative call mechanism')
-        require(sum(target == 'rt_morestack' for _, target in expected) >= 2,
+        require(sum(target in ('rt_morestack', 'rt_morestackpoll') for _, target in expected) >= 2,
                 name + ': no body cooperative call remains')
         pcs = [pc for pc, _ in expected]
         require(len(set(pcs)) == len(pcs), name + ': duplicate disassembled call end')

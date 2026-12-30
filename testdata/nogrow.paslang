@@ -1,0 +1,84 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later; see COPYING. No warranty. }
+program nogrow;
+
+{ A stop request withdrawn between a stack check and rt_morestack's
+  read of the guard word must not grow the stack (P723).
+  scripts/inject_nogrow.py, under gdb, writes a stop's marker at the
+  check of Framed's prologue or of Polled's loop head and puts the real
+  guard back at the call of rt_morestack. The stack has to keep its size
+  and the results have to hold.
+
+  short: no injection. Rec needs more room than the first stack has, so
+         rt_morestack still has to grow it. }
+
+type
+  TData = array[0..63] of Integer;
+var
+  workers: WaitGroup;
+
+function Mix(const d: TData; k: Integer): Integer;
+var i: Integer;
+begin
+  Result := k;
+  for i := 0 to 63 do Result := Result * 31 + d[i];
+end;
+
+{ a frame over 256 bytes and a call: the prologue keeps its check }
+function Framed(n: Integer): Integer;
+var d: TData; i: Integer;
+begin
+  for i := 0 to 63 do d[i] := n + i;
+  Result := Mix(d, n) + Mix(d, n + 1);
+end;
+
+{ inline assembly keeps the loop's check }
+function Polled(const d: TData): Integer;
+var i, x: Integer;
+begin
+  x := 7;
+  asm amd64 (x: in rax)
+    nop
+  end;
+  asm arm64 (x: in x0)
+    nop
+  end;
+  for i := 63 downto 0 do x := x + d[i];
+  Result := x;
+end;
+
+function Rec(n: Integer): Integer;
+var d: TData;
+begin
+  d[0] := n;
+  if n = 0 then Result := Mix(d, 1) - Mix(d, 1)
+  else Result := Rec(n - 1) + d[0];
+end;
+
+procedure Worker;
+var d: TData; i, a, b: Integer; mode: string;
+begin
+  mode := '';
+  if ParamCount > 0 then mode := ParamStr(1);
+  for i := 0 to 63 do d[i] := i * 3 + 1;
+  if mode = 'short' then
+  begin
+    if Rec(3000) <> 3000 * 3001 div 2 then Halt(5);
+  end
+  else
+  begin
+    a := Framed(11);
+    b := Polled(d);
+    if a <> Framed(11) then Halt(6);
+    if b <> 7 + 63 * 64 div 2 * 3 + 64 then Halt(7);
+  end;
+  WriteLn('ok');
+  workers.Done;
+end;
+
+begin
+  workers.Add(1);
+  pas Worker;
+  workers.Wait;
+end.

@@ -1263,7 +1263,7 @@ type
     function ProcNest(const Sym: string): LongInt;
     function ProcSlot(const Sym: string): SizeInt;
     procedure StackCompare(const Frame: string);
-    procedure StackRetry(const Entry: string);
+    procedure StackRetry(const Entry: string; Poll: Boolean);
     procedure EmitStackCheck(const Entry: string; const Frame: string);
     procedure IndexSymbols;
     function TryFindSym(const N: string; out S: TSym): Boolean;
@@ -48872,20 +48872,31 @@ begin
   Line('  cmpq 16(%r14), %r11');
 end;
 
-procedure TEmitter.StackRetry(const Entry: string);
+procedure TEmitter.StackRetry(const Entry: string; Poll: Boolean);
+var more: string;
 begin
   PromoSpill;
+  { rt_morestack compares the value the check compared with the guard it
+    reads itself (P723). A prologue's check left it in r11 or x9
+    (StackCompare). A promoted loop's poll compared the stack pointer
+    alone, and r11 or x9 may hold one of its variables: it enters by
+    rt_morestackpoll, which works the value out from the stack pointer,
+    so no poll's slow path grows by an instruction. }
+  if Poll then
+    more := 'rt_morestackpoll'
+  else
+    more := 'rt_morestack';
   if FArm then
   begin
     Line('  str x30, [sp, #-16]!');
-    Line('  bl rt_morestack');
+    Line('  bl ' + more);
     Line('  ldr x30, [sp], #16');
     PromoReload;
     Line('  b ' + Entry);
   end
   else
   begin
-    Line('  call rt_morestack');
+    Line('  call ' + more);
     PromoReload;
     Line('  jmp ' + Entry);
   end;
@@ -48928,7 +48939,7 @@ begin
     st := FLen;
     mapStart := Length(FMapSites);
     Line(slow + ':');
-    StackRetry(Entry);
+    StackRetry(Entry, True);
     FStubs := FStubs + Copy(FOut, st + 1, FLen - st);
     { Cut the map records with their text. Descriptor snapshots include
       pushes, scratch, pinned words and definite assignment (P591). }
@@ -48957,7 +48968,7 @@ begin
     Line('  b.hs ' + ok)
   else
     Line('  jae ' + ok);
-  StackRetry(Entry);
+  StackRetry(Entry, False);
   Line(ok + ':');
   FAsyncFrom := ok;
   FMapPro := False;
@@ -52608,7 +52619,7 @@ begin
     end;
     Line(tailSlow + ':');
     FMapPro := True;
-    StackRetry(Pr.Sym);
+    StackRetry(Pr.Sym, False);
     FMapPro := False;
   end
   else if FArm then
@@ -60112,6 +60123,7 @@ procedure TEmitter.EmitRuntime;
 begin
   Line('');
   Line('.globl rt_morestack');
+  Line('.globl rt_morestackpoll');
   { A stack may reach 1 GiB, as in Go; stacks are counted in
     rt_stacktot with a 64 GiB ceiling of their own (P92). }
   Line('rt_mmap:');
@@ -62546,6 +62558,12 @@ begin
   Line('.boot_mounts:');
   Line('  .asciz "/proc/self/mountinfo"');
   Line('');
+  { A promoted loop's poll (StackRetry, P723). Its check asked for a
+    stack pointer above the guard: the pointer less one, compared as a
+    prologue's value, says the same. The call pushed 8 bytes (SDM vol. 2,
+    CALL), and LEA leaves the flags and the other registers. }
+  Line('rt_morestackpoll:');
+  Line('  leaq 7(%rsp), %r11');
   Line('rt_morestack:');
   Line('  movq %rdi, 72(%r14)');
   Line('  movq %rsi, 80(%r14)');
@@ -62566,7 +62584,7 @@ begin
   Line('  xorl %edi, %edi');
   Line('  movabs $0xfffffffffffffadd, %rcx');
   Line('  cmpq %rcx, %rax');
-  Line('  jne .ms_grow');
+  Line('  jne .ms_fit');
   Line('  movq 24(%r14), %rax');
   Line('  movq %rax, 16(%r14)');
   { the move is served: its request leaves the record too (P817) }
@@ -62600,6 +62618,22 @@ begin
   Line('  movq $0, 120(%r14)');
   Line('  movq $0, 248(%r14)');
   Line('  ret');
+  { The guard asks for nothing (P723). The check that sent the routine
+    here read a request, a stop's or a move's, that is no longer in the
+    word, or the room is short. The check compared r11 with the guard
+    (StackCompare, rt_morestackpoll): the same comparison with the guard
+    read here tells the two apart. Room enough, the routine goes back to its
+    check with its registers and nothing grows; Go's newstack returns to
+    the function the same way when it serves no request (gogo(&gp.sched),
+    runtime/stack.go). No path withdraws a request today: only the
+    routine itself restores its guard, and a signal does not stop it
+    between the check and this read (the pasasync table starts after
+    it, P293). The comparison keeps that true of any later change. }
+  Line('.ms_fit:');
+  Line('  cmpq %rax, %r11');
+  Line('  jb .ms_grow');
+  Line('  movq 72(%r14), %rdi');
+  Line('  jmp .ms_back');
   { Preempted at a prologue: the return address on the G stack becomes
     the resume point, and the callee-saved registers of the interrupted
     caller go on the G stack under it, in the order .pk_res pops them.
@@ -62643,6 +62677,7 @@ begin
     the restarts; Go's morestack keeps no copy in the g. }
   Line('.ms_nopre:');
   Line('  movb $1, 188(%r14)');
+  Line('.ms_back:');
   Line('  movq 96(%r14), %rcx');
   Line('  movq 120(%r14), %rax');
   Line('  movq $0, 72(%r14)');
@@ -78268,6 +78303,15 @@ begin
   Line('.boot_mounts:');
   Line('  .asciz "/proc/self/mountinfo"');
   Line('  .p2align 2');
+  { A promoted loop's poll, as on amd64 (P723): StackRetry pushed 16
+    bytes for x30, so the loop's stack pointer less one is sp plus 15.
+    ADD (immediate) takes sp as its source (ARM DDI 0487 M.c C6.2.5).
+    Every entry of the runtime starts on 32 bytes here (Line), so the
+    branch goes over the padding, as Go's morestack_noctxt branches to
+    morestack (runtime/asm_arm64.s). }
+  Line('rt_morestackpoll:');
+  Line('  add x9, sp, #15');
+  Line('  b rt_morestack');
   Line('rt_morestack:');
   Line('  str x0, [x28, #72]');
   Line('  str x1, [x28, #80]');
@@ -78297,7 +78341,7 @@ begin
   Line('  mov x0, xzr');
   Imm('x10', Int64($fffffffffffffadd));
   Line('  cmp x9, x10');
-  Line('  b.ne .ms_grow');
+  Line('  b.ne .ms_fit');
   Line('  ldr x9, [x28, #24]');
   Line('  str x9, [x28, #16]');
   { the move is served: its request leaves the record too (P817) }
@@ -78330,6 +78374,14 @@ begin
   Line('  str xzr, [x28, #128]');
   Line('  ldr x30, [x28, #240]');
   Line('  ret');
+  { The guard asks for nothing, as on amd64 (P723): x1 holds the value
+    the check compared, x9 the guard read here. Room enough, back to
+    the check; x0 comes back from its word and .ms_back gives x1. }
+  Line('.ms_fit:');
+  Line('  cmp x1, x9');
+  Line('  b.lo .ms_grow');
+  Line('  ldr x0, [x28, #72]');
+  Line('  b .ms_back');
   { Preempted at a prologue: x19-x27 and the return address (x30 as
     saved by rt_morestack) go on the G stack in the .pk_res layout. The
     prologue guaranteed 2048 bytes below sp. }
@@ -78371,6 +78423,7 @@ begin
   Line('.ms_nopre:');
   Line('  mov w9, #1');
   Line('  strb w9, [x28, #188]');
+  Line('.ms_back:');
   Line('  ldr x1, [x28, #80]');
   Line('  stp xzr, xzr, [x28, #72]');
   Line('  stp xzr, xzr, [x28, #88]');

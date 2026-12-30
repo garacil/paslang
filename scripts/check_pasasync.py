@@ -13,7 +13,8 @@ the runtime would let a signal stop a routine inside the allocator or
 the scheduler. No entry may hold a call to rt_morestack: a routine
 stopped between its load of the guard word and that call would come
 back with the request cleared and double its stack for nothing (Go's
-issue 35470). P588 also rejects overlap with code whose paslines unit
+issue 35470; since P723 rt_morestack would send it back to its check, and
+the rule stays). rt_morestackpoll, a loop's entry to it, counts the same. P588 also rejects overlap with code whose paslines unit
 name is exactly pasheap, pasroutines or pasdebug (case-insensitive), not
 by a mangled symbol prefix. Line-less code is covered by the dedicated
 runtime-unit assembly check. Reads the ELF itself, so it checks an arm64 executable on
@@ -117,9 +118,10 @@ def main():
         names.setdefault(value, []).append(data[stroff + n:e].decode())
     runtime = sorted(v for v, ns in names.items()
                      if any(x.startswith("rt_") or x == "_start" for x in ns))
-    morestack = [v for v, ns in names.items() if "rt_morestack" in ns]
-    if not morestack:
-        raise SystemExit(f"{sys.argv[1]}: no rt_morestack")
+    morestack = sorted(v for v, ns in names.items()
+                       if "rt_morestack" in ns or "rt_morestackpoll" in ns)
+    if len(morestack) != 2:
+        raise SystemExit(f"{sys.argv[1]}: no rt_morestack with its loop entry rt_morestackpoll")
     syms = sorted(names)
     if not entries:
         raise SystemExit(f"{sys.argv[1]}: the pasasync table is empty")
@@ -144,7 +146,8 @@ def main():
         inside = [v for v in runtime if base < v < end]
         if inside:
             raise SystemExit(f"{sys.argv[1]}: entry {start:#x}-{end:#x} holds the runtime at {inside[0]:#x} ({names[inside[0]]})")
-        ms = calls(data, heads, start, end, morestack[0], arm)
+        ms = sorted(calls(data, heads, start, end, morestack[0], arm) +
+                    calls(data, heads, start, end, morestack[1], arm))
         if ms:
             raise SystemExit(f"{sys.argv[1]}: entry {start:#x}-{end:#x} ({own[0]}) calls rt_morestack at {ms[0]:#x}")
     print(f"check_pasasync: {len(entries)} routines ({after} from after their stack check), none spans the runtime or calls rt_morestack")

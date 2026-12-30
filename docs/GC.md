@@ -226,6 +226,17 @@ conservatively, word by word, and does not move what it finds that way.
   counts the stops routines serve at their own checks.
   `scripts/check_movestop.py` writes a stop over a move request under
   gdb on both machines: the routine stops, then moves.
+  `rt_morestack` reads the guard after the check that sent the routine
+  to it. Since P723 (1.3.250) a guard that asks for nothing by then no
+  longer means a growth: `rt_morestack` compares the value the check
+  compared (r11 or x9; a promoted loop's poll enters by
+  `rt_morestackpoll`, which takes it from the stack pointer) with the
+  guard it read, and with room enough the routine goes back to its
+  check. No path withdraws a request in between, since only the routine
+  restores its guard and the `pasasync` table keeps a signal from
+  stopping it there; before, such a withdrawal would have doubled the
+  stack. `scripts/check_nogrow.py` withdraws a request under gdb on
+  both machines: nothing grows, and a stack that is short still does.
   Loops test nothing. Promoted variables live in registers only inside
   regions whose calls sit on slow paths (P301): `s := s + c`'s call of
   `rt_strappendc` has them stored home before it and loaded after it;
