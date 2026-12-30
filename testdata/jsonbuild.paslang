@@ -3,6 +3,7 @@
   JsonOf; TJsonBuilder, its document the one JsonParse makes of its
   text, reused after Done; and every misuse, an EJsonError. }
 program jsonbuild;
+uses pasheap;
 
 type
   TPoint = record
@@ -18,6 +19,145 @@ var
   c: Currency;
   i: Integer;
   nan: Double;
+
+{ P908. Closing an object can use the names already in its arena.
+  Warm the three stacks and both buffers, then repeat the same work
+  without allocating until Done. The names aa and ba share a filter
+  bit. The first value spans several nodes. }
+procedure Reuse;
+var
+  builder: TJsonBuilder;
+  before, after: TGcStats;
+  doc, first: json;
+  pass, n: Integer;
+begin
+  if not GcConfigure(-1, 0) then Halt(20);
+  builder := TJsonBuilder.Create;
+  for pass := 1 to 2 do
+  begin
+    GcReadStats(before);
+    builder.BeginArray;
+    for n := 1 to 256 do
+    begin
+      builder.BeginObject;
+      builder.Name('aa');
+      builder.BeginArray;
+      builder.Add(Low(Int64));
+      builder.Add(High(Int64));
+      builder.Add(-n);
+      builder.EndArray;
+      builder.Name('ba');
+      builder.Add('0123456789abcdef');
+      builder.Name('');
+      builder.Add('');
+      builder.EndObject;
+    end;
+    builder.EndArray;
+    GcReadStats(after);
+    if (pass = 2) and ((after.AllocatedBytes <> before.AllocatedBytes) or
+        (after.Cycles <> before.Cycles)) then Halt(21);
+    doc := builder.Done;
+    if pass = 1 then first := doc;
+  end;
+  builder.Free;
+  if (Length(doc) <> 256) or (doc <> first) or
+      (JsonEncode(doc[255]) <> '{"aa":[-9223372036854775808,9223372036854775807,-256],"ba":"0123456789abcdef","":""}') or
+      (JsonParse(JsonEncode(doc)) <> doc) then Halt(22);
+end;
+
+{ Check each side of the linear name limit. The different first
+  characters deliberately collide in the writer's bit filter. }
+procedure Names(count: Integer; duplicate: Boolean);
+var
+  builder: TJsonBuilder;
+  text: string;
+  n: Integer;
+  doc: json;
+begin
+  builder := TJsonBuilder.Create;
+  builder.BeginObject;
+  for n := 1 to count do
+  begin
+    text := Char(n + 32) + 'ab';
+    if (n = 1) or (duplicate and (n = count)) then text := '';
+    builder.Name(text);
+    builder.Add(n);
+  end;
+  try
+    builder.EndObject;
+    if duplicate then Halt(23);
+    doc := builder.Done;
+    if (doc[''].AsInteger <> 1) or (Length(doc) <> count) or
+        (JsonParse(JsonEncode(doc)) <> doc) then Halt(24);
+  except
+    on E: EJsonError do
+      if not duplicate or (E.Message <> 'json: json builder: duplicate object member name ""') then Halt(25);
+  end;
+  builder.Free;
+end;
+
+procedure Strings;
+var
+  builder: TJsonBuilder;
+  text: string;
+  n, offset: Integer;
+  doc: json;
+begin
+  builder := TJsonBuilder.Create;
+  text := '';
+  for n := 0 to 17 do
+  begin
+    builder.BeginArray;
+    builder.Add(text);
+    for offset := 1 to n do
+    begin
+      text[offset] := #0;
+      builder.Add(text);
+      text[offset] := 'x';
+    end;
+    builder.Add(text + #195#169);
+    builder.EndArray;
+    doc := builder.Done;
+    if (doc[0].AsString <> text) or (doc[n+1].AsString <> text + #195#169) or
+        (JsonParse(JsonEncode(doc)) <> doc) then Halt(26);
+    text := text + 'x';
+  end;
+  builder.Free;
+end;
+
+{ Edits may keep a prefix or suffix containing no arena bytes. Copy
+  nested values, including one from the same document, and compare
+  the exact number text, escapes and delimiters after relocation. }
+procedure Runs;
+const
+  middle = '[null,{},[],true,false]';
+  source = '[true,["",9.50e+1,"a\n"],null,false]';
+var
+  original, changed, part, doc: json;
+  builder: TJsonBuilder;
+  text: string;
+  n: Integer;
+begin
+  original := JsonParse(source);
+  part := JsonClone(original[1]);
+  changed := JsonSet(original, '/0', original[1]);
+  if JsonEncode(changed) <> '[["",9.50e+1,"a\n"],["",9.50e+1,"a\n"],null,false]' then Halt(27);
+  if (JsonEncode(original) <> source) or (part[1].AsNumber <> '9.50e+1') then Halt(28);
+  changed := JsonRemove(original, '/1');
+  if JsonEncode(changed) <> '[true,null,false]' then Halt(29);
+  builder := TJsonBuilder.Create;
+  builder.BeginArray;
+  builder.Add(JsonParse(middle));
+  builder.Add(part);
+  builder.Add(JsonParse('[-0,1e99]'));
+  builder.EndArray;
+  doc := builder.Done;
+  builder.Free;
+  text := '[' + middle + ',["",9.50e+1,"a\n"],[-0,1e99]]';
+  if JsonEncode(doc) <> text then Halt(30);
+  for n := 1 to 25 do text := '[{"x":' + text + '},{}]';
+  if JsonEncode(JsonParse(text)) <> text then Halt(31);
+end;
 
 procedure Misuse(N: Integer);
 var
@@ -124,6 +264,13 @@ begin
   nan := nan / nan;
   for i := 0 to 13 do
     Misuse(i);
+  Names(64, False);
+  Names(64, True);
+  Names(65, False);
+  Names(65, True);
+  Strings;
+  Runs;
+  Reuse;
 end.
 
 { This file is part of paslang's tests.

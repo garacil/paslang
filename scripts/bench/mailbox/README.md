@@ -66,6 +66,24 @@ against P903 per rate, alternating which build runs first. Report
 CPU per reply, final RSS, minor faults and each response distribution.
 Resample whole pairs 10,000 times with seed 900.
 
+P908 targets the pooled deposit p99 at eight deposits per second.
+Run the fixed-rate experiment below with P903, P902, P905 and the
+candidate as A, B, C and D. A block uses ABCD, BDAC, CADB and DCBA.
+This balances positions and all twelve transitions within rounds.
+Start with three blocks at each rate. If an interval is inconclusive,
+add complete blocks and keep all observations. Resample whole rounds
+10,000 times with seed 900. Require the upper ends of the paired 95%
+intervals for deposit p99 changes against both P902 and P905 to be
+negative. Require lower CPU per reply, final RSS and minor faults
+against P903 at both rates. Report reads separately.
+
+Measure writer queue delay, processing and resumption in separate
+instrumented runs. Use uninstrumented builds for the comparison.
+Keep all eight comparisons against each language in the 192 and
+48 rounds at saturation. Also run 48 alternating pairs on each
+layout against P907. The public binary workload checks the scheduler
+and channel path. The service builds JSON delivery pages as well.
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an
@@ -180,3 +198,34 @@ the pair and position. Use fresh directories for each series.
 The exploratory comparison used 240 and then 1,200 pairs on CPUs
 7–9 and 48 pairs on 11–13. The 7,200 pairs above form an independent
 confirmation set. The user CPU mask stays unchanged throughout.
+
+## Building JSON delivery pages
+
+The separate P908 test in the pages directory exercises the library
+used for delivery. Build a generic JSON document in memory, then
+encode it as compact JSON. The programs use TJsonBuilder, Jansson,
+serde_json and Go's encoding/json. Each page contains 64 records with
+two strings, including an escaped quote in every eighth record, and
+three integers. The driver checks every byte of all 32 distinct pages
+against Python before timing. Each process rebuilds the pages 128
+times, adding the output length and a different byte per page to a
+checked sum.
+
+Run from this mailbox directory with Jansson headers, Cargo and the
+same compilers as above. Use the same command with the preceding SDK
+in a separate directory for the baseline.
+
+    out=$(mktemp -d)
+    gcc -std=c17 -O2 -DPRIVATE_RSS -o "$out/launch" ../stackgrow/launch.c
+    gcc -std=c17 -O3 -march=native -Wall -Wextra -Werror -o "$out/c" pages/pages.c -ljansson
+    GOAMD64=v3 go build -trimpath -o "$out/go" pages/pages.go
+    RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path pages/Cargo.toml --target-dir "$out/target"
+    cp "$out/target/release/pages" "$out/rust"
+    paslangc -cpu native -tune native -o "$out/paslang" "$PWD/pages/pages.paslang"
+    taskset -c 10 python3 -IB pages/run.py "$out"
+
+Compare median process elapsed time on one CPU. Check that the
+upper end of each paired 95% interval falls below zero. Resample
+whole rounds 10,000 times with seed 908. The first 24 rounds cover
+every order once and the next 24 reverse the sequence of launches.
+Report process CPU, peak RSS and page faults separately.

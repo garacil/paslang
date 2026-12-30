@@ -4877,6 +4877,14 @@ begin
     Put(O, Pointer(S), Length(S));
 end;
 
+{ The destination has room for both quotes and all N bytes. }
+procedure CopyPlainString(D, P: PByte; N: Int64); inline;
+begin
+  D[0] := 34;
+  if N > 0 then Move(P^, D[1], N);
+  D[N + 1] := 34;
+end;
+
 { A string quoted with the fewest escapes (Go's jsonwire.AppendQuote,
   RFC 8785 3.2.2.2): the quote, the backslash and the control bytes
   that have a short form by it, the other control bytes as \u00xx;
@@ -4887,41 +4895,43 @@ var
   i, k: Int64;
   b: Integer;
 begin
-  PutB(O, 34);
   if NoEsc and not O^.Html then
-    Put(O, P, N)
-  else
   begin
-    i := 0;
-    while i < N do
+    if O^.N + N + 2 > Length(O^.S) then Grow(O, N + 2);
+    CopyPlainString(@O^.B[O^.N], P, N);
+    O^.N := O^.N + N + 2;
+    Exit;
+  end;
+  PutB(O, 34);
+  i := 0;
+  while i < N do
+  begin
+    k := PasJsonEscIndex(@P[i], N - i, O^.Html);
+    if k < 0 then
     begin
-      k := PasJsonEscIndex(@P[i], N - i, O^.Html);
-      if k < 0 then
-      begin
-        Put(O, @P[i], N - i);
-        Break;
-      end;
-      if k > 0 then
-        Put(O, @P[i], k);
-      i := i + k;
-      b := P[i];
-      PutB(O, 92);
-      case b of
-        34, 92: PutB(O, b);
-        8: PutB(O, 98);
-        12: PutB(O, 102);
-        10: PutB(O, 110);
-        13: PutB(O, 114);
-        9: PutB(O, 116);
-      else
-        PutB(O, 117);
-        PutB(O, 48);
-        PutB(O, 48);
-        PutB(O, Ord(HexDigit(b shr 4)));
-        PutB(O, Ord(HexDigit(b and 15)));
-      end;
-      i := i + 1;
+      Put(O, @P[i], N - i);
+      Break;
     end;
+    if k > 0 then
+      Put(O, @P[i], k);
+    i := i + k;
+    b := P[i];
+    PutB(O, 92);
+    case b of
+      34, 92: PutB(O, b);
+      8: PutB(O, 98);
+      12: PutB(O, 102);
+      10: PutB(O, 110);
+      13: PutB(O, 114);
+      9: PutB(O, 116);
+    else
+      PutB(O, 117);
+      PutB(O, 48);
+      PutB(O, 48);
+      PutB(O, Ord(HexDigit(b shr 4)));
+      PutB(O, Ord(HexDigit(b and 15)));
+    end;
+    i := i + 1;
   end;
   PutB(O, 34);
 end;
@@ -5416,6 +5426,129 @@ begin
   end;
 end;
 
+{ Compact output visits each tape node once in order. As in Go
+  encoding/json/jsontext/state.go stateMachine, keep the current
+  container separate and push only its parents. The span tells us
+  where to close it. Pretty printing and canonical member ordering
+  still use the full frames in PutValue. }
+procedure PutCompact(O: PJOut; Root: PJNode);
+var
+  parents: array of Int64;
+  depth, box, i, w, n, used, room: Int64;
+  v: PJNode;
+  t, dst: PByte;
+  name: Boolean;
+begin
+  name := False;
+  depth := 0;
+  box := -1;
+  i := 0;
+  used := 0;
+  dst := O^.B;
+  room := Length(O^.S);
+  while True do
+  begin
+    { One separator and one opening bracket or literal always fit. }
+    if used + 6 > room then
+    begin
+      O^.N := used;
+      Grow(O, 6);
+      dst := O^.B;
+      room := Length(O^.S);
+    end;
+    if box >= 0 then
+    begin
+      { An object alternates names and values. Opening or closing a
+        container always leaves name false. }
+      if i <> box + 1 then
+      begin
+        if name then dst[used] := 58 else dst[used] := 44;
+        used := used + 1;
+      end;
+      name := not name and ((Root[box].W0 and 7) = JtObj);
+    end;
+    v := @Root[i];
+    w := v^.W0;
+    i := i + 1;
+    case w and 7 of
+      JtNull, JtTrue, JtFalse:
+        begin
+          O^.N := used;
+          case w and 7 of
+            JtNull: PutText(O, 'null');
+            JtFalse: PutText(O, 'false');
+            JtTrue: PutText(O, 'true');
+          end;
+          used := O^.N;
+        end;
+      JtNum:
+        begin
+          t := NumText(v);
+          n := PInt64(t)^;
+          if used + n > room then
+          begin
+            O^.N := used;
+            Grow(O, n);
+            dst := O^.B;
+            room := Length(O^.S);
+          end;
+          Move(t[9], dst[used], n);
+          used := used + n;
+        end;
+      JtStr:
+        begin
+          n := w shr 8;
+          if ((w and JfNoEsc) <> 0) and (used + n + 2 <= room) then
+          begin
+            CopyPlainString(@dst[used], StrBytes(v), n);
+            used := used + n + 2;
+          end
+          else
+          begin
+            O^.N := used;
+            PutStr(O, StrBytes(v), n, (w and JfNoEsc) <> 0);
+            used := O^.N;
+            dst := O^.B;
+            room := Length(O^.S);
+          end;
+        end;
+    else
+      begin
+        if (w and 7) = JtArr then dst[used] := 91 else dst[used] := 123;
+        used := used + 1;
+        if box >= 0 then
+        begin
+          if depth = Length(parents) then SetLength(parents, depth * 2 + 8);
+          parents[depth] := box;
+          depth := depth + 1;
+        end;
+        box := i - 1;
+      end;
+    end;
+    if box < 0 then Break;
+    while i = box + Root[box].W1 do
+    begin
+      if used = room then
+      begin
+        O^.N := used;
+        Grow(O, 1);
+        dst := O^.B;
+        room := Length(O^.S);
+      end;
+      if (Root[box].W0 and 7) = JtArr then dst[used] := 93 else dst[used] := 125;
+      used := used + 1;
+      if depth = 0 then
+      begin
+        O^.N := used;
+        Exit;
+      end;
+      depth := depth - 1;
+      box := parents[depth];
+    end;
+  end;
+  O^.N := used;
+end;
+
 { The text of the value at Root, written once into a string that grows
   (Grow), first as long as the document's text when Root is a root.
   Mode 0 compact, 1 pretty, 2 canonical. }
@@ -5440,7 +5573,7 @@ begin
   end;
   SetLength(o.S, n);
   o.B := PByte(Pointer(o.S));
-  PutValue(@o, Root);
+  if (Mode = 0) and not Html then PutCompact(@o, Root) else PutValue(@o, Root);
   SetLength(o.S, o.N);
   Result := o.S;
 end;
@@ -7791,55 +7924,92 @@ begin
   Result := IntText(V);
 end;
 
-{ The bytes node N takes in the arena: a string 01h and its
-  characters, a number its length, 01h and its text. }
-function ArenaOf(N: PJNode): Int64;
+{ In a finished document the arena follows node order. StrNode and
+  NumNode advance by exactly the bytes written, as does the builder.
+  A run of nodes therefore uses a single interval, even when it
+  starts or ends inside a container. As in Go jsontext.Value.Clone,
+  copy those bytes together. A string includes its view marker and
+  a number includes its length and marker. }
+type
+  TJRun = record
+    Nodes: PJNode;
+    Count: Int64;
+    Data: PByte;
+    Bytes: Int64;
+  end;
+
+procedure FindRun(var R: TJRun; Src: PJNode; K: Int64);
+var
+  i, last: Int64;
+  n: PJNode;
+  stop: PByte;
 begin
-  case N^.W0 and 7 of
-    JtStr: Result := 1 + StrLen(N);
-    JtNum: Result := 9 + PInt64(NumText(N))^;
-  else
-    Result := 0;
+  R.Nodes := Src;
+  R.Count := K;
+  R.Data := nil;
+  R.Bytes := 0;
+  i := 0;
+  while i < K do
+  begin
+    n := NodeAdd(Src, i);
+    case n^.W0 and 7 of
+      JtStr: R.Data := StrBytes(n) - 1;
+      JtNum: R.Data := NumText(n);
+    end;
+    if R.Data <> nil then Break;
+    i := i + 1;
+  end;
+  if i = K then Exit;
+  last := K - 1;
+  while last >= i do
+  begin
+    n := NodeAdd(Src, last);
+    case n^.W0 and 7 of
+      JtStr: stop := StrBytes(n) + StrLen(n);
+      JtNum:
+        begin
+          stop := NumText(n);
+          stop := stop + 9 + PInt64(stop)^;
+        end;
+    else
+      last := last - 1;
+      Continue;
+    end;
+    R.Bytes := Int64(stop) - Int64(R.Data);
+    Exit;
   end;
 end;
 
-{ Copies the K nodes from Src on, whole subtrees, to the nodes from
-  Dst on of the document D, the bytes of their strings and numbers to
-  its arena from A on, each node's offset to them made again: the
-  arena's next byte. }
-function CopyRun(D: PByte; Dst: Int64; Src: PJNode; K, A: Int64): Int64;
+{ Every node in the run moves by the same distance. The relative
+  offsets change by the displacement of the arena minus that of
+  the nodes. Numbers keep their flags in the low byte. }
+function CopyRun(D: PByte; Dst: Int64; const R: TJRun; A: Int64): Int64;
 var
-  i, off, n: Int64;
-  s, dn: PJNode;
-  t: PByte;
+  i, delta, w0, w1: Int64;
+  dn, s: PJNode;
 begin
-  for i := 0 to K - 1 do
+  Result := A + R.Bytes;
+  if R.Count = 0 then Exit;
+  dn := PJNode(@D[JsonHead + Dst * 16]);
+  s := R.Nodes;
+  if R.Bytes = 0 then
   begin
-    s := NodeAdd(Src, i);
-    off := JsonHead + (Dst + i) * 16;
-    dn := PJNode(@D[off]);
-    dn^ := s^;
-    case s^.W0 and 7 of
-      JtStr:
-        begin
-          n := StrLen(s);
-          D[A] := 1;
-          if n > 0 then
-            Move(StrBytes(s)^, D[A + 1], n);
-          dn^.W1 := (A + 1) - off;
-          A := A + 1 + n;
-        end;
-      JtNum:
-        begin
-          t := NumText(s);
-          n := 9 + PInt64(t)^;
-          Move(t^, D[A], n);
-          dn^.W0 := (s^.W0 and 255) or ((A - off) shl 8);
-          A := A + n;
-        end;
-    end;
+    Move(s^, dn^, R.Count * 16);
+    Exit;
   end;
-  Result := A;
+  Move(R.Data^, D[A], R.Bytes);
+  delta := (Int64(@D[A]) - Int64(dn)) - (Int64(R.Data) - Int64(s));
+  for i := 0 to R.Count - 1 do
+  begin
+    w0 := s[i].W0;
+    w1 := s[i].W1;
+    case w0 and 7 of
+      JtStr: w1 := w1 + delta;
+      JtNum: w0 := w0 + (delta shl 8);
+    end;
+    dn[i].W0 := w0;
+    dn[i].W1 := w1;
+  end;
 end;
 
 { A new document of Nodes nodes and Arena bytes of arena, its header
@@ -7866,7 +8036,7 @@ end;
 function JsonCopy(J: PJNode): json;
 var
   base, d: PByte;
-  span, arena, i: Int64;
+  run: TJRun;
 begin
   if J = nil then
   begin
@@ -7879,12 +8049,9 @@ begin
     Result := JsonOfN(J);
     Exit;
   end;
-  span := NodeSpan(J);
-  arena := 0;
-  for i := 0 to span - 1 do
-    arena := arena + ArenaOf(NodeAdd(J, i));
-  d := NewDoc(span, arena);
-  CopyRun(d, 0, J, span, JsonHead + span * 16);
+  FindRun(run, J, NodeSpan(J));
+  d := NewDoc(run.Count, run.Bytes);
+  CopyRun(d, 0, run, JsonHead + run.Count * 16);
   Result := JsonOfN(PJNode(@d[JsonHead]));
 end;
 
@@ -10865,7 +11032,7 @@ begin
 end;
 
 { Room for K more nodes and N more bytes of arena, doubling. }
-procedure BRoom(var B: TJsonBuild; K, N: Int64);
+procedure BGrow(var B: TJsonBuild; K, N: Int64);
 var
   c: Int64;
 begin
@@ -10889,13 +11056,19 @@ begin
   end;
 end;
 
+procedure BRoom(var B: TJsonBuild; K, N: Int64); inline;
+begin
+  if ((B.NN + K) * 2 > Length(B.Nd)) or (B.NA + N > Length(B.Ar)) then
+    BGrow(B, K, N);
+end;
+
 procedure BFail(const Reason: string);
 begin
   raise EJsonError.Create(jeSyntax, -1, 0, 0, '', '', 'json builder: ' + Reason);
 end;
 
-{ A value comes: at the top level the first and only one, in an array
-  one more element, in an object the value of the name just given. }
+{ At the top level accept exactly one value. In an array count
+  the new element. BName already counted an object member. }
 procedure BValue(var B: TJsonBuild; Container: Boolean);
 var
   d: Int64;
@@ -10908,23 +11081,105 @@ begin
     Exit;
   end;
   d := B.Depth - 1;
-  if (B.Nd[B.Open[d] * 2] and 7) = JtObj then
+  if B.Named then
+    B.Named := False
+  else
   begin
-    if not B.Named then
+    if (B.Nd[B.Open[d] * 2] and 7) = JtObj then
       BFail('a member''s value comes after its name');
-    B.Named := False;
+    Inc(B.Cnt[d]);
   end;
-  B.Cnt[d] := B.Cnt[d] + 1;
   if Container then
     B.Cont[d] := True;
 end;
 
-{ A node of W0 and W1 at the end. }
-procedure BNode(var B: TJsonBuild; W0, W1: Int64);
+{ As in Go jsontext.stateMachine.appendString, consume the name
+  when it is accepted. Its scalar value only clears the expectation. }
+procedure BScalar(var B: TJsonBuild); inline;
 begin
-  B.Nd[B.NN * 2] := W0;
-  B.Nd[B.NN * 2 + 1] := W1;
+  if B.Named then B.Named := False else BValue(B, False);
+end;
+
+{ BRoom has reserved both words at the end. }
+procedure BNode(var B: TJsonBuild; W0, W1: Int64); inline;
+var
+  node: PJNode;
+begin
+  node := PJNode(@B.Nd[B.NN * 2]);
+  node^.W0 := W0;
+  node^.W1 := W1;
   B.NN := B.NN + 1;
+end;
+
+{ Copy into unused buffer space. Only the caller commits these bytes.
+  EscEndP's subtraction test, as in Go internal/runtime/maps/group.go
+  ctrlGroupMatchH2. Here a high bit in the input itself also requires
+  the general encoder, so all four tests can share the final mask.
+  A borrow can flag a neighbour only after a byte that already failed. }
+function QuoteBits(X: Int64): Int64; inline;
+begin
+  Result := X or (X - $2020202020202020) or
+    ((X xor $2222222222222222) - $0101010101010101) or
+    ((X xor $5C5C5C5C5C5C5C5C) - $0101010101010101);
+end;
+
+{ The first and last words can overlap. Both are entirely inside the
+  string, even when it ends at a page boundary. }
+function CopySimple(P, D: PByte; N: Integer): Boolean; inline;
+var
+  a, b, i: Int64;
+begin
+  if N > 8 then
+  begin
+    a := PInt64(P)^;
+    b := PInt64(@P[N - 8])^;
+    PInt64(D)^ := a;
+    PInt64(@D[N - 8])^ := b;
+    Result := ((QuoteBits(a) or QuoteBits(b)) and Int64($8080808080808080)) = 0;
+  end
+  else if N >= 4 then
+  begin
+    a := PUInt32(P)^;
+    b := PUInt32(@P[N - 4])^;
+    PUInt32(D)^ := UInt32(a);
+    PUInt32(@D[N - 4])^ := UInt32(b);
+    Result := (QuoteBits(a or (b shl 32)) and Int64($8080808080808080)) = 0;
+  end
+  else
+  begin
+    Result := True;
+    for i := 0 to N - 1 do
+    begin
+      a := P[i];
+      if (a < 32) or (a >= 128) or (a = 34) or (a = 92) then
+        Result := False;
+      D[i] := Byte(a);
+    end;
+  end;
+end;
+
+{ Like jsontext.encoderState.WriteToken, remember where the name was
+  written. Name and Token use the same namespace. The bit is only a
+  filter. Always check equal candidates against the bytes in the buffer. }
+function WriterBit(P: PByte; N: Integer): Int64; inline;
+begin
+  if N = 0 then
+    Result := 1
+  else
+    Result := Int64(1) shl ((9 * N + P[N shr 1] + P[N - 1]) and 63);
+end;
+
+function WriterSeen(Base: PByte; R: PInt64; Count: Integer; P: PByte; N: Integer): Boolean;
+begin
+  Result := True;
+  while Count > 0 do
+  begin
+    if (R[1] = N) and ((N = 0) or (CompareByte(Base[R[0]], P^, N) = 0)) then
+      Exit;
+    R := R + 2;
+    Count := Count - 1;
+  end;
+  Result := False;
 end;
 
 { A string's node and its characters, 01h before them: a name or a
@@ -10942,19 +11197,35 @@ end;
 procedure BStrNode(var B: TJsonBuild; P: PByte; N: Int64);
 var
   w: Int64;
+  dst: PByte;
 begin
-  w := StringWord(P, N);
   BRoom(B, 1, N + 1);
-  B.Ar[B.NA] := 1;
-  if N > 0 then
-    Move(P^, B.Ar[B.NA + 1], N);
+  dst := @B.Ar[B.NA];
+  { CopySimple checks the entire short string while copying. Commit
+    the node only after the general check for escapes and Unicode
+    has accepted any other input. }
+  if N = 0 then
+    w := JtStr or JfNoEsc
+  else if N <= 16 then
+  begin
+    if CopySimple(P, dst + 1, N) then
+      w := JtStr or JfNoEsc or (N shl 8)
+    else
+      w := StringWord(P, N);
+  end
+  else
+  begin
+    w := StringWord(P, N);
+    Move(P^, dst[1], N);
+  end;
+  dst^ := 1;
   BNode(B, w, B.NA + 1);
   B.NA := B.NA + 1 + N;
 end;
 
 procedure BStr(var B: TJsonBuild; const S: string);
 begin
-  BValue(B, False);
+  BScalar(B);
   BStrNode(B, PByte(Pointer(S)), Length(S));
 end;
 
@@ -10965,6 +11236,7 @@ begin
   if B.Named then
     BFail('a name after a name: its value first');
   BStrNode(B, PByte(Pointer(S)), Length(S));
+  Inc(B.Cnt[B.Depth - 1]);
   B.Named := True;
 end;
 
@@ -10978,7 +11250,7 @@ var
 begin
   if not WholeNumber(P, N, sc) then
     BFail('"' + BytesStr(P, N) + '" is no JSON number');
-  BValue(B, False);
+  BScalar(B);
   if sc.IntLit and PasNumI64(P, sc, v) then
     sub := JnInt or JnIntLit
   else if sc.IntLit and PasNumU64(P, sc, v) then
@@ -11000,12 +11272,22 @@ begin
   B.NA := B.NA + 9 + N;
 end;
 
+{ Like Go internal/strconv.AppendInt, write decimal digits into the
+  destination. An Integer already has the value and kind a parse
+  would recover. Keep its exact spelling for AsNumber. }
 procedure BInt(var B: TJsonBuild; V: Int64);
 var
-  t: string;
+  n: Int64;
+  dst: PByte;
 begin
-  t := IntText(V);
-  BNumText(B, PByte(Pointer(t)), Length(t));
+  BScalar(B);
+  BRoom(B, 1, 9 + PasNumTextMax);
+  dst := @B.Ar[B.NA];
+  n := PasNumAppendInt(dst + 9, V);
+  PInt64(dst)^ := n;
+  dst[8] := 1;
+  BNode(B, JtNum or JnInt or JnIntLit or (B.NA shl 8), V);
+  B.NA := B.NA + 9 + n;
 end;
 
 { A Double, as its shortest text (Go's jsonwire.AppendFloat): NaN and
@@ -11024,7 +11306,7 @@ end;
 
 procedure BLit(var B: TJsonBuild; Kind: Int64);
 begin
-  BValue(B, False);
+  BScalar(B);
   BRoom(B, 1, 0);
   BNode(B, Kind, 0);
 end;
@@ -11056,35 +11338,64 @@ begin
     BNode(B, JtArr, 0);
 end;
 
-{ The names of the object at node K, each against the others: two of
-  one name are an error, as a parse finds them (Go's v2 encoder refuses
-  a duplicate name too); one by one up to JsonLinear, then sorted. }
+{ As in Go encoding/json/jsontext/state.go objectNamespace.insert,
+  keep offsets into the unquoted bytes for a small object. The arena
+  is stable while closing the object. As in TJsonWriter.Name, a set
+  bit only calls for a comparison, even for an empty name. }
+procedure BSmallNames(var B: TJsonBuild; K, Members: Int64);
+var
+  refs: array[0..2 * JsonLinear - 1] of Int64;
+  at, i, nameAt, len, bit, seen: Int64;
+  base, p: PByte;
+  nodes: PJNode;
+begin
+  nodes := PJNode(@B.Nd[0]);
+  base := @B.Ar[0];
+  seen := 0;
+  at := K + 1;
+  for i := 0 to Members - 1 do
+  begin
+    nameAt := nodes[at].W1;
+    len := nodes[at].W0 shr 8;
+    p := base + nameAt;
+    bit := WriterBit(p, len);
+    if ((seen and bit) <> 0) and WriterSeen(base, @refs[0], i, p, len) then
+      BFail('duplicate object member name ' + GoQuoteStr(BytesStr(p, len)));
+    seen := seen or bit;
+    refs[i * 2] := nameAt;
+    refs[i * 2 + 1] := len;
+    at := at + 1;
+    if (nodes[at].W0 and 7) >= JtArr then
+      at := at + nodes[at].W1
+    else
+      at := at + 1;
+  end;
+end;
+
 procedure BTwins(var B: TJsonBuild; K, Members: Int64);
 var
   names: array of string;
   i, j, at: Int64;
   t: string;
 begin
+  if Members < 2 then Exit;
+  if Members <= JsonLinear then
+  begin
+    BSmallNames(B, K, Members);
+    Exit;
+  end;
   names := nil;
   SetLength(names, Members);
   at := K + 1;
   for i := 0 to Members - 1 do
   begin
-    names[i] := BytesStr(@B.Ar[B.Nd[at * 2 + 1]], B.Nd[at * 2] shr 8);
+    names[i] := BytesStr(@B.Ar[0] + B.Nd[at * 2 + 1], B.Nd[at * 2] shr 8);
     { past the name and the value, its span when a container }
     at := at + 1;
     if (B.Nd[at * 2] and 7) >= JtArr then
       at := at + B.Nd[at * 2 + 1]
     else
       at := at + 1;
-  end;
-  if Members <= JsonLinear then
-  begin
-    for i := 1 to Members - 1 do
-      for j := 0 to i - 1 do
-        if names[i] = names[j] then
-          BFail('duplicate object member name ' + GoQuoteStr(names[i]));
-    Exit;
   end;
   { insertion by halves would do as well; a shell sort keeps it short }
   j := Members div 2;
@@ -11144,9 +11455,8 @@ end;
   numbers' bytes into the arena. }
 procedure BJson(var B: TJsonBuild; J: PJNode);
 var
-  span, i, n: Int64;
-  s: PJNode;
-  t: PByte;
+  run: TJRun;
+  i, delta, w0, w1: Int64;
 begin
   if J = nil then
   begin
@@ -11154,79 +11464,52 @@ begin
     Exit;
   end;
   BValue(B, (J^.W0 and 7) >= JtArr);
-  span := NodeSpan(J);
-  n := 0;
-  for i := 0 to span - 1 do
-    n := n + ArenaOf(NodeAdd(J, i));
-  BRoom(B, span, n);
-  for i := 0 to span - 1 do
+  FindRun(run, J, NodeSpan(J));
+  BRoom(B, run.Count, run.Bytes);
+  delta := 0;
+  if run.Bytes > 0 then
   begin
-    s := NodeAdd(J, i);
-    case s^.W0 and 7 of
-      JtStr:
-        begin
-          n := StrLen(s);
-          B.Ar[B.NA] := 1;
-          if n > 0 then
-            Move(StrBytes(s)^, B.Ar[B.NA + 1], n);
-          BNode(B, s^.W0, B.NA + 1);
-          B.NA := B.NA + 1 + n;
-        end;
-      JtNum:
-        begin
-          t := NumText(s);
-          n := 9 + PInt64(t)^;
-          Move(t^, B.Ar[B.NA], n);
-          BNode(B, (s^.W0 and 255) or (B.NA shl 8), s^.W1);
-          B.NA := B.NA + n;
-        end;
-    else
-      BNode(B, s^.W0, s^.W1);
+    Move(run.Data^, B.Ar[B.NA], run.Bytes);
+    delta := B.NA - (Int64(run.Data) - Int64(J));
+    B.NA := B.NA + run.Bytes;
+  end;
+  for i := 0 to run.Count - 1 do
+  begin
+    w0 := J[i].W0;
+    w1 := J[i].W1;
+    case w0 and 7 of
+      JtStr: w1 := w1 + delta;
+      JtNum: w0 := w0 + (delta shl 8);
     end;
+    BNode(B, w0, w1);
+    delta := delta + 16;
   end;
 end;
 
-{ Nodes From to From+K-1 of B at Dst of the document D, its arena from
-  A on: each string's and number's bytes after the last, its offset from
-  its node made there; the arena's next byte. }
-function BCopyOut(var B: TJsonBuild; D: PByte; Dst, From, K, A: Int64): Int64;
+{ Done keeps the whole arena in order, including each string marker
+  and number length. Copy it once. Convert each arena offset to the
+  distance from its own node, preserving the low byte of a number. }
+procedure BCopyOut(var B: TJsonBuild; D: PByte);
 var
-  i, off, w0, w1, n: Int64;
-  dn: PJNode;
+  i, delta, w0, w1: Int64;
+  dn, nodes: PJNode;
 begin
-  for i := 0 to K - 1 do
+  nodes := PJNode(@B.Nd[0]);
+  delta := B.NN * 16;
+  if B.NA > 0 then Move(B.Ar[0], D[JsonHead + delta], B.NA);
+  for i := 0 to B.NN - 1 do
   begin
-    w0 := B.Nd[(From + i) * 2];
-    w1 := B.Nd[(From + i) * 2 + 1];
-    off := JsonHead + (Dst + i) * 16;
-    dn := PJNode(@D[off]);
+    w0 := nodes[i].W0;
+    w1 := nodes[i].W1;
     case w0 and 7 of
-      JtStr:
-        begin
-          n := w0 shr 8;
-          D[A] := 1;
-          if n > 0 then
-            Move(B.Ar[w1], D[A + 1], n);
-          dn^.W0 := w0;
-          dn^.W1 := (A + 1) - off;
-          A := A + 1 + n;
-        end;
-      JtNum:
-        begin
-          n := 9 + PInt64(@B.Ar[w0 shr 8])^;
-          Move(B.Ar[w0 shr 8], D[A], n);
-          dn^.W0 := (w0 and 255) or ((A - off) shl 8);
-          dn^.W1 := w1;
-          A := A + n;
-        end;
-    else
-      begin
-        dn^.W0 := w0;
-        dn^.W1 := w1;
-      end;
+      JtStr: w1 := w1 + delta;
+      JtNum: w0 := w0 + (delta shl 8);
     end;
+    dn := PJNode(@D[JsonHead + i * 16]);
+    dn^.W0 := w0;
+    dn^.W1 := w1;
+    delta := delta - 16;
   end;
-  Result := A;
 end;
 
 { The document B holds: one value, every container closed; the block
@@ -11240,7 +11523,7 @@ begin
   if B.Roots = 0 then
     BFail('Done before any value');
   d := NewDoc(B.NN, B.NA);
-  BCopyOut(B, d, 0, 0, B.NN, JsonHead + B.NN * 16);
+  BCopyOut(B, d);
   BReset(B);
   Result := JsonOfN(PJNode(@d[JsonHead]));
 end;
@@ -11393,6 +11676,7 @@ function Splice(J: PJNode; At, Del: Int64; V: PJNode; const Chain: TJPlaces;
   Count: Int64; const Name: string): json;
 var
   span, arena, i, a, total, delta, added, w, dest: Int64;
+  prefix, item, suffix: TJRun;
   d: PByte;
   nd: PJNode;
   named: Boolean;
@@ -11407,8 +11691,8 @@ begin
     else
     begin
       added := NodeSpan(V);
-      for i := 0 to added - 1 do
-        arena := arena + ArenaOf(NodeAdd(V, i));
+      FindRun(item, V, added);
+      arena := item.Bytes;
     end;
   end;
   if named then
@@ -11418,12 +11702,10 @@ begin
   end;
   delta := Ord(named) + added - Del;
   total := span + delta;
-  for i := 0 to At - 1 do
-    arena := arena + ArenaOf(NodeAdd(J, i));
-  for i := At + Del to span - 1 do
-    arena := arena + ArenaOf(NodeAdd(J, i));
-  d := NewDoc(total, arena);
-  a := CopyRun(d, 0, J, At, JsonHead + total * 16);
+  FindRun(prefix, J, At);
+  FindRun(suffix, NodeAdd(J, At + Del), span - At - Del);
+  d := NewDoc(total, arena + prefix.Bytes + suffix.Bytes);
+  a := CopyRun(d, 0, prefix, JsonHead + total * 16);
   dest := At;
   if named then
   begin
@@ -11443,9 +11725,9 @@ begin
       nd^.W0 := JtNull;
       nd^.W1 := 0;
     end
-    else a := CopyRun(d, dest, V, added, a);
+    else a := CopyRun(d, dest, item, a);
   end;
-  a := CopyRun(d, dest + added, NodeAdd(J, At + Del), span - At - Del, a);
+  CopyRun(d, dest + added, suffix, a);
   for i := 0 to High(Chain) do
   begin
     nd := PJNode(@d[JsonHead + Chain[i] * 16]);
@@ -14267,77 +14549,6 @@ end;
 procedure TJsonWriter.EndArray;
 begin
   CloseLevel(False);
-end;
-
-{ Copy into unused buffer space. Only the caller commits these bytes.
-  EscEndP's subtraction test, as in Go internal/runtime/maps/group.go
-  ctrlGroupMatchH2. Here a high bit in the input itself also requires
-  the general encoder, so all four tests can share the final mask.
-  A borrow can flag a neighbour only after a byte that already failed. }
-function QuoteBits(X: Int64): Int64; inline;
-begin
-  Result := X or (X - $2020202020202020) or
-    ((X xor $2222222222222222) - $0101010101010101) or
-    ((X xor $5C5C5C5C5C5C5C5C) - $0101010101010101);
-end;
-
-{ The first and last words can overlap. Both are entirely inside the
-  string, even when it ends at a page boundary. }
-function CopySimple(P, D: PByte; N: Integer): Boolean; inline;
-var
-  a, b, i: Int64;
-begin
-  if N > 8 then
-  begin
-    a := PInt64(P)^;
-    b := PInt64(@P[N - 8])^;
-    PInt64(D)^ := a;
-    PInt64(@D[N - 8])^ := b;
-    Result := ((QuoteBits(a) or QuoteBits(b)) and Int64($8080808080808080)) = 0;
-  end
-  else if N >= 4 then
-  begin
-    a := PUInt32(P)^;
-    b := PUInt32(@P[N - 4])^;
-    PUInt32(D)^ := UInt32(a);
-    PUInt32(@D[N - 4])^ := UInt32(b);
-    Result := (QuoteBits(a or (b shl 32)) and Int64($8080808080808080)) = 0;
-  end
-  else
-  begin
-    Result := True;
-    for i := 0 to N - 1 do
-    begin
-      a := P[i];
-      if (a < 32) or (a >= 128) or (a = 34) or (a = 92) then
-        Result := False;
-      D[i] := Byte(a);
-    end;
-  end;
-end;
-
-{ Like jsontext.encoderState.WriteToken, remember where the name was
-  written. Name and Token use the same namespace. The bit is only a
-  filter. Always check equal candidates against the bytes in the buffer. }
-function WriterBit(P: PByte; N: Integer): Int64; inline;
-begin
-  if N = 0 then
-    Result := 1
-  else
-    Result := Int64(1) shl ((9 * N + P[N shr 1] + P[N - 1]) and 63);
-end;
-
-function WriterSeen(Base: PByte; R: PInt64; Count: Integer; P: PByte; N: Integer): Boolean;
-begin
-  Result := True;
-  while Count > 0 do
-  begin
-    if (R[1] = N) and ((N = 0) or (CompareByte(Base[R[0]], P^, N) = 0)) then
-      Exit;
-    R := R + 2;
-    Count := Count - 1;
-  end;
-  Result := False;
 end;
 
 procedure TJsonWriter.Name(const S: string);
