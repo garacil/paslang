@@ -15,8 +15,7 @@ type
   TDoublePtr = ^Double;
 var
   LastCounter: Integer;
-  Workers, Watcher: waitgroup;
-  Phase, Seen: Integer;
+  Workers: waitgroup;
 
 function Sweep(const Data: TData; First, Last: Integer; Seed: Double): Double;
 var
@@ -56,43 +55,32 @@ end;
 
 { Inline assembly selects cooperative preemption. Install the same guard
   request as the runtime just before the loop, with no intervening call.
-  A stack move must repair Data, which lives in the worker's frame. }
-function Cooperative(const Data: TData; Request: Integer): Double;
+  A stack move must repair Data, which lives in the worker's frame.
+  Pending is byte G+189, which the collector sets with a move request:
+  a stop written over the guard before the first poll is served first
+  and the stack still moves at the poll after it (P817). }
+function Cooperative(const Data: TData; Request, Pending: Integer): Double;
 var i: Integer; sum: Double;
 begin
   sum := 0.25;
-  AtomicStore(Phase, 1);
-  asm amd64 (Request: in rax)
+  asm amd64 (Request: in rax; Pending: in rcx)
+    movb %cl, 189(%r14)
     movq %rax, 16(%r14)
   end;
-  asm arm64 (Request: in x0)
+  asm arm64 (Request: in x0; Pending: in x1)
+    strb w1, [x28, #189]
     str x0, [x28, #16]
   end;
   for i := Bottom to Top do
     sum := sum + Data[i];
-  AtomicStore(Phase, 2);
   Result := sum;
-end;
-
-{ With one P the observer can see phase 1 only when the reduction yields. }
-procedure Observe;
-var sampled: Integer;
-begin
-  { Keep the phase that ended the wait. Even the debug hook on
-    the next statement can yield before a second load. }
-  repeat
-    sampled := AtomicLoad(Phase);
-    if sampled = 0 then Yield;
-  until sampled <> 0;
-  Seen := sampled;
-  Watcher.Done;
 end;
 
 procedure Worker;
 var
   data: TData;
   a, b: TSlice;
-  i, k, n, moves: Integer;
+  i, k, n, moves, stops: Integer;
   sum: Double;
 begin
   for i := Bottom to Top do
@@ -115,18 +103,18 @@ begin
   sum := Sweep(data, Bottom, Top, 0.25);
   WriteLn(sum as Int64, ' ', LastCounter);
   moves := HeapStat(13);
-  sum := Cooperative(data, -1315);
+  sum := Cooperative(data, -1315, 1);
   if HeapStat(13) <= moves then Halt(8);
   WriteLn(sum as Int64);
-  AtomicStore(Phase, 0);
-  Watcher.Add(1);
-  { Like Go runtime/proc.go newproc, pas puts the new routine on
-    the run queue. Leave it there for the forced yield. Waiting for an
-    acknowledgement here can interrupt the observer inside Yield. }
-  pas Observe;
-  sum := Cooperative(data, -1314);
-  Watcher.Wait;
-  if Seen <> 1 then Halt(9);
+  { A stop asked for just before the loop is served by one of its
+    polls. HeapStat(23) counts the stops routines serve at their checks.
+    Until P817 a second routine had to run during the loop to prove it,
+    and one scheduling round in 61 reads the global queue first
+    (rt_findrunnable, as Go's schedule): the stopped worker came
+    straight back and that routine first ran after the loop. }
+  stops := HeapStat(23);
+  sum := Cooperative(data, -1314, 0);
+  if HeapStat(23) <= stops then Halt(9);
   WriteLn(sum as Int64);
   { Swapping either neighbour in (2^53 + 1) - 2^53 changes zero
     into one. Place that pair at every position in a group of eight. }

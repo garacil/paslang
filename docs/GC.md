@@ -207,6 +207,25 @@ conservatively, word by word, and does not move what it finds that way.
   holds a call of `rt_morestack`. `PASLANG_ASYNCPREEMPTOFF=1` turns the
   signal off, as Go's `GODEBUG=asyncpreemptoff=1` (sysmon, the stop of
   the world and `rt_sigurg` read pasheap's HAsyncOff, H0+544).
+- The guard word (G+16) carries two requests, a stop (`Poisoned`) and
+  a stack move at the same size (`MoveAsked`, which a cycle writes
+  under `PASLANG_GCVERIFY`). sysmon, the stop of the world and the
+  re-arm of `rt_unlock` store the stop without reading the word, so
+  a stop written between a move request and the routine's next check
+  replaced it, and the stop's path put the real guard back: the move
+  was lost. Since P817 (1.3.249) byte G+189 says a move is pending.
+  `AskMoves` sets it before it writes the guard, and every place that
+  serves a stop (`.ms_preempt`, `rt_yieldpoint`, `rt_asyncpreempt`)
+  puts `MoveAsked` back in the guard while the byte is set. The move
+  clears it. Go keeps its pending stack request in the g for the same
+  reason (`gp.preemptShrink`, served by `newstack` at a preemption).
+  `rt_execute` puts the guard back too, as Go's `execute` clears
+  `gp.preempt` and restores `stackguard0`: a stop request that was
+  still in the guard when a routine parked or yielded by itself made
+  it stop again at its first check after it came back. `HeapStat(23)`
+  counts the stops routines serve at their own checks.
+  `scripts/check_movestop.py` writes a stop over a move request under
+  gdb on both machines: the routine stops, then moves.
   Loops test nothing. Promoted variables live in registers only inside
   regions whose calls sit on slow paths (P301): `s := s + c`'s call of
   `rt_strappendc` has them stored home before it and loaded after it;

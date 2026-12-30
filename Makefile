@@ -1837,8 +1837,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P900 adds 160 bytes for worker handoff and heap pacing, from 248398 to 248558. Keep the 27-byte margin and check every linked unit; \
 	: P904 adds 32 bytes for growing a shallow stack to the pending frame, from 248558 to 248590. Keep the 27-byte margin and check every linked unit; \
 	: P905 adds 64 bytes for scheduler polls and GC handoff, from 248558 measured at P902 to 248622. Keep the 27-byte margin and check every linked unit; \
+	: P817 adds 132 bytes for a pending stack move kept across a stop, the count of stops served and the guard rt_execute puts back, from 248622 to 248754. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 248649 ] || { echo "hello's text is $$sz bytes, expected less than 248649"; exit 1; }; \
+	[ "$$sz" -lt 248781 ] || { echo "hello's text is $$sz bytes, expected less than 248781"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -5623,6 +5624,8 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	python3 scripts/check_syscalls.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: a stop asked for while a runtime lock is held leaves no saved register in the routine record, P363, and returns every argument register unchanged, P904; \
 	python3 scripts/check_nopre.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
+	: a stack move asked for survives a stop written over its request, the guard word alone loses it and a stop alone moves nothing, P817; \
+	python3 -IB scripts/check_movestop.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: a routine made while the other thread is on its way to sleep is run by it, P727; \
 	python3 -I scripts/check_runnext.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: the standard streams keep the flags the program found, P217; \

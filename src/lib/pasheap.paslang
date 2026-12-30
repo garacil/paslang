@@ -337,6 +337,9 @@ const
     of rt_evfd, the poller's eventfd, when HRtCaps has bit 5 }
   HPollerAt = 584;
   HEvFdAt = 592;
+  { The stops routines served at their own stack checks, counted by
+    rt_morestack (P817). HeapStat(23). }
+  HStops = 600;
   WorkerSize = 512;
   ObletSize = 131072;
   { P219: a cycle starts with one worker for every MarkPerWorker bytes
@@ -448,7 +451,11 @@ const
   GNumber = 176;
   GTry = 224;
   GLink = 248;
+  { the count of runtime locks held, in the low 32 bits of the word }
   GLocks = 184;
+  { 1 while a stack move is asked for and not done (P817): a stop
+    served in between puts MoveAsked back in the guard. }
+  GMovePending = 189;
   { 272 from 1.0.129: G+256 holds the routine's Carry (P108); 288 from
     1.1.3: G+272 the object being raised, G+280 where (P122) }
   GRecSize = 288;
@@ -5219,7 +5226,10 @@ begin
 end;
 
 { PASLANG_GCVERIFY: every routine moves its stack at its next check, so
-  the maps adjust stacks as often as cycles run (P95c). }
+  the maps adjust stacks as often as cycles run (P95c). The request
+  stays in the record until the move is done: sysmon, a stop of the
+  world or rt_unlock may write a stop's marker over MoveAsked, and the
+  routine then stops first and moves at the check after (P817). }
 procedure AskMoves(H0: Integer);
 var
   i, n, g: Integer;
@@ -5231,7 +5241,12 @@ begin
   begin
     g := RdW(RdW(H0 + HAllGs) + i * 8);
     if (RdW(g + GStatus) and 4294967295) <> GDead then
+    begin
+      { The byte first: a stop that reads it puts the request back in
+        the guard, whoever wrote the guard last (P817). }
+      PByte(g + GMovePending)^ := 1;
       WrW(g + GGuard, MoveAsked);
+    end;
   end;
 end;
 
@@ -7510,7 +7525,10 @@ begin
           Die('probe: parked stack ownership lost');
         Inc(Claimed);
       end
-      else if (g = caller) and ((status and 4294967295) <> GDead) and (RdW(g + GLocks) > 0) then
+      { the count is the low 32 bits: the deferred stop and the pending
+        move are bytes of the same word (G+188, G+189, P817) }
+      else if (g = caller) and ((status and 4294967295) <> GDead) and
+        ((RdW(g + GLocks) and 4294967295) > 0) then
       begin
         MarkG(W, g);
         if IndexDuringMark then IndexStack(g, Entries);
@@ -9302,6 +9320,8 @@ begin
     Result := MCount(h0)
   else if K = 22 then
     Result := RdW(h0 + HNProc)
+  else if K = 23 then
+    Result := AtomicLoad(PInt(h0 + HStops)^)
   else if K = 21 then
   begin
     n := MCount(h0);

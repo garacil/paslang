@@ -748,6 +748,8 @@ type
     function RedZone: LongInt;
     function AsyncRoom: LongInt;
     function XBlock: LongInt;
+    procedure GuardBackX86;
+    procedure GuardBackArm;
     procedure XStopX86;
     procedure XBackX86(const L: string);
     procedure XStopArm;
@@ -53424,9 +53426,9 @@ begin
   Line('  je .ul_nog');
   Line('  decl 184(%r14)');
   Line('  jnz .ul_nog');
-  Line('  cmpl $0, 188(%r14)');
+  Line('  cmpb $0, 188(%r14)');
   Line('  je .ul_nog');
-  Line('  movl $0, 188(%r14)');
+  Line('  movb $0, 188(%r14)');
   Line('  movabs $0xfffffffffffffade, %rax');
   Line('  movq %rax, 16(%r14)');
   Line('.ul_nog:');
@@ -53991,6 +53993,14 @@ begin
   Line('  movq %r13, 32(%rdi)');
   Line('  movl $0, 152(%rdi)');
   Line('  movq %rdi, %r14');
+  { P817. A routine that takes a thread owes no stop: Go's execute
+    clears gp.preempt and puts the real guard back (runtime/proc.go).
+    A marker sysmon wrote before the routine parked or yielded by
+    itself stayed in the guard, and the routine stopped again at its
+    first check after it came back, behind everything on the global
+    queue. A move still asked for stays asked for (G+189). rax is
+    loaded below. }
+  GuardBackX86;
   Line('  movq 40(%r14), %rsp');
   Line('  movq 56(%r14), %rbp');
   { morestack saved SysV args before grow/preempt; the prologue then
@@ -62559,6 +62569,8 @@ begin
   Line('  jne .ms_grow');
   Line('  movq 24(%r14), %rax');
   Line('  movq %rax, 16(%r14)');
+  { the move is served: its request leaves the record too (P817) }
+  Line('  movb $0, 189(%r14)');
   Line('  movl $1, %edi');
   Line('.ms_grow:');
   { The caller's RSI is already saved. Pass StackCompare's low
@@ -62593,10 +62605,14 @@ begin
     caller go on the G stack under it, in the order .pk_res pops them.
     The prologue guaranteed the 32 bytes. }
   Line('.ms_preempt:');
-  Line('  movq 24(%r14), %rax');
-  Line('  movq %rax, 16(%r14)');
+  GuardBackX86;
   Line('  cmpl $0, 184(%r14)');
   Line('  jne .ms_nopre');
+  { The stop is served here: HeapStat(23) counts it (P817), so a test
+    proves a loop's check took a stop without asking which routine the
+    scheduler ran next. LOCK makes the increment atomic among the
+    threads (SDM vol. 2, LOCK prefix). }
+  Line('  lock incq rt_heapstate+600(%rip)');
   Line('  movq 40(%r14), %rax');
   Line('  movq (%rax), %rcx');
   Line('  movq %rbx, (%rax)');
@@ -62626,7 +62642,7 @@ begin
     stayed alive until the next stop wrote over them, as P354 found at
     the restarts; Go's morestack keeps no copy in the g. }
   Line('.ms_nopre:');
-  Line('  movl $1, 188(%r14)');
+  Line('  movb $1, 188(%r14)');
   Line('  movq 96(%r14), %rcx');
   Line('  movq 120(%r14), %rax');
   Line('  movq $0, 72(%r14)');
@@ -63681,7 +63697,7 @@ begin
   Line('  movq %r11, 24(%r14)');
   Line('  movl $5, 152(%r14)');
   Line('  movl $0, 184(%r14)');
-  Line('  movl $0, 188(%r14)');
+  Line('  movb $0, 188(%r14)');
   Line('  call rt_gocall');
   Line('  movq %r13, %r14');
   Line('  movq %r12, %rsp');
@@ -63713,9 +63729,9 @@ begin
   Line('  movq %rax, %rbx');
   Line('  decl 184(%r14)');
   Line('  jnz .gcl_on');
-  Line('  cmpl $0, 188(%r14)');
+  Line('  cmpb $0, 188(%r14)');
   Line('  je .gcl_on');
-  Line('  movl $0, 188(%r14)');
+  Line('  movb $0, 188(%r14)');
   Line('  movabs $0xfffffffffffffade, %rcx');
   Line('  movq %rcx, 16(%r14)');
   Line('.gcl_on:');
@@ -63848,9 +63864,9 @@ begin
   Line('.gcc_out:');
   Line('  decl 184(%r14)');
   Line('  jnz .gcc_on');
-  Line('  cmpl $0, 188(%r14)');
+  Line('  cmpb $0, 188(%r14)');
   Line('  je .gcc_on');
-  Line('  movl $0, 188(%r14)');
+  Line('  movb $0, 188(%r14)');
   Line('  movabs $0xfffffffffffffade, %rcx');
   Line('  movq %rcx, 16(%r14)');
   Line('.gcc_on:');
@@ -64056,7 +64072,7 @@ begin
   Line('  movq %rdx, 16(%rcx)');
   Line('  movq %rdx, 24(%rcx)');
   Line('  movl $0, 184(%rcx)');
-  Line('  movl $0, 188(%rcx)');
+  Line('  movb $0, 188(%rcx)');
   Line('  movq %r13, 32(%rcx)');
   Line('  movq %rcx, %r14');
   Line('  leaq rt_heapstate(%rip), %rdi');
@@ -64273,13 +64289,15 @@ begin
   Line('  cmpq $0, 40(%r13)');
   Line('  je .sy_parent');
   Line('  movl $1, 184(%r14)');
-  { A GC move/preemption request can be copied by fork. The child has
+  { A GC move/preemption request can be copied by fork, with the byte
+    that keeps a move pending (G+189, P817). The child has
     no collector or scheduler threads to service it. Current Go
     runtime_AfterForkInChild forbids stack growth in the same interval;
     our raw Sys* wrappers/loops fit the caller's checked margin. Keep
     only the real guard in the private child, never change the parent. }
   Line('  movq 24(%r14), %rcx');
   Line('  movq %rcx, 16(%r14)');
+  Line('  movb $0, 189(%r14)');
   Line('  movq $0, 120(%r13)');
   Line('  jmp .sy_ok');
   Line('.sy_parent:');
@@ -68029,9 +68047,10 @@ begin
     Line('  .quad 0');
     Line('rt_maptot:');
     Line('  .quad 0');
-    { From +192 the collector's fields (pasheap: HGcOn to HEvFdAt, the
-      last at +592, P337). }
-    Line('  .space 568');
+    { From +192 the collector's fields (pasheap: HGcOn to HEvFdAt at
+      +592, P337), then HStops at +600: the stops routines served at
+      their own stack checks (.ms_preempt, P817). }
+    Line('  .space 576');
     Line('rt_zerobase:');
     Line('  .quad 0');
     Line('rt_syssp:');
@@ -68685,12 +68704,40 @@ end;
   registers into a block of rt_xget and its address into the save
   area's word at 80, before the routine is queued and a cycle may read
   it. r14 no longer names the queued routine, as in .ms_preempt. }
+{ P817. A stop that has been served takes its request out of the guard.
+  Byte G+189 says a stack move is still asked for: the stop's marker may
+  have been written over the move's (sysmon, a stop of the world and
+  the re-arm of rt_unlock store Poisoned without reading the word), so
+  the guard goes back to MoveAsked and the next check moves the stack.
+  Go keeps its pending stack request in the g for the same reason
+  (runtime/stack.go newstack, gp.preemptShrink, served at the
+  synchronous safe point of a preemption). One store writes the word:
+  CMOVE reads its source whatever ZF says and changes no flag (SDM
+  vol. 2, CMOVcc), CSEL and MOVN change none (Arm ARM C6.2.138,
+  C6.2.284). rax and the flags, x9 and x10 are lost. }
+procedure TEmitter.GuardBackX86;
+begin
+  Line('  movq $-1315, %rax');
+  Line('  cmpb $0, 189(%r14)');
+  Line('  cmoveq 24(%r14), %rax');
+  Line('  movq %rax, 16(%r14)');
+end;
+
+procedure TEmitter.GuardBackArm;
+begin
+  Line('  ldr x9, [x28, #24]');
+  Line('  ldrb w10, [x28, #189]');
+  Line('  cmp w10, #0');
+  Line('  movn x10, #1314');
+  Line('  csel x9, x9, x10, eq');
+  Line('  str x9, [x28, #16]');
+end;
+
 procedure TEmitter.XStopX86;
 var
   i: LongInt;
 begin
-  Line('  movq 24(%r14), %rax');
-  Line('  movq %rax, 16(%r14)');
+  GuardBackX86;
   Line('  leaq .pk_res(%rip), %rax');
   Line('  movq %rax, 48(%r14)');
   Line('  movq %rsp, 40(%r14)');
@@ -69106,8 +69153,7 @@ procedure TEmitter.XStopArm;
 var
   i: LongInt;
 begin
-  Line('  ldr x9, [x28, #24]');
-  Line('  str x9, [x28, #16]');
+  GuardBackArm;
   Line('  mov x9, sp');
   Line('  str x9, [x28, #40]');
   Line('  str x29, [x28, #56]');
@@ -73975,9 +74021,9 @@ begin
   Line('  sub w9, w9, #1');
   Line('  str w9, [x28, #184]');
   Line('  cbnz w9, .ul_nog');
-  Line('  ldr w9, [x28, #188]');
+  Line('  ldrb w9, [x28, #188]');
   Line('  cbz w9, .ul_nog');
-  Line('  str wzr, [x28, #188]');
+  Line('  strb wzr, [x28, #188]');
   Imm('x9', Int64($fffffffffffffade));
   Line('  str x9, [x28, #16]');
   Line('.ul_nog:');
@@ -74478,6 +74524,8 @@ begin
   Line('  str x21, [x0, #32]');
   Line('  str wzr, [x0, #152]');
   Line('  mov x28, x0');
+  { no stale stop request, as on amd64 and in Go's execute (P817) }
+  GuardBackArm;
   { Like Go's runtime.execute, apply the incoming G's requested DIT on
     the M that runs it. This also clears DIT before an unprotected G
     runs after a protected one. Linux saves PSTATE across syscalls and
@@ -78252,6 +78300,8 @@ begin
   Line('  b.ne .ms_grow');
   Line('  ldr x9, [x28, #24]');
   Line('  str x9, [x28, #16]');
+  { the move is served: its request leaves the record too (P817) }
+  Line('  strb wzr, [x28, #189]');
   Line('  mov x0, #1');
   Line('.ms_grow:');
   Line('  ldr x9, [x28, #32]');
@@ -78284,10 +78334,17 @@ begin
     saved by rt_morestack) go on the G stack in the .pk_res layout. The
     prologue guaranteed 2048 bytes below sp. }
   Line('.ms_preempt:');
-  Line('  ldr x9, [x28, #24]');
-  Line('  str x9, [x28, #16]');
+  GuardBackArm;
   Line('  ldr w9, [x28, #184]');
   Line('  cbnz w9, .ms_nopre');
+  { the stop served, counted as on amd64 (P817); the exclusive pair as
+    rt_gstartbg's count }
+  LeaS('rt_heapstate+600', 'x9');
+  Line('.ms_count:');
+  Line('  ldaxr x10, [x9]');
+  Line('  add x10, x10, #1');
+  Line('  stlxr w11, x10, [x9]');
+  Line('  cbnz w11, .ms_count');
   Line('  ldr x9, [x28, #40]');
   Line('  stp x19, x20, [x9, #-16]!');
   Line('  stp x21, x22, [x9, #-16]!');
@@ -78313,7 +78370,7 @@ begin
     amd64. Then the words go (P363). }
   Line('.ms_nopre:');
   Line('  mov w9, #1');
-  Line('  str w9, [x28, #188]');
+  Line('  strb w9, [x28, #188]');
   Line('  ldr x1, [x28, #80]');
   Line('  stp xzr, xzr, [x28, #72]');
   Line('  stp xzr, xzr, [x28, #88]');
@@ -79602,7 +79659,7 @@ begin
   Line('  mov w9, #5');
   Line('  str w9, [x10, #152]');
   Line('  str wzr, [x10, #184]');
-  Line('  str wzr, [x10, #188]');
+  Line('  strb wzr, [x10, #188]');
   Line('  str x11, [x10, #32]');
   Line('  mov x28, x10');
   Line('  str x30, [sp, #-16]!');
@@ -79643,9 +79700,9 @@ begin
   Line('  sub w9, w9, #1');
   Line('  str w9, [x28, #184]');
   Line('  cbnz w9, .gcl_on');
-  Line('  ldr w9, [x28, #188]');
+  Line('  ldrb w9, [x28, #188]');
   Line('  cbz w9, .gcl_on');
-  Line('  str wzr, [x28, #188]');
+  Line('  strb wzr, [x28, #188]');
   Imm('x9', Int64($fffffffffffffade));
   Line('  str x9, [x28, #16]');
   Line('.gcl_on:');
@@ -79768,9 +79825,9 @@ begin
   Line('  sub w16, w16, #1');
   Line('  str w16, [x28, #184]');
   Line('  cbnz w16, .agc_on');
-  Line('  ldr w16, [x28, #188]');
+  Line('  ldrb w16, [x28, #188]');
   Line('  cbz w16, .agc_on');
-  Line('  str wzr, [x28, #188]');
+  Line('  strb wzr, [x28, #188]');
   Imm('x16', Int64($fffffffffffffade));
   Line('  str x16, [x28, #16]');
   Line('.agc_on:');
@@ -80007,7 +80064,7 @@ begin
   Line('  str x15, [x12, #16]');
   Line('  str x15, [x12, #24]');
   Line('  str wzr, [x12, #184]');
-  Line('  str wzr, [x12, #188]');
+  Line('  strb wzr, [x12, #188]');
   Line('  str x21, [x12, #32]');
   Line('  str x28, [sp, #-16]!');
   Line('  mov x28, x12');
@@ -80181,6 +80238,7 @@ begin
   Line('  str w16, [x28, #184]');
   Line('  ldr x16, [x28, #24]');
   Line('  str x16, [x28, #16]');
+  Line('  strb wzr, [x28, #189]');
   Line('  str xzr, [x21, #120]');
   Line('  b .asy_ok');
   Line('.asy_parent:');
@@ -83509,12 +83567,16 @@ begin
     Line('  movq %rcx, 176(%rax)');
   end;
   Line('  movq $0, 232(%rax)');
+  { the lock count, and with it the deferred stop (byte G+188) and the
+    pending stack move (byte G+189, P817) }
   Line('  movq $0, 184(%rax)');
   { a routine starts with Carry 0 (P108): the record may be a reused one }
   Line('  movq $0, 256(%rax)');
   { P639: byte G+257 is 1 for a background routine. Carry uses byte256
     (btl reads bit0 only), and SysUtils errno uses the aligned word260.
-    The eight-byte clear above resets all three in a reused G. One a background routine starts is a
+    Byte G+258 marks a close in progress (P441) and byte G+259 holds
+    arm64's DIT (ArmGDit, P652).
+    The eight-byte clear above resets all of them in a reused G. One a background routine starts is a
     background one too, as a thread a daemon thread makes is a daemon in
     Java: a server run in the background takes its accept loops and
     their connections with it. }

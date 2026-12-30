@@ -176,16 +176,18 @@ begin
 end;
 
 { The same guard requests as orderedsum force a stack move or a yield
-  from the counted loop of a cooperatively preemptible routine. }
-procedure Cooperative(var data: TData; request: Integer);
+  from the counted loop of a cooperatively preemptible routine. Byte
+  G+189 keeps a move request across a stop written over it (P817). }
+procedure Cooperative(var data: TData; request, pending: Integer);
 var i, seed: Integer;
 begin
   seed := 37;
-  AtomicStore(phase, 1);
-  asm amd64 (request: in rax)
+  asm amd64 (request: in rax; pending: in rcx)
+    movb %cl, 189(%r14)
     movq %rax, 16(%r14)
   end;
-  asm arm64 (request: in x0)
+  asm arm64 (request: in x0; pending: in x1)
+    strb w1, [x28, #189]
     str x0, [x28, #16]
   end;
   for i := Bottom to Top do
@@ -193,7 +195,6 @@ begin
     seed := (seed * 33 + i + 17) and Mask;
     data[i] := seed;
   end;
-  AtomicStore(phase, 2);
 end;
 
 procedure Observe;
@@ -248,7 +249,7 @@ end;
 
 procedure Worker;
 var data: TData; four: TFour; shifted: TShifted; small: TSmall; unsignedData: TUnsigned;
-    i, n, k, first, last, seed, moves: Integer;
+    i, n, k, first, last, seed, moves, stops: Integer;
 begin
   if ParamCount > 0 then
   begin
@@ -314,16 +315,21 @@ begin
   for i := Bottom to Bottom + 63 do WriteLn(data[i]);
   ResetData(data);
   moves := HeapStat(13);
-  Cooperative(data, -1315);
+  Cooperative(data, -1315, 1);
   if HeapStat(13) <= moves then Halt(5);
   moves := GcCollect;
   for i := 0 to 3 do WriteLn(retained^[i]);
   Verify(data, Bottom, Top, 37);
   ResetData(data);
-  StartObserver;
-  Cooperative(data, -1314);
-  watcher.Wait;
-  if seen <> 1 then Halt(6);
+  { A stop asked for just before the loop is served by one of its
+    polls: HeapStat(23) counts it. An observer routine proved it until
+    P817, but one scheduling round in 61 reads the global queue first,
+    takes the stopped worker straight back and runs the observer after
+    the loop. The signal test below keeps its observer: that loop runs
+    until the observer has. }
+  stops := HeapStat(23);
+  Cooperative(data, -1314, 0);
+  if HeapStat(23) <= stops then Halt(6);
   Verify(data, Bottom, Top, 37);
   ResetData(data);
   StartObserver;

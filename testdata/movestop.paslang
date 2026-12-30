@@ -1,0 +1,82 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later; see COPYING. No warranty. }
+program movestop;
+
+{ A stack move asked for and a stop asked for share the guard word
+  (P817). The worker asks for a move of its own stack the way the
+  collector does under PASLANG_GCVERIFY: byte G+189 says the move is
+  pending and the guard word sends the next check to rt_morestack.
+  scripts/inject_movestop.py then writes a stop's marker over the
+  guard, as sysmon or a stop of the world can at any instant. The
+  routine has to stop first and still move its stack afterwards.
+
+  No argument: the durable request. HeapStat(13) must count a move.
+  raw: the guard word alone, as the tests wrote it before P817. A stop
+       written over it loses the move, and the program ends with 6.
+  stop: a stop alone. HeapStat(23) must count it, and the stack must
+        stay where it is. }
+
+type
+  TData = array[0..2047] of Integer;
+var
+  workers: WaitGroup;
+
+{ Inline assembly keeps the cooperative check in the loop. Data lives in
+  the worker's frame, so the loop's cursor has to follow a move. }
+function Cooperative(const data: TData; request, pending: Integer): Integer;
+var i, x: Integer;
+begin
+  x := 33;
+  asm amd64 (request: in rax; pending: in rcx)
+    movb %cl, 189(%r14)
+    movq %rax, 16(%r14)
+  end;
+  asm arm64 (request: in x0; pending: in x1)
+    strb w1, [x28, #189]
+    str x0, [x28, #16]
+  end;
+  for i := 2047 downto 0 do x := x + data[i];
+  Result := x;
+end;
+
+procedure Worker;
+var
+  data: TData;
+  i, expected, moves, stops, got: Integer;
+  mode: string;
+begin
+  expected := 33;
+  for i := 0 to 2047 do
+  begin
+    data[i] := i * 19 + 5;
+    expected := expected + data[i];
+  end;
+  mode := '';
+  if ParamCount > 0 then mode := ParamStr(1);
+  moves := HeapStat(13);
+  if mode = 'stop' then
+  begin
+    stops := HeapStat(23);
+    if Cooperative(data, -1314, 0) <> expected then Halt(5);
+    if HeapStat(13) <> moves then Halt(7);
+    if HeapStat(23) <= stops then Halt(9);
+  end
+  else
+  begin
+    if mode = 'raw' then got := Cooperative(data, -1315, 0)
+    else got := Cooperative(data, -1315, 1);
+    if got <> expected then Halt(5);
+    if HeapStat(13) <= moves then Halt(6);
+  end;
+  for i := 0 to 2047 do
+    if data[i] <> i * 19 + 5 then Halt(8);
+  WriteLn('ok');
+  workers.Done;
+end;
+
+begin
+  workers.Add(1);
+  pas Worker;
+  workers.Wait;
+end.
