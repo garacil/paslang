@@ -1,0 +1,121 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later; see COPYING. No warranty. }
+program resumestop;
+
+{ A routine that takes a thread owes no stop (P817, P913). A stop's
+  marker written in the guard word of a routine that then yields by
+  itself is stale when the routine comes back: rt_execute reads the
+  sign of the word and restores it before the routine runs. Yielded
+  writes the marker as sysmon can, past every check, yields and says
+  what the guard holds when the routine has the thread again.
+
+  No argument: the guard is the real one again. A marker written while
+          the routine runs is still served, HeapStat(23) counts it, so
+          the value written is the one that stops a routine.
+  move: byte G+189 says a stack move is pending. The stale stop goes
+        and the move's request comes back in its place, and the next
+        check moves the stack: HeapStat(13) counts it.
+
+  sysmon may write a stop of its own between the restore and the read.
+  That is one hand-over in thousands, and a fault is every one: three
+  tries, and one that holds is enough. }
+
+var
+  workers: WaitGroup;
+
+function Depth(n: Integer): Integer;
+begin
+  if n = 0 then Result := 0
+  else Result := Depth(n - 1) + 1;
+end;
+
+function RealGuard: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq 24(%r14), %rax
+  end;
+  asm arm64 (Result: out x0)
+    ldr x0, [x28, #24]
+  end;
+end;
+
+procedure Pending;
+begin
+  asm amd64
+    movb $1, 189(%r14)
+  end;
+  asm arm64
+    mov w9, #1
+    strb w9, [x28, #189]
+  end;
+end;
+
+function Yielded(request: Integer): Integer;
+begin
+  asm amd64 (request: in rax; Result: out rax)
+    movq %rax, 16(%r14)
+    call rt_yield
+    movq 16(%r14), %rax
+  end;
+  asm arm64 (request: in x0; Result: out x0)
+    str x30, [sp, #-16]!
+    str x0, [x28, #16]
+    bl rt_yield
+    ldr x0, [x28, #16]
+    ldr x30, [sp], #16
+  end;
+end;
+
+function Asked(request: Integer): Integer;
+begin
+  asm amd64 (request: in rax)
+    movq %rax, 16(%r14)
+  end;
+  asm arm64 (request: in x0)
+    str x0, [x28, #16]
+  end;
+  Result := Depth(32);
+end;
+
+procedure Worker;
+var
+  moves, stops, got, turn: Integer;
+  good: Boolean;
+begin
+  if Depth(64) <> 64 then Halt(5);
+  good := False;
+  if (ParamCount > 0) and (ParamStr(1) = 'move') then
+  begin
+    for turn := 1 to 3 do
+    begin
+      moves := HeapStat(13);
+      Pending;
+      got := Yielded(-1314);
+      if Depth(32) <> 32 then Halt(5);
+      if (got = -1315) and (HeapStat(13) > moves) then good := True;
+    end;
+    if not good then Halt(6);
+  end
+  else
+  begin
+    for turn := 1 to 3 do
+    begin
+      got := Yielded(-1314);
+      if got = RealGuard then good := True;
+      if Depth(32) <> 32 then Halt(5);
+    end;
+    if not good then Halt(9);
+    stops := HeapStat(23);
+    if Asked(-1314) <> 32 then Halt(5);
+    if HeapStat(23) <= stops then Halt(10);
+  end;
+  WriteLn('ok');
+  workers.Done;
+end;
+
+begin
+  workers.Add(1);
+  pas Worker;
+  workers.Wait;
+end.

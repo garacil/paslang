@@ -237,6 +237,16 @@ conservatively, word by word, and does not move what it finds that way.
   stopping it there; before, such a withdrawal would have doubled the
   stack. `scripts/check_nogrow.py` withdraws a request under gdb on
   both machines: nothing grows, and a stack that is short still does.
+  Since P913 (1.3.251) `rt_execute` reads the sign of the guard word
+  and writes nothing when it asks for nothing: the two requests are
+  the only negative values the word takes, and the restore of P817
+  runs out of line (`.xe_stale`). On amd64 `rt_lock` and `rt_unlock`
+  write the global lock's diagnostic ring in line; a hand-over through
+  the global queue made four calls of the routine that wrote it.
+  `scripts/bench/resume` measures the hand-over alone in Paslang, C,
+  Rust and Go, and `scripts/check_resumestop.py` leaves a stop in the
+  guard of a routine that yields on both machines: it is gone when the
+  routine comes back, and a pending move comes back in its place.
   Loops test nothing. Promoted variables live in registers only inside
   regions whose calls sit on slow paths (P301): `s := s + c`'s call of
   `rt_strappendc` has them stored home before it and loaded after it;

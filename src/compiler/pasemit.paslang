@@ -748,6 +748,7 @@ type
     function RedZone: LongInt;
     function AsyncRoom: LongInt;
     function XBlock: LongInt;
+    procedure GLockLogX86(Op: LongInt);
     procedure GuardBackX86;
     procedure GuardBackArm;
     procedure XStopX86;
@@ -53422,10 +53423,7 @@ begin
   Line('  leaq rt_glock(%rip), %rax');
   Line('  cmpq %rax, %rdi');
   Line('  jne .lk_ret');
-  Line('  movq (%rsp), %rax');
-  Line('  movq %rax, rt_glocksite(%rip)');
-  Line('  movq $1, %rax');
-  Line('  call rt_glocklog');
+  GLockLogX86(1);
   Line('.lk_ret:');
   Line('  ret');
   { The last lock let go re-arms a preemption that came meanwhile
@@ -53448,9 +53446,7 @@ begin
   Line('  jne .ul_do');
   Line('  cmpl $0, (%rdi)');
   Line('  je rt_glockbad');
-  Line('  movq $0, rt_glocksite(%rip)');
-  Line('  movq $2, %rax');
-  Line('  call rt_glocklog');
+  GLockLogX86(2);
   Line('.ul_do:');
   Line('  xorl %eax, %eax');
   Line('  xchgl %eax, (%rdi)');
@@ -53471,29 +53467,7 @@ begin
   Line('  popq %rdx');
   Line('  popq %rcx');
   Line('  ret');
-  { Diagnostic ring of the last 64 global-lock operations: op (1 lock,
-    2 unlock), the caller of rt_lock/rt_unlock, the G and the M. Read it
-    from a frozen process with gdb. rt_glockbad: unlock of a free lock. }
-  Line('rt_glocklog:');
-  Line('  pushq %rcx');
-  Line('  pushq %rdx');
-  { Only the holder of rt_glock writes the ring (after the xchg, before
-    the release), so the sequence moves with plain loads and stores. }
-  Line('  movq rt_glockseq(%rip), %rcx');
-  Line('  leaq 1(%rcx), %rdx');
-  Line('  movq %rdx, rt_glockseq(%rip)');
-  Line('  andq $63, %rcx');
-  Line('  shlq $5, %rcx');
-  Line('  leaq rt_glockring(%rip), %rdx');
-  Line('  addq %rcx, %rdx');
-  Line('  movq %rax, (%rdx)');
-  Line('  movq 24(%rsp), %rax');
-  Line('  movq %rax, 8(%rdx)');
-  Line('  movq %r14, 16(%rdx)');
-  Line('  movq %r13, 24(%rdx)');
-  Line('  popq %rdx');
-  Line('  popq %rcx');
-  Line('  ret');
+  { rt_glockbad: unlock of a free lock. }
   Line('rt_glockbad:');
   Line('  leaq .Lglockbad(%rip), %rsi');
   Line('  movq $29, %rdx');
@@ -54009,9 +53983,19 @@ begin
     A marker sysmon wrote before the routine parked or yielded by
     itself stayed in the guard, and the routine stopped again at its
     first check after it came back, behind everything on the global
-    queue. A move still asked for stays asked for (G+189). rax is
-    loaded below. }
-  GuardBackX86;
+    queue. A move still asked for stays asked for (G+189).
+    P913. Go stores the two words at every execute. Here the two
+    requests are the only negative values the guard word takes (-1314,
+    -1315; the real guard is an address of the stack), so the resume
+    path reads its sign and writes nothing, and .xe_stale restores the
+    word out of line: CMP sets SF from the word less zero and JS jumps
+    on SF (SDM vol. 2, CMP, Jcc). The byte G+189 is set only with a
+    request in the word (pasheap's AskMoves, with the world stopped),
+    so a word that asks for nothing needs no restore. rax is loaded
+    below. }
+  Line('  cmpq $0, 16(%r14)');
+  Line('  js .xe_stale');
+  Line('.xe_guard:');
   Line('  movq 40(%r14), %rsp');
   Line('  movq 56(%r14), %rbp');
   { morestack saved SysV args before grow/preempt; the prologue then
@@ -54044,6 +54028,9 @@ begin
   Line('  cmpq $4096, %r11');
   Line('  jb rt_mloop');
   Line('  jmpq *%r11');
+  Line('.xe_stale:');
+  GuardBackX86;
+  Line('  jmp .xe_guard');
   Line('');
   Line('rt_gstart:');
   Line('  movq 136(%r14), %rdi');
@@ -68739,6 +68726,18 @@ end;
   registers into a block of rt_xget and its address into the save
   area's word at 80, before the routine is queued and a cycle may read
   it. r14 no longer names the queued routine, as in .ms_preempt. }
+{ P913. One operation on the global lock of amd64, in rt_lock (Op 1)
+  or rt_unlock (Op 2) where the lock is held: the diagnostic ring of
+  the last 64 operations takes the operation, the caller of rt_lock or
+  rt_unlock, the G and the M, and rt_glocksite the caller that holds
+  the lock or 0. Read both from a frozen process with gdb. Only the
+  holder writes the ring (after the xchg, before the release), so the
+  sequence moves with plain loads and stores. The entry is written in
+  line: as a routine it was a call, a return and two saved registers
+  on each of the four operations of a hand-over through the global
+  queue. The return address is above the saved rdx (SDM vol. 2, PUSH),
+  the 32-bit AND clears the upper half of rax (SDM vol. 1, 3.4.1.1).
+  rax and the flags are lost, as they were. }
 { P817. A stop that has been served takes its request out of the guard.
   Byte G+189 says a stack move is still asked for: the stop's marker may
   have been written over the move's (sysmon, a stop of the world and
@@ -68750,6 +68749,28 @@ end;
   CMOVE reads its source whatever ZF says and changes no flag (SDM
   vol. 2, CMOVcc), CSEL and MOVN change none (Arm ARM C6.2.138,
   C6.2.284). rax and the flags, x9 and x10 are lost. }
+procedure TEmitter.GLockLogX86(Op: LongInt);
+begin
+  Line('  pushq %rdx');
+  Line('  movq rt_glockseq(%rip), %rax');
+  Line('  leaq 1(%rax), %rdx');
+  Line('  movq %rdx, rt_glockseq(%rip)');
+  Line('  andl $63, %eax');
+  Line('  shlq $5, %rax');
+  Line('  leaq rt_glockring(%rip), %rdx');
+  Line('  addq %rax, %rdx');
+  Line('  movq 8(%rsp), %rax');
+  if Op = 1 then
+    Line('  movq %rax, rt_glocksite(%rip)')
+  else
+    Line('  movq $0, rt_glocksite(%rip)');
+  Line('  movq $' + IntToStr(Op) + ', (%rdx)');
+  Line('  movq %rax, 8(%rdx)');
+  Line('  movq %r14, 16(%rdx)');
+  Line('  movq %r13, 24(%rdx)');
+  Line('  popq %rdx');
+end;
+
 procedure TEmitter.GuardBackX86;
 begin
   Line('  movq $-1315, %rax');
@@ -74559,8 +74580,13 @@ begin
   Line('  str x21, [x0, #32]');
   Line('  str wzr, [x0, #152]');
   Line('  mov x28, x0');
-  { no stale stop request, as on amd64 and in Go's execute (P817) }
-  GuardBackArm;
+  { no stale stop request, as on amd64 and in Go's execute (P817);
+    the sign of the word says whether it holds one (P913): TBNZ
+    branches when bit 63 is set and changes no flag (Arm ARM
+    C6.2.478) }
+  Line('  ldr x9, [x28, #16]');
+  Line('  tbnz x9, #63, .xe_stale');
+  Line('.xe_guard:');
   { Like Go's runtime.execute, apply the incoming G's requested DIT on
     the M that runs it. This also clears DIT before an unprotected G
     runs after a protected one. Linux saves PSTATE across syscalls and
@@ -74599,6 +74625,9 @@ begin
   Line('  cmp x9, x10');
   Line('  b.lo rt_mloop');
   Line('  br x9');
+  Line('.xe_stale:');
+  GuardBackArm;
+  Line('  b .xe_guard');
   { Each scope returns its G's previous setting, like Go's
     crypto/subtle.WithDataIndependentTiming. These leaves are outside
     the async-preemption ranges, so a transition of the G and PSTATE
