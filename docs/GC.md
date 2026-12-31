@@ -1442,6 +1442,36 @@ at either threshold. A full-only executable keeps its ordinary goal.
 The setting can be changed while other routines allocate. Negative
 values are rejected and leave the previous setting in effect.
 
+A program that holds little does not wait for the 4 MiB minimum goal
+(P911). Each fresh page costs a page fault and stays resident, and a
+trace of a few live kilobytes costs about as much as the faults of
+the pages it saves. A refill can therefore run a short full trace on
+one marker, with the world stopped, once 96 KiB have been handed out
+since the last cycle and at least as much as the live bytes. Fewer
+than 1 MiB may be live, the last full scan may have read at most
+64 KiB and at most 256 routine records may exist.
+
+Each such cycle is compared with the time since the one before, its
+pause counted once per P. One that takes more than a tenth of that
+time raises a score by one, or by four from a half on, and a cheaper
+one lowers it. At eight the allowance doubles and stays there, so a
+program with many Ps or a costly trace returns to the ordinary goal
+after a few cycles. From 2 MiB on the trigger is off for good.
+`HeapStat(78)` reads the current allowance. An explicit
+`GcConfigure`, another `PASLANG_GC` value, a positive young budget or
+stress mode disables the trigger. The reported goal stays unchanged.
+
+While less than 576 KiB of spans are in use, a new span takes at most
+an eighth of them and holds at least one object. The first of these
+cycles returns every empty span to the page pool at once, where later
+ones keep it one more sweep for its class. The words a cycle
+reads lie together ahead of the collector's tables, and a short cycle
+clears only the entries it used. Groups that threads write are kept a
+cache line apart by padding that `GcInit` writes, because the linker
+drops a variable that no code reaches. `scripts/check_smallheap.py`
+checks the peak, the contents kept across these cycles, the pacing
+and those distances.
+
 A successful stream read requesting at most 512 bytes sets a hint.
 The next stop clears it. With the default automatic policy, a refill
 can run a short full trace after at least one millisecond since

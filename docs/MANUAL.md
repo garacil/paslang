@@ -17106,7 +17106,8 @@ Each is zero before the first cycle. Scheduler observations 20, 21 and
 syscall Ms whose P was retaken, and Ps. Figure 23 counts the stops
 routines have served at their own stack checks since the program
 started, when the scheduler or the collector asked them to leave their
-thread (1.3.249). They work with GC off and are
+thread (1.3.249). Figure 78 is the number of bytes a small heap hands
+out before an early cycle (1.3.255). They work with GC off and are
 live observations, not one atomic snapshot. The marking is shared: the threads
 the cycle stopped and the idle ones take the roots in turn and give
 each other what they still have to scan. A cycle wakes one of them for
@@ -17162,6 +17163,11 @@ The default policy also accounts for the cost of scanning stacks.
 After short stream reads, a small heap can reuse read buffers early.
 For example, with 4 to 8 MiB live and several processors, the extra
 allowance for a short trace is 6 KiB per routine record up to 1 MiB.
+A program that holds less than 1 MiB can collect before it reaches the
+4 MiB minimum, so that it reuses its memory in place of taking fresh
+pages (1.3.255). It does so while the cycles cost little beside the
+program's own work. Setting a policy with `GcConfigure` or `PASLANG_GC`
+turns this off.
 Larger services can start a young collection closer to the goal and
 trace retained objects sooner. These decisions affect when the
 collector runs. The reported goal and ownership of read results

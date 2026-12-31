@@ -329,3 +329,21 @@ upper end of each paired 95% interval falls below zero. Resample
 whole rounds 10,000 times with seed 908. The first 24 rounds cover
 every order once and the next 24 reverse the sequence of launches.
 Report process CPU, peak RSS and page faults separately.
+
+P911 repeats the test with paslangc 1.3.255. Medians of 48 rounds on
+CPU 10 of the same machine, while another program used about 13 of
+the other CPUs:
+
+| Program | Elapsed | CPU | Peak RSS | Minor faults |
+|---|---:|---:|---:|---:|
+| Paslang 1.3.255 | 103.4 ms | 103.4 ms | 524 KiB | 104 |
+| Rust | 123.0 ms | 122.7 ms | 2,240 KiB | 117 |
+| C | 275.7 ms | 275.0 ms | 1,904 KiB | 114 |
+| Go | 558.2 ms | 555.2 ms | 9,450 KiB | 526 |
+
+All twelve paired 95% intervals against Paslang's rivals lie below
+zero. The closest is that of the minor faults against C, 10 fewer
+[−11, −10]. In 48 balanced pairs with 1.3.254 the process takes 1,046
+minor faults and 4,084 KiB less and 0.75 ms [+0.03, +1.15] more: it
+collects its small heap about 1,400 times in place of reaching the 4 MiB
+minimum. See [Collector pacing](../../../docs/GC.md).

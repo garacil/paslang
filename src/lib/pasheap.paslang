@@ -150,15 +150,18 @@ function PasGcWorker(H: Pointer; Idx: Integer): Integer;
 function PasRotMem(Dst, Src, Src2, Bytes, KindC, N: Integer): Integer;
 
 var
-  { The scheduler uses rt_xadd to reserve log positions. Every writer
-    must publish the record before it acknowledges a global stop. }
-  GcRootN: Integer;
   GcRootLog: array [0..65535] of Integer;
   GcRootNoted: array [0..65535] of Integer;
   { Older bootstrap emitters log channel transfers here. Current
     programs shade them directly through PasGcChannelShade. }
-  GcpChannelMark, GcpChannelN: Integer;
   GcpChannelLog: array [0..65535] of Integer;
+  { The scheduler uses rt_xadd to reserve log positions. Every writer
+    must publish the record before it acknowledges a global stop. The
+    count has a cache line of its own. }
+  MPadRoot: array[0..7] of Integer;
+  GcRootN: Integer;
+  MPadLog: array[0..7] of Integer;
+  GcpChannelMark, GcpChannelN: Integer;
   { What the runtime's stub of a pointer store reads (rt_gcstorep, the
     words of RangeIsQuiet in assembly): whether the generations are on,
     whether a cycle marks or sweeps, the heap state and the first word
@@ -500,7 +503,11 @@ const
     the routine moves its stack, at the same size (P95c). }
   MoveAsked = -1315;
   GcStackSize = 262144;
+  { a GRecSize record in whole cache lines }
+  GcRecordRoom = 320;
   GreyMin = 65536;
+  { The growth that asks for the first cycles of a small heap (EarlyTrace). }
+  EarlyFirst = 98304;
   { $dededededededede }
   PoisonWord = -2314885530818453538;
 
@@ -574,6 +581,12 @@ var
   ProbeAllocYield, ProbeSteady, BackgroundPolicy: Boolean;
   AdaptiveMajors: Boolean;
   LastFullScan, StartedAt: Integer;
+  { P911, the pacing of a small heap (EarlyTrace, PaceEarly): the growth
+    that asks for a cycle, how dear the last cycles were and when the
+    last one ended. ShortCycle while such a cycle or SmallTrace's runs.
+    IndexWritten once SpanIndex has been written, under HLock. }
+  EarlyFloor, EarlyScore, EarlyEnd: Integer;
+  ShortCycle, IndexWritten: Boolean;
   ProbeKnowStatic: Boolean;
   ProbeStackIndex, StackIndexReady: Boolean;
   ProbeValueRoots: Boolean;
@@ -599,25 +612,7 @@ var
   MNextHuge: Integer;
   OldHead, OldTail, OldCount, OldLive: Integer;
   GcProbeReads, GcProbeDeferred: Integer;
-  ProbeStaticWrites, ProbeSeenStatic: Integer;
-  ProbeWriteOrigins, ProbeSeenOrigins: array [0..4] of Integer;
-  ProbeWriteSample, ProbeSeenSample: array [0..4, 0..1] of Integer;
-  ProbeOwnStackWrites, ProbeOtherWrites, ProbeSeenOwn, ProbeSeenOther, ProbeRootOverflow, ProbeRootUnknown: Integer;
-  { One leaf per 64 MiB of heap address space. Only allocated spans
-    are visible through this index. It is immutable during a major
-    mark while the allocator reuses free runs through the normal table. }
-  SpanIndex: array[0..1023] of Integer;
-  { Swept old spans with vacancies, one list per span class. An mcache
-    owns a span until exhausted or returned at a stop. }
-  OldPartial: array[0..MCacheEntries - 1] of Integer;
-  { Existing slots in each packed class. The heap lock or a stopped
-    world protects their counts across span creation and release. }
-  PackedSlots: array[0..(MCacheEntries - PackedEntryStart) div 2 - 1] of Integer;
   OldCapacity, SweptCapacity, ExplicitPolicy: Integer;
-  { At most one unfinished empty span per class under HLock. }
-  Remainder: array[0..MCacheEntries - 1] of Integer;
-  PauseHistory: array[0..255] of Integer;
-  ZeroBuf: array[0..511] of Integer;
   DirtyScans, SweepVisits: Integer;
   { Upper word: workers that read pages in the last minor. Lower word:
     pages read by its busiest worker. Publish both measurements together. }
@@ -637,24 +632,12 @@ var
     ever marking together, and the cap is on the latter. }
   HelpPeak: Integer;
   MajorBaseline, StressPromotedBytes, MajorCompletedAt, DebtWaits: Integer;
-  ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
   ProbeBatchLimit, ProbeStopCount, ProbeLongest: Integer;
-  SmallPending: array[0..255] of Integer;
   { Of the last young mark that ran beside the program: the stops of its
     last loop, and the stacks read again there, of routines that did not
     run then and of routines that did (GcProbeLateStacks). }
   LateRounds, LateWaiting, LateRunning: Integer;
   ProbeBudgetNs: Integer = 500000;
-  { Each mutator shard can enqueue a newly marked object without taking
-    the marker's work lock. Mark bits elect a single owner per object. }
-  ShadeWorkers: array [0..15, 0..WorkerSize div 8 - 1] of Integer;
-  NextShadeBuffer: Integer;
-  ShadeBuffer: array [0..15] of record
-    Lock, Count: Integer;
-    Values: array [0..511] of Integer;
-    GlobalCount: Integer;
-    Globals: array [0..255] of Integer;
-  end;
   ProbeParkedStacks, ParkAfterGate: Boolean;
   ParkOwned, ParkRemaining, ParkHoldG, ParkHeld: Integer;
   ProbeWorker: Integer;
@@ -663,27 +646,11 @@ var
   { A single-slot span is never mixed. Its sole occupant either
     survives or gives the whole range back. }
   SingleLive, SweepSingles, SweepDropped, SweepWarmEnd: Integer;
-  RootList: array [0..75535] of Integer;
-  RootSeen: array [0..4095] of Integer;
   RootListN, RootsScanned, RootsSkipped: Integer;
-  ExternalRootWrite, ProbeSeenRootEvents: Integer;
   ProbeForceRoots, ProbeForceCards, ProbeForceSweepStop: Boolean;
   ProbeFindEdge: Boolean;
   ProbeLossCount, ProbeEdgeReports: Integer;
-  ProbeLossLo, ProbeLossHi: array [0..127] of Integer;
-  { Nonempty bitmap words of the remembered set at the minor cut, in
-    page order. Only entries below CardWordCount belong to this cycle. }
-  CardWords: array [0..GenLeafWords - 1] of record
-    FirstPage: Integer;
-    Bits: QWord;
-  end;
   CardWordCount: Integer;
-  ProbeIndexEntries, ProbeIndexMisses, ProbeSeenIndexMisses: Integer;
-  StackPageIndex: array [0..524287] of Integer;
-  StackPageSlots: array [0..8191] of LongWord;
-  ValuesWritten, CapturedValues, ProbeSeenMissingWidth: Integer;
-  ProbeMissingWidth: Integer;
-  ExternalValues: array [0..1, 0..65535] of Integer;
   RootWriteBank: Integer;
   { The audit of a full collection that marks beside the program
     (ProbeSnapshotOracle): on, the marks of its oracle and their bytes,
@@ -694,11 +661,67 @@ var
     ended (ProbeNewRoutineCheck) }
   AuditRoutines: Integer;
   AuditBlocks: Integer;
+  { P911. The words above are read by every thread and seldom written.
+    Those below are written by the program's threads between cycles. }
+  MPadG: array[0..7] of Integer;
+  ProbeStaticWrites, ProbeSeenStatic: Integer;
+  ProbeWriteOrigins, ProbeSeenOrigins: array [0..4] of Integer;
+  ProbeWriteSample, ProbeSeenSample: array [0..4, 0..1] of Integer;
+  ProbeOwnStackWrites, ProbeOtherWrites, ProbeSeenOwn, ProbeSeenOther, ProbeRootOverflow, ProbeRootUnknown: Integer;
+  ProbeAllocWaiting, ProbeAllocCount, ProbeAllocSum, ProbeAllocMax, ProbeAllocSlow, ProbeAllocWaitKey: Integer;
+  NextShadeBuffer: Integer;
+  ExternalRootWrite, ProbeSeenRootEvents: Integer;
+  ProbeIndexEntries, ProbeIndexMisses, ProbeSeenIndexMisses: Integer;
+  ValuesWritten, CapturedValues, ProbeSeenMissingWidth: Integer;
+  ProbeMissingWidth: Integer;
   GlobalWrites, CapturedGlobals: Integer;
-  DirtyGlobals: array [0..1, 0..4095] of Integer;
-  GenLeaf: array [0..GenLeafWords - 1] of Integer;
-  GenSummary: array [0..GenSummaryWords - 1] of Integer;
+  MPadH: array[0..7] of Integer;
+  { The lock of each ShadeBuffer, a line for each. A pointer store may
+    take one with no cycle running and then leaves the buffer alone. }
+  ShadeLock: array[0..15, 0..7] of Integer;
+  { P911. The tables come after the words, so a cycle of a small heap
+    touches few pages. This one is first: its first entry is written at
+    startup, on the page of the words. }
+  { One leaf per 64 MiB of heap address space. Only allocated spans
+    are visible through this index. It is immutable during a major
+    mark while the allocator reuses free runs through the normal table. }
+  SpanIndex: array[0..1023] of Integer;
+  { The others, small ones first. }
+  { At most one unfinished empty span per class under HLock. }
+  Remainder: array[0..MCacheEntries - 1] of Integer;
+  { Swept old spans with vacancies, one list per span class. An mcache
+    owns a span until exhausted or returned at a stop. }
+  OldPartial: array[0..MCacheEntries - 1] of Integer;
+  { Existing slots in each packed class. The heap lock or a stopped
+    world protects their counts across span creation and release. }
+  PackedSlots: array[0..(MCacheEntries - PackedEntryStart) div 2 - 1] of Integer;
+  PauseHistory: array[0..255] of Integer;
   GenTop: array [0..GenTopWords - 1] of Integer;
+  GenSummary: array [0..GenSummaryWords - 1] of Integer;
+  GenLeaf: array [0..GenLeafWords - 1] of Integer;
+  SmallPending: array[0..255] of Integer;
+  ShadeBuffer: array [0..15] of record
+    Count: Integer;
+    Values: array [0..511] of Integer;
+    GlobalCount: Integer;
+    Globals: array [0..255] of Integer;
+  end;
+  { Each mutator shard can enqueue a newly marked object without taking
+    the marker's work lock. Mark bits elect a single owner per object. }
+  ShadeWorkers: array [0..15, 0..WorkerSize div 8 - 1] of Integer;
+  RootSeen: array [0..4095] of Integer;
+  RootList: array [0..75535] of Integer;
+  ProbeLossLo, ProbeLossHi: array [0..127] of Integer;
+  StackPageSlots: array [0..8191] of LongWord;
+  StackPageIndex: array [0..524287] of Integer;
+  { Nonempty bitmap words of the remembered set at the minor cut, in
+    page order. Only entries below CardWordCount belong to this cycle. }
+  CardWords: array [0..GenLeafWords - 1] of record
+    FirstPage: Integer;
+    Bits: QWord;
+  end;
+  ExternalValues: array [0..1, 0..65535] of Integer;
+  DirtyGlobals: array [0..1, 0..4095] of Integer;
 
 function RdW(A: Integer): Integer;
 begin
@@ -838,20 +861,8 @@ begin
 end;
 
 procedure ZeroMem(A, N: Integer);
-var
-  k: Integer;
-  p: Pointer;
 begin
-  while N > 0 do
-  begin
-    k := N;
-    if k > 4096 then
-      k := 4096;
-    p := Pointer(A);
-    Move(ZeroBuf[0], p^, k);
-    A := A + k;
-    N := N - k;
-  end;
+  if N > 0 then FillChar(PByte(A)^, N, 0);
 end;
 
 procedure FillWords(A, N, V: Integer);
@@ -1969,7 +1980,25 @@ end;
 { The collector's own state: the tables block, and the routine record
   a cycle runs on, with a stack of GcStackSize behind a guard page, not
   on the list of every record (it holds nothing to keep) and never
-  preempted (G+184 1). }
+  preempted (G+184 1). P911. The record is above its stack, in the page
+  the stack uses first. }
+{ P911. The linker drops a variable that no kept code reaches, with the
+  distance it gave. MPadA to MPadF were missing in every program, and
+  the groups they separate shared cache lines. }
+procedure KeepPads;
+begin
+  MPadRoot[0] := 0;
+  MPadLog[0] := 0;
+  MPadA[0] := 0;
+  MPadB[0] := 0;
+  MPadC[0] := 0;
+  MPadD[0] := 0;
+  MPadE[0] := 0;
+  MPadF[0] := 0;
+  MPadG[0] := 0;
+  MPadH[0] := 0;
+end;
+
 function GcInit(H0: Integer): Boolean;
 var
   tb, s, g: Integer;
@@ -1993,15 +2022,18 @@ begin
   if MapFailed(s) then
     Exit;
   SysMprotect(s, 4096, 0);
-  g := s + 4096;
+  g := s + GcStackSize - GcRecordRoom;
   WrW(g + GStackLo, s);
-  WrW(g + GStackHi, s + GcStackSize);
+  WrW(g + GStackHi, g);
   WrW(g + GGuard, s + 4384);
   WrW(g + GGuard2, s + 4384);
   WrW(g + GLocks, 1);
   WrW(H0 + HGcG, g);
   WrW(H0 + HGcPercent, PasDefaultGcPercent);
   GcMinHeapBytes := PasDefaultGcMinHeapBytes;
+  EarlyFloor := EarlyFirst;
+  EarlyScore := -16;
+  KeepPads;
   WrW(H0 + HGoal, GcMinHeapBytes);
   ReadEnv(H0);
   SortMaps(H0);
@@ -2071,6 +2103,10 @@ begin
   if MapFailed(mc) then
     Exit;
   WrW(h0 + HMCaches, mc);
+  WrW(mc + 16, 0);
+  { P911. The first bitmaps use what the caches leave of their last page. }
+  WrW(h0 + HBitsPool, mc + NProc * RdW(h0 + HMCacheSize));
+  WrW(h0 + HBitsEnd, mc + n);
   if RdW(h0 + HGcOn) <> 0 then
     if not GcInit(h0) then
       Exit;
@@ -2561,6 +2597,11 @@ var page, group, slot, leaf, part, i: Integer;
 begin
   if not BackgroundPolicy then Exit;
   page := (Base - RdW(H0 + HBase)) shr PageShift;
+  if not IndexWritten then
+  begin
+    IndexWritten := True;
+    SpanIndex[page shr 13] := 0;
+  end;
   while Count > 0 do
   begin
     group := page shr 13;
@@ -2620,6 +2661,17 @@ begin
       if slots = 0 then slots := 1;
       NPages := (slots * ElemSize + PageSize - 1) shr PageShift;
     end;
+  end;
+  { P911. In a small heap a span takes at most an eighth of the pages in
+    use, and holds one object at least. A class that needs one or two
+    large objects then does not touch the pages of four, and a refill
+    asks for a due cycle sooner. From 576 KiB on every span is whole. }
+  if (gc <> 0) and (NPages > 1) and (SC >= 2) and (NPages * PageSize * 8 > RdW(H0 + HInUse)) then
+  begin
+    slots := (RdW(H0 + HInUse) shr 3) div ElemSize;
+    if slots = 0 then slots := 1;
+    slots := (slots * ElemSize + PageSize - 1) shr PageShift;
+    if slots < NPages then NPages := slots;
   end;
   dirty := 0;
   if gc <> 0 then
@@ -3029,6 +3081,31 @@ begin
   Result := Nanotime - last >= 1000000;
 end;
 
+{ P911. The first four megabytes of a program are fresh pages. To trace
+  a heap that holds little costs about as much as the faults of the
+  pages it saves, and leaves that memory to others. Go waits for its
+  4 MiB minimum there (runtime/mgcpacer.go, heapMinimum). Collect
+  sooner while the heap is small, few stacks and few bytes are scanned
+  and PaceEarly finds that the cycles stay cheap. Such a cycle is a
+  full one with the world stopped, so its scan is bounded. The goal, an
+  explicit setting and a young budget keep their meaning. }
+function EarlyTrace(H0: Integer): Boolean;
+var live, growth: Integer;
+begin
+  Result := False;
+  if EarlyFloor >= PasDefaultGcMinHeapBytes div 2 then Exit;
+  live := AtomicLoad(PInt(H0 + HLive)^);
+  growth := AtomicLoad(PInt(H0 + HAllocated)^) - live;
+  if (growth < EarlyFloor) or (growth < live) or
+     (live >= PasDefaultGcMinHeapBytes div 4) then Exit;
+  Result := AdaptiveMajors and BackgroundPolicy and (GenAutoInterval <> 0) and
+    (AtomicLoad(LastFullScan) <= 2 * MarkPerWorker) and
+    (AtomicLoad(PInt(H0 + HNAllGs)^) <= Length(SmallPending)) and
+    (AtomicLoad(ExplicitPolicy) = 0) and (AtomicLoad(YoungTriggerBytes) = 0) and
+    (RdW(H0 + HStressN) = 0) and
+    (AtomicLoad(PInt(H0 + HGcPercent)^) = PasDefaultGcPercent);
+end;
+
 function GcDue(H0: Integer): Boolean;
 var
   left: Integer;
@@ -3072,7 +3149,7 @@ begin
   if AtomicLoad(PInt(H0 + HGcPercent)^) < 0 then
     Exit;
   Result := AllocationDue(H0, full);
-  if not Result then Exit((AtomicLoad(GcpSmallRead) = 1) and SmallTrace(H0));
+  if not Result then Exit(EarlyTrace(H0) or ((AtomicLoad(GcpSmallRead) = 1) and SmallTrace(H0)));
   { A due full or eligible young cycle goes to the routine of the background
     collections when there is one, and this routine goes on. That one
     needs a thread and a processor, and may wait for them for as long as
@@ -3245,6 +3322,11 @@ begin
       WrW(Integer(MC) + 16, ActiveCaches);
       WrW(Integer(MC) + 24, 1);
       ActiveCaches := Integer(MC);
+      { P911. Large blocks have no list, so entry 0 of both tables is
+        free. Write their pages before the first read of a list, which
+        would map the zero page and fault again at the first write. }
+      OldPartial[0] := 0;
+      WrW(RdW(h0 + HTables) + TCentral, 0);
     end;
     { Each P refills its own cache, as in Go runtime/mcache.go. Count
       dense growth across Ps only for classes whose full refills can
@@ -3510,9 +3592,13 @@ begin
     handoff between freezing the world and taking its roots. Reuse
     rt_lock's 32-bit 0/free, 1/held, 2/held-with-waiters protocol and
     the existing AtomicExchange kernel, not a second lock primitive. }
+  { P911. As in rt_lock, only a waiter leaves a 2, so that a free lock
+    costs no wake at its release. The first exchange may overwrite the 2
+    of another waiter, and taking the lock with a 2 puts it back. }
   if (RdW(H0 + HRtCaps) and 8) <> 0 then
-    while AtomicExchange(PInt32(H0 + HMTableLock)^, 2) <> 0 do
-      FutexWait(H0 + HMTableLock, 2, 50000);
+    if AtomicExchange(PInt32(H0 + HMTableLock)^, 1) <> 0 then
+      while AtomicExchange(PInt32(H0 + HMTableLock)^, 2) <> 0 do
+        FutexWait(H0 + HMTableLock, 2, 50000);
   n := MCount(H0);
   { Publish the frozen count before rt_gcstopm can acquire the request.
     Keep the exchange with retake under the table lock. }
@@ -3520,8 +3606,8 @@ begin
   AtomicStore(PInt(H0 + HGcWaiting)^, 1);
   if (RdW(H0 + HRtCaps) and 8) <> 0 then
   begin
-    AtomicExchange(PInt32(H0 + HMTableLock)^, 0);
-    FutexWake(H0 + HMTableLock);
+    if AtomicExchange(PInt32(H0 + HMTableLock)^, 0) = 2 then
+      FutexWake(H0 + HMTableLock);
   end;
   turn := 0;
   spin := 0;
@@ -3631,7 +3717,10 @@ begin
     end;
   end;
   AtomicAdd(PInt(H0 + HGcGen), 1);
-  FutexWake(H0 + HGcGen);
+  { P911. Only an M that this stop counted can sleep on the generation
+    (rt_gcstopm, rt_gcidle, the return of a system call), and rt_retake
+    adds none to the table while a stop is asked for. }
+  if n > 1 then FutexWake(H0 + HGcGen);
 end;
 
 { The world stood still: the heap lock is free and every other M is
@@ -5004,7 +5093,7 @@ begin
   for t := 0 to GenTopWords - 1 do
   begin
     topBits := QWord(GenTop[t]);
-    GenTop[t] := 0;
+    if topBits <> 0 then GenTop[t] := 0;
     while topBits <> 0 do
     begin
       s := 64 * t + TrailingZeros(topBits);
@@ -5650,7 +5739,12 @@ begin
           WrW(sp + SReleased, 5);
         end;
       end;
-      if (cnt = 0) and (RdW(sp + SReleased) = 1) then
+      { P911. An empty span waits one more sweep for its class. The first
+        cycle of a small heap returns it at once, as Go's sweep always
+        does (runtime/mgcsweep.go). The classes of the start-up say
+        little of those to come, and its pages can take any of them. }
+      if (cnt = 0) and ((RdW(sp + SReleased) = 1) or
+         (ShortCycle and (RdW(H0 + HNumGC) = 0))) then
       begin
         FreeSpan(H0, sp);
         Continue;
@@ -6238,12 +6332,12 @@ begin
   end;
   g := ProbeCurrentRoutine;
   b := ((g shr 5) xor (g shr 12)) and 15;
-  SpinLock(@ShadeBuffer[b].Lock);
+  SpinLock(@ShadeLock[b, 0]);
   if ShadeBuffer[b].Count >= 512 then FlushShade(b);
   n := ShadeBuffer[b].Count;
   ShadeBuffer[b].Values[n] := Value;
   ShadeBuffer[b].Count := n + 1;
-  SpinUnlock(@ShadeBuffer[b].Lock);
+  SpinUnlock(@ShadeLock[b, 0]);
 end;
 
 { rt_gcchshade calls on the M's system stack before the channel lock
@@ -6372,16 +6466,16 @@ begin
   if (Integer(Destination) and 7) <> 0 then Exit;
   g := ProbeCurrentRoutine;
   b := ((g shr 5) xor (g shr 12)) and 15;
-  SpinLock(@ShadeBuffer[b].Lock);
+  SpinLock(@ShadeLock[b, 0]);
   if AtomicLoad(ProbeMarking) = 0 then
   begin
     if RememberFast(GcHeapState, g, b, Destination, StaticData) then Exit(b + 16);
-    SpinUnlock(@ShadeBuffer[b].Lock);
+    SpinUnlock(@ShadeLock[b, 0]);
     Exit;
   end;
   if not SnapshotActive and (GenMinor or (ShadeBuffer[b].Count > 510)) then
   begin
-    SpinUnlock(@ShadeBuffer[b].Lock);
+    SpinUnlock(@ShadeLock[b, 0]);
     Exit;
   end;
   if ShadeBuffer[b].Count > 510 then FlushShade(b);
@@ -6394,13 +6488,13 @@ var n: Integer;
 begin
   if B >= 16 then
   begin
-    SpinUnlock(@ShadeBuffer[B - 16].Lock);
+    SpinUnlock(@ShadeLock[B - 16, 0]);
     Exit;
   end;
   n := ShadeBuffer[B].Count;
   ShadeBuffer[B].Values[n + 1] := RdW(Integer(Destination));
   ShadeBuffer[B].Count := n + 2;
-  SpinUnlock(@ShadeBuffer[B].Lock);
+  SpinUnlock(@ShadeLock[B, 0]);
 end;
 
 { Caller owns HLock or the world. Mutators never acquire HLock while
@@ -6409,7 +6503,7 @@ end;
 procedure DrainBuffer(B: Integer);
 var i, n, w, t, first: Integer;
 begin
-  SpinLock(@ShadeBuffer[B].Lock);
+  SpinLock(@ShadeLock[B, 0]);
   n := ShadeBuffer[B].Count;
   for i := 0 to n - 1 do ShadeRaw(ShadeBuffer[B].Values[i]);
   ShadeBuffer[B].Count := 0;
@@ -6423,7 +6517,7 @@ begin
     GreyPush(ProbeWorker, RdW(t));
   end;
   WrW(w + WTop, first);
-  SpinUnlock(@ShadeBuffer[B].Lock);
+  SpinUnlock(@ShadeLock[B, 0]);
 end;
 
 procedure GcProbeStoreLocked(Destination, Value: Pointer);
@@ -6777,11 +6871,11 @@ begin
   else if (g = 0) or (Integer(Dest) < RdW(g + GStackLo)) or
     (Integer(Dest) > RdW(g + GStackHi) - Bytes) then Exit;
   b := ((g shr 5) xor (g shr 12)) and 15;
-  SpinLock(@ShadeBuffer[b].Lock);
+  SpinLock(@ShadeLock[b, 0]);
   mark := AtomicLoad(ProbeMarking) <> 0;
   if mark and not SnapshotActive then
   begin
-    SpinUnlock(@ShadeBuffer[b].Lock);
+    SpinUnlock(@ShadeLock[b, 0]);
     Exit;
   end;
   if mark then BufferRange(b, Dest, Bytes)
@@ -6790,7 +6884,7 @@ begin
       RememberCard((Integer(Dest) - base) shr PageShift);
   Move(PByte(Source)^, PByte(Dest)^, Bytes);
   if mark then BufferRange(b, Dest, Bytes);
-  SpinUnlock(@ShadeBuffer[b].Lock);
+  SpinUnlock(@ShadeLock[b, 0]);
   Result := True;
 end;
 
@@ -7167,6 +7261,18 @@ begin
   RootListN := RootListN + 1;
 end;
 
+{ P911. RootSeen is zero between two cuts. A short list clears its own
+  entries, so a cycle with few routines does not write all the table. }
+procedure ForgetSeenRoots;
+var i: Integer;
+begin
+  if RootListN > Length(RootSeen) div 8 then
+    FillChar(RootSeen, SizeOf(RootSeen), 0)
+  else
+    for i := 0 to RootListN - 1 do
+      RootSeen[RootHintSlot(RootList[i]) and High(RootSeen)] := 0;
+end;
+
 procedure AddStackPages(Lo, Hi: Integer; var Entries: Integer);
 var page, last, slot: Integer;
 begin
@@ -7218,6 +7324,13 @@ begin
   if not ProbeStackIndex then Exit;
   if (ConcurrentProbe <> 0) and not HaveChanges then
   begin
+    StackIndexReady := False;
+    Exit;
+  end;
+  if ShortCycle then
+  begin
+    { P911. The next cycle of a small heap is a full one as well and
+      reads every stack. Leave the index to the first cycle that uses it. }
     StackIndexReady := False;
     Exit;
   end;
@@ -7435,11 +7548,7 @@ begin
     The fixed root jobs do not consult RootList until that visit. }
   how := 0;
   if IndexDuringMark and SubsetRoots then how := 1
-  else if haveChanges then
-  begin
-    FillChar(RootSeen, SizeOf(RootSeen), 0);
-    how := 2;
-  end;
+  else if haveChanges then how := 2;
   { What is noted while the list is taken is part of this cut. A list
     that filled meanwhile is not whole: every routine is visited. The
     hint precedes reservation. Clear each consumed hint on small cuts,
@@ -7452,6 +7561,7 @@ begin
     SubsetRoots := False;
     haveChanges := False;
     RootListN := 0;
+    if how = 2 then FillChar(RootSeen, SizeOf(RootSeen), 0);
   end;
   m := RdW(H0 + HAllM);
   n := MCount(H0);
@@ -7469,6 +7579,7 @@ begin
       RootLogAdd(g);
     end;
   end;
+  if haveChanges and (how = 2) then ForgetSeenRoots;
   if not IndexDuringMark then UpdateStackPages(H0, haveChanges);
 end;
 
@@ -8515,9 +8626,9 @@ begin
     begin
       if IndexDuringMark and SubsetRoots then
       begin
-        FillChar(RootSeen, SizeOf(RootSeen), 0);
         RootListN := 0;
         for g := 0 to parkedTotal - 1 do PushRoot(RootList[g]);
+        ForgetSeenRoots;
         parkedTotal := RootListN;
       end;
       if parkedTotal <= Length(SmallPending) then pending := Integer(@SmallPending[0])
@@ -8785,6 +8896,27 @@ begin
   Result := not CoordinatorDue(H0);
 end;
 
+{ P911. Is it worth collecting a small heap this soon? A short cycle
+  that takes more than a tenth of the time since the one before raises
+  the score by one, or by four when it takes half of it, and a cheaper
+  one lowers it. At eight the next cycles wait for twice the growth. A
+  single thread preempted inside a cycle does not decide it, and the
+  first cycles, which fault their tables in, start from below zero. At
+  half the minimum heap the ordinary goal takes over for good. A stop
+  costs every processor, so Cost counts it for each. }
+procedure PaceEarly(T0, Cost: Integer);
+var interval: Integer;
+begin
+  interval := T0 - EarlyEnd;
+  EarlyEnd := T0 + Cost;
+  if Cost * 2 > interval then EarlyScore := EarlyScore + 4
+  else if Cost * 10 > interval then EarlyScore := EarlyScore + 1
+  else if EarlyScore > 0 then EarlyScore := EarlyScore - 1;
+  if EarlyScore < 8 then Exit;
+  EarlyFloor := EarlyFloor * 2;
+  EarlyScore := 0;
+end;
+
 { One cycle, on the collector's own routine record (rt_gccollect put it
   there): stop the world, take back the mcaches' runs, mark from the
   roots, sweep, set the next goal, give memory back, start the world. }
@@ -8801,6 +8933,7 @@ begin
   { Prepare the marker's private work buffer before stopping other
     threads, as Go gcStart does before gcResetMarkState. }
   slot := MWorkers + ((RdW(RdW(h0 + HGcG) + GM) - RdW(h0 + HAllM)) div MRecSize) * WorkerSize;
+  WrW(slot + WPops, 0);
   if RdW(slot + WGrey) = 0 then
   begin
     GreyGrow(slot);
@@ -8816,8 +8949,15 @@ begin
     Exit;
   end;
   FlushCaches(h0);
+  { No span is old before the first cycle, so no card is set. }
+  if RdW(h0 + HNumGC) = 0 then
+  begin
+    GenSummary[0] := 0;
+    GenLeaf[0] := 0;
+  end;
   small := (ConcurrentProbe = 0) and (WantDeferredSweep = 0) and
-    (AtomicLoad(GenAutoForce) <= MajorsBegun) and SmallTrace(h0);
+    (AtomicLoad(GenAutoForce) <= MajorsBegun) and (EarlyTrace(h0) or SmallTrace(h0));
+  ShortCycle := small;
   { Skip the extra pacing check on refills in a large service.
     Reconsider at each stop in case the stack count drops. }
   if (RdW(h0 + HNProc) > 8) or (RdW(h0 + HNAllGs) > 256) then
@@ -8967,6 +9107,8 @@ begin
   { Go runtime/mgc.go records the sum of stops for each completed
     cycle. Keep the lifetime maximum even as the ring wraps. }
   PauseHistory[(RdW(h0 + HNumGC) - 1) and 255] := dt;
+  if small and (EarlyFloor < PasDefaultGcMinHeapBytes div 2) then
+    PaceEarly(t0, dt * RdW(h0 + HNProc));
   WrW(h0 + HPauseLast, dt);
   WrW(h0 + HPauseTotal, RdW(h0 + HPauseTotal) + dt);
   if dt > MPauseMaxNs then
@@ -9578,6 +9720,7 @@ begin
   else if K = 75 then Result := PauseQuantile(h0, 50)
   else if K = 76 then Result := PauseQuantile(h0, 95)
   else if K = 77 then Result := PauseQuantile(h0, 99)
+  else if K = 78 then Result := EarlyFloor
   else if (K = 19) or (K = 72) or (K = 73) then
   begin
     SpinLock(PInt(h0 + HLock));

@@ -287,7 +287,7 @@ int main(int argc, char **argv)
         int64_t t = now(), wake = until_ns + 10000000000;
         int n;
         if (stage == 0 && t >= from_ns) { a = look(pid); stage = 1; }
-        if (stage == 1 && t >= until_ns) { b = look(pid); stage = 2; }
+        if (stage == 1 && t >= until_ns) { b = look(pid); stage = 2; continue; }   /* all may be answered */
         if (t >= wake) fail("%d of %d replies and %d of %d notices", answered, nops, delivered, expected);
         if (next < nops && ops[next].plan <= t) submit(next++);
         if (next < nops) wake = ops[next].plan;

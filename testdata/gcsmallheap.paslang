@@ -1,0 +1,156 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+{ P911. A program that holds little and allocates much (garbage), one that
+  holds more and rewrites many globals (globals), one that only
+  allocates (tight) and one with a policy of its own (set). The
+  first prints the cycles, the most bytes its spans took and the growth
+  that asks for an early cycle, and waits for a line, so that
+  scripts/check_smallheap.py can read what the process took. }
+program gcsmallheap;
+
+uses pasheap, sysutils;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    Tag: string;
+    Value: Integer;
+  end;
+
+var
+  { More globals than one cycle clears one by one from its table of roots. }
+  Names: array [0..1199] of string;
+  Marks: array [0..1199] of Integer;
+  Chain: PNode;
+  Peak: Integer;
+  Reply: string;
+
+procedure Fail(const What: string);
+begin
+  WriteLn('gcsmallheap: ', What);
+  Halt(1);
+end;
+
+function NameOf(K, Turn: Integer): string;
+begin
+  Result := 'name ' + IntToStr(K) + ' of turn ' + IntToStr(Turn);
+end;
+
+procedure AddNode(Value: Integer);
+var N: PNode;
+begin
+  New(N);
+  N^.Next := Chain;
+  N^.Tag := 'tag ' + IntToStr(Value);
+  N^.Value := Value;
+  Chain := N;
+end;
+
+function ChainSum: Integer;
+var N: PNode;
+begin
+  Result := 0;
+  N := Chain;
+  while N <> nil do
+  begin
+    if N^.Tag <> 'tag ' + IntToStr(N^.Value) then Fail('a kept node changed');
+    Result := Result + N^.Value;
+    N := N^.Next;
+  end;
+end;
+
+{ About 40 KiB in blocks of many sizes, all dropped on return. }
+function Page(Turn: Integer): Integer;
+var
+  Block: array of Byte;
+  Row: string;
+  I, J: Integer;
+begin
+  Result := 0;
+  for I := 1 to 24 do
+  begin
+    Block := nil;
+    SetLength(Block, I * 128 + Turn mod 61);
+    for J := 0 to High(Block) do
+      if Block[J] <> 0 then Fail('a new block is not zero');
+    Block[0] := Byte(I);
+    Block[High(Block)] := Byte(Turn and 255);
+    Row := 'page ' + IntToStr(Turn) + ' row ' + IntToStr(I);
+    Result := Result + Block[0] + Block[High(Block)] + Length(Row);
+  end;
+end;
+
+procedure Garbage(Rounds, Globals: Integer);
+var R, K, Sum, Want: Integer;
+begin
+  Sum := 0;
+  Want := 0;
+  for K := 0 to Globals - 1 do
+    Names[K] := NameOf(K, 0);
+  for R := 1 to Rounds do
+  begin
+    Sum := Sum + Page(R);
+    { Some rounds write few of the globals, some write them all. }
+    if R mod 97 = 0 then
+      for K := 0 to Globals - 1 do
+      begin
+        Names[K] := NameOf(K, R);
+        Marks[K] := R;
+      end
+    else
+    begin
+      K := R * 7 mod Globals;
+      Names[K] := NameOf(K, R);
+      Marks[K] := R;
+    end;
+    if R mod 10 = 0 then
+    begin
+      if R mod 1000 = 0 then
+      begin
+        Chain := nil;
+        Want := 0;
+      end;
+      AddNode(R);
+      Want := Want + R;
+    end;
+    if HeapStat(5) > Peak then Peak := HeapStat(5);
+    if (R mod 50 = 0) and (ChainSum <> Want) then Fail('the chain lost a node');
+  end;
+  for K := 0 to Globals - 1 do
+    if Names[K] <> NameOf(K, Marks[K]) then Fail('a global string changed');
+  if Sum = 0 then Fail('no page was built');
+  if HeapCheck <> 0 then Fail('the heap is not sound');
+end;
+
+procedure Tight(Count: Integer);
+var
+  Block: array of Byte;
+  I: Integer;
+begin
+  for I := 1 to Count do
+  begin
+    Block := nil;
+    SetLength(Block, 1024);
+    Block[I and 1023] := 1;
+  end;
+end;
+
+begin
+  if ParamStr(1) = 'garbage' then
+    Garbage(StrToInt(ParamStr(2)), 40)
+  else if ParamStr(1) = 'globals' then
+    Garbage(StrToInt(ParamStr(2)), Length(Names))
+  else if ParamStr(1) = 'tight' then
+    Tight(StrToInt(ParamStr(2)))
+  else
+  begin
+    if (ParamStr(1) = 'set') and not GcConfigure(100, 4194304) then
+      Fail('the policy was not accepted');
+    { Three megabytes, below any minimum heap. }
+    Tight(3 * 1024);
+  end;
+  WriteLn(HeapStat(0), ' ', Peak, ' ', HeapStat(78));
+  ReadLn(Reply);
+end.

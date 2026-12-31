@@ -5638,6 +5638,8 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	python3 -I scripts/check_runnext.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: two busy workers do not stay on one CPU while another allowed one is free, P910; \
 	python3 -IB scripts/check_workerspread.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
+	: a program that holds little does not grow to the minimum heap, P911; \
+	python3 -IB scripts/check_smallheap.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: the standard streams keep the flags the program found, P217; \
 	python3 scripts/check_stdstreams.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: an alignment the emitter writes means bytes on both machines, P218; \
