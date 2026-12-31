@@ -6920,6 +6920,9 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=3 timeout 180 $$runner $$p > $$p.got; \
 	  awk 'NR == 1 { if ($$0 != "50063706") exit 1 } NR > 1 { if ($$0 !~ /^[0-9]+$$/ || $$1 <= 0) exit 1 } END { if (NR != 2049) exit 1 }' $$p.got; \
 	  echo "ok mailbox $$profile, 268288 replies and 2048 deposits"; \
+	  p=$(BUILDDIR)/mailboxservice-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p scripts/bench/mailbox/service/service.paslang; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON PASLANG_MAXPROCS=3 timeout 180 python3 -IB scripts/check_mailbox_service.py $$runner $$p; \
 	  : P894, the allocator must be free to release an automatic young sweep; \
 	  p=$(BUILDDIR)/gcyoungservice-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcyoungservice.paslang; \

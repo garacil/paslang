@@ -117,6 +117,37 @@ and 48 on CPUs 11–13. Report the launches over 0.7 s of every program.
 `scripts/check_workerspread.py` puts two busy workers on one CPU and
 requires the runtime to separate them and keep their mask.
 
+P909 separates the two changes of P907 on CPUs 7–9 with 400 balanced
+rounds. Each round runs all builds once, rotating a shuffled order and
+reversing every other round. The variants keep every address. Without
+the second read turn the workload takes 3.86 ms [2.69, 4.68] more.
+The larger first stack costs 1.77 ms [0.88, 2.85] elapsed and saves
+77 minor faults. Its 1,808-byte slot let the top of one stack and the
+record of the next routine share a cache line. A slot of 1,792 bytes
+ends on a line and still fits nine times in 16 KiB. It took 1.27 ms
+[0.15, 2.21] and 3.95 ms [0.96, 7.24] of CPU less than 1,808 bytes in
+that series, with the same faults and peak RSS. In 192 later pairs
+against P914 both were even. A slot of 1,856 bytes gains as much time
+but fits eight times.
+
+The place where the code falls moves this workload by more than that.
+With 64 dead bytes before the routines of P914, or before the code of
+this program alone, the kernel spends 24 to 39 million cycles more of
+4.7 thousand million, with the same instructions. Three copies of one
+file agree. So a build can win or lose 2 ms by luck.
+[placements.py](placements.py) links each build at eight places and
+compares them all in balanced rounds, resampling places and rounds
+2,000 times with seed 909. Compare P909 with P905 and P910 in 1,152
+pairs on CPUs 7–9 and at least 48 on CPUs 11–13, with the 1.5 s limit
+on every launch.
+
+```bash
+python3 placements.py build DIRECTORY p905 PATH/mailbox-p905
+python3 placements.py build DIRECTORY p909 PATH/mailbox-p909
+taskset -c 7-9 python3 placements.py run DIRECTORY 160 p905 p909
+python3 placements.py report DIRECTORY p905 p909
+```
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an
@@ -126,6 +157,42 @@ and 12 seconds at the higher rate after two seconds of warmup. Pair
 whole windows when resampling. This experiment includes JSON and a
 persistent journal. The public programs below use binary frames and
 an in-memory journal.
+
+The results up to P908 came from a service whose source is not public.
+From P909 on the experiment uses [service](service), written for this
+comparison. It keeps the sessions and the rates of signals, reads and
+deposits. Its records and messages are its own, so its figures do not
+compare with the earlier ones, and a claim against an older build needs
+that build measured again.
+
+`service.paslang` holds 4,800 WebSocket sessions, each with a reader and
+a routine that owns its writes. A signal of 320 or 2,136 bytes goes to
+another session, and 46 in 100 name one that is offline. A read returns
+a JSON record. One writer appends each deposit to the journal, sends the
+recipient a page with its last 64 items and then answers. `load.c` sends
+from one thread on an external clock, checks every reply, signal and
+page, and reads the CPU clock, faults and resident memory of the service
+at both ends of the window. The journal is on tmpfs, so the disk takes
+no part. `scripts/check_mailbox_service.py` checks the service in
+`make check` on all four target profiles.
+
+Build the service with each SDK as `a`, `b`, `c` and `d` and the load
+generator as `load` in one directory. Use P903, P902, P905 and the
+current build. The service runs on CPUs 7–9 and the load on CPU 10.
+
+```bash
+cc -O2 -o DIRECTORY/load service/load.c
+paslangc -cpu native -tune native -o DIRECTORY/d service/service.paslang
+python3 service/run.py measure DIRECTORY --deposits 128 --seconds 12
+python3 service/run.py measure DIRECTORY --deposits 8 --seconds 24
+python3 service/run.py report DIRECTORY
+```
+
+Each command adds three blocks of 16 windows. Every window starts a new
+process and discards two seconds of warmup. Rounds with the same number
+send the same requests. If an interval is inconclusive, add blocks and
+keep all windows. The report resamples whole rounds 10,000 times with
+seed 909.
 
 The comparison with P896 used eight pairs at 8 deposits/s. The first
 12 pairs at 128 deposits/s gave a 95% interval of −4.247 to +0.052

@@ -1,0 +1,422 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+
+{ A JSON mailbox over WebSocket for the fixed-rate experiment.
+
+    service journal [port]
+
+  A client opens /session/N, N from 0 to 5999, and sends text frames:
+
+    signal  forwards a body to another session, answers sent or offline
+    read    answers the record of a session
+    deposit gives an item to the one writer, which appends it to the
+            journal, sends the recipient a page with its last 64 items
+            and answers stored
+
+  Each connection has a reader and a routine that owns its writes. A
+  session whose queue is full loses the notice and Dropped counts it.
+  The journal is written but not synchronized to the disk. }
+program service;
+
+uses pasnet, paslib;
+
+const
+  Guid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+  Sessions = 6000;
+  Boxes = 32;
+  PageSize = 64;
+  MaxFrame = 65536;
+
+type
+  PSession = ^TSession;
+  TSession = record
+    Fd, Id: Integer;
+    Out: chan of string;        { '' ends the writing routine }
+  end;
+  TEntry = record
+    Id, Text: string;
+    From, Time: Integer;
+  end;
+  TDeposit = record
+    Id, Text: string;
+    From, Target: Integer;
+    Reply: chan of string;
+  end;
+
+var
+  Records: array[0..Sessions - 1] of string;
+  Online: array[0..Sessions - 1] of PSession;
+  Guard: Mutex;
+  Box: array[0..Boxes - 1, 0..PageSize - 1] of TEntry;
+  Count: array[0..Boxes - 1] of Integer;
+  Queue: chan of TDeposit;
+  Dropped: Integer;
+  Journal: Int64;
+  L, C, Port: Integer;
+
+function Base64(const S: string): string;
+const
+  Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+var
+  i, v, n: Integer;
+begin
+  Result := '';
+  i := 1;
+  while i <= Length(S) do
+  begin
+    n := Length(S) - i + 1;
+    v := Ord(S[i]) shl 16;
+    if n > 1 then v := v or (Ord(S[i + 1]) shl 8);
+    if n > 2 then v := v or Ord(S[i + 2]);
+    Result := Result + Alphabet[(v shr 18) + 1] + Alphabet[((v shr 12) and 63) + 1];
+    if n > 1 then Result := Result + Alphabet[((v shr 6) and 63) + 1] else Result := Result + '=';
+    if n > 2 then Result := Result + Alphabet[(v and 63) + 1] else Result := Result + '=';
+    i := i + 3;
+  end;
+end;
+
+{ The decimal number at position I of S, or -1. }
+function NumberAt(const S: string; I: Integer): Integer;
+begin
+  Result := -1;
+  while (I <= Length(S)) and (S[I] >= '0') and (S[I] <= '9') and (Result < 1000000) do
+  begin
+    if Result < 0 then Result := 0;
+    Result := Result * 10 + Ord(S[I]) - 48;
+    I := I + 1;
+  end;
+end;
+
+{ An unmasked frame, RFC 6455 section 5.2. }
+function Frame(Opcode: Integer; const Data: string): string;
+var
+  n: Integer;
+begin
+  n := Length(Data);
+  if n < 126 then
+    Result := Chr($80 or Opcode) + Chr(n) + Data
+  else if n < 65536 then
+    Result := Chr($80 or Opcode) + #126 + Chr(n shr 8) + Chr(n and 255) + Data
+  else
+    Result := Chr($80 or Opcode) + #127#0#0#0#0 + Chr((n shr 24) and 255) +
+      Chr((n shr 16) and 255) + Chr((n shr 8) and 255) + Chr(n and 255) + Data;
+end;
+
+{ The next frame. A client's frame is masked and whole. }
+function ReadFrame(Fd: Integer; var Buf: string; out Opcode: Integer; out Data: string): Boolean;
+var
+  head, mask: string;
+  n, i: Integer;
+begin
+  Result := False;
+  Opcode := 0;
+  Data := '';
+  if not TcpReadN(Fd, 2, Buf, head) then Exit;
+  Opcode := Ord(head[1]) and 15;
+  n := Ord(head[2]) - 128;
+  if (Ord(head[1]) < 128) or (n < 0) or (n = 127) then Exit;
+  if n = 126 then
+  begin
+    if not TcpReadN(Fd, 2, Buf, head) then Exit;
+    n := (Ord(head[1]) shl 8) or Ord(head[2]);
+  end;
+  if n > MaxFrame then Exit;
+  if not TcpReadN(Fd, 4, Buf, mask) then Exit;
+  if n > 0 then
+    if not TcpReadN(Fd, n, Buf, Data) then Exit;
+  for i := 1 to n do
+    Data[i] := Chr(Ord(Data[i]) xor Ord(mask[((i - 1) and 3) + 1]));
+  Result := True;
+end;
+
+procedure WriteFrames(S: PSession);
+var
+  data: string;
+  sent, n: Integer;
+  alive: Boolean;
+begin
+  alive := True;
+  while True do
+  begin
+    data := Recv(S^.Out);
+    if data = '' then Break;
+    sent := 0;
+    while alive and (sent < Length(data)) do
+    begin
+      if sent = 0 then n := TcpWrite(S^.Fd, data)
+      else n := TcpWrite(S^.Fd, Copy(data, sent + 1, Length(data) - sent));
+      if n <= 0 then alive := False else sent := sent + n;
+    end;
+  end;
+  TcpClose(S^.Fd);
+end;
+
+{ Queue a notice. False when session N is offline. }
+function Notify(N: Integer; const Data: string): Boolean;
+var
+  s: PSession;
+begin
+  Guard.Lock;
+  s := Online[N];
+  Guard.Unlock;
+  Result := s <> nil;
+  if Result then
+    select
+      Send(s^.Out, Frame(1, Data)): ;
+      else AtomicAdd(@Dropped, 1);
+    end;
+end;
+
+function Answer(const Id, Kind: string): string;
+var
+  b: TJsonBuilder;
+begin
+  b := TJsonBuilder.Create;
+  b.BeginObject;
+  b.Name('id');
+  b.Add(Id);
+  b.Name('t');
+  b.Add(Kind);
+  b.EndObject;
+  Result := Frame(1, JsonEncode(b.Done));
+  b.Free;
+end;
+
+function Page(B: TJsonBuilder; Target: Integer): string;
+var
+  i, k: Integer;
+begin
+  B.BeginObject;
+  B.Name('t');
+  B.Add('page');
+  B.Name('items');
+  B.BeginArray;
+  for i := 0 to PageSize - 1 do
+  begin
+    k := (Count[Target] + i) mod PageSize;      { oldest first }
+    B.BeginObject;
+    B.Name('id');
+    B.Add(Box[Target, k].Id);
+    B.Name('from');
+    B.Add(Box[Target, k].From);
+    B.Name('text');
+    B.Add(Box[Target, k].Text);
+    B.Name('time');
+    B.Add(Box[Target, k].Time);
+    B.EndObject;
+  end;
+  B.EndArray;
+  B.EndObject;
+  Result := JsonEncode(B.Done);
+end;
+
+{ The only routine that changes the boxes and the journal. }
+procedure Writer;
+var
+  d: TDeposit;
+  b: TJsonBuilder;
+  line: string;
+  k: Integer;
+begin
+  b := TJsonBuilder.Create;
+  while True do
+  begin
+    d := Recv(Queue);
+    b.BeginObject;
+    b.Name('id');
+    b.Add(d.Id);
+    b.Name('from');
+    b.Add(d.From);
+    b.Name('to');
+    b.Add(d.Target);
+    b.Name('text');
+    b.Add(d.Text);
+    b.EndObject;
+    line := JsonEncode(b.Done) + #10;
+    if FileWrite(Journal, line) <> Length(line) then Halt(3);
+    k := Count[d.Target] mod PageSize;
+    Box[d.Target, k].Id := d.Id;
+    Box[d.Target, k].From := d.From;
+    Box[d.Target, k].Text := d.Text;
+    Box[d.Target, k].Time := Nanotime div 1000000;
+    Inc(Count[d.Target]);
+    Notify(d.Target, Page(b, d.Target));
+    Send(d.Reply, Answer(d.Id, 'stored'));
+  end;
+end;
+
+{ One request. False on an unknown or malformed one. }
+function Handle(S: PSession; const Data: string): Boolean;
+var
+  q: json;
+  id, kind: string;
+  target: Integer;
+  b: TJsonBuilder;
+  d: TDeposit;
+begin
+  Result := False;
+  try
+    q := JsonParse(Data);
+    kind := q['t'].AsString;
+    id := q['id'].AsString;
+    target := q['to'].AsInteger;
+    if (target < 0) or (target >= Sessions) then Exit;
+    if kind = 'signal' then
+    begin
+      b := TJsonBuilder.Create;
+      b.BeginObject;
+      b.Name('t');
+      b.Add('signal');
+      b.Name('from');
+      b.Add(S^.Id);
+      b.Name('id');
+      b.Add(id);
+      b.Name('body');
+      b.Add(q['body'].AsString);
+      b.EndObject;
+      if Notify(target, JsonEncode(b.Done)) then kind := 'sent' else kind := 'offline';
+      b.Free;
+      Send(S^.Out, Answer(id, kind));
+    end
+    else if kind = 'read' then
+    begin
+      b := TJsonBuilder.Create;
+      b.BeginObject;
+      b.Name('id');
+      b.Add(id);
+      b.Name('t');
+      b.Add('record');
+      b.Name('record');
+      b.Add(JsonParse(Records[target]));
+      b.EndObject;
+      Send(S^.Out, Frame(1, JsonEncode(b.Done)));
+      b.Free;
+    end
+    else if (kind = 'deposit') and (target < Boxes) then
+    begin
+      d.Id := id;
+      d.Text := q['text'].AsString;
+      d.From := S^.Id;
+      d.Target := target;
+      d.Reply := S^.Out;
+      Send(Queue, d);
+    end
+    else
+      Exit;
+    Result := True;
+  except
+    on E: EJsonError do Result := False;
+  end;
+end;
+
+procedure Serve(Fd: Integer);
+var
+  buf, line, key, data: string;
+  id, op: Integer;
+  s: PSession;
+  taken: Boolean;
+begin
+  buf := '';
+  key := '';
+  id := -1;
+  if TcpReadLine(Fd, buf, line) and (Copy(line, 1, 13) = 'GET /session/') then
+    id := NumberAt(line, 14);
+  while TcpReadLine(Fd, buf, line) and (line <> '') and (line <> #13) do
+    if Copy(line, 1, 19) = 'Sec-WebSocket-Key: ' then key := Copy(line, 20, 24);
+  taken := (id < 0) or (id >= Sessions) or (Length(key) <> 24);
+  if not taken then
+  begin
+    New(s);
+    s^.Fd := Fd;
+    s^.Id := id;
+    s^.Out := MakeChan(64);
+    { The first frame leaves after this answer: it is first in the queue. }
+    Send(s^.Out, 'HTTP/1.1 101 Switching Protocols' + #13#10 + 'Upgrade: websocket' + #13#10 +
+      'Connection: Upgrade' + #13#10 + 'Sec-WebSocket-Accept: ' + Base64(Sha1(key + Guid)) + #13#10#13#10);
+    Guard.Lock;
+    taken := Online[id] <> nil;
+    if not taken then Online[id] := s;
+    Guard.Unlock;
+  end;
+  if taken then
+  begin
+    TcpWrite(Fd, 'HTTP/1.1 400 Bad Request' + #13#10 + 'Content-Length: 0' + #13#10#13#10);
+    TcpClose(Fd);
+    Exit;
+  end;
+  pas WriteFrames(s);
+  while ReadFrame(Fd, buf, op, data) do
+  begin
+    if op = 9 then
+      Send(s^.Out, Frame(10, data))
+    else if (op <> 1) or not Handle(s, data) then
+      Break;
+  end;
+  Guard.Lock;
+  Online[id] := nil;
+  Guard.Unlock;
+  Send(s^.Out, Frame(8, ''));
+  Send(s^.Out, '');
+end;
+
+{ The same records and full boxes in every run. }
+procedure Fill;
+var
+  i, j: Integer;
+  b: TJsonBuilder;
+begin
+  b := TJsonBuilder.Create;
+  for i := 0 to Sessions - 1 do
+  begin
+    b.BeginObject;
+    b.Name('session');
+    b.Add(i);
+    b.Name('name');
+    b.Add('user' + IntToStr(i) + '@example.org');
+    b.Name('keys');
+    b.BeginArray;
+    for j := 1 to 4 do b.Add(Base64(Sha256(IntToStr(i * 4 + j))));
+    b.EndArray;
+    b.Name('active');
+    b.Add(i < 4800);
+    b.EndObject;
+    Records[i] := JsonEncode(b.Done);
+  end;
+  b.Free;
+  for i := 0 to Boxes - 1 do
+    for j := 0 to PageSize - 1 do
+    begin
+      Box[i, j].Id := 'seed' + IntToStr(i * PageSize + j);
+      Box[i, j].From := j;
+      Box[i, j].Text := StringOfChar('S', 344);
+      Box[i, j].Time := j;
+    end;
+end;
+
+begin
+  Port := 0;
+  if ParamCount >= 2 then Port := NumberAt(ParamStr(2), 1);
+  if (ParamCount < 1) or (Port < 0) or (Port > 65535) then
+  begin
+    WriteLn('usage: service journal [port]');
+    Halt(2);
+  end;
+  RaiseFdLimit;
+  Fill;
+  Journal := FileAppend(ParamStr(1));
+  L := TcpListenAt('127.0.0.1', Port, 1024);
+  if (Journal < 0) or (L < 0) then
+  begin
+    WriteLn('service: cannot open the journal or the port');
+    Halt(1);
+  end;
+  Queue := MakeChan(64);
+  pas Writer;
+  WriteLn('ready ', TcpPort(L));
+  while True do
+  begin
+    C := TcpAccept(L);
+    if C < 0 then Break;
+    pas Serve(C);
+  end;
+end.
