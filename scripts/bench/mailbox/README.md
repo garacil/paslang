@@ -102,6 +102,21 @@ stops writing the diagnostic ring of the global lock outside
 `-debug` builds and keeps three series of 48 pairs against P723 on
 CPUs 11–13.
 
+P910 explains the launches above 1.5 s. Their process CPU matches the
+others, so work was not repeated. The processor field of each thread
+in `/proc` shows two or three busy workers on one CPU for the whole
+launch while another CPU of the mask stays idle. Such launches take
+about 0.83 s or 1.55 s in place of 0.55 s. When a futex wakes a thread
+Linux looks for an idle CPU in the same last-level cache, and the
+balancer counts the idle CPUs of that cache outside the mask. CPUs 7–9
+take one CPU of one cache and two of the other. In 800 launches of
+P914 on four such sets of three CPUs, 16 took over 0.7 s. The monitor
+now moves a worker that shares a CPU, and none of 1,600 did. Check
+that no launch exceeds 1.5 s in 1,152 pairs against P914 on CPUs 7–9
+and 48 on CPUs 11–13. Report the launches over 0.7 s of every program.
+`scripts/check_workerspread.py` puts two busy workers on one CPU and
+requires the runtime to separate them and keep their mask.
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an

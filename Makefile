@@ -1841,8 +1841,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P723 adds 32 bytes for the comparison that sends a routine with room enough back from rt_morestack and the loop entry rt_morestackpoll, from 248754 to 248786. Keep the 27-byte margin and check every linked unit; \
 	: P913 adds 32 bytes for the ring of the global lock written in line in rt_lock and rt_unlock and the restore of the guard out of line in rt_execute, from 248786 to 248818. Keep the 27-byte margin and check every linked unit; \
 	: P914 takes 96 bytes out, since only a debug build writes the ring of the global lock, from 248818 to 248722. Keep the 27-byte margin and check every linked unit; \
+	: P910 adds 4826 bytes for the monitor that separates busy workers on one CPU, from 248722 to 253548. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 248749 ] || { echo "hello's text is $$sz bytes, expected less than 248749"; exit 1; }; \
+	[ "$$sz" -lt 253575 ] || { echo "hello's text is $$sz bytes, expected less than 253575"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -5635,6 +5636,8 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	python3 -IB scripts/check_resumestop.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: a routine made while the other thread is on its way to sleep is run by it, P727; \
 	python3 -I scripts/check_runnext.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
+	: two busy workers do not stay on one CPU while another allowed one is free, P910; \
+	python3 -IB scripts/check_workerspread.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: the standard streams keep the flags the program found, P217; \
 	python3 scripts/check_stdstreams.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: an alignment the emitter writes means bytes on both machines, P218; \

@@ -17020,6 +17020,15 @@ in a system call or a thread looking for work can still make progress.
 When none remains and a routine is alive, the runtime stops with
 `paslang: all routines are asleep: deadlock` (§10, P687).
 
+When every P has a CPU in the affinity mask and no worker is idle, the
+monitor also compares the CPU time of the process with the time that
+passed. If at least half a CPU is missing, it reads the processor of
+each running worker from `/proc`. When two of them share one, it moves
+one to a free CPU of that thread's own mask and gives the mask back.
+Linux can otherwise leave both there for a whole run if the mask takes
+a few CPUs of each cache, as a container's can. A look that changes
+nothing doubles the wait for the next, up to 0.64 s (P910).
+
 This model applies to every unit, including user-written units. A
 pollable wait parks its G. An unavoidable blocking system call keeps
 its P on the short-call path; sysmon retakes that P if the call is still

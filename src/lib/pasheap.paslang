@@ -131,6 +131,7 @@ function GcProbeCheck: Integer;
 
 function PasJournalIdentity(Env: Pointer; out Device, Inode: QWord): Boolean;
 function PasCpuLimit(NProc: Integer; CgroupFile, MountFile: PChar): Integer;
+procedure PasSpread(Ms: Pointer; Count, NProc: Integer);
 function PasHeapInit(H: Pointer; NProc: Integer): Integer;
 function PasHeapRefill(H, MC: Pointer; SC: Integer): Integer;
 function PasHeapLarge(H: Pointer; Size, Typ: Integer): Integer;
@@ -1415,6 +1416,237 @@ begin
     end;
   until (n = -1) or (Result = 1);
   BootClose(reader.Fd);
+end;
+
+{ ---- workers that share a CPU ---- }
+
+{ P910. Linux looks for an idle CPU among those that share the last
+  cache when a futex wakes a thread (kernel/sched/fair.c,
+  select_idle_sibling). Under an affinity mask that takes a few CPUs of
+  each cache two workers can land on one of them while another allowed
+  CPU stays idle. The load balancer compares whole groups, sees the
+  idle CPUs outside the mask and leaves both there while they run. Go
+  has no answer to this. The monitor calls PasSpread every 10 ms when
+  no worker is idle. It runs on the monitor's stack, takes no memory
+  from the heap and has only one caller at a time. }
+const
+  SpreadBytes = 8192;           { 65536 CPUs, as AffinityMaskBytes }
+  SpreadMaxWait = 63;           { ticks between two fruitless looks }
+  SpreadStale = 30000000;       { a sample older than three ticks }
+  { "/proc/self/task/" and "/stat" as little-endian words }
+  SpreadHead0 = $65732F636F72702F;
+  SpreadHead1 = $2F6B7361742F666C;
+  SpreadTail = $000000746174732F;
+
+var
+  { the process clock and the monotonic clock of the last sample }
+  SpreadCpu, SpreadWall: Integer;
+  { ticks left before the next look, and how many the next one waits }
+  SpreadSkip, SpreadWait: Integer;
+  { Four CPU masks: the CPUs with a worker, those whose first worker
+    stays, a thread's own mask and the one to ask for. }
+  SpreadMasks: array [0..4 * SpreadBytes div 8 - 1] of Integer;
+
+function SpreadClock(Id: Integer): Integer;
+var
+  t: array [0..1] of Integer;
+  nr: Integer;
+begin
+  if Amd64 = 1 then
+    nr := 228
+  else
+    nr := 113;
+  BootCall(nr, Id, Integer(@t), 0);
+  Result := t[0] * 1000000000 + t[1];
+end;
+
+{ The CPU of thread Tid when it runs or waits for a CPU, else -1.
+  proc_pid_stat(5): the state is field 3 and the CPU field 39. The name
+  in field 2 can hold any byte, so count from the last parenthesis. }
+function SpreadWhere(Tid: Integer): Integer;
+var
+  text: array [0..255] of Integer;
+  fd, n, got, i, start, c: Integer;
+begin
+  Result := -1;
+  start := Integer(@text);
+  { the path, its digits from the last one back }
+  n := start + 17;
+  i := Tid;
+  while i > 9 do
+  begin
+    i := i div 10;
+    Inc(n);
+  end;
+  WrW(start, SpreadHead0);
+  WrW(start + 8, SpreadHead1);
+  WrW(n, SpreadTail);
+  while Tid > 0 do
+  begin
+    Dec(n);
+    PCh(n)^ := Chr(48 + Tid mod 10);
+    Tid := Tid div 10;
+  end;
+  fd := BootOpen(PChar(Pointer(start)));
+  if fd < 0 then
+    Exit;
+  n := start;
+  repeat
+    got := BootRead(fd, Pointer(n), start + SizeOf(text) - 1 - n);
+    if got > 0 then
+      Inc(n, got);
+  until got <= 0;
+  BootClose(fd);
+  { the end of the text reads as the end of a field }
+  PCh(n)^ := ' ';
+  repeat
+    Dec(n);
+    if n < start then
+      Exit;
+  until PCh(n)^ = ')';
+  if PCh(n + 2)^ <> 'R' then
+    Exit;
+  Inc(n, 2);
+  got := 36;
+  while got > 0 do
+  begin
+    if n >= start + SizeOf(text) - 1 then
+      Exit;
+    if PCh(n)^ = ' ' then
+      Dec(got);
+    Inc(n);
+  end;
+  i := 0;
+  repeat
+    c := Ord(PCh(n)^) - 48;
+    if (c < 0) or (c > 9) then
+      Break;
+    i := i * 10 + c;
+    Inc(n);
+  until False;
+  if i < SpreadBytes * 8 then
+    Result := i;
+end;
+
+{ Move Tid to a CPU of its own mask that no worker uses. Changing the
+  mask is the only call that moves another thread. Give the mask back
+  at once. A thread nobody restricted has to follow a later change of
+  its cpuset, and the kernel intersects every request with the cpuset
+  (sched_setaffinity(2)), so ask for all the CPUs first and for the
+  exact mask only when the two differ. }
+procedure SpreadMove(Tid: Integer);
+var
+  busy, own, ask, i, n, free, readNr, writeNr: Integer;
+begin
+  if Amd64 = 1 then
+  begin
+    readNr := 204;
+    writeNr := 203;
+  end
+  else
+  begin
+    readNr := 123;
+    writeNr := 122;
+  end;
+  busy := Integer(@SpreadMasks);
+  own := busy + 2 * SpreadBytes;
+  ask := own + SpreadBytes;
+  n := BootCall(readNr, Tid, SpreadBytes, own);
+  i := 0;
+  repeat
+    if i >= n then
+      Exit;
+    free := RdW(own + i) and not RdW(busy + i);
+    Inc(i, 8);
+  until free <> 0;
+  Dec(i, 8);
+  free := free and -free;
+  FillWords(ask, n, 0);
+  WrW(ask + i, free);
+  if BootCall(writeNr, Tid, n, ask) <> 0 then
+    Exit;
+  WrW(busy + i, RdW(busy + i) or free);
+  FillWords(ask, n, -1);
+  BootCall(writeNr, Tid, n, ask);
+  BootCall(readNr, Tid, n, ask);
+  for i := 0 to n div 8 - 1 do
+    if RdW(ask + i * 8) <> RdW(own + i * 8) then
+    begin
+      BootCall(writeNr, Tid, n, own);
+      Exit;
+    end;
+end;
+
+{ Ms is the table of worker records (128 bytes, the thread id at 80).
+  Workers that never wait spend NProc CPUs. Look for shared CPUs only
+  when at least half of one is missing since the previous tick. Other
+  programs or a CPU quota can cause that too, so every look waits
+  longer than the one before, up to 0.64 s, and a tick with nothing
+  missing shortens the wait. The first pass finds the CPUs in use. The
+  second one runs only when two workers share one and leaves the first
+  of them where it is. }
+procedure PasSpread(Ms: Pointer; Count, NProc: Integer);
+var
+  cpu, wall, i, tid, at, bit, mask, pass: Integer;
+  shared: Boolean;
+begin
+  if (NProc < 2) or (Count < NProc) then
+    Exit;
+  if SpreadSkip > 1 then
+  begin
+    Dec(SpreadSkip);
+    Exit;
+  end;
+  cpu := SpreadCpu;
+  wall := SpreadWall;
+  SpreadCpu := SpreadClock(2);
+  SpreadWall := SpreadClock(1);
+  cpu := SpreadCpu - cpu;
+  wall := SpreadWall - wall;
+  { the tick after a wait only takes a new sample }
+  if SpreadSkip = 1 then
+  begin
+    SpreadSkip := 0;
+    Exit;
+  end;
+  if wall > SpreadStale then
+    Exit;
+  if 2 * cpu >= (2 * NProc - 1) * wall then
+  begin
+    if SpreadWait > 0 then
+      Dec(SpreadWait);
+    Exit;
+  end;
+  SpreadSkip := SpreadWait;
+  if SpreadWait < SpreadMaxWait then
+    SpreadWait := 2 * SpreadWait + 1;
+  mask := Integer(@SpreadMasks);
+  FillWords(mask, 2 * SpreadBytes, 0);
+  shared := False;
+  for pass := 0 to 1 do
+  begin
+    for i := 0 to Count - 1 do
+    begin
+      tid := RdW(Integer(Ms) + i * 128 + 80);
+      if tid > 0 then
+        at := SpreadWhere(tid)
+      else
+        at := -1;
+      if at >= 0 then
+      begin
+        bit := 1 shl (at and 63);
+        at := mask + pass * SpreadBytes + (at shr 6) * 8;
+        if (RdW(at) and bit) = 0 then
+          WrW(at, RdW(at) or bit)
+        else if pass = 0 then
+          shared := True
+        else
+          SpreadMove(tid);
+      end;
+    end;
+    if not shared then
+      Exit;
+  end;
 end;
 
 { ---- the environment ---- }
