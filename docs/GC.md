@@ -242,7 +242,10 @@ conservatively, word by word, and does not move what it finds that way.
   the only negative values the word takes, and the restore of P817
   runs out of line (`.xe_stale`). On amd64 `rt_lock` and `rt_unlock`
   write the global lock's diagnostic ring in line; a hand-over through
-  the global queue made four calls of the routine that wrote it.
+  the global queue made four calls of the routine that wrote it. Since
+  P914 (1.3.252) only a `-debug` build writes that ring. Every other
+  build records the holder in `rt_glocksite` and no more, as arm64
+  does; Go's `lock2` records nothing (runtime/lock_spinbit.go).
   `scripts/bench/resume` measures the hand-over alone in Paslang, C,
   Rust and Go, and `scripts/check_resumestop.py` leaves a stop in the
   guard of a routine that yields on both machines: it is gone when the

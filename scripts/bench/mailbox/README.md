@@ -84,6 +84,24 @@ Keep all eight comparisons against each language in the 192 and
 layout against P907. The public binary workload checks the scheduler
 and channel path. The service builds JSON delivery pages as well.
 
+P914 attributes 2.5 ms between two builds on CPUs 11–13. The
+compiler leaves its assembly and the linker's arguments beside each
+executable. Apply one change of the runtime at a time to that
+assembly, assemble with `as` and link with the arguments of the
+`.link` file. Compare each variant in three series of 48 alternating
+pairs and resample pairs 10,000 times with seed 914. Count cycles,
+system calls and scheduler switches with `perf stat`, rotating the
+order of the builds. Neither change cost time alone, and the later
+build spent fewer user cycles and made fewer system calls. A control
+tells a change from the place its code falls in: the same routines
+with and without 22 bytes of NOP in the two lock routines differed
+by 2.00 ms [0.03, 4.03], the build that executes fewer instructions
+being the slower. Check a paired difference of a few milliseconds
+on this layout against such a control before attributing it. P914
+stops writing the diagnostic ring of the global lock outside
+`-debug` builds and keeps three series of 48 pairs against P723 on
+CPUs 11–13.
+
 A separate fixed-rate experiment compares builds of the same Paslang
 service on loopback. Keep 4,800 connections open, send 640 signals and
 400 reads per second, then add 8 or 128 deposits per second on an
