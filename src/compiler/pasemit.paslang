@@ -63986,6 +63986,20 @@ begin
   Line('  movl %ebx, %edx');
   Line('  call .gr_poll');
   Line('  jne .gs_claim');
+  { P893. After marking, offer the turn again: the release is some
+    microseconds away, and PasGcLook has to see a collector without a
+    CPU. An M turned away for room (M+112 is 0) sleeps at once, where
+    Enlist wakes it. }
+  Line('  movq rt_heapstate+520(%rip), %rax');
+  Line('  cmpq %rax, %r10');
+  Line('  je .gs_wait');
+  Line('  pushq %rax');
+  Line('  pushq %rax');
+  Line('  call rt_gcwork');
+  Line('  popq %r10');
+  Line('  popq %r10');
+  Line('  cmpq 112(%r13), %r10');
+  Line('  je .gs_poll');
   Line('  jmp .gs_wait');
   Line('.gs_active:');
   Line('  movq rt_bootcpus(%rip), %rax');
@@ -64061,7 +64075,23 @@ begin
   Line('  movl $24, %eax');
   Line('  syscall');
   Line('  decl %esi');
-  Line('  jnz .gr_yield');
+  Line('  jz .gr_return');
+  { P893. Each 16 turns look whether the collector has a CPU, from
+    rt_gcstopm only (state 4), which runs on the M's own stack. When
+    PasGcLook brings it here this M sleeps and leaves it the CPU. }
+  Line('  testl $15, %esi');
+  Line('  jne .gr_yield');
+  Line('  cmpq $4, 120(%r13)');
+  Line('  jne .gr_yield');
+  Line('  pushq %rsi');
+  Line('  pushq %rdx');
+  Line('  pushq %r10');
+  Line('  call rt_gclook');
+  Line('  popq %r10');
+  Line('  popq %rdx');
+  Line('  popq %rsi');
+  Line('  testq %rax, %rax');
+  Line('  je .gr_yield');
   Line('.gr_return:');
   Line('  cmpl rt_heapstate+216(%rip), %edx');
   Line('.gr_ret:');
@@ -64086,6 +64116,14 @@ begin
     system stack, r14 at its worker record (+528, 512 bytes an M), whose
     guard is 24 KB below. rbx, rbp, r12 to r15 kept; rax, rcx, rdx, rsi,
     rdi, r10, r11 clobbered (P95d). }
+  { rt_gclook: pasheap's PasGcLook in the same way, its answer in rax,
+    0 before there are worker records (P893). }
+  Line('rt_gclook:');
+  Line('  movq rt_heapstate+528(%rip), %rax');
+  Line('  testq %rax, %rax');
+  Line('  je .gw_ret');
+  Line('  leaq p_f.7_pasheap9_pasgclook(%rip), %rax');
+  Line('  jmp .gw_run');
   Line('rt_gcwork:');
   { never on a routine's own stack (P342): a fatal error rather than a
     marking that runs into the records next to a first stack; an M's own
@@ -64105,6 +64143,8 @@ begin
   Line('  movq %rax, 112(%r13)');
   Line('  cmpq $0, rt_heapstate+528(%rip)');
   Line('  je .gw_ret');
+  Line('  leaq p_f.7_pasheap11_pasgcworker(%rip), %rax');
+  Line('.gw_run:');
   Line('  pushq %r14');
   Line('  movq %r13, %rsi');
   Line('  subq rt_heapstate+184(%rip), %rsi');
@@ -64120,7 +64160,6 @@ begin
   Line('  movq %r13, 32(%rcx)');
   Line('  movq %rcx, %r14');
   Line('  leaq rt_heapstate(%rip), %rdi');
-  Line('  leaq p_f.7_pasheap11_pasgcworker(%rip), %rax');
   Line('  call rt_gocall');
   Line('  popq %r14');
   Line('.gw_ret:');
@@ -64297,11 +64336,21 @@ begin
   Line('  je .sy_exec');
   Line('  cmpq $57, %rax');
   Line('  je .sy_forkmask');
+  { P893: sched_setaffinity (203) and sched_getaffinity (204) wait for a
+    move to end, which narrows a mask and gives the one of before back }
+  Line('  leaq -203(%rax), %rcx');
+  Line('  cmpq $1, %rcx');
+  Line('  jbe .sy_affinity');
   Line('  cmpq $56, %rax');
   Line('  jne .sy_invoke');
   Line('  testq $256, 48(%rsp)');
   Line('  jne .sy_invoke');
   Line('.sy_forkmask:');
+  { P893. A child inherits the CPU mask of the thread that forks, and
+    BringHere and SpreadMove narrow one for some microseconds. They
+    take the exec lock for writing, so a fork takes it for reading, as
+    a new thread does. The child's copy of the lock is not used. }
+  Line('  call rt_execrl');
   Line('  movq $-1, 40(%r13)');
   Line('  movq $2, %rdi');
   Line('  leaq 40(%r13), %rsi');
@@ -64311,6 +64360,7 @@ begin
   Line('  syscall');
   Line('  testq %rax, %rax');
   Line('  jns .sy_masked');
+  Line('  lock decq rt_execlk(%rip)');
   Line('  movq $0, 40(%r13)');
   Line('  movq %rax, %rbx');
   Line('  jmp .sy_x');
@@ -64347,6 +64397,7 @@ begin
   Line('.sy_parent:');
   Line('  cmpq $0, 40(%r13)');
   Line('  je .sy_x');
+  Line('  lock decq rt_execlk(%rip)');
   Line('  movq $2, %rdi');
   Line('  leaq 24(%r13), %rsi');
   Line('  movq $0, %rdx');
@@ -64439,6 +64490,13 @@ begin
   Line('  call rt_gocall');
   Line('  popq %rax');
   Line('  ret');
+  Line('.sy_affinity:');
+  Line('  call rt_execrl');
+  Line('  movq (%rsp), %rax');
+  Line('  syscall');
+  Line('  lock decq rt_execlk(%rip)');
+  Line('  movq %rax, %rbx');
+  Line('  jmp .sy_x');
   { P333: the execve of a routine's own process, out of the way of the
     paths that fall into .sy_invoke }
   Line('.sy_exec:');
@@ -64624,7 +64682,10 @@ begin
     bit 5). HeapCheck stops other writers from its M's stack (bit 6). }
   { Bit 7 permits a larger mcache with packed slots after the flags. }
   { Bit 8 permits a released M to be reclaimed before it runs. }
-  Line('  movq $511, 504(%rdi)');
+  { Bit 9 says that the word at 608 names the exec lock (P893). }
+  Line('  leaq rt_execlk(%rip), %rax');
+  Line('  movq %rax, 608(%rdi)');
+  Line('  movq $1023, 504(%rdi)');
   { The word at +512 said whether XXH3's long path took AVX2 (1.0.63)
     and rt_haspopcnt whether PopCount had popcnt (1.0.126); since P111
     -cpu decides both when the program is compiled, and rt_cpufeat
@@ -68093,8 +68154,9 @@ begin
     Line('  .quad 0');
     { From +192 the collector's fields (pasheap: HGcOn to HEvFdAt at
       +592, P337), then HStops at +600: the stops routines served at
-      their own stack checks (.ms_preempt, P817). }
-    Line('  .space 576');
+      their own stack checks (.ms_preempt, P817), and HExecLockAt at
+      +608 (P893). }
+    Line('  .space 584');
     Line('rt_zerobase:');
     Line('  .quad 0');
     Line('rt_syssp:');
@@ -75806,6 +75868,16 @@ begin
   Line('  mov x8, #124');
   Line('  svc #0');
   Line('  b .axr_try');
+  { P893: the exec lock given back by a reader, a fork; x9, x16, x17
+    changed }
+  Line('rt_execru:');
+  LeaS('rt_execlk', 'x16');
+  Line('.axr_out:');
+  Line('  ldaxr x17, [x16]');
+  Line('  sub x17, x17, #1');
+  Line('  stlxr w9, x17, [x16]');
+  Line('  cbnz w9, .axr_out');
+  Line('  ret');
   { P333: the exec lock for writing and given back, as on amd64; every
     register kept }
   Line('rt_execwl:');
@@ -80073,6 +80145,18 @@ begin
   Line('  mov w2, w19');
   Line('  bl .agr_poll');
   Line('  b.ne .ags_claim');
+  { as on amd64 (P893) }
+  Line('  add x14, x20, #520');
+  Line('  ldar x9, [x14]');
+  Line('  cmp x9, x15');
+  Line('  b.eq .ags_wait');
+  Line('  str x9, [sp, #-16]!');
+  Line('  bl rt_gcwork');
+  Line('  ldr x15, [sp], #16');
+  Line('  add x14, x20, #520');
+  Line('  ldr x9, [x21, #112]');
+  Line('  cmp x9, x15');
+  Line('  b.eq .ags_poll');
   Line('  b .ags_wait');
   Line('.ags_active:');
   LdS('rt_bootcpus', 'x11');
@@ -80144,7 +80228,22 @@ begin
   Line('  mov x8, #124');
   Line('  svc #0');
   Line('  subs w12, w12, #1');
+  Line('  b.eq .agr_return');
+  { as on amd64 (P893); rt_gclook keeps x19 to x28 alone }
+  Line('  tst w12, #15');
   Line('  b.ne .agr_yield');
+  Line('  add x9, x21, #120');
+  Line('  ldar x9, [x9]');
+  Line('  cmp x9, #4');
+  Line('  b.ne .agr_yield');
+  Line('  stp x2, x30, [sp, #-16]!');
+  Line('  stp x10, x12, [sp, #-16]!');
+  Line('  stp x14, x15, [sp, #-16]!');
+  Line('  bl rt_gclook');
+  Line('  ldp x14, x15, [sp], #16');
+  Line('  ldp x10, x12, [sp], #16');
+  Line('  ldp x2, x30, [sp], #16');
+  Line('  cbz x0, .agr_yield');
   Line('.agr_return:');
   Line('  ldar w9, [x10]');
   Line('  cmp w9, w2');
@@ -80177,6 +80276,16 @@ begin
     and then moves the epoch by a store-release, so an M that sees the
     new epoch sees the marking open; with a plain load the later ldar
     of MMarkOpen could be satisfied first and find it closed (P219). }
+  { rt_gclook as on amd64 (P893) }
+  Line('rt_gclook:');
+  Line('  stp x29, x30, [sp, #-16]!');
+  Line('  mov x29, sp');
+  LeaS('rt_heapstate', 'x9');
+  Line('  mov x0, #0');
+  Line('  ldr x12, [x9, #528]');
+  Line('  cbz x12, .agw_ret');
+  LeaS('p_f.7_pasheap9_pasgclook', 'x17');
+  Line('  b .agw_run');
   Line('rt_gcwork:');
   { never on a routine's own stack, as on amd64 (P342) }
   Line('  cbz x28, .agw_ok');
@@ -80202,6 +80311,8 @@ begin
   Line('  str x10, [x21, #112]');
   Line('  ldr x12, [x9, #528]');
   Line('  cbz x12, .agw_ret');
+  LeaS('p_f.7_pasheap11_pasgcworker', 'x17');
+  Line('.agw_run:');
   Line('  ldr x13, [x9, #184]');
   Line('  sub x14, x21, x13');
   Line('  lsr x14, x14, #7');
@@ -80217,7 +80328,6 @@ begin
   Line('  mov x28, x12');
   Line('  mov x0, x9');
   Line('  mov x1, x14');
-  LeaS('p_f.7_pasheap11_pasgcworker', 'x17');
   Line('  bl rt_gocall');
   Line('  ldr x28, [sp], #16');
   Line('.agw_ret:');
@@ -80352,9 +80462,14 @@ begin
     amd64 }
   Line('  cmp x8, #221');
   Line('  b.eq .asy_exec');
+  Line('  sub x16, x8, #122');
+  Line('  cmp x16, #1');
+  Line('  b.ls .asy_affinity');
   Line('  cmp x8, #220');
   Line('  b.ne .asy_invoke');
   Line('  tbnz x0, #8, .asy_invoke');
+  { the exec lock for reading, as on amd64 (P893) }
+  Line('  bl rt_execrl');
   Line('  movn x16, #0');
   Line('  str x16, [x21, #40]');
   Line('  mov x0, #2');
@@ -80366,6 +80481,7 @@ begin
   Line('  tbz x0, #63, .asy_masked');
   Line('  str xzr, [x21, #40]');
   Line('  mov x19, x0');
+  Line('  bl rt_execru');
   Line('  b .asy_x');
   Line('.asy_masked:');
   Line('  ldp x0, x1, [sp, #128]');
@@ -80391,6 +80507,7 @@ begin
   Line('.asy_parent:');
   Line('  ldr x16, [x21, #40]');
   Line('  cbz x16, .asy_x');
+  Line('  bl rt_execru');
   Line('  mov x0, #2');
   Line('  add x1, x21, #24');
   Line('  mov x2, xzr');
@@ -80500,6 +80617,15 @@ begin
   Line('  mov x0, x16');
   Line('  ldp x16, x17, [sp], #16');
   Line('  ret');
+  { as on amd64 (P893); x0 and x8 come back from the frame }
+  Line('.asy_affinity:');
+  Line('  bl rt_execrl');
+  Line('  ldr x0, [sp, #128]');
+  Line('  ldr x8, [sp, #8]');
+  Line('  svc #0');
+  Line('  mov x19, x0');
+  Line('  bl rt_execru');
+  Line('  b .asy_x');
   { P333: the execve of a routine's own process, out of the way of the
     paths that fall into .asy_invoke }
   Line('.asy_exec:');
@@ -80650,7 +80776,9 @@ begin
   Line('  str x9, [x0, #584]');
   LeaS('rt_evfd', 'x9');
   Line('  str x9, [x0, #592]');
-  Line('  mov x9, #511');
+  LeaS('rt_execlk', 'x9');
+  Line('  str x9, [x0, #608]');
+  Line('  mov x9, #1023');
   Line('  str x9, [x0, #504]');
   LeaS('rt_allm', 'x9');
   Line('  str x9, [x0, #184]');

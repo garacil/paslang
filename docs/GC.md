@@ -1447,7 +1447,9 @@ A program that holds little does not wait for the 4 MiB minimum goal
 trace of a few live kilobytes costs about as much as the faults of
 the pages it saves. A refill can therefore run a short full trace on
 one marker, with the world stopped, once 96 KiB have been handed out
-since the last cycle and at least as much as the live bytes. Fewer
+since the last cycle and at least as much as the live bytes. With two to
+four Ps the stopped workers still offer their turn and mark with it,
+one for every 32 KiB handed out. Fewer
 than 1 MiB may be live, the last full scan may have read at most
 64 KiB and at most 256 routine records may exist.
 
@@ -1456,7 +1458,10 @@ pause counted once per P. One that takes more than a tenth of that
 time raises a score by one, or by four from a half on, and a cheaper
 one lowers it. At eight the allowance doubles and stays there, so a
 program with many Ps or a costly trace returns to the ordinary goal
-after a few cycles. From 2 MiB on the trigger is off for good.
+after a few cycles. Two cycles in a row that each cost four times the
+run before them turn the trigger off at once (P893). Workers that
+allocate at full speed fill 96 KiB in some ten microseconds and made 14
+such cycles before. From 2 MiB on the trigger is off for good.
 `HeapStat(78)` reads the current allowance. An explicit
 `GcConfigure`, another `PASLANG_GC` value, a positive young budget or
 stress mode disables the trigger. The reported goal stays unchanged.
@@ -1813,6 +1818,43 @@ restarts. The final stop is timed before the last restart. Time spent
 tracing beside the application and sweeping after restart is outside
 this figure. The maximum of individual stops from `GcProbeStops` can
 therefore be smaller than the cycle pause.
+
+A stop ends when its last worker reaches a safe point. Linux can leave
+that worker in the queue of a CPU, behind a kernel thread that frees the
+memory of a process that has ended, behind interrupts or behind another
+thread of the same program. It has run too recently to be moved
+(`task_hot` in `kernel/sched/fair.c`), so it waits there for up to a
+millisecond while other CPUs are idle. Go waits with it
+(`stopTheWorldWithSema`, `runtime/proc.go`). Since P893 (1.3.257) the
+collector reads the CPU clocks of up to eight running workers 10 us
+after the request and again 20 us later. Some may have run for less than
+a quarter of that time. Most of those wait for the collector's own CPU,
+so the collector yields it once. It moves each one that still did not
+run to its own CPU, gives its mask back and yields again, which leaves
+that CPU to the worker. A worker that sleeps may be among them and sleeps
+on. `HeapStat(79)` counts the moves. In a pool of up to four Ps the
+collector looks in the same way at the workers it waits for at the end of
+a marking.
+
+The collector can be the one without a CPU. In a pool of two to four Ps
+with a CPU each, the stopped workers offer their turn for a while before
+they sleep. Every 16 turns one of them reads the collector's clock in the
+same way, and brings the collector to its CPU once a stop at most.
+The collector writes down the word and the value it sleeps on, so one
+that waits for another worker stays. Nobody looks when all the other
+workers are idle and asleep.
+`HeapStat(80)` counts those moves. A worker that has marked with the
+cycle waits like this again.
+
+A thread that may use one CPU only, or not the one it is wanted on,
+stays. A new thread or process inherits the mask of the thread that
+makes it, so a mask is narrowed only under the exec lock taken for
+writing, without waiting for it. `rt_newm`, a fork and the program's own
+calls that set or read a mask hold that lock for reading. A C library
+that makes a thread by itself does not. A worker that loses its CPU while
+it makes a thread holds the lock itself and cannot be brought.
+`scripts/check_stuckstop.py` crowds the CPU of a worker and of the
+collector on both machines.
 
 The last 256 durations form a ring. `HeapStat(75)`, `HeapStat(76)` and
 `HeapStat(77)` copy that ring under the heap lock and select the p50,

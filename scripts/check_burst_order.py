@@ -6,7 +6,7 @@ from pathlib import Path
 import runpy
 
 orders = runpy.run_path(str(Path(__file__).parent / "bench/gc/bursts.py"))["balanced_orders"]
-for n in (5, 7):
+for n in (5, 7, 9):
     programs = list(range(n))
     rows = orders(programs)
     if len(rows) != 4 * n or any(sorted(row) != programs for row in rows):

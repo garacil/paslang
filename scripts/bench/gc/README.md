@@ -55,7 +55,17 @@ use the P890 SDK as the previous compiler and P891 as the candidate.
 Add these options to the command above.
 
 ```sh
-  --controls /path/to/p888/bin/paslangc /path/to/p889/bin/paslangc --blocks 150
+  --controls p888=/path/to/p888/bin/paslangc p889=/path/to/p889/bin/paslangc --blocks 150
+```
+
+`--controls` takes an even number of earlier compilers, each with a name
+for its rows. `bursttails.py` compares one or more output directories,
+each an independent set of blocks. It prints the p99 and the worst of
+the longest pauses, how many launches passed 0.3, 0.5 and 1 ms, and the
+paired intervals of the candidate against every other program.
+
+```sh
+python3 -I scripts/bench/gc/bursttails.py /tmp/bursts-run-1 /tmp/bursts-run-2
 ```
 
 With seven programs each series has 28 rounds. A block comprises both

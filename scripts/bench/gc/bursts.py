@@ -34,8 +34,11 @@ def build(args, env):
         "rust": ("rustc", "-Vv"),
         "go-native": ("go", "version"),
     }
-    if args.controls:
-        compilers.update(p888=(args.controls[0], "-v"), p889=(args.controls[1], "-v"))
+    for control in args.controls:
+        name, _, path = control.partition("=")
+        if not path or name in compilers:
+            raise SystemExit(f"expected NAME=COMPILER with a new name, got {control}")
+        compilers[name] = (path, "-v")
     programs = {}
     meta = {}
     for name, (driver, option) in compilers.items():
@@ -110,12 +113,14 @@ def main():
     parser.add_argument("--previous", required=True, help="published paslangc")
     parser.add_argument("--candidate", default="paslangc")
     parser.add_argument("--go-level", required=True, choices=["v1", "v2", "v3", "v4"])
-    parser.add_argument("--controls", nargs=2, metavar=("P888", "P889"),
-                        help="also compile with these two earlier paslangc binaries")
+    parser.add_argument("--controls", nargs="+", default=[], metavar="NAME=COMPILER",
+                        help="also compile with these earlier paslangc binaries, an even number of them")
     parser.add_argument("--blocks", type=int, default=1, help="number of balanced A/B pairs")
     args = parser.parse_args()
     if args.blocks < 1:
         parser.error("--blocks must be positive")
+    if len(args.controls) % 2:
+        parser.error("--controls takes an even number of compilers")
     args.directory = args.directory.resolve()
     cpus = sorted(os.sched_getaffinity(0))
     cores = {(Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")).read_text()

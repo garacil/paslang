@@ -147,6 +147,7 @@ procedure PasGcCycle(H: Pointer);
 function PasHeapStat(H: Pointer; K: Integer): Integer;
 function PasStackAdjust(G: Pointer; OldLo, OldHi: Integer): Integer;
 function PasGcWorker(H: Pointer; Idx: Integer): Integer;
+function PasGcLook(H: Pointer; Idx: Integer): Integer;
 function PasRotMem(Dst, Src, Src2, Bytes, KindC, N: Integer): Integer;
 
 var
@@ -344,6 +345,10 @@ const
   { The stops routines served at their own stack checks, counted by
     rt_morestack (P817). HeapStat(23). }
   HStops = 600;
+  { The address of the runtime's exec lock, when HRtCaps has bit 9:
+    bit 32 a writer, the low word the threads and processes being made
+    (P333, P893). }
+  HExecLockAt = 608;
   WorkerSize = 512;
   ObletSize = 131072;
   { P219: a cycle starts with one worker for every MarkPerWorker bytes
@@ -502,6 +507,10 @@ const
   { The guard a cycle writes under PASLANG_GCVERIFY: the next check of
     the routine moves its stack, at the same size (P95c). }
   MoveAsked = -1315;
+  { P893. Nanoseconds from the start of a stop's wait to the first
+    reading of a worker's clock, and between two readings. }
+  StuckFirst = 10000;
+  StuckLook = 20000;
   GcStackSize = 262144;
   { a GRecSize record in whole cache lines }
   GcRecordRoom = 320;
@@ -545,6 +554,9 @@ var
     shared. }
   MMarkActive, MMarkWait, MMarkOpen, MMarkJoined: Integer;
   MMarkWant, MMarkSleep, MMarkSeq, MMarkDone: Integer;
+  { The cycle's own worker record, and while its M sleeps in a stop the
+    word it waits on and the value that holds it there (P893). }
+  CycleWorker, CycleWaitAt, CycleWaitFor: Integer;
   MPadD: array[0..7] of Integer;
   { The shared grey stack, under MShLock, takes what a busy worker gives
     to an idle one; MShCount blocks on it are not claimed yet. }
@@ -586,7 +598,7 @@ var
     last one ended. ShortCycle while such a cycle or SmallTrace's runs.
     IndexWritten once SpanIndex has been written, under HLock. }
   EarlyFloor, EarlyScore, EarlyEnd: Integer;
-  ShortCycle, IndexWritten: Boolean;
+  ShortCycle, IndexWritten, EarlyDear: Boolean;
   ProbeKnowStatic: Boolean;
   ProbeStackIndex, StackIndexReady: Boolean;
   ProbeValueRoots: Boolean;
@@ -821,6 +833,16 @@ begin
     r := Syscall(NrFutex, A, 128, V, 0);
 end;
 
+{ P893. FutexWait for the cycle's own M. Say on what it sleeps, for
+  PasGcLook must not take it for one without a CPU. }
+procedure CycleSleep(A, V, Ns: Integer);
+begin
+  CycleWaitFor := V;
+  AtomicStore(CycleWaitAt, A);
+  FutexWait(A, V, Ns);
+  AtomicStore(CycleWaitAt, 0);
+end;
+
 { FUTEX_WAKE_PRIVATE, everyone waiting on A. }
 procedure FutexWake(A: Integer);
 var
@@ -904,6 +926,20 @@ type
   end;
 
 function BootCall(Nr, A, B, C: Integer): Integer;
+begin
+  asm amd64 (Nr: in rax; A: in rdi; B: in rsi; C: in rdx; Result: out rax)
+    syscall
+  end;
+  asm arm64 (Nr: in x8; A: in x0; B: in x1; C: in x2; Result: out x0)
+    svc #0
+  end;
+end;
+
+{ P893. BootCall for the threads of a stop, which use it in most
+  collections. It is a routine of its own because a debugger that watches
+  the reads of the coordinator stops at each BootCall
+  (scripts/inject_stackread.py). }
+function StopCall(Nr, A, B, C: Integer): Integer;
 begin
   asm amd64 (Nr: in rax; A: in rdi; B: in rsi; C: in rdx; Result: out rax)
     syscall
@@ -1539,16 +1575,37 @@ begin
     Result := i;
 end;
 
-{ Move Tid to a CPU of its own mask that no worker uses. Changing the
-  mask is the only call that moves another thread. Give the mask back
-  at once. A thread nobody restricted has to follow a later change of
-  its cpuset, and the kernel intersects every request with the cpuset
-  (sched_setaffinity(2)), so ask for all the CPUs first and for the
-  exact mask only when the two differ. }
-procedure SpreadMove(Tid: Integer);
-var
-  busy, own, ask, i, n, free, readNr, writeNr: Integer;
+{ P893. A new thread or process inherits the mask of the thread that
+  makes it. rt_newm and a fork hold the exec lock for reading, so take it
+  for writing while a mask is narrowed. Never wait for it. A C library
+  that makes a thread by itself does not take it. }
+function HoldExec: Boolean;
 begin
+  Result := False;
+  if GcHeapState = 0 then Exit;
+  if (RdW(GcHeapState + HRtCaps) and 512) = 0 then Exit;
+  Result := AtomicCas(PInt(RdW(GcHeapState + HExecLockAt)), 0, 1 shl 32);
+end;
+
+procedure FreeExec;
+var
+  at: PInt;
+begin
+  at := PInt(RdW(GcHeapState + HExecLockAt));
+  AtomicStore(at^, 0);
+end;
+
+{ Move Tid to the CPU of Bit in the word at At of its mask Own, which has
+  N bytes. Changing the mask is the only call that moves another thread.
+  Give the mask back at once. A thread nobody restricted has to follow a
+  later change of its cpuset, and the kernel intersects every request
+  with the cpuset (sched_setaffinity(2)), so ask for all the CPUs first
+  and for the exact mask only when the two differ. }
+function SpreadAsk(Tid, Own, Ask, N, At, Bit: Integer): Boolean;
+var
+  i, readNr, writeNr: Integer;
+begin
+  Result := False;
   if Amd64 = 1 then
   begin
     readNr := 204;
@@ -1559,33 +1616,125 @@ begin
     readNr := 123;
     writeNr := 122;
   end;
-  busy := Integer(@SpreadMasks);
-  own := busy + 2 * SpreadBytes;
-  ask := own + SpreadBytes;
-  n := BootCall(readNr, Tid, SpreadBytes, own);
-  i := 0;
-  repeat
-    if i >= n then
-      Exit;
-    free := RdW(own + i) and not RdW(busy + i);
-    Inc(i, 8);
-  until free <> 0;
-  Dec(i, 8);
-  free := free and -free;
-  FillWords(ask, n, 0);
-  WrW(ask + i, free);
-  if BootCall(writeNr, Tid, n, ask) <> 0 then
+  FillWords(Ask, N, 0);
+  WrW(Ask + At, Bit);
+  if StopCall(writeNr, Tid, N, Ask) <> 0 then
     Exit;
-  WrW(busy + i, RdW(busy + i) or free);
-  FillWords(ask, n, -1);
-  BootCall(writeNr, Tid, n, ask);
-  BootCall(readNr, Tid, n, ask);
-  for i := 0 to n div 8 - 1 do
-    if RdW(ask + i * 8) <> RdW(own + i * 8) then
+  Result := True;
+  FillWords(Ask, N, -1);
+  StopCall(writeNr, Tid, N, Ask);
+  StopCall(readNr, Tid, N, Ask);
+  for i := 0 to N div 8 - 1 do
+    if RdW(Ask + i * 8) <> RdW(Own + i * 8) then
     begin
-      BootCall(writeNr, Tid, n, own);
+      StopCall(writeNr, Tid, N, Own);
       Exit;
     end;
+end;
+
+{ The mask of Tid at Own. The result is its size in bytes. }
+function SpreadMask(Tid, Own: Integer): Integer;
+begin
+  if Amd64 = 1 then
+    Result := StopCall(204, Tid, SpreadBytes, Own)
+  else
+    Result := StopCall(123, Tid, SpreadBytes, Own);
+end;
+
+{ Move Tid to a CPU of its own mask that no worker uses. }
+procedure SpreadMove(Tid: Integer);
+var
+  busy, own, i, n, free: Integer;
+begin
+  if not HoldExec then
+    Exit;
+  busy := Integer(@SpreadMasks);
+  own := busy + 2 * SpreadBytes;
+  n := SpreadMask(Tid, own);
+  i := 0;
+  free := 0;
+  while (i < n) and (free = 0) do
+  begin
+    free := RdW(own + i) and not RdW(busy + i);
+    Inc(i, 8);
+  end;
+  Dec(i, 8);
+  free := free and -free;
+  if free <> 0 then
+    if SpreadAsk(Tid, own, own + SpreadBytes, n, i, free) then
+      WrW(busy + i, RdW(busy + i) or free);
+  FreeExec;
+end;
+
+{ ---- a thread that a stop waits for and that has no CPU ---- }
+
+{ P893. A stop ends when its last worker reaches a safe point, a few
+  microseconds after the request. Now and then that worker is in the
+  queue of a CPU: behind a kernel thread that frees the memory of a
+  process that has just ended, behind interrupts or behind another
+  thread of this program. Linux leaves it there for up to a millisecond
+  with other CPUs idle, since it ran too recently to be moved
+  (kernel/sched/fair.c, task_hot). Go waits as well
+  (runtime/proc.go, stopTheWorldWithSema). The CPU clock of a thread
+  tells one that runs from one that waits. }
+var
+  { the thread's own mask and the one to ask for }
+  BringMasks: array [0..2 * SpreadBytes div 8 - 1] of Integer;
+  BringWorkers, BringCollectors: Integer;
+  { Ms a stop waits for, with their CPU clocks }
+  StuckM, StuckClock: array [0..7] of Integer;
+  StuckN: Integer;
+
+{ The CPU time of a thread of this process, or -1. The clock of a thread
+  is its id inverted, times 8, plus 6 (clock_getres(2), include/linux/
+  posix-timers_types.h: CPUCLOCK_PERTHREAD_MASK and CPUCLOCK_SCHED). }
+function ThreadClock(Tid: Integer): Integer;
+var
+  t: array [0..1] of Integer;
+  nr: Integer;
+begin
+  if Amd64 = 1 then
+    nr := 228
+  else
+    nr := 113;
+  if StopCall(nr, (not Tid) * 8 + 6, Integer(@t), 0) <> 0 then
+    Exit(-1);
+  Result := t[0] * 1000000000 + t[1];
+end;
+
+{ Bring Tid to the CPU of the caller, which yields or sleeps next. A
+  thread that may use one CPU only, or not this one, stays. }
+function BringHere(Tid: Integer; var Count: Integer): Boolean;
+var
+  cpu: array [0..1] of LongWord;
+  own, n, nr, i, at, bit, others: Integer;
+begin
+  Result := False;
+  if Amd64 = 1 then
+    nr := 309
+  else
+    nr := 168;
+  if StopCall(nr, Integer(@cpu), 0, 0) <> 0 then
+    Exit;
+  if not HoldExec then
+    Exit;
+  own := Integer(@BringMasks);
+  n := SpreadMask(Tid, own);
+  at := (Integer(cpu[0]) shr 6) * 8;
+  bit := 1 shl (Integer(cpu[0]) and 63);
+  if at < n then
+    if (RdW(own + at) and bit) <> 0 then
+    begin
+      others := RdW(own + at) and not bit;
+      for i := 0 to n div 8 - 1 do
+        if i * 8 <> at then
+          others := others or RdW(own + i * 8);
+      if others <> 0 then
+        Result := SpreadAsk(Tid, own, own + SpreadBytes, n, at, bit);
+    end;
+  if Result then
+    Count := Count + 1;
+  FreeExec;
 end;
 
 { Ms is the table of worker records (128 bytes, the thread id at 80).
@@ -3577,6 +3726,108 @@ begin
   end;
 end;
 
+{ P893. Does the collector wait for M? With Ep 0 it waits for the Ms that
+  have not stopped, else for those that joined marking Ep. }
+function Awaited(M, Ep: Integer): Boolean;
+begin
+  if Ep = 0 then
+    Result := AtomicLoad(PInt(M + MState)^) = MsRun
+  else
+    Result := AtomicLoad(PInt(M + MEpoch)^) = Ep;
+end;
+
+{ Read the CPU clocks of some of those Ms, from number First on. The
+  result is where the next reading starts. }
+function ReadClocks(Allm, N, Me, First, Ep: Integer): Integer;
+var
+  i, m: Integer;
+begin
+  StuckN := 0;
+  i := 0;
+  while (i < N) and (StuckN < Length(StuckM)) do
+  begin
+    m := Allm + ((First + i) mod N) * MRecSize;
+    Inc(i);
+    if (m <> Me) and Awaited(m, Ep) and (RdW(m + MTid) > 0) then
+    begin
+      StuckM[StuckN] := m;
+      StuckClock[StuckN] := ThreadClock(RdW(m + MTid));
+      Inc(StuckN);
+    end;
+  end;
+  Result := (First + i) mod N;
+end;
+
+{ sched_yield(2) }
+procedure YieldCpu;
+begin
+  if Amd64 = 1 then
+    StopCall(24, 0, 0, 0)
+  else
+    StopCall(124, 0, 0, 0);
+end;
+
+{ Help those Ms that used less than a quarter of Elapsed, until the word
+  at At no longer holds V. Most wait for this CPU, so yield it once: that
+  costs less than a microsecond when nobody waits here. Bring each one
+  that still did not run and yield to it. One that sleeps, for a lock
+  that another of them may hold, is not disturbed by that: /proc would
+  tell, but it takes longer than the move. }
+procedure BringStuck(Elapsed, Ep, At, V: Integer);
+var
+  i, tid, used: Integer;
+  yielded: Boolean;
+begin
+  yielded := False;
+  for i := 0 to StuckN - 1 do
+    if Awaited(StuckM[i], Ep) then
+    begin
+      tid := RdW(StuckM[i] + MTid);
+      used := ThreadClock(tid);
+      if (used >= 0) and (StuckClock[i] >= 0) and ((used - StuckClock[i]) * 4 < Elapsed) then
+      begin
+        if not yielded then
+        begin
+          yielded := True;
+          YieldCpu;
+          if not Awaited(StuckM[i], Ep) or (ThreadClock(tid) > used) then
+            Continue;
+        end;
+        if BringHere(tid, BringWorkers) then
+          YieldCpu;
+        if AtomicLoad(PInt(At)^) <> V then
+          Exit;
+      end;
+    end;
+end;
+
+{ P893. The cycle's own M waits for others that mark while the word at A
+  holds V. They can lose their CPU as well. In a small pool yield for
+  StuckLook, help those that did not run and then sleep for a while. The
+  caller calls again. }
+procedure CycleWait(H0, A, V: Integer);
+var
+  allm, ep, seen: Integer;
+begin
+  if (HelpOpen <> 0) or (RdW(H0 + HNProc) > 4) then
+  begin
+    CycleSleep(A, V, 0);
+    Exit;
+  end;
+  allm := RdW(H0 + HAllM);
+  ep := AtomicLoad(PInt(H0 + HMarkEpoch)^);
+  seen := Nanotime;
+  ReadClocks(allm, MCount(H0), RdW(RdW(H0 + HGcG) + GM), 0, ep);
+  repeat
+    if AtomicLoad(PInt(A)^) <> V then
+      Exit;
+    YieldCpu;
+  until Nanotime - seen >= StuckLook;
+  BringStuck(Nanotime - seen, ep, A, V);
+  if AtomicLoad(PInt(A)^) = V then
+    CycleSleep(A, V, 50000);
+end;
+
 { Every M but this cycle's own stops: an idle M or one in a system call
   is counted here and stops by itself when it comes back (rt_gcidle,
   rt_syscall); a running one is asked to, through the guard of its
@@ -3585,6 +3836,7 @@ end;
 procedure StopTheWorld(H0: Integer);
 var
   me, allm, n, i, m, s, g, left, turn, spin: Integer;
+  now, look, next, seen: Integer;
 begin
   me := RdW(RdW(H0 + HGcG) + GM);
   allm := RdW(H0 + HAllM);
@@ -3611,6 +3863,9 @@ begin
   end;
   turn := 0;
   spin := 0;
+  look := 0;
+  next := 0;
+  seen := 0;
   while True do
   begin
     for i := 0 to n - 1 do
@@ -3665,8 +3920,26 @@ begin
       batches of 30 pauses for the first retry interval. As in Go
       runtime/proc.go stopTheWorldWithSema, retry preemption on
       timeout, then sleep between retries. }
-    if spin = 0 then spin := Nanotime + 50000;
-    if (turn = 0) and (Nanotime < spin) then
+    now := Nanotime;
+    if spin = 0 then
+    begin
+      spin := now + 50000;
+      look := now + StuckFirst;
+    end;
+    { P893. Twenty microseconds after the clocks were read, help the
+      workers that have no CPU. Then read the clocks again, of other
+      workers if there are many. }
+    if now >= look then
+    begin
+      if seen <> 0 then
+        BringStuck(now - seen, 0, H0 + HStopWait, left);
+      if AtomicLoad(PInt(H0 + HStopWait)^) = 0 then
+        Break;
+      seen := Nanotime;
+      look := seen + StuckLook;
+      next := ReadClocks(allm, n, me, next, 0);
+    end;
+    if (turn = 0) and (now < spin) then
     begin
       for i := 1 to 30 do
       begin
@@ -3675,7 +3948,7 @@ begin
       end;
       Continue;
     end;
-    if turn > 0 then FutexWait(H0 + HStopWait, left, 50000);
+    if turn > 0 then CycleSleep(H0 + HStopWait, left, 50000);
     turn := turn + 1;
   end;
 end;
@@ -3742,6 +4015,61 @@ begin
        (s <> MsSyscallTaken) and (s <> MsSyscallNoPTaken) then
       Die('paslang: collector: an M runs while the world stops');
   end;
+end;
+
+{ P893. The collector can be the one without a CPU, with the program
+  stopped. In a small pool the stopped workers offer their turn for a
+  while (.gr_poll), and call this each 16 turns. One of them at a time
+  reads the collector's clock, and the second reading decides, as in
+  StopTheWorld. A collector that sleeps waits for another worker and
+  stays, unless what it waits for has come. It is brought once a stop at
+  most. 1 when it was brought: the worker then sleeps and leaves the CPU
+  to it. }
+var
+  LookBusy, LookGen, LookAt, LookClock: Integer;
+
+function PasGcLook(H: Pointer; Idx: Integer): Integer;
+var
+  h0, gen, tid, now, used, at: Integer;
+  sleeps: Boolean;
+begin
+  Result := 0;
+  h0 := Integer(H);
+  if AtomicLoad(PInt(h0 + HGcWaiting)^) = 0 then
+    Exit;
+  if not AtomicCas(@LookBusy, 0, 1) then
+    Exit;
+  gen := AtomicLoad(PInt(h0 + HGcGen)^);
+  tid := RdW(RdW(RdW(h0 + HGcG) + GM) + MTid);
+  now := Nanotime;
+  if gen <> LookGen then
+  begin
+    LookGen := gen;
+    LookAt := now;
+    LookClock := ThreadClock(tid);
+  end
+  else if (LookAt <> 0) and (now - LookAt >= StuckLook) then
+  begin
+    used := ThreadClock(tid);
+    at := AtomicLoad(CycleWaitAt);
+    sleeps := False;
+    if at <> 0 then
+      sleeps := AtomicLoad(PInt(at)^) = CycleWaitFor;
+    if (used < 0) or (LookClock < 0) then
+      LookAt := 0
+    else if ((used - LookClock) * 4 >= now - LookAt) or sleeps then
+    begin
+      LookAt := now;
+      LookClock := used;
+    end
+    else
+    begin
+      LookAt := 0;
+      if (AtomicLoad(PInt(h0 + HGcGen)^) = gen) and (AtomicLoad(PInt(h0 + HGcWaiting)^) <> 0) then
+        Result := Ord(BringHere(tid, BringCollectors));
+    end;
+  end;
+  AtomicStore(LookBusy, 0);
 end;
 
 procedure SetPrefix(Bits, Used: Integer);
@@ -5343,7 +5671,10 @@ begin
       AtomicAdd(@MMarkSleep, 1);
       if (AtomicLoad(MShCount) = 0) and (AtomicLoad(MMarkDone) = 0) and
          (AtomicLoad(MMarkWait) < AtomicLoad(MMarkActive)) then
-        FutexWait(Integer(@MMarkSeq), s, 0);
+        if W = CycleWorker then
+          CycleWait(H0, Integer(@MMarkSeq), s)
+        else
+          FutexWait(Integer(@MMarkSeq), s, 0);
       AtomicAdd(@MMarkSleep, -1);
     end;
   end;
@@ -5495,7 +5826,12 @@ begin
   if MParallel <> 0 then
   begin
     MMarkBudget := RdW(H0 + HGcWant);
-    want := MLastScan div MarkPerWorker + 1;
+    want := MLastScan;
+    { P893. The scan before says little in a heap that has just begun.
+      What the program allocated since bounds what there is to mark. }
+    if ShortCycle then
+      want := Max(want, RdW(H0 + HAllocated) - RdW(H0 + HLive));
+    want := want div MarkPerWorker + 1;
     if GenMinor and (CardWordCount >= MMarkBudget) then want := MMarkBudget;
     if want > MMarkBudget then
       want := MMarkBudget;
@@ -5512,7 +5848,8 @@ begin
       FutexWakeN(H0 + HGcGen, want - w);
   end;
   AtomicAdd(@MMarkActive, 1);
-  MarkWork(H0, MWorkers + me * WorkerSize);
+  CycleWorker := MWorkers + me * WorkerSize;
+  MarkWork(H0, CycleWorker);
   AtomicAdd(@MMarkActive, -1);
   AtomicAdd(@MMarkOpen, -1);
   spin := 0;
@@ -5527,7 +5864,7 @@ begin
       Pause;
       Continue;
     end;
-    FutexWait(Integer(@MMarkActive), a, 0);
+    CycleWait(H0, Integer(@MMarkActive), a);
   end;
   w := 0;
   MLastScan := 0;
@@ -6506,7 +6843,8 @@ begin
   SpinLock(@ShadeLock[B, 0]);
   n := ShadeBuffer[B].Count;
   for i := 0 to n - 1 do ShadeRaw(ShadeBuffer[B].Values[i]);
-  ShadeBuffer[B].Count := 0;
+  { P893. Writing an empty buffer takes a page each, in a stop. }
+  if n <> 0 then ShadeBuffer[B].Count := 0;
   w := Integer(@ShadeWorkers[B,0]);
   t := RdW(w + WTop);
   first := RdW(w + WGrey);
@@ -6516,7 +6854,7 @@ begin
     t := t - 8;
     GreyPush(ProbeWorker, RdW(t));
   end;
-  WrW(w + WTop, first);
+  if RdW(w + WTop) <> first then WrW(w + WTop, first);
   SpinUnlock(@ShadeLock[B, 0]);
 end;
 
@@ -7679,6 +8017,7 @@ begin
   while (j < MMarkWant) and WakeIdle(H0, epoch) do Inc(j);
   for j := 0 to 15 do
     DrainBuffer(j);
+  CycleWorker := W;
   MarkWork(H0, W);
   AtomicAdd(@MMarkActive, -1);
   AtomicAdd(@MMarkOpen, -1);
@@ -7694,7 +8033,7 @@ begin
       Pause;
       Continue;
     end;
-    FutexWait(Integer(@MMarkActive), a, 0);
+    CycleWait(H0, Integer(@MMarkActive), a);
   end;
   AtomicStore(HelpOpen, 0);
   MParallel := 0;
@@ -8903,14 +9242,22 @@ end;
   single thread preempted inside a cycle does not decide it, and the
   first cycles, which fault their tables in, start from below zero. At
   half the minimum heap the ordinary goal takes over for good. A stop
-  costs every processor, so Cost counts it for each. }
-procedure PaceEarly(T0, Cost: Integer);
-var interval: Integer;
+  costs every processor, so cost counts it for each. P893. Workers that
+  allocate at full speed fill 96 KiB in some ten microseconds. Two
+  cycles in a row that cost four times the run between them end this at
+  once, where fourteen were made before. }
+procedure PaceEarly(T0, Stopped, Procs: Integer);
+var interval, cost: Integer;
+    dear: Boolean;
 begin
   interval := T0 - EarlyEnd;
-  EarlyEnd := T0 + Cost;
-  if Cost * 2 > interval then EarlyScore := EarlyScore + 4
-  else if Cost * 10 > interval then EarlyScore := EarlyScore + 1
+  EarlyEnd := T0 + Stopped;
+  cost := Stopped * Procs;
+  dear := cost > 4 * interval;
+  if dear and EarlyDear then EarlyFloor := PasDefaultGcMinHeapBytes div 2;
+  EarlyDear := dear;
+  if cost * 2 > interval then EarlyScore := EarlyScore + 4
+  else if cost * 10 > interval then EarlyScore := EarlyScore + 1
   else if EarlyScore > 0 then EarlyScore := EarlyScore - 1;
   if EarlyScore < 8 then Exit;
   EarlyFloor := EarlyFloor * 2;
@@ -8924,7 +9271,7 @@ procedure PasGcCycle(H: Pointer);
 var
   h0, t0, t1, firstPause, live, dt, before, oldMark, mark, limit: Integer;
   bucket, slot: Integer;
-  deferred, more, sweepGate, steady, indexDuringMark, small: Boolean;
+  deferred, more, sweepGate, steady, indexDuringMark, small, early: Boolean;
 begin
   h0 := Integer(H);
   if CoordinatorLate(h0) then Exit;
@@ -8938,6 +9285,14 @@ begin
   begin
     GreyGrow(slot);
     WrW(RdW(slot + WGrey), 0);
+  end;
+  { P893. The first cycle writes these tables. Take their page faults
+    while the program runs. Other threads may be writing there. }
+  if RdW(h0 + HNumGC) = 0 then
+  begin
+    AtomicAdd(@Remainder[0], 0);
+    AtomicAdd(@GenSummary[0], 0);
+    AtomicAdd(@GenLeaf[0], 0);
   end;
   t0 := Nanotime;
   StopTheWorld(h0);
@@ -8956,7 +9311,9 @@ begin
     GenLeaf[0] := 0;
   end;
   small := (ConcurrentProbe = 0) and (WantDeferredSweep = 0) and
-    (AtomicLoad(GenAutoForce) <= MajorsBegun) and (EarlyTrace(h0) or SmallTrace(h0));
+    (AtomicLoad(GenAutoForce) <= MajorsBegun);
+  early := small and EarlyTrace(h0);
+  small := early or (small and SmallTrace(h0));
   ShortCycle := small;
   { Skip the extra pacing check on refills in a large service.
     Reconsider at each stop in case the stack count drops. }
@@ -9034,7 +9391,9 @@ begin
   end
   else
   begin
-    MarkAll(h0, small);
+    { P893. In a small pool the stopped workers still offer their turn
+      (.gr_poll) and join the marking at once. }
+    MarkAll(h0, small and not (early and (RdW(h0 + HNProc) <= 4)));
     MMarkNs := Nanotime - t1;
   end;
   if AuditMinors and GenMinor then ProbeVerifyYoung(h0);
@@ -9108,7 +9467,7 @@ begin
     cycle. Keep the lifetime maximum even as the ring wraps. }
   PauseHistory[(RdW(h0 + HNumGC) - 1) and 255] := dt;
   if small and (EarlyFloor < PasDefaultGcMinHeapBytes div 2) then
-    PaceEarly(t0, dt * RdW(h0 + HNProc));
+    PaceEarly(t0, dt, RdW(h0 + HNProc));
   WrW(h0 + HPauseLast, dt);
   WrW(h0 + HPauseTotal, RdW(h0 + HPauseTotal) + dt);
   if dt > MPauseMaxNs then
@@ -9721,6 +10080,8 @@ begin
   else if K = 76 then Result := PauseQuantile(h0, 95)
   else if K = 77 then Result := PauseQuantile(h0, 99)
   else if K = 78 then Result := EarlyFloor
+  else if K = 79 then Result := BringWorkers
+  else if K = 80 then Result := BringCollectors
   else if (K = 19) or (K = 72) or (K = 73) then
   begin
     SpinLock(PInt(h0 + HLock));

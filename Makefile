@@ -1843,8 +1843,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P914 takes 96 bytes out, since only a debug build writes the ring of the global lock, from 248818 to 248722. Keep the 27-byte margin and check every linked unit; \
 	: P910 adds 4826 bytes for the monitor that separates busy workers on one CPU, from 248722 to 253548. Keep the 27-byte margin and check every linked unit; \
 	: P912 adds 112 bytes for the second routine of a wait, which keeps the stack of an idle reader 80 bytes shorter, from 253564 to 253676. Keep the 27-byte margin and check every linked unit; \
+	: P893 adds 5850 bytes for a stop that looks for a worker or a collector without a CPU and brings it, from 253676 to 259526. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 253703 ] || { echo "hello's text is $$sz bytes, expected less than 253703"; exit 1; }; \
+	[ "$$sz" -lt 259553 ] || { echo "hello's text is $$sz bytes, expected less than 259553"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -5128,7 +5129,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	diff -u testdata/elemop.out $(BUILDDIR)/elemop0.got; \
 	python3 -I scripts/check_elemop.py $(BUILDDIR)/elemop0.s --pairs=21 --direct=13; \
 	echo ok elemop-asm; \
-	: the exec lock around a new thread and an execve, clone again on EAGAIN, P333: the runtime in execrace; \
+	: the exec lock around a new thread and an execve, clone again on EAGAIN, P333, and around a fork, P893: the runtime in execrace; \
 	python3 -I scripts/check_execlock.py $(BUILDDIR)/execrace.s; \
 	echo ok execlock-asm; \
 	: the same answers at every -inline, operands left to right, P326: inlineorder with -inline 0 and 200; \
@@ -5639,6 +5640,8 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	python3 -I scripts/check_runnext.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: two busy workers do not stay on one CPU while another allowed one is free, P910; \
 	python3 -IB scripts/check_workerspread.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
+	: a stop brings the thread it waits for, and a stopped thread the collector, off a CPU that others use, and four busy workers end the early cycles soon, P893; \
+	python3 -IB scripts/check_stuckstop.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: a program that holds little does not grow to the minimum heap, P911; \
 	python3 -IB scripts/check_smallheap.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: the standard streams keep the flags the program found, P217; \
@@ -7833,7 +7836,7 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	grep -Fxq '20000 slept' $(BUILDDIR)/sleepers-arm.got; \
 	PASLANG_MAXPROCS=12 python3 -IB scripts/check_routinemem.py $(BUILDDIR)/sleepers-arm --limit=2560 --qemu=$(QEMU_A64); \
 	echo ok routinemem-arm; \
-	: P333 on arm64: the runtime of execrace, the exec lock around a new thread and an execve; \
+	: P333 and P893 on arm64: the runtime of execrace, the exec lock around a new thread, an execve and a fork; \
 	$(OUTDIR)/paslangc -target arm64 -cpu max -Fu $(A64DIR) -o $(BUILDDIR)/execrace-arm testdata/execrace.paslang; \
 	python3 -I scripts/check_execlock.py $(BUILDDIR)/execrace-arm.s --arm; \
 	echo ok execlock-arm-asm; \

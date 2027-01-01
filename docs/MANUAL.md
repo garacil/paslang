@@ -17029,6 +17029,13 @@ Linux can otherwise leave both there for a whole run if the mask takes
 a few CPUs of each cache, as a container's can. A look that changes
 nothing doubles the wait for the next, up to 0.64 s (P910).
 
+A stop of the collector moves threads in the same way when the one it
+needs is waiting for a CPU, and gives the mask back (P893,
+[GC.md](GC.md#pause-accounting-and-bounded-work-at-a-stop)). The change
+lasts some microseconds. The program's own `sched_setaffinity` and
+`sched_getaffinity` wait for it. Another process that sets the mask at that moment, as
+`taskset -p` does, can see it put back and has to set it again.
+
 This model applies to every unit, including user-written units. A
 pollable wait parks its G. An unavoidable blocking system call keeps
 its P on the short-call path; sysmon retakes that P if the call is still
@@ -17107,7 +17114,9 @@ syscall Ms whose P was retaken, and Ps. Figure 23 counts the stops
 routines have served at their own stack checks since the program
 started, when the scheduler or the collector asked them to leave their
 thread (1.3.249). Figure 78 is the number of bytes a small heap hands
-out before an early cycle (1.3.255). They work with GC off and are
+out before an early cycle (1.3.255). Figures 79 and 80 count the workers
+a stop waited for and the collectors that were taken off a CPU busy
+with something else (1.3.257). They work with GC off and are
 live observations, not one atomic snapshot. The marking is shared: the threads
 the cycle stopped and the idle ones take the roots in turn and give
 each other what they still have to scan. A cycle wakes one of them for

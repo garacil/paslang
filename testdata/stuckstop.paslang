@@ -1,0 +1,85 @@
+{ This file is part of paslang.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  paslang is free software under the GNU General Public License,
+  version 3 or (at your option) any later version; see the file COPYING. }
+program stuckstop;
+{ P893. One routine makes full collections and another never stops by
+  itself, until a line arrives. Each line asked for gives the collections
+  so far, the workers and the collectors that a stop brought to another CPU.
+  scripts/check_stuckstop.py crowds the CPU of one of the threads. }
+uses pasroutines, pasheap;
+
+const
+  MaskWords = 1024;
+
+var
+  mask, seen: array[0..MaskWords - 1] of Integer;
+  nr, bytes, k: Integer;
+  ready, stop: Integer;
+  turns: Integer;
+  group: WaitGroup;
+  line: string;
+
+{ Its stack check is where the worker stops. Without one it would run on
+  until the signal, which a collector without a CPU has not sent yet. }
+procedure Turn(k: Integer);
+var
+  work: array[0..31] of Integer;
+  i: Integer;
+begin
+  for i := 0 to 31 do
+    work[i] := i + 1;
+  turns := turns + work[k and 31];
+end;
+
+procedure Spin;
+begin
+  AtomicAdd(@ready, 1);
+  while AtomicLoad(stop) = 0 do
+    Turn(turns);
+  group.Done;
+end;
+
+procedure Collect;
+begin
+  AtomicAdd(@ready, 1);
+  while AtomicLoad(stop) = 0 do
+    GcProbeFullCollect;
+  group.Done;
+end;
+
+begin
+  group.Add(2);
+  pas Spin;
+  pas Collect;
+  while AtomicLoad(ready) < 2 do
+    Yield;
+  WriteLn('ready');
+  { 'own' sets and reads the mask of this thread many times. A move
+    beside it must neither show its narrowed mask nor undo the change. }
+  asm amd64 (nr: out rax)
+    movl $203, %eax
+  end;
+  asm arm64 (nr: out x0)
+    mov x0, #122
+  end;
+  repeat
+    ReadLn(line);
+    if line = 'own' then
+    begin
+      bytes := Syscall(nr + 1, 0, SizeOf(mask), Integer(@mask[0]));
+      if bytes <= 0 then Halt(2);
+      for k := 1 to 20000 do
+      begin
+        if Syscall(nr, 0, bytes, Integer(@mask[0])) <> 0 then Halt(3);
+        if Syscall(nr + 1, 0, SizeOf(seen), Integer(@seen[0])) <> bytes then Halt(4);
+        if seen[0] <> mask[0] then Halt(5);
+      end;
+    end;
+    WriteLn(HeapStat(0), ' ', HeapStat(79), ' ', HeapStat(80));
+  until line = 'stop';
+  AtomicStore(stop, 1);
+  group.Wait;
+  if turns = 0 then Halt(1);
+  WriteLn('ok');
+end.
