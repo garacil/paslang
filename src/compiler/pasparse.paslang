@@ -604,7 +604,7 @@ type
     procedure CheckNarrowE(E: PExpr; Line: LongInt);
     procedure CheckNarrowS(S: PStmt);
     procedure CheckNarrowProg;
-    procedure CheckAtomicTarget(E: PExpr; const What: string);
+    procedure CheckAtomicTarget(E: PExpr; const What: string; Narrow: Boolean = False);
     function HoistLimit(F: PStmt; T: LongInt): PStmt;
     function TypeBound(Id: LongInt; Hi: Boolean): PExpr;
     function InternPtr(Elem: LongInt): LongInt;
@@ -2255,8 +2255,9 @@ begin
 end;
 
 { The atomics work on a whole word (lock xadd, cmpxchg, ldaxr): through a
-  pointer to a narrower integer they wrote its neighbours too (P99). }
-procedure TParser.CheckAtomicTarget(E: PExpr; const What: string);
+  pointer to a narrower integer they wrote its neighbours too (P99).
+  Narrow lets 4 bytes through as well, for AtomicCas (P821). }
+procedure TParser.CheckAtomicTarget(E: PExpr; const What: string; Narrow: Boolean = False);
 var
   t: LongInt;
 begin
@@ -2268,8 +2269,12 @@ begin
     Refuse(ToolFormat('%1 takes the address of an Integer, as %2(@v, ...), not the %3 itself',
       [What, What, TypName(E^.Typ)]), PosOf(E));
   t := TypeOf(E^.Typ).Elem;
-  if (TypeOf(t).Kind = tykInteger) and (ValSize(t) <> 8) then
+  if (TypeOf(t).Kind = tykInteger) and (ValSize(t) <> 8) and not (Narrow and (ValSize(t) = 4)) then
+  begin
+    if Narrow then
+      Refuse(ToolFormat('%1 needs an integer of 4 or 8 bytes, not a %2', [What, TypeOf(t).Name]), PosOf(E));
     Refuse(ToolFormat('%1 needs an 8-byte integer, not a %2', [What, TypeOf(t).Name]), PosOf(E));
+  end;
 end;
 
 procedure TParser.CheckNarrowProg;
@@ -12767,7 +12772,7 @@ var
   etyp: LongInt;
   have, ctorHere, lst, noeq: Boolean;
   k: TTypeKind;
-  t2: LongInt;
+  t2, casType: LongInt;
   mfa: TExprArray;
 begin
   Result := nil;
@@ -14942,8 +14947,16 @@ begin
           args := ParseArgList;
           if Length(args) <> 3 then
             Refuse(ToolText('AtomicCas takes 3 arguments'), MethAt(nline, ncol));
-          CheckAtomicTarget(args[0], 'AtomicCas');
-          if FProbeStores and (TypeOf(TypeOf(args[0]^.Typ).Elem).Kind in
+          CheckAtomicTarget(args[0], 'AtomicCas', True);
+          casType := TypeOf(args[0]^.Typ).Elem;
+          if (TypeOf(casType).Kind = tykInteger) and (ValSize(casType) = 4) then
+          begin
+            { Go's atomic.Cas beside Cas64 (P821) }
+            args[1] := ValArg(casType, args[1]);
+            args[2] := ValArg(casType, args[2]);
+            Result := NewCall('rt_cas32', args, TyBoolean);
+          end
+          else if FProbeStores and (TypeOf(TypeOf(args[0]^.Typ).Elem).Kind in
             [tykPointer, tykClass, tykFuture, tykChan, tykMap, tykTree, tykHeap, tykStore, tykJson]) then
             Result := NewCall('p_f.7_pasheap8_pasgccas', args, TyBoolean)
           else

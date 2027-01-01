@@ -38,6 +38,16 @@ function TrySharedMap(Fd, Bytes: Integer; out P: Pointer; Populate: Boolean = Fa
 function SharedMap(Fd, Bytes: Integer; Populate: Boolean = False): Pointer;
 function SharedUnmap(P: Pointer; Bytes: Integer): Integer;
 
+{ One eventfd and one zeroed, aligned UInt32 per direction and slot.
+  Publish consecutive tickets from 1 through $7fffffff. One consumer
+  waits for the exact ticket. Deadline is absolute Nanotime, zero polls.
+  Cancel is terminal. Join all local users before close or unmap. }
+function ShmEvent: Integer;
+function ShmPublish(Fd: Integer; P: Pointer; Ticket: UInt32): Integer;
+function ShmWait(Fd: Integer; P: Pointer; Ticket: UInt32; Deadline: Integer;
+                 Spins: Integer = 0): Integer;
+function ShmCancel(Fd: Integer; P: Pointer): Integer;
+
 { A name is a single component, optionally preceded by one slash.
   Exclusive creation never resizes another process's mapped file. }
 function ShmCreate(const Name: string; Size, Mode: Integer; out Mapping: TShmView): Integer;
@@ -301,30 +311,407 @@ begin
 end;
 
 function ShmCas32(P: Pointer; Expected, Desired: UInt32): Boolean;
+begin
+  CheckWord(P, 3);
+  Result := AtomicCas(PUInt32(P), Expected, Desired);
+end;
+
+{ Like Go runtime/netpoll_epoll.go, use the normal counter mode.
+  The word carries the publication. The counter only breaks a wait. }
+function ShmEvent: Integer;
+begin
+  if Amd64 = 1 then Result := Syscall(290, 0, OCloexec or ONonblock)
+  else Result := Syscall(19, 0, OCloexec or ONonblock);
+end;
+
+const
+  Parked = $80000000;
+  Cancelled = $FFFFFFFF;
+
+function Ring(Fd: Integer): Integer;
+var one: Integer;
+begin
+  one := 1;
+  repeat
+    Result := OsWrite(Fd, Integer(@one), 8);
+  until Result <> -4;
+  { A full eventfd is already readable. }
+  if (Result = 8) or (Result = -11) then Result := 0
+  else if Result >= 0 then Result := -5;
+end;
+
+{ As in Rust std/sys/sync/thread_parking/futex.rs, only notify
+  the kernel on a transition out of the parked state. Combine the
+  ticket and wait bit so publication and arming cannot pass unseen. }
+function PublishSlow(Fd: Integer; P: Pointer; Ticket: UInt32): Integer;
+var prev, seen: UInt32;
+begin
+  CheckWord(P, 3);
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  if (Ticket = 0) or (Ticket >= Parked) then Exit(-22);
+  prev := Ticket - 1;
+  repeat
+    if ShmCas32(P, prev, Ticket) then Exit(0);
+    seen := AtomicLoad(PUInt32(P)^);
+    if seen = Cancelled then Exit(-125);
+    if seen = (prev or Parked) then
+    begin
+      if ShmCas32(P, seen, Ticket) then Exit(Ring(Fd));
+    end
+    else if seen <> prev then Exit(-116);
+  until False;
+end;
+
+{ The line of the word is ours since the caller stored its data there,
+  and a peer that spins takes it back at its next look. So the swap
+  comes first, and what is left to do after it has its own routine. }
+function ShmPublish(Fd: Integer; P: Pointer; Ticket: UInt32): Integer;
+begin
+  if (P <> nil) and ((Integer(P) and 3) = 0) and (Fd >= 0) and (Fd <= 2147483647) and
+     (Ticket <> 0) and (Ticket < $80000000) and
+     AtomicCas(PUInt32(P), Ticket - 1, Ticket) then Exit(0);
+  Exit(PublishSlow(Fd, P, Ticket));
+end;
+
+function ShmCancel(Fd: Integer; P: Pointer): Integer;
 var seen: UInt32;
 begin
   CheckWord(P, 3);
-{$ifdef CPU_ATOMICS}
-  {$noescape}  asm arm64 (P: in x0; Expected: in x1; Desired: in x2; seen: out x1)
-    casal w1, w2, [x0]
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  repeat
+    seen := AtomicLoad(PUInt32(P)^);
+    if seen = Cancelled then Exit(0);
+  until ShmCas32(P, seen, Cancelled);
+  if (seen and Parked) <> 0 then Exit(Ring(Fd));
+  Result := 0;
+end;
+
+function ParkTicket(Fd: Integer; P: Pointer; Ticket: UInt32; Deadline: Integer): Integer;
+var prev, armed, seen: UInt32; count, n: Integer;
+begin
+  prev := Ticket - 1;
+  armed := prev or Parked;
+  repeat
+    seen := AtomicLoad(PUInt32(P)^);
+    if seen = Ticket then Exit(0);
+    if seen = Cancelled then Exit(-125);
+    if seen = armed then Exit(-16);
+    if seen <> prev then Exit(-116);
+    if Deadline = 0 then Exit(-110);
+    if Nanotime >= Deadline then Exit(-110);
+    if ShmCas32(P, prev, armed) then
+    begin
+      { Go internal/poll/fd_unix.go Read. Park the G on EAGAIN.
+        Drain stale signals without ever extending the deadline. }
+      repeat
+        n := PasIoRead(Fd, @count, 8, Deadline);
+        if n <> 8 then
+        begin
+          if n >= 0 then n := -5;
+          Break;
+        end;
+        if AtomicLoad(PUInt32(P)^) <> armed then Break;
+        n := -110;
+      until Nanotime >= Deadline;
+      { A successful disarm wins the timeout race. Otherwise the
+        publisher or canceller won. Acquire its result above. }
+      if (n < 0) and ShmCas32(P, armed, prev) then Exit(n);
+    end;
+  until False;
+end;
+
+{ A look at a word that the peer is about to write costs both sides: it
+  takes the line away between the peer's data and its swap. When a word
+  was answered after the same number of looks Steady times in a row, the
+  spin learns to wait Skip before its first look.
+  Two sides that answer each other run as two loops of a fixed time, and
+  the one that waits longer sets the pace. Skip follows the answers in
+  one of three ways.
+  For Rough waits, at first, it shrinks faster the longer the answer is
+  there and grows by 8 when it is not. That stays near it whatever it
+  does but looks early once in ten times.
+  A long wait then gets a margin. It shrinks by one each Every answers in
+  time and grows when two looks close together come early. An early look
+  costs most here, for the peer is in the middle of its turn. When it
+  grows more than Limit, the answers are irregular: Skip goes back, for
+  twice as many Rough waits each time.
+  A short wait, for a peer that answers at once, goes where half of the
+  first looks are early. They are free, since the line is still here,
+  and it does not run after the margin of the other side.
+  This is a hint of this process. A mixed or lost update does no harm,
+  for every value stored is within bounds. The adaptive mutex of glibc
+  (nptl/pthread_mutex_lock.c) learns its count of spins too. }
+type
+  TLook = record
+    Skip, Last, Run, Rough, Back, Base, Every, Late: Integer;
   end;
-{$else}
-  {$noescape} asm amd64 (P: in rdi; Expected: in rax; Desired: in rcx; seen: out rax)
-    lock cmpxchgl %ecx, (%rdi)
+  PLook = ^TLook;
+const
+  Steady = 16;
+  { A wait below it is short. Half of its looks are early when it grows
+    after two early ones and shrinks after two in time. }
+  Short = 96;
+  ShortEvery = 2;
+  { A long wait: what it starts over the answer, its steps, and the
+    answers in time between two steps down }
+  Margin = 8;
+  StepUp = 3;
+  FirstEvery = 8;
+  MostEvery = 64;
+  Limit = 48;
+  { An early look after Noise answers in time is no news, nor are the
+    Cool ones after an odd answer. Forget late answers start again. }
+  Noise = 16;
+  Cool = 3;
+  Forget = 64;
+  FirstRough = 64;
+  LeastRough = 256;
+  MostRough = 8192;
+  { The turns from an early look to the next, less than a pause }
+  AfterMiss = 40;
+  { An answer after more looks is not worth learning. It bounds Skip to
+    half a microsecond at 4 GHz. }
+  MostLooks = 15;
+  SkipMost = 1000;
+var
+  Looks: array[0..63] of TLook;
+
+{ The answers are regular enough for a margin }
+procedure Settle(q: PLook);
+begin
+  q^.Base := q^.Skip;
+  Inc(q^.Skip, Margin);
+  q^.Every := FirstEvery;
+  q^.Run := 0;
+end;
+
+{ Every more answers in time, or ShortEvery }
+procedure Lower(q: PLook);
+var skip, k: Integer;
+begin
+  if q^.Every = ShortEvery then
+  begin
+    q^.Run := 0;
+    if q^.Skip > 1 then Dec(q^.Skip);
+    Exit;
   end;
-  asm arm64 (P: in x0; Expected: in x1; Desired: in x2; seen: out x3)
-  .p2align 5
-  1:
-    ldaxr w3, [x0]
-    cmp w3, w1
-    b.ne 2f
-    stlxr w4, w2, [x0]
-    cbnz w4, 1b
-  2:
-    clrex
+  { Twice as much each time that no early look came between }
+  k := q^.Run div q^.Every - 1;
+  if k > 8 then k := 8;
+  if k < 0 then k := 0;
+  skip := q^.Skip - (1 shl k);
+  if skip < 0 then skip := 0;
+  q^.Skip := skip;
+  if skip < q^.Base then q^.Base := skip;
+  if q^.Run >= 256 then q^.Back := LeastRough;
+end;
+
+{ Turns turns of a loop without memory, one or two cycles each }
+procedure Hold(Turns: Integer);
+begin
+  repeat
+    Dec(Turns);
+  until Turns <= 0;
+end;
+
+{ Look for Ticket up to Spins times while the word holds Ticket - 1. }
+function SpinTicket(P: Pointer; Ticket: UInt32; Deadline, Spins: Integer; q: PLook): Integer;
+var prev: UInt32; skip, n, run: Integer;
+begin
+  prev := Ticket - 1;
+  n := 0;
+  if q^.Skip > 0 then
+  begin
+    { The answer is about to come: less than one pause }
+    Hold(AfterMiss);
+    if AtomicLoad(PUInt32(P)^) <> prev then n := 1;
   end;
-{$endif}
-  Result := seen = Expected;
+  if n = 0 then
+  repeat
+    if ((Spins and 63) = 0) and (n > 0) and (Nanotime >= Deadline) then Exit(-110);
+    { A yield takes no time. Go's procyield gives 30 of them on arm64. }
+    asm amd64
+      pause
+    end;
+    asm arm64
+      yield
+      mov x1, #32
+      .p2align 5
+    1:
+      subs x1, x1, #1
+      b.ne 1b
+    end;
+    Inc(n);
+    Dec(Spins);
+  until (AtomicLoad(PUInt32(P)^) <> prev) or (Spins = 0);
+  Result := 0;
+  skip := q^.Skip;
+  if skip = 0 then
+  begin
+    if (Abs(n - q^.Last) <= 1) and (n <= MostLooks) then
+    begin
+      Inc(q^.Run);
+      if q^.Run >= Steady then
+      begin
+        q^.Run := 0;
+        q^.Skip := n * 16;
+        q^.Rough := FirstRough;
+        q^.Back := LeastRough;
+      end;
+    end
+    else q^.Run := 0;
+    q^.Last := n;
+    Exit;
+  end;
+  run := q^.Run;
+  q^.Run := 0;
+  if (skip < Short) and (n <= 4) and (q^.Rough = 0) then
+  begin
+    { The line is still here for most of a short wait, and a look in vain
+      then is free. Skip goes where half of the first looks are. }
+    q^.Every := ShortEvery;
+    if run = 0 then q^.Skip := skip + n;
+    Exit;
+  end;
+  if q^.Every < FirstEvery then q^.Every := FirstEvery;
+  if n <= 4 then
+  begin
+    q^.Last := 5;
+    if q^.Rough > 0 then
+    begin
+      skip := skip + 8;
+      if skip > SkipMost then skip := 0;
+      q^.Skip := skip;
+      Dec(q^.Rough);
+      if q^.Rough = 0 then Settle(q);
+      Exit;
+    end;
+    { One wait out of step puts the next ones out too. Those, and the
+      ones after late answers or after a step up, say nothing. }
+    if run >= Steady then q^.Late := 0;
+    if q^.Late > 0 then
+    begin
+      Dec(q^.Late);
+      Exit;
+    end;
+    { An answer that did not come right after was late for a reason of
+      its own. One alone after many in time is noise. }
+    if (n > 1) and (run > 0) then q^.Late := Cool;
+    if (run >= Noise) or (q^.Late > 0) then Exit;
+    q^.Late := Cool;
+    if q^.Every < MostEvery then q^.Every := q^.Every * 2;
+    Inc(skip, StepUp);
+    if skip > q^.Base + Limit then
+    begin
+      skip := q^.Base;
+      q^.Rough := q^.Back;
+      if q^.Back < MostRough then q^.Back := q^.Back * 2;
+    end;
+  end
+  else if n < q^.Last then
+  begin
+    { Still on the way up while each answer takes fewer looks }
+    Inc(skip, n * 16);
+    q^.Last := n;
+  end
+  { One late answer after several in time, an interrupt or a longer
+    request, changes nothing. }
+  else if run >= Steady then q^.Late := 0
+  else
+  begin
+    Inc(q^.Late);
+    if q^.Late >= Forget then
+    begin
+      skip := 0;
+      q^.Last := n;
+      q^.Late := 0;
+    end;
+  end;
+  if skip > SkipMost then skip := 0;
+  q^.Skip := skip;
+end;
+
+{ The entry of the table for the word at P }
+function LookOf(P: Pointer): PLook; inline;
+begin
+  Result := @Looks[((Integer(P) shr 2) * 7046029254386353131) shr 58];
+end;
+
+{ What ShmWait leaves to do, with its arguments checked. Turn is Fd and,
+  over its 32 bits, Spins. }
+function WaitMissed(Turn: Integer; P: Pointer; Ticket: UInt32; Deadline: Integer): Integer;
+begin
+  Result := SpinTicket(P, Ticket, Deadline, Turn shr 32, LookOf(P));
+  if Result <> 0 then Exit;
+  Turn := Turn and $FFFFFFFF;
+  Exit(ParkTicket(Turn, P, Ticket, Deadline));
+end;
+
+{ An answer in time that the spin learns from }
+function WaitLearns(q: PLook): Integer;
+var skip: Integer;
+begin
+  if q^.Rough > 0 then
+  begin
+    skip := q^.Skip - (q^.Run shr 2);
+    if skip < 0 then skip := 0;
+    q^.Skip := skip;
+    Dec(q^.Rough);
+    if q^.Rough = 0 then Settle(q);
+  end
+  else Lower(q);
+  Result := 0;
+end;
+
+{ The word holds Ticket - 1: wait as learned and look once. }
+function WaitLearned(Turn: Integer; P: Pointer; Ticket: UInt32; Deadline: Integer): Integer;
+var q: PLook; n: Integer;
+begin
+  q := LookOf(P);
+  n := q^.Skip * 2;
+  if n > 0 then
+  begin
+    repeat
+      Dec(n);
+    until n <= 0;
+    if AtomicLoad(PUInt32(P)^) = Ticket then
+    begin
+      n := q^.Run + 1;
+      q^.Run := n;
+      if (q^.Rough = 0) and ((n and (q^.Every - 1)) <> 0) then Exit(0);
+      Exit(WaitLearns(q));
+    end;
+  end;
+  Exit(WaitMissed(Turn, P, Ticket, Deadline));
+end;
+
+{ With wrong arguments or nothing to spin for }
+function WaitPlain(Fd: Integer; P: Pointer; Ticket: UInt32; Deadline: Integer; Spins: Integer): Integer;
+begin
+  CheckWord(P, 3);
+  if (Fd < 0) or (Fd > 2147483647) then Exit(-9);
+  if (Ticket = 0) or (Ticket >= Parked) or (Deadline < 0) or
+     (Spins < 0) or (Spins > 4096) then Exit(-22);
+  Exit(ParkTicket(Fd, P, Ticket, Deadline));
+end;
+
+function ShmWait(Fd: Integer; P: Pointer; Ticket: UInt32; Deadline: Integer;
+                 Spins: Integer = 0): Integer;
+var seen: UInt32;
+begin
+  if (P <> nil) and ((Integer(P) and 3) = 0) and (Fd >= 0) and (Fd <= 2147483647) and
+     (Ticket <> 0) and (Ticket < $80000000) and (Deadline > 0) and
+     (Spins > 0) and (Spins <= 4096) then
+  begin
+    seen := AtomicLoad(PUInt32(P)^);
+    if seen = Ticket then Exit(0);
+    if seen = Ticket - 1 then
+    begin
+      Fd := Fd or (Spins shl 32);
+      Exit(WaitLearned(Fd, P, Ticket, Deadline));
+    end;
+  end;
+  Exit(WaitPlain(Fd, P, Ticket, Deadline, Spins));
 end;
 
 function ShmLoad64(P: Pointer): Integer;

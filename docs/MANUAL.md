@@ -2216,7 +2216,9 @@ prints
 `AtomicAdd(@v, d)` and `AtomicCas(@v, old, new)` are the runtime's
 words (§19): unlike the words above they take the address of an
 `Integer`, and a narrower one is refused (`AtomicAdd needs an 8-byte
-integer, not a Byte`), as is the variable itself where its address
+integer, not a Byte`). `AtomicCas` also takes the address of a `UInt32`
+or an `Int32`, as two processes share them, and compares and writes its
+4 bytes alone. The variable itself is refused where its address
 goes (`AtomicAdd takes the address of an Integer, as AtomicAdd(@v,
 ...)`, 1.0.147).
 `AtomicSetBit(flag, 0)` is the test-and-set: sixteen routines call it
@@ -3648,6 +3650,15 @@ value is worked out in registers and returned. `Twice`, `Result := K *
 leaf's parameters in those registers; a nil object read in a leaf stops
 the program with the leaf's line, as anywhere; under `-debug` every
 routine keeps its frame and its check.
+
+A routine whose variables all fit in registers has no frame when its only
+calls are the last thing it does, `Exit(Other(a, b))`: it jumps there.
+`Other` is a function of the program or a unit, not a method, a nested
+or a C one. It gives the same type of result, and each of its arguments
+is a variable of the parameter's type or a constant, in registers. It
+checks the stack at the depth of its caller, and a trace shows it in the
+caller's place. So the common path of a routine costs no frame when only
+its rare one calls. `ShmPublish` is such a routine.
 
 A default value is a constant expression of the parameter's type (an
 integer one converts for a real parameter), `nil` for a pointer, an
@@ -10039,6 +10050,87 @@ and loads the counter again. Accept the copy only if both readings
 match and the counter cannot have wrapped during the copy. A reader
 in another process has no access to this private counter and may see
 an update in progress. See `testdata/shmviews.paslang`.
+
+### Waiting for another process
+
+A routine can wait for a word that another process writes, and parks
+without keeping a thread. Each direction of each slot has one aligned
+`UInt32` in the shared mapping, zero at first, and one eventfd that both
+processes hold.
+
+```pascal
+{ the one who asks }
+Request^ := value;
+if ShmPublish(ToServer, @Asked^, k) <> 0 then Halt(1);
+if ShmWait(FromServer, @Answered^, k, Nanotime + 1000000000, 2000) <> 0 then Halt(2);
+WriteLn(Reply^);
+```
+
+| Call | Effect |
+|---|---|
+| `ShmEvent` | a new eventfd, nonblocking and close-on-exec, or a negative errno. Arrange its transfer to the other process explicitly |
+| `ShmPublish(fd, p, ticket)` | put `ticket` in the word and wake the one who waits for it. 0 on success |
+| `ShmWait(fd, p, ticket, deadline, spins)` | wait until the word holds `ticket`. 0 on success |
+| `ShmCancel(fd, p)` | end the word for good and wake its waiter. 0 on success |
+
+**Order.** Tickets go from 1 to 2147483647, one after another. Write the
+data first and publish its ticket then. Publication is a release and a
+successful wait an acquire, so the waiter sees all that was written
+before. One routine publishes a word and one waits for it. Wait for each
+ticket before the next one is published. For several requests at once use
+a slot for each, with its own words and eventfds. After the last ticket,
+start again with new zeroed words once both sides have finished.
+
+**Time.** `deadline` is a value of `Nanotime`, in nanoseconds, not a
+length. Zero only looks at the word. A wait that fails with a timeout
+leaves the word as it was, and the same ticket can be waited for again. A
+publication that comes at the same time wins over the timeout.
+
+**Results.** Every call gives 0 or a negative errno:
+
+| Result | Meaning |
+|---|---|
+| -9 | the descriptor is not between 0 and 2147483647, or it is closed |
+| -16 | a routine is already parked on this word |
+| -22 | a ticket, a deadline or a number of spins out of range |
+| -110 | the deadline passed |
+| -116 | the word holds another ticket, so this one is old or out of order |
+| -125 | the word was cancelled |
+
+A nil or misaligned address raises `EArgumentException`.
+
+**What happens below.** A publication that finds nobody waiting is one
+compare-and-swap with no system call. A waiter marks the word and then
+parks on the eventfd through the poller, as a socket read does, so its
+thread runs other routines even with one processor. The word carries the
+publication and the eventfd only ends the wait. Signals, old or repeated
+events and a full counter change nothing: the waiter reads the word again
+with the deadline it had. The eventfd counts in the usual mode, and a read
+takes all the events together. Its registration with the poller lasts
+until it is closed with `OsClose`.
+
+**Spinning.** `spins`, zero by default and at most 4096, is how many times
+a waiter looks at the word, with a pause between looks, before it parks.
+It keeps its processor meanwhile, and the other routines of that processor
+wait. Use it when the answer takes less than a few microseconds and each
+side has a processor of its own. When the answers are regular the waiter
+learns how long they take and waits half a microsecond at most without
+looking, since each early look slows the writer down. Parked routines use
+no processor time. `ShmWait` and `parallel for` do not share their
+budgets: `spin U` counts microseconds of a team's workers between two
+loops, and `spins` counts looks of one routine. Both compete for the same
+processors. In a process that runs both, leave one processor free for
+each routine that spins, or use zero.
+
+**Ending.** The death of the other process does not wake anybody, so give
+each wait a deadline and watch the process apart, for example with
+`WaitFd` on its pidfd. A process that dies while parked leaves its word
+marked, so a new one starts with new zeroed words. To end a wait from the same process or the other,
+call `ShmCancel`. All later calls on that word give -125. Then join every
+local routine that uses the words before closing the eventfds and
+unmapping the memory. Closing or unmapping under a waiter is an error of
+the program. See `testdata/shmnotify.paslang` and the
+[comparison with C, Rust and Go](../scripts/bench/notify/README.md).
 
 ### Service notifications
 
@@ -17511,7 +17603,7 @@ of those words; a routine is an `Integer`, 0 for none.
 | Word | What it does |
 |---|---|
 | `AtomicAdd(@v, d)` | adds `d` to the `Integer` `v` at once for every routine (`lock xadd`; `ldaxr`/`stlxr`) and gives the new value |
-| `AtomicCas(@v, old, new)` | puts `new` in `v` when it holds `old`, at once for every routine, and says whether it did: a `Boolean` |
+| `AtomicCas(@v, old, new)` | puts `new` in `v` when it holds `old`, at once for every routine, and says whether it did: a `Boolean`. `v` is an `Integer` or an integer of 4 bytes |
 | `Pause` | the spin hint, `pause` (`yield` on arm64) |
 | `SpinLock(@w)`, `SpinUnlock(@w)` | the runtime's lock on the word `w` (0 free, 1 held, 2 held with sleepers), Go's: a waiter spins a little, yields the thread, then sleeps on a futex. A routine that holds one is not preempted |
 | `QWait(@q)` | puts the current routine in the one-word queue `q`, first; it does not park |

@@ -1,0 +1,299 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program shmnotify;
+uses passhm, paslinux, passignal, sysutils;
+
+const
+  Slots = 64;
+  Size = 4096;
+  Budget = 20000000000;
+var
+  BasePtr: PByte;
+  Events: array[0..Slots-1] of Integer;
+  Workers: WaitGroup;
+  Count, Progress: Integer;
+
+procedure Gate;
+var line: string;
+begin
+  ReadLn(line);
+  if line <> 'go' then Halt(2);
+end;
+
+function Arg(I: Integer): Integer;
+begin
+  Result := StrToInt(ParamStr(I));
+end;
+
+procedure WaitArmed(P: Pointer);
+begin
+  while (ShmLoad32(P) and $80000000) = 0 do Yield;
+end;
+
+procedure Edges;
+var p: Pointer; fd, nr, value, t: Integer;
+begin
+  p := BasePtr;
+  fd := ShmEvent;
+  if fd < 0 then Halt(3);
+  if Amd64 = 1 then nr := 72 else nr := 25;
+  if (Syscall(nr, fd, 1, 0) <> 1) or
+     ((Syscall(nr, fd, 3, 0) and ONonblock) = 0) then Halt(4);
+  if (ShmWait(-1, p, 1, 0) <> -9) or (ShmCancel(fd+$100000000, p) <> -9) or
+     (ShmPublish(fd, p, 0) <> -22) or (ShmPublish(fd, p, $80000000) <> -22) or
+     (ShmWait(fd, p, 0, 0) <> -22) or (ShmWait(fd, p, 1, -1) <> -22) or
+     (ShmWait(fd, p, 1, 0, -1) <> -22) or (ShmWait(fd, p, 1, 0, 4097) <> -22)
+     then Halt(5);
+  try
+    ShmWait(fd, BasePtr + 1, 1, 0);
+    Halt(6);
+  except
+    on E: EArgumentException do ;
+  end;
+  if (ShmWait(fd, p, 1, 0) <> -110) or (ShmWait(fd, p, 2, 0) <> -116) or
+     (ShmPublish(fd, p, 2) <> -116) or (ShmPublish(fd, p, 1) <> 0) or
+     (ShmWait(fd, p, 1, 0, 4096) <> 0) or (ShmPublish(fd, p, 1) <> -116)
+     then Halt(7);
+  { A coalesced wake is no reply. A timeout disarms the word. }
+  value := 7;
+  if OsWrite(fd, Integer(@value), 8) <> 8 then Halt(8);
+  t := Nanotime + 3000000;
+  if (ShmWait(fd, p, 2, t, 3) <> -110) or (Nanotime < t) or (ShmLoad32(p) <> 1) then Halt(9);
+  if (ShmPublish(fd, p, 2) <> 0) or (ShmWait(fd, p, 1, 0) <> -116) or
+     (ShmWait(fd, p, 2, 0) <> 0) then Halt(10);
+  ShmStore32(p, $7ffffffe);
+  if (ShmPublish(fd, p, $7fffffff) <> 0) or (ShmWait(fd, p, $7fffffff, 0) <> 0) then Halt(11);
+  if (ShmCancel(fd, p) <> 0) or (ShmCancel(fd, p) <> 0) or
+     (ShmWait(fd, p, 1, 0) <> -125) or (ShmPublish(fd, p, 1) <> -125) then Halt(12);
+  ShmStore32(p, 0);
+  if OsClose(fd) <> 0 then Halt(13);
+  if (ShmWait(fd, p, 1, Nanotime + Budget) <> -9) or (ShmLoad32(p) <> 0) then Halt(14);
+end;
+
+procedure Park(I: Integer);
+var r: Integer;
+begin
+  r := ShmWait(Events[I], BasePtr + I * 64, 1, Nanotime + Budget, I);
+  if ((I mod 2 = 0) and (r <> -125)) or ((I mod 2 = 1) and (r <> 0)) then Halt(15);
+  AtomicAdd(@Count, 1);
+  Workers.Done;
+end;
+
+procedure Grow(Depth: Integer; P: Pointer);
+var b: array[0..1023] of Byte;
+begin
+  b[Depth] := Byte(Depth);
+  if Depth = 0 then GcCollect else Grow(Depth - 1, P);
+  if (b[Depth] <> Depth) or (P <> BasePtr) then Halt(16);
+end;
+
+procedure Unrelated;
+var here, before: Integer;
+begin
+  here := 7;
+  before := Integer(@here);
+  Grow(80, BasePtr);
+  if (before = Integer(@here)) or (here <> 7) then Halt(17);
+  AtomicAdd(@Progress, 1);
+end;
+
+procedure Many;
+var i, j: Integer; p: Pointer; signals: chan of Integer;
+begin
+  signals := MakeChan(1);
+  if not SignalNotify(signals, [SIGUSR1]) then Halt(18);
+  for j := 1 to 3 do
+  begin
+    Workers.Add(Slots);
+    for i := 0 to Slots-1 do
+    begin
+      Events[i] := ShmEvent;
+      if Events[i] < 0 then Halt(19);
+      ShmStore32(BasePtr + i * 64, 0);
+      pas Park(i);
+    end;
+    for i := 0 to Slots-1 do WaitArmed(BasePtr + i * 64);
+    if ShmWait(Events[0], BasePtr, 1, 0) <> -16 then Halt(20);
+    pas Unrelated;
+    while AtomicLoad(Progress) <> j do Yield;
+    if j = 1 then
+    begin
+      WriteLn('parked');
+      if Recv(signals) <> SIGUSR1 then Halt(21);
+      Gate;
+    end;
+    for i := Slots-1 downto 0 do
+    begin
+      p := BasePtr + i * 64;
+      if i mod 2 = 0 then
+      begin
+        if ShmCancel(Events[i], p) <> 0 then Halt(22);
+      end
+      else if ShmPublish(Events[i], p, 1) <> 0 then Halt(23);
+    end;
+    Workers.Wait;
+    if Count <> Slots * j then Halt(24);
+    for i := 0 to Slots-1 do
+      if OsClose(Events[i]) <> 0 then Halt(25);
+  end;
+  SignalStop(signals);
+end;
+
+procedure Transfer(I, Side: Integer);
+var p: PByte; req, reply, k, spin, x: Integer;
+begin
+  p := BasePtr + I * 64;
+  req := Events[I * 2];
+  reply := Events[I * 2 + 1];
+  spin := (I and 1) * 2000;
+  for k := 1 to 188 do
+  begin
+    x := I * 1000 + k;
+    if Side = 0 then
+    begin
+      PInteger(p + 8)^ := x;
+      if ShmPublish(req, p, UInt32(k)) <> 0 then Halt(26);
+      if ShmWait(reply, p + 4, UInt32(k), Nanotime + Budget, spin) <> 0 then Halt(27);
+      if PInteger(p + 16)^ <> x * 7 then Halt(28);
+    end
+    else
+    begin
+      if ShmWait(req, p, UInt32(k), Nanotime + Budget, spin) <> 0 then Halt(29);
+      if PInteger(p + 8)^ <> x then Halt(30);
+      PInteger(p + 16)^ := PInteger(p + 8)^ * 7;
+      if ShmPublish(reply, p + 4, UInt32(k)) <> 0 then Halt(31);
+    end;
+  end;
+  Workers.Done;
+end;
+
+procedure Pair(Side: Integer);
+var i, n: Integer;
+begin
+  n := Arg(5);
+  for i := 0 to n * 2 - 1 do Events[i] := Arg(i + 6);
+  Workers.Add(n);
+  for i := 0 to n-1 do pas Transfer(i, Side);
+  GcCollect;
+  Workers.Wait;
+  for i := 0 to n * 2 - 1 do
+    if OsClose(Events[i]) <> 0 then Halt(32);
+end;
+
+{ The spin learns when to look. Take it through answers that are
+  regular, irregular, early and late, then a deadline and a cancel. }
+procedure Spin(Side: Integer);
+const
+  Trips = 4000;
+var
+  req, reply, k, i, t: Integer;
+  x: UInt32;
+begin
+  req := Arg(5);
+  reply := Arg(6);
+  x := 12345;
+  for k := 1 to Trips do
+    if Side = 0 then
+    begin
+      PInteger(BasePtr + 8)^ := k;
+      if ShmPublish(req, BasePtr, UInt32(k)) <> 0 then Halt(44);
+      if ShmWait(reply, BasePtr + 4, UInt32(k), Nanotime + Budget, 4096) <> 0 then Halt(45);
+      if PInteger(BasePtr + 16)^ <> k * 7 then Halt(46);
+    end
+    else
+    begin
+      if ShmWait(req, BasePtr, UInt32(k), Nanotime + Budget, 1 + k mod 4096) <> 0 then Halt(47);
+      if PInteger(BasePtr + 8)^ <> k then Halt(48);
+      PInteger(BasePtr + 16)^ := k * 7;
+      if (k > 1500) and (k <= 2500) then
+      begin
+        x := x * 1664525 + 1013904223;
+        for i := 1 to Integer(x shr 20) do Pause;
+      end;
+      if (k > 2500) and (k mod 100 = 0) then Sleep(1);
+      if ShmPublish(reply, BasePtr + 4, UInt32(k)) <> 0 then Halt(49);
+    end;
+  k := Trips + 1;
+  if Side = 1 then
+  begin
+    if ShmWait(req, BasePtr, UInt32(k), Nanotime + Budget, 4096) <> 0 then Halt(50);
+    if ShmCancel(reply, BasePtr + 4) <> 0 then Halt(51);
+  end
+  else
+  begin
+    t := Nanotime + 300000;
+    if (ShmWait(reply, BasePtr + 4, UInt32(k), t, 4096) <> -110) or (Nanotime < t) or
+       (ShmLoad32(BasePtr + 4) <> Trips) then Halt(52);
+    if ShmPublish(req, BasePtr, UInt32(k)) <> 0 then Halt(53);
+    if ShmWait(reply, BasePtr + 4, UInt32(k), Nanotime + Budget, 4096) <> -125 then Halt(54);
+  end;
+  if (OsClose(req) <> 0) or (OsClose(reply) <> 0) then Halt(55);
+end;
+
+procedure Lost;
+var fd: Integer;
+begin
+  fd := Arg(5);
+  if ShmWait(fd, BasePtr, 1, Nanotime + 500000000) <> -110 then Halt(33);
+  if (ShmLoad32(BasePtr) <> 0) or (ShmCancel(fd, BasePtr) <> 0) or
+     (OsClose(fd) <> 0) then Halt(34);
+end;
+
+procedure Race;
+var k, fd, r: Integer;
+begin
+  fd := Arg(5);
+  for k := 1 to 128 do
+  begin
+    r := ShmWait(fd, BasePtr, UInt32(k), Nanotime + 50000);
+    if (r <> 0) and (r <> -110) then Halt(35);
+    if ShmWait(fd, BasePtr, UInt32(k), Nanotime + Budget) <> 0 then Halt(36);
+    ShmStore32(BasePtr + 4, UInt32(k));
+  end;
+  if OsClose(fd) <> 0 then Halt(37);
+end;
+
+procedure Post;
+var k, fd: Integer;
+begin
+  fd := Arg(5);
+  for k := 1 to 128 do
+  begin
+    if k mod 3 = 0 then Sleep(1);
+    if ShmPublish(fd, BasePtr, UInt32(k)) <> 0 then Halt(38);
+    while ShmLoad32(BasePtr + 4) <> k do Yield;
+  end;
+  if OsClose(fd) <> 0 then Halt(39);
+end;
+
+var mem: Integer; alt: Pointer; mode: string;
+begin
+  mode := ParamStr(1);
+  if mode = 'local' then mem := SharedCreate(Size) else mem := Arg(2);
+  BasePtr := SharedMap(mem, Size);
+  if (mode <> 'local') and (Integer(BasePtr) = Arg(3)) then
+  begin
+    alt := SharedMap(mem, Size);
+    if SharedUnmap(BasePtr, Size) <> 0 then Halt(40);
+    BasePtr := alt;
+  end;
+  if (BasePtr = nil) or (OsClose(mem) <> 0) then Halt(41);
+  if mode = 'local' then
+  begin
+    Edges;
+    Many;
+  end
+  else
+  begin
+    WriteLn(Integer(BasePtr));
+    Gate;
+    if mode = 'pair' then Pair(Arg(4))
+    else if mode = 'spin' then Spin(Arg(4))
+    else if mode = 'lost' then Lost
+    else if mode = 'race' then Race
+    else if mode = 'post' then Post
+    else Halt(42);
+  end;
+  if SharedUnmap(BasePtr, Size) <> 0 then Halt(43);
+  WriteLn('ok');
+end.

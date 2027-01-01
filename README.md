@@ -91,6 +91,7 @@ and column.
   and length-prefixed strings for existing binary formats. The unit
   also provides atomic operations on aligned 32-bit and 64-bit words.
   `ShmWords64` checks a range once before repeated access.
+  A routine can wait for another process without keeping a thread.
   The [shared memory benchmark](scripts/bench/shm/README.md) checks
   snapshots, counters and round trips between independent processes.
 - **Public-key cryptography.** `pasnist` supports P-256/P-384 ECDH,

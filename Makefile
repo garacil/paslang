@@ -168,8 +168,8 @@ LVL_A64 := v8.2+crypto
 A64_OBJDUMP ?= aarch64-linux-gnu-objdump
 
 # The golden tests: testdata/<t>.paslang must print testdata/<t>.out.
-GOLDEN := hello arith ifthen loops const caseof procs recfn records ptrs arrs strs grow paswork pingpong chclose sel exc excg nest cls gen enums sets dbg opt gdbg inherit rtti args8 mevent slice chlit armmeth propacc runes variant opadd args20 iface opmore props pindex dwarfloc shift dynnil xor inhcall isas sysid forward defaults abstract overload methov strdef trig logexp arctan invpow logx trig2 hyper miscmath xxh32 xxh64 map1 map2 sync1 sync2 finexit zerolocal pchar selx selstress wrchar chstr lookpath strcmp dupparam recarg funcval constk regloop reszero divconst bareln gctypes chr charcat heapspan blobzero gcbasic mapsplit stackmap trygrow growgc xxh3 mapgetstr bounds fairq sized fwdptr constexpr int2real typedconst caserange emptystmt writefmt realparse realfmt valpar strcow chanany chanbuf memmove overnarrow slicegrow fatexit narrow narrowmem recalign narrowbounds dwarfnarrow narrowgo forlimit bce inplace narrowasm slicereg forrun addrform bcerun inspine framearr realstep f32conv single dwarfreal ptrtyped ptrarith ptrsafe memview checkptr ptrreach cpwalk realint quadcore quadfmt quad quadconst dwarfquad bitops declorder convchain bitwords bitmem bitany views blocks wide ifdef quadfast memwords cpuwords vectors vecmore inlineasm vecpool addrlocal rotwords rotmem ctxwords append funcval2 closures pasargs ifaceargs vshrs64 auditfix closurebox audit2 visibility freedestroy reservedall nodeadlock mapfix tree1 tree2 hash1 store1 immwide constref inline1 stackargs mainexit networds charcmp unixsock sigpipe sleepmany deadlines strfill narrowpop tobject1 excobj1 excobj2 excobj3 classref1 ctorargs aconst1 aconst2 methdef1 set256 subrange1 subrange2 helper1 helper2 strwords strkern slicedit strcmpk scope1 classfwd ifacebind overconv overrank valunsigned sysutils1 sysutils2 initvar extended1 valround valround2 cmpwords fmtfloat1 fmtfloat2 format1 realtext quadtext valrange hidesys arrindex constround dates1 dates2 nestscope recmeth
-GOLDEN_A64 := map1 map2 sync1 sync2 finexit zerolocal pchar pingpong sel chclose paswork selx selstress wrchar args8 arith arrs caseof chlit cls const enums exc excg gen grow hyper ifthen inherit loops mevent miscmath nest procs ptrs recfn records sets strs trig2 xxh32 xxh64 rtti gdbg chstr strcmp recarg funcval constk regloop reszero divconst bareln gctypes chr charcat heapspan blobzero gcbasic mapsplit stackmap trygrow growgc xxh3 mapgetstr bounds fairq sized fwdptr constexpr int2real typedconst caserange emptystmt writefmt realparse realfmt valpar strcow chanany chanbuf memmove overnarrow slicegrow fatexit narrow narrowmem recalign narrowbounds dwarfnarrow narrowgo forlimit bce inplace narrowasm slicereg forrun addrform bcerun inspine framearr realstep f32conv single dwarfreal ptrtyped ptrarith ptrsafe memview checkptr ptrreach cpwalk realint quadcore quadfmt quad quadconst dwarfquad bitops declorder convchain bitwords bitmem bitany views blocks wide ifdef quadfast memwords cpuwords vectors vecmore inlineasm vecpool addrlocal rotwords rotmem ctxwords append funcval2 closures pasargs ifaceargs vshrs64 auditfix closurebox audit2 visibility freedestroy reservedall nodeadlock mapfix tree1 tree2 hash1 store1 immwide constref inline1 stackargs mainexit networds charcmp unixsock sigpipe sleepmany deadlines strfill narrowpop tobject1 excobj1 excobj2 excobj3 classref1 ctorargs aconst1 aconst2 methdef1 set256 subrange1 subrange2 helper1 helper2 strwords strkern slicedit strcmpk scope1 classfwd ifacebind overconv overrank valunsigned sysutils1 sysutils2 initvar extended1 valround valround2 cmpwords fmtfloat1 fmtfloat2 format1 realtext quadtext valrange hidesys arrindex constround dates1 dates2 nestscope recmeth
+GOLDEN := hello arith ifthen loops const caseof procs recfn records ptrs arrs strs grow paswork pingpong chclose sel exc excg nest cls gen enums sets dbg opt gdbg inherit rtti args8 mevent slice chlit armmeth propacc runes variant opadd args20 iface opmore props pindex dwarfloc shift dynnil xor inhcall isas sysid forward defaults abstract overload methov strdef trig logexp arctan invpow logx trig2 hyper miscmath xxh32 xxh64 map1 map2 sync1 sync2 finexit zerolocal pchar selx selstress wrchar chstr lookpath strcmp dupparam recarg funcval constk regloop reszero divconst bareln gctypes chr charcat heapspan blobzero gcbasic mapsplit stackmap trygrow growgc xxh3 mapgetstr bounds fairq sized fwdptr constexpr int2real typedconst caserange emptystmt writefmt realparse realfmt valpar strcow chanany chanbuf memmove overnarrow slicegrow fatexit narrow narrowmem recalign narrowbounds dwarfnarrow narrowgo forlimit bce inplace narrowasm slicereg forrun addrform bcerun inspine framearr realstep f32conv single dwarfreal ptrtyped ptrarith ptrsafe memview checkptr ptrreach cpwalk realint quadcore quadfmt quad quadconst dwarfquad bitops declorder convchain bitwords bitmem bitany views blocks wide ifdef quadfast memwords cas32 cpuwords vectors vecmore inlineasm vecpool addrlocal rotwords rotmem ctxwords append funcval2 closures pasargs ifaceargs vshrs64 auditfix closurebox audit2 visibility freedestroy reservedall nodeadlock mapfix tree1 tree2 hash1 store1 immwide constref inline1 stackargs mainexit networds charcmp unixsock sigpipe sleepmany deadlines strfill narrowpop tobject1 excobj1 excobj2 excobj3 classref1 ctorargs aconst1 aconst2 methdef1 set256 subrange1 subrange2 helper1 helper2 strwords strkern slicedit strcmpk scope1 classfwd ifacebind overconv overrank valunsigned sysutils1 sysutils2 initvar extended1 valround valround2 cmpwords fmtfloat1 fmtfloat2 format1 realtext quadtext valrange hidesys arrindex constround dates1 dates2 nestscope recmeth
+GOLDEN_A64 := map1 map2 sync1 sync2 finexit zerolocal pchar pingpong sel chclose paswork selx selstress wrchar args8 arith arrs caseof chlit cls const enums exc excg gen grow hyper ifthen inherit loops mevent miscmath nest procs ptrs recfn records sets strs trig2 xxh32 xxh64 rtti gdbg chstr strcmp recarg funcval constk regloop reszero divconst bareln gctypes chr charcat heapspan blobzero gcbasic mapsplit stackmap trygrow growgc xxh3 mapgetstr bounds fairq sized fwdptr constexpr int2real typedconst caserange emptystmt writefmt realparse realfmt valpar strcow chanany chanbuf memmove overnarrow slicegrow fatexit narrow narrowmem recalign narrowbounds dwarfnarrow narrowgo forlimit bce inplace narrowasm slicereg forrun addrform bcerun inspine framearr realstep f32conv single dwarfreal ptrtyped ptrarith ptrsafe memview checkptr ptrreach cpwalk realint quadcore quadfmt quad quadconst dwarfquad bitops declorder convchain bitwords bitmem bitany views blocks wide ifdef quadfast memwords cas32 cpuwords vectors vecmore inlineasm vecpool addrlocal rotwords rotmem ctxwords append funcval2 closures pasargs ifaceargs vshrs64 auditfix closurebox audit2 visibility freedestroy reservedall nodeadlock mapfix tree1 tree2 hash1 store1 immwide constref inline1 stackargs mainexit networds charcmp unixsock sigpipe sleepmany deadlines strfill narrowpop tobject1 excobj1 excobj2 excobj3 classref1 ctorargs aconst1 aconst2 methdef1 set256 subrange1 subrange2 helper1 helper2 strwords strkern slicedit strcmpk scope1 classfwd ifacebind overconv overrank valunsigned sysutils1 sysutils2 initvar extended1 valround valround2 cmpwords fmtfloat1 fmtfloat2 format1 realtext quadtext valrange hidesys arrindex constround dates1 dates2 nestscope recmeth
 
 # P523: typed allocation stays usable in safe code, including across a park.
 GOLDEN += safenew
@@ -631,6 +631,8 @@ GOLDEN_A64 += andtest
 # P296: a routine that calls nothing keeps its variables in registers, no frame.
 GOLDEN += flatproc
 GOLDEN_A64 += flatproc
+GOLDEN += flattail
+GOLDEN_A64 += flattail
 # P323: a product by a constant with no recipe is one imulq from its variable.
 GOLDEN += imulconst
 GOLDEN_A64 += imulconst
@@ -2967,7 +2969,8 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	  'argument:constant 300 does not fit Byte at 9:5' 'default:default value 300 does not fit Byte at 3:23' \
 	  'typedconst:constant 300 does not fit Byte at 3:13' 'nocontext:constant 300 does not fit Byte at 6:15' \
 	  'signtoword:Int8 needs a conversion to Word at 7:8' 'vararg:var parameter of type Integer given a Byte at 11:5' \
-	  'atomic:AtomicAdd needs an 8-byte integer, not a Byte at 7:21'; do \
+	  'atomic:AtomicAdd needs an 8-byte integer, not a Byte at 7:21' \
+	  'atomiccas:AtomicCas needs an integer of 4 or 8 bytes, not a Byte at 7:21'; do \
 	  n=$${f%%:*}; w=$${f#*:}; \
 	  if $(OUTDIR)/paslangc -o $(BUILDDIR)/nb_$$n testdata/narrowbad/$$n.paslang >$(BUILDDIR)/nb_$$n.err 2>&1; then \
 	    echo "$$n should fail"; exit 1; \
@@ -5086,6 +5089,14 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	$(BUILDDIR)/flatproc0 > $(BUILDDIR)/flatproc0.got; \
 	diff -u testdata/flatproc.out $(BUILDDIR)/flatproc0.got; \
 	python3 -I scripts/check_flatproc.py $(BUILDDIR)/flatproc0.s --clamp=7; \
+	: and one whose last act is a call jumps to it, P821; \
+	$(OUTDIR)/paslangc -inline 0 -o $(BUILDDIR)/flattail0 testdata/flattail.paslang; \
+	$(BUILDDIR)/flattail0 > $(BUILDDIR)/flattail0.got; \
+	diff -u testdata/flattail.out $(BUILDDIR)/flattail0.got; \
+	python3 -I scripts/check_flatproc.py $(BUILDDIR)/flattail0.s --tails=14; \
+	$(OUTDIR)/paslangc -inline 0 -o $(BUILDDIR)/tailstop testdata/tailstop.paslang; \
+	python3 -I scripts/check_flatproc.py $(BUILDDIR)/tailstop.s --tails=2; \
+	test "$$(PASLANG_MAXPROCS=1 timeout 60 $(BUILDDIR)/tailstop)" = stopped; \
 	echo ok flatproc-asm; \
 	: a product by a constant no recipe takes as one imulq from the register or the home of its variable, P323: imulconst with and without inlining; \
 	python3 -I scripts/check_imulconst.py $(BUILDDIR)/imulconst.s --three=30; \
@@ -7770,6 +7781,13 @@ check-arm64: check-po check-pasbind-arm64 check-external-arm64 check-futures-arm
 	timeout 300 $(QEMU_A64) $(BUILDDIR)/flatproc0-arm > $(BUILDDIR)/flatproc0-arm.got; \
 	diff -u testdata/flatproc.out $(BUILDDIR)/flatproc0-arm.got; \
 	python3 -I scripts/check_flatproc.py $(BUILDDIR)/flatproc0-arm.s --arm --clamp=8; \
+	$(OUTDIR)/paslangc -target arm64 -cpu max -inline 0 -Fu $(A64DIR) -o $(BUILDDIR)/flattail0-arm testdata/flattail.paslang; \
+	timeout 300 $(QEMU_A64) $(BUILDDIR)/flattail0-arm > $(BUILDDIR)/flattail0-arm.got; \
+	diff -u testdata/flattail.out $(BUILDDIR)/flattail0-arm.got; \
+	python3 -I scripts/check_flatproc.py $(BUILDDIR)/flattail0-arm.s --arm --tails=14; \
+	$(OUTDIR)/paslangc -target arm64 -cpu max -inline 0 -Fu $(A64DIR) -o $(BUILDDIR)/tailstop-arm testdata/tailstop.paslang; \
+	python3 -I scripts/check_flatproc.py $(BUILDDIR)/tailstop-arm.s --arm --tails=2; \
+	test "$$(PASLANG_MAXPROCS=1 timeout 300 $(QEMU_A64) $(BUILDDIR)/tailstop-arm)" = stopped; \
 	echo ok flatproc-arm-asm; \
 	: P324 on arm64: memlen with and without inlining, the length loaded only where a compare reads it; \
 	python3 -I scripts/check_chkcse.py $(BUILDDIR)/memlen-arm.s rotate:6,pair:2; \

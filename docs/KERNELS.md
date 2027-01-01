@@ -273,6 +273,8 @@ checks the observed word against the expected value. amd64 uses
 uses an `ldaxr` and `stlxr` retry loop. The comparison path clears
 the reservation with `clrex`. With CPU_ATOMICS (for example
 `-cpu v8.2`), arm64 selects `ldaddal` and `casal` at compile time.
+`ShmCas32` is `AtomicCas` on 4 bytes, which `TEmitter.HalfCas` writes
+in place. [Its test](../testdata/cas32.paslang) checks the neighbours.
 The 64-bit wrappers reuse the runtime atomic primitives.
 `ShmWords64` validates a borrowed range for direct typed access.
 In optimized routines that allow asynchronous preemption,

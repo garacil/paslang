@@ -3075,7 +3075,9 @@ prints
 
 @code{AtomicAdd(@@v, d)} and @code{AtomicCas(@@v, old, new)} are the runtime's
 words (@ref{Runtime}): unlike the words above they take the address of an
-@code{Integer}, and a narrower one is refused (@code{AtomicAdd needs an 8-byte integer, not a Byte}), as is the variable itself where its address
+@code{Integer}, and a narrower one is refused (@code{AtomicAdd needs an 8-byte integer, not a Byte}). @code{AtomicCas} also takes the address of a @code{UInt32}
+or an @code{Int32}, as two processes share them, and compares and writes its
+4 bytes alone. The variable itself is refused where its address
 goes (@code{AtomicAdd takes the address of an Integer, as AtomicAdd(@@v, ...)}, 1.0.147).
 @code{AtomicSetBit(flag, 0)} is the test-and-set: sixteen routines call it
 and exactly one gets the 0 back. The @code{AtomicCas} loop is a maximum
@@ -4918,6 +4920,15 @@ value is worked out in registers and returned. @code{Twice}, @code{Result := K *
 leaf's parameters in those registers; a nil object read in a leaf stops
 the program with the leaf's line, as anywhere; under @code{-debug} every
 routine keeps its frame and its check.
+
+A routine whose variables all fit in registers has no frame when its only
+calls are the last thing it does, @code{Exit(Other(a, b))}: it jumps there.
+@code{Other} is a function of the program or a unit, not a method, a nested
+or a C one. It gives the same type of result, and each of its arguments
+is a variable of the parameter's type or a constant, in registers. It
+checks the stack at the depth of its caller, and a trace shows it in the
+caller's place. So the common path of a routine costs no frame when only
+its rare one calls. @code{ShmPublish} is such a routine.
 
 A default value is a constant expression of the parameter's type (an
 integer one converts for a real parameter), @code{nil} for a pointer, an
@@ -12584,6 +12595,7 @@ prints
 @menu
 * Sockets with pasnet::
 * Shared memory with passhm::
+* Waiting for another process::
 * Service notifications::
 * Testing network servers::
 * HTTP server example::
@@ -13369,6 +13381,115 @@ and loads the counter again. Accept the copy only if both readings
 match and the counter cannot have wrapped during the copy. A reader
 in another process has no access to this private counter and may see
 an update in progress. See @code{testdata/shmviews.paslang}.
+
+@node Waiting for another process
+@section Waiting for another process
+@cindex Waiting for another process
+
+A routine can wait for a word that another process writes, and parks
+without keeping a thread. Each direction of each slot has one aligned
+@code{UInt32} in the shared mapping, zero at first, and one eventfd that both
+processes hold.
+
+@smallexample
+@{ the one who asks @}
+Request^ := value;
+if ShmPublish(ToServer, @@Asked^, k) <> 0 then Halt(1);
+@iftex
+if ShmWait(FromServer, @@Answered^, k, Nanotime + 1000000000, 2000) <> 0 then
+  Halt(2);
+@end iftex
+@ifnottex
+if ShmWait(FromServer, @@Answered^, k, Nanotime + 1000000000, 2000) <> 0 then Halt(2);
+@end ifnottex
+WriteLn(Reply^);
+@end smallexample
+
+@table @asis
+@item Call -- @code{ShmEvent}
+@emph{Effect} -- a new eventfd, nonblocking and close-on-exec, or a negative errno. Arrange its transfer to the other process explicitly
+
+@item Call -- @code{ShmPublish(fd, p, ticket)}
+@emph{Effect} -- put @code{ticket} in the word and wake the one who waits for it. 0 on success
+
+@item Call -- @code{ShmWait(fd, p, ticket, deadline, spins)}
+@emph{Effect} -- wait until the word holds @code{ticket}. 0 on success
+
+@item Call -- @code{ShmCancel(fd, p)}
+@emph{Effect} -- end the word for good and wake its waiter. 0 on success
+
+@end table
+
+@strong{Order.} Tickets go from 1 to 2147483647, one after another. Write the
+data first and publish its ticket then. Publication is a release and a
+successful wait an acquire, so the waiter sees all that was written
+before. One routine publishes a word and one waits for it. Wait for each
+ticket before the next one is published. For several requests at once use
+a slot for each, with its own words and eventfds. After the last ticket,
+start again with new zeroed words once both sides have finished.
+
+@strong{Time.} @code{deadline} is a value of @code{Nanotime}, in nanoseconds, not a
+length. Zero only looks at the word. A wait that fails with a timeout
+leaves the word as it was, and the same ticket can be waited for again. A
+publication that comes at the same time wins over the timeout.
+
+@strong{Results.} Every call gives 0 or a negative errno:
+
+@table @asis
+@item Result -- -9
+@emph{Meaning} -- the descriptor is not between 0 and 2147483647, or it is closed
+
+@item Result -- -16
+@emph{Meaning} -- a routine is already parked on this word
+
+@item Result -- -22
+@emph{Meaning} -- a ticket, a deadline or a number of spins out of range
+
+@item Result -- -110
+@emph{Meaning} -- the deadline passed
+
+@item Result -- -116
+@emph{Meaning} -- the word holds another ticket, so this one is old or out of order
+
+@item Result -- -125
+@emph{Meaning} -- the word was cancelled
+
+@end table
+
+A nil or misaligned address raises @code{EArgumentException}.
+
+@strong{What happens below.} A publication that finds nobody waiting is one
+compare-and-swap with no system call. A waiter marks the word and then
+parks on the eventfd through the poller, as a socket read does, so its
+thread runs other routines even with one processor. The word carries the
+publication and the eventfd only ends the wait. Signals, old or repeated
+events and a full counter change nothing: the waiter reads the word again
+with the deadline it had. The eventfd counts in the usual mode, and a read
+takes all the events together. Its registration with the poller lasts
+until it is closed with @code{OsClose}.
+
+@strong{Spinning.} @code{spins}, zero by default and at most 4096, is how many times
+a waiter looks at the word, with a pause between looks, before it parks.
+It keeps its processor meanwhile, and the other routines of that processor
+wait. Use it when the answer takes less than a few microseconds and each
+side has a processor of its own. When the answers are regular the waiter
+learns how long they take and waits half a microsecond at most without
+looking, since each early look slows the writer down. Parked routines use
+no processor time. @code{ShmWait} and @code{parallel for} do not share their
+budgets: @code{spin U} counts microseconds of a team's workers between two
+loops, and @code{spins} counts looks of one routine. Both compete for the same
+processors. In a process that runs both, leave one processor free for
+each routine that spins, or use zero.
+
+@strong{Ending.} The death of the other process does not wake anybody, so give
+each wait a deadline and watch the process apart, for example with
+@code{WaitFd} on its pidfd. A process that dies while parked leaves its word
+marked, so a new one starts with new zeroed words. To end a wait from the same process or the other,
+call @code{ShmCancel}. All later calls on that word give -125. Then join every
+local routine that uses the words before closing the eventfds and
+unmapping the memory. Closing or unmapping under a waiter is an error of
+the program. See @code{testdata/shmnotify.paslang} and the
+comparison with C, Rust and Go (@file{../scripts/bench/notify/README.md}).
 
 @node Service notifications
 @section Service notifications
@@ -22107,7 +22228,7 @@ of those words; a routine is an @code{Integer}, 0 for none.
 
 @findex AtomicCas
 @item Word -- @code{AtomicCas(@@v, old, new)}
-@emph{What it does} -- puts @code{new} in @code{v} when it holds @code{old}, at once for every routine, and says whether it did: a @code{Boolean}
+@emph{What it does} -- puts @code{new} in @code{v} when it holds @code{old}, at once for every routine, and says whether it did: a @code{Boolean}. @code{v} is an @code{Integer} or an integer of 4 bytes
 
 @findex Pause
 @item Word -- @code{Pause}

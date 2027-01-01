@@ -570,6 +570,8 @@ type
     FFlatForce: TStrArray;  { a second emission's register for each own variable, '' as the first chose }
     FFlatTry: LongInt;      { 0 the first emission, 1 the second, 2 the first again }
     FFlatCheck: Boolean;    { PromoStmtOK takes Exit: FlatProc asks (P296) }
+    FFlatPush: TStrArray;   { the kept registers it pushed, in order }
+    FFlatPops, FFlatBack: string;  { the lines before and after a jump to another routine that give them back }
     FFlatParts: TStrArray;  { the parts' registers the first emission chose, for the second }
     FFlatBody: string;      { the last emission's body and failures, and its registers }
     FFlatRegs: TStrArray;
@@ -1560,6 +1562,10 @@ type
     function TailToRet(B0: SizeInt; const Res, Tgt: string; out Cut: string): Boolean;
     function LabelRef(const T, L: string): Boolean;
     function FlatProc(const Pr: TProc): Boolean;
+    function FlatTailOK(E: PExpr): Boolean;
+    procedure EmitFlatTail(E: PExpr);
+    function FlatCondOK(E: PExpr): Boolean;
+    function FlatLoadOK(E: PExpr): Boolean;
     function NamesReg(const T, R: string): Boolean;
     function RegNamed(const T, R: string): Boolean;
     function RegTaken(const L: TStrArray; const R: string): Boolean;
@@ -1585,6 +1591,8 @@ type
     procedure ExternalSlotArm(const Sym, Op, Reg: string);
     procedure ExternalImports(const Prog: TProgram);
     procedure WordAtomic(Compare: Boolean);
+    function HalfCasArgs(const Name: string; const Args: TExprArray; Put: Boolean): Boolean;
+    procedure HalfCas;
     procedure CallEntry(const Name: string);
     procedure ExternalCheck(const Pr: TProc);
     procedure ExternalEnter(const Entry: string; Count: LongInt);
@@ -23737,6 +23745,11 @@ begin
   ce := FCallE;
   FCallE := nil;
   rt := BlobRet(Name);
+  if HalfCasArgs(Name, Args, True) then
+  begin
+    HalfCas;
+    Exit;
+  end;
   te := NewCall(Name, Args, TyNone);
   if EmitTreeCall(te) then
     Exit;
@@ -33982,6 +33995,16 @@ var
   b: string;
 begin
   Result := False;
+  if (E <> nil) and (E^.Kind = ekCall) and not FArm and
+    HalfCasArgs(E^.Name, E^.Args, Target <> '') then
+  begin
+    Result := True;
+    if Target = '' then Exit;
+    Line('  movl %esi, %eax');
+    Line('  lock cmpxchgl %edx, (%rdi)');
+    if WhenTrue then Line('  je ' + Target) else Line('  jne ' + Target);
+    Exit;
+  end;
   if (E = nil) or (E^.Kind <> ekCall) or (E^.Name <> 'rt_cas') or
     FArm or not FAsyncOK or FCheckPtr or FDebug or (Length(E^.Args) <> 3) then Exit;
   next := E^.Args[2];
@@ -39051,6 +39074,11 @@ begin
         end;
       skExit:
         begin
+          if FFlat and FlatTailOK(S^.E) then
+          begin
+            EmitFlatTail(S^.E);
+            Exit;
+          end;
           if S^.E <> nil then
           begin
             EmitExpr(S^.E);
@@ -39819,6 +39847,11 @@ begin
       end;
     skExit:
       begin
+        if FFlat and FlatTailOK(S^.E) then
+        begin
+          EmitFlatTail(S^.E);
+          Exit;
+        end;
         if S^.E <> nil then
         begin
           EmitExpr(S^.E);
@@ -40369,7 +40402,7 @@ begin
       end;
     ekCall:
       if E^.Name = 'rt_aload' then
-        Result := AtomicSlotX(E^.Args[0], nil, False, 'movq', 'rax')
+        Result := AtomicSlotX(E^.Args[0], nil, False, 'movq', 'rax') or FlatLoadOK(E)
       else if E^.Name = 'rt_mulwide' then
         Result := PlainOrd(E^.Args[2]^.L, dest) and
           PromoExprOK(E^.Args[0]) and PromoExprOK(E^.Args[1])
@@ -40497,7 +40530,7 @@ begin
           Result := PromoScalar(sy.Typ) or ((TKind(sy.Typ) = tykReal) and (TSize(sy.Typ) <= 8));
       end;
     skIf:
-      Result := (PromoExprOK(S^.E) or AtomicBranchX(S^.E, '', False)) and
+      Result := (PromoExprOK(S^.E) or AtomicBranchX(S^.E, '', False) or FlatCondOK(S^.E)) and
         PromoStmtOK(S^.ThenSt, InLoop) and PromoStmtOK(S^.ElseSt, InLoop);
     skWhile, skRepeat:
       Result := PromoExprOK(S^.E) and PromoStmtOK(S^.Body, True);
@@ -40505,7 +40538,7 @@ begin
       { a routine with no frame leaves by its epilogue, its variables in
         registers and nowhere else (P296): Exit and Exit(value); a region
         stores its variables home first, so it takes none }
-      Result := FFlatCheck and ((S^.E = nil) or PromoExprOK(S^.E));
+      Result := FFlatCheck and ((S^.E = nil) or PromoExprOK(S^.E) or FlatTailOK(S^.E));
     skFor:
       begin
         if (S^.Name = '') or (S^.E = nil) or (S^.E2 = nil) then
@@ -50303,6 +50336,127 @@ begin
   Result := True;
 end;
 
+{ Exit(G(a, b)) as the jump of a routine with no frame (P821). GCC and
+  LLVM keep the common path of a routine free of a frame so, when only
+  its rare one calls. G takes its arguments in registers and by value,
+  each a variable of its type or a constant, and gives the same type of
+  result. It checks the stack itself, at the depth of this routine. }
+function TEmitter.FlatTailOK(E: PExpr): Boolean;
+var
+  i: SizeInt;
+  n, target: LongInt;
+  s: TSym;
+begin
+  Result := False;
+  if not (FFlatCheck or FFlat) or (E = nil) or (E^.Kind <> ekCall) or
+    (Copy(E^.Name, 1, 4) <> 'p_f.') or not FHasRes or (Length(FSplitNow) > 0) then
+    Exit;
+  n := Length(E^.Args);
+  if (n > 8) or ((not FArm) and (n > 6)) then
+    Exit;
+  target := FProcHash[ProcSlot(E^.Name)];
+  if target < 0 then
+    Exit;
+  if (not FProgProcs[target].IsFunc) or FProgProcs[target].IsCtor or
+    HasSelf(FProgProcs[target]) or (FProgProcs[target].Nest <> 0) or
+    (FProgProcs[target].CSymbol <> '') or (FProgProcs[target].RetTyp <> FResTyp) or
+    (not PromoScalar(FResTyp)) or (Length(FProgProcs[target].Params) <> n) then
+    Exit;
+  for i := 0 to n - 1 do
+  begin
+    if FProgProcs[target].Params[i].ByRef or not PromoScalar(FProgProcs[target].Params[i].Typ) then
+      Exit;
+    if E^.Args[i]^.Kind = ekInt then
+      Continue;
+    if not WordVar(E^.Args[i], s) or s.Boxed or s.InBox or
+      (s.Typ <> FProgProcs[target].Params[i].Typ) then
+      Exit;
+  end;
+  Result := True;
+end;
+
+{ No variable of the routine lives in rdi, rsi, rdx or rcx, or in x0 to
+  x8, once its text names them, and the one that r8 or r9 may hold is
+  read before its register is written. }
+procedure TEmitter.EmitFlatTail(E: PExpr);
+var
+  i, from: SizeInt;
+begin
+  if FArm then
+  begin
+    for i := High(E^.Args) downto 0 do
+    begin
+      EmitExpr(E^.Args[i]);
+      if i > 0 then
+        Line('  mov x' + IntToStr(i) + ', x0');
+    end;
+  end
+  else
+    for i := 0 to High(E^.Args) do
+    begin
+      EmitExpr(E^.Args[i]);
+      Line('  movq %rax, %' + ArgReg(LongInt(i)));
+    end;
+  from := FLen;
+  if Length(FFlatPush) > 0 then
+    Line('  .cfi_remember_state');
+  i := High(FFlatPush);
+  while i >= 0 do
+  begin
+    if not FArm then
+    begin
+      Line('  popq %' + FFlatPush[i]);
+      Line('  .cfi_def_cfa_offset ' + IntToStr(8 + 8 * i));
+      Dec(i);
+      Continue;
+    end;
+    if FFlatPush[i] = 'xzr' then
+      Line('  ldr ' + FFlatPush[i - 1] + ', [sp], #16')
+    else
+      Line('  ldp ' + FFlatPush[i - 1] + ', ' + FFlatPush[i] + ', [sp], #16');
+    i := i - 2;
+    Line('  .cfi_def_cfa_offset ' + IntToStr(8 * (i + 1)));
+  end;
+  from := FLen - from;
+  FFlatPops := Copy(FOut, FLen - from + 1, from);
+  if FArm then
+    Line('  b ' + E^.Name)
+  else
+    Line('  jmp ' + E^.Name);
+  from := FLen;
+  if Length(FFlatPush) > 0 then
+    Line('  .cfi_restore_state');
+  FFlatBack := Copy(FOut, from + 1, FLen - from);
+end;
+
+{ AtomicLoad of the word a pointer variable names, of any size, is one
+  load through rax or x0 (EmitAtomicFn) that a routine with no frame
+  may hold (P821). }
+function TEmitter.FlatLoadOK(E: PExpr): Boolean;
+var
+  a: PExpr;
+  s: TSym;
+begin
+  a := E^.Args[0];
+  if (a <> nil) and (a^.Kind = ekAddr) and (a^.L <> nil) and (a^.L^.Kind = ekDeref) then
+    a := a^.L^.L;
+  Result := FFlatCheck and WordVar(a, s) and not s.Boxed and not s.InBox;
+end;
+
+{ A condition of a routine with no frame may also hold AtomicCas on 4
+  bytes (HalfCasArgs), always in place. As a whole term of it, nothing
+  else waits in the registers it takes. }
+function TEmitter.FlatCondOK(E: PExpr): Boolean;
+begin
+  Result := False;
+  if not FFlatCheck or (E = nil) then
+    Exit;
+  if (E^.Kind = ekBin) and (E^.Bin = boAnd) and (E^.Typ = TyBoolean) then
+    Result := (PromoExprOK(E^.L) or FlatCondOK(E^.L)) and (PromoExprOK(E^.R) or FlatCondOK(E^.R))
+  else if E^.Kind = ekCall then
+    Result := HalfCasArgs(E^.Name, E^.Args, False);
+end;
+
 { P296: Pr's body with every variable of its own in a register and no
   frame, as Go keeps a leaf's values in registers and gives a function
   with no locals left in memory no frame (cmd/compile/internal/ssa/
@@ -50627,6 +50781,8 @@ begin
     SetLength(pushed, Length(pushed) + 1);
     pushed[High(pushed)] := 'xzr';
   end;
+  FFlatPush := pushed;
+  FFlatPops := '';
   e1 := Lab;
   Line('  .cfi_startproc');
   FFlatCfa := 8;
@@ -50757,6 +50913,15 @@ begin
   b0 := FLen;
   EmitStmt(Pr.Body);
   body := Copy(FOut, b0 + 1, FLen - b0) + FCold;
+  { what the jump to another routine gives back is no part of the body:
+    the second emission may have pushed less }
+  while (FFlatPops <> '') and (Pos(FFlatPops, body) > 0) do
+  begin
+    i := Pos(FFlatPops, body);
+    Delete(body, i, Length(FFlatPops));
+    i := Pos(FFlatBack, body);
+    Delete(body, i, Length(FFlatBack));
+  end;
   DropJumpTo(FEpi);
   { the last straight steps in rax or x0 when nothing else jumps to the
     epilogue (P361) }
@@ -51741,6 +51906,82 @@ begin
   end;
 end;
 
+{ The arguments of AtomicCas on 4 bytes straight into their registers
+  (P821), when the address is a variable and each value a constant, a
+  variable or one of them plus or minus a constant: nothing is read
+  twice and nothing goes through the stack. The address goes last, its
+  register being one the sums may work in. With Put False it only says
+  whether it can. }
+function TEmitter.HalfCasArgs(const Name: string; const Args: TExprArray; Put: Boolean): Boolean;
+var
+  i: SizeInt;
+  a: PExpr;
+  s, base: TSym;
+begin
+  Result := False;
+  if (Name <> 'rt_cas32') or FDebug or FCheckPtr or (Length(Args) <> 3) or
+    not WordVar(Args[0], base) or base.Boxed or base.InBox then
+    Exit;
+  for i := 1 to 2 do
+  begin
+    a := Args[i];
+    { the conversion of a sum back to 4 bytes }
+    while (a^.Kind = ekUn) and (a^.Un = uoConv) and (TSize(a^.Typ) = 4) do
+      a := a^.L;
+    if (a^.Kind = ekBin) and ((a^.Bin = boAdd) or (a^.Bin = boSub)) and
+      (a^.R^.Kind = ekInt) then
+      a := a^.L;
+    if (a^.Kind <> ekInt) and (not WordVar(a, s) or s.Boxed or s.InBox) then
+      Exit;
+  end;
+  Result := True;
+  if not Put then
+    Exit;
+  for i := 2 downto 1 do
+  begin
+    EmitExpr(Args[i]);
+    if FArm then
+      Line('  mov ' + ArgR(LongInt(i)) + ', x0')
+    else
+      Line('  movq %rax, %' + ArgReg(LongInt(i)));
+  end;
+  LoadWordVar(base, ArgOf(0));
+end;
+
+{ AtomicCas on 4 bytes, always in place (P821): Go's Cas in
+  internal/runtime/atomic/atomic_amd64.s and atomic_arm64.s. Only the low
+  halves of the two values count. }
+procedure TEmitter.HalfCas;
+begin
+  if not FArm then
+  begin
+    Line('  movl %esi, %eax');
+    Line('  lock cmpxchgl %edx, (%rdi)');
+    Line('  sete %al');
+    Line('  movzbl %al, %eax');
+  end
+  else if HasFeat(CpuFeatBit('atomics', True)) then
+  begin
+    Line('  mov w3, w1');
+    Line('  casal w3, w2, [x0]');
+    Line('  cmp w3, w1');
+    Line('  cset x0, eq');
+  end
+  else
+  begin
+    Line('1:');
+    Line('  ldaxr w3, [x0]');
+    Line('  cmp w3, w1');
+    Line('  b.ne 2f');
+    Line('  stlxr w4, w2, [x0]');
+    Line('  cbnz w4, 1b');
+    Line('2:');
+    Line('  clrex');
+    Line('  cmp w3, w1');
+    Line('  cset x0, eq');
+  end;
+end;
+
 { Skip the wrapper frame only when rt_ccall saves every argument
   and the adapter needs no Pascal homes. On amd64 rcx is scratch
   during publication. The C adapter itself and the mapped return
@@ -51750,6 +51991,11 @@ var
   i, target: LongInt;
   ok: Boolean;
 begin
+  if Name = 'rt_cas32' then
+  begin
+    HalfCas;
+    Exit;
+  end;
   { Keep the normal argument evaluation and register clobber contract.
     Runtime units and non-preemptible loops retain the shared stubs. }
   if FAsyncOK and not FDebug and not FCheckPtr and

@@ -1,0 +1,102 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program notify;
+uses passhm, paslinux;
+
+function Arg(K: Integer): Integer;
+var err: Integer;
+begin
+  Val(ParamStr(K), Result, err);
+  if (err <> 0) or (Result < 0) then Halt(2);
+end;
+
+{ CPU-only control for the two-futex prototype. Every request wakes
+  one waiter even when the helper is spinning. Never use this blocking
+  wait in the library. The helper is control.c. }
+procedure Prototype(Data: PInteger; K: Integer);
+var nr, spins, n: Integer; ts: array[0..1] of Integer;
+begin
+  if Amd64 = 1 then nr := 202 else nr := 98;
+  AtomicAdd(@Data[0], 1);
+  n := Syscall(nr, @Data[0], 1, 1);
+  if n < 0 then Halt(3);
+  spins := 2000;
+  while AtomicLoad(Data[1]) = K - 1 do
+  begin
+    if spins > 0 then
+    begin
+      Pause;
+      Dec(spins);
+    end
+    else
+    begin
+      ts[0] := 0;
+      ts[1] := 200000000;
+      n := Syscall(nr, @Data[1], 0, K - 1, @ts);
+      if (n < 0) and (n <> -4) and (n <> -11) then Halt(4);
+    end;
+  end;
+end;
+
+procedure Exchange(Data: PInteger; Side, Rx, Tx, Tokens, Spins, Control: Integer);
+var k, i, j, deadline, start, stamp: Integer; times, trips: PInteger;
+begin
+  deadline := Nanotime + 30000000000;
+  if Side = 1 then
+  begin
+    for k := 1 to Tokens * 188 do
+    begin
+      if ShmWait(Rx, @Data[0], UInt32(k), deadline, Spins) <> 0 then Halt(5);
+      if Data[2] <> k then Halt(6);
+      Data[3] := Data[2] * 7;
+      if ShmPublish(Tx, @Data[1], UInt32(k)) <> 0 then Halt(7);
+    end;
+    Exit;
+  end;
+  times := Data + 512;
+  trips := times + Tokens;
+  k := 0;
+  for i := 0 to Tokens - 1 do
+  begin
+    start := Nanotime;
+    for j := 1 to 188 do
+    begin
+      Inc(k);
+      stamp := Nanotime;
+      Data[2] := k;
+      if Control = 1 then Prototype(Data, k)
+      else
+      begin
+        if ShmPublish(Tx, @Data[0], UInt32(k)) <> 0 then Halt(8);
+        if ShmWait(Rx, @Data[1], UInt32(k), deadline, Spins) <> 0 then Halt(9);
+      end;
+      if Data[3] <> k * 7 then Halt(10);
+      trips[k - 1] := Nanotime - stamp;
+    end;
+    times[i] := Nanotime - start;
+  end;
+end;
+
+var side, mem, rx, tx, tokens, spins, control, bytes: Integer;
+    data: PInteger; line: string;
+begin
+  side := Arg(1);
+  mem := Arg(2);
+  rx := Arg(3);
+  tx := Arg(4);
+  tokens := Arg(5);
+  spins := Arg(6);
+  control := Arg(7);
+  if (tokens < 1) or (tokens > 10000) then Halt(11);
+  bytes := 4096 + tokens * 189 * 8;
+  data := SharedMap(mem, bytes);
+  if (data = nil) or (OsClose(mem) <> 0) then Halt(12);
+  WriteLn('ready');
+  if side = 0 then
+  begin
+    ReadLn(line);
+    if line <> 'go' then Halt(13);
+  end;
+  Exchange(data, side, rx, tx, tokens, spins, control);
+  if (SharedUnmap(data, bytes) <> 0) or (OsClose(rx) <> 0) or (OsClose(tx) <> 0) then Halt(14);
+end.

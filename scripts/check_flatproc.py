@@ -9,6 +9,8 @@ every routine whose name starts with flat has no frame (amd64 no
 pushq %rbp and no word at %rbp; arm64 no stp x29, x30 and no x29) and no
 stack check, Clamp3 at most --clamp=N instructions; Many, with more
 variables than registers, keeps its frame. --arm reads arm64's.
+With --tails=N the program is flattail: its routines named flat... end
+in N jumps to other routines at least (P821).
 """
 
 import re
@@ -24,10 +26,12 @@ procedure_symbol = _symbols['procedure_symbol']
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     arm = "--arm" in sys.argv[1:]
-    clamp = 99
+    clamp, tails = 99, 0
     for a in sys.argv[1:]:
         if a.startswith("--clamp="):
             clamp = int(a[8:])
+        if a.startswith("--tails="):
+            tails = int(a[8:])
     if len(args) != 1:
         raise SystemExit("usage: check_flatproc.py file.s [--arm] [--clamp=N]")
     lines = open(args[0]).read().splitlines()
@@ -49,6 +53,15 @@ def main():
         body = [l for l in bodies[f] if not l.startswith("  .") and not re.match(r"^\.L", l)]
         if any(frame.search(l) for l in body):
             bad.append(f"{f} has a frame or a stack check")
+    if tails:
+        jump = re.compile(r"  (b|jmp) p_f\.")
+        n = [sum(bool(jump.match(l)) for l in bodies[f]) for f in flat]
+        if sum(n) < tails or not all(n):
+            bad.append(f"{sum(n)} jumps to other routines where {tails} are expected, one in each at least")
+        if bad:
+            raise SystemExit("check_flatproc: " + "; ".join(bad) + f" in {args[0]}")
+        print(f"check_flatproc: {len(flat)} routines with no frame, {sum(n)} jumps to others in {args[0]}")
+        return
     c = [l for l in bodies.get("p_f.0_10_flatclamp3", []) if l.startswith("  ") and not l.startswith("  .")]
     if len(c) > clamp:
         bad.append(f"flatclamp3 is {len(c)} instructions where {clamp} at most")

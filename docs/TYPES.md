@@ -129,7 +129,8 @@ of an element reads the size of the type it has there
   for a real; a tie is ambiguous.
 - `SizeOf` gives 1, 2 or 4; `High(T)` and `Low(T)` are constants of the
   type; RTTI reads and writes a published narrow property at its width
-  and sign; `AtomicAdd` and `AtomicCas` refuse a narrow target.
+  and sign; `AtomicAdd` refuses a narrow target, and `AtomicCas` takes
+  one of 4 or 8 bytes.
 - **Storage:** 1, 2 or 4 bytes in arrays, fields and through pointers;
   a local or a global keeps an 8-byte slot, read and written at its
   width; maps and channels hold the value in a normalized 8-byte word.

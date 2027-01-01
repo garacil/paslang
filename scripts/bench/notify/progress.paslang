@@ -1,0 +1,66 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program progress;
+uses passhm, paslinux;
+
+var
+  events: array[0..255] of Integer;
+  words: PByte;
+  waiting, other: WaitGroup;
+  steps: Integer;
+
+procedure Waiter(I: Integer);
+begin
+  if ShmWait(events[I], words + I * 4, 1, Nanotime + 30000000000) <> -125 then Halt(2);
+  waiting.Done;
+end;
+
+procedure Work;
+var k: Integer;
+begin
+  for k := 1 to 188 do
+  begin
+    AtomicAdd(@steps, 1);
+    Yield;
+  end;
+  other.Done;
+end;
+
+var i, j, n, fd, err, start: Integer; line: string;
+begin
+  Val(ParamStr(1), n, err);
+  if (err <> 0) or (n < 0) or (n > 256) then Halt(3);
+  fd := SharedCreate(4096);
+  words := SharedMap(fd, 4096);
+  if (words = nil) or (OsClose(fd) <> 0) then Halt(4);
+  for i := 0 to n - 1 do
+  begin
+    events[i] := ShmEvent;
+    if events[i] < 0 then Halt(5);
+    waiting.Add(1);
+    pas Waiter(i);
+  end;
+  for i := 0 to n - 1 do
+    while ShmLoad32(words + 4 * i) <> $80000000 do Yield;
+  other.Add(1);
+  pas Work;
+  other.Wait;
+  WriteLn('ready');
+  ReadLn(line);
+  if line <> 'go' then Halt(6);
+  for j := 1 to 100 do
+  begin
+    start := Nanotime;
+    other.Add(1);
+    pas Work;
+    other.Wait;
+    WriteLn(Nanotime - start);
+  end;
+  if steps <> 101 * 188 then Halt(7);
+  for i := 0 to n - 1 do
+    if ShmCancel(events[i], words + 4 * i) <> 0 then Halt(8);
+  waiting.Wait;
+  for i := 0 to n - 1 do
+    if OsClose(events[i]) <> 0 then Halt(9);
+  if SharedUnmap(words, 4096) <> 0 then Halt(10);
+end.
