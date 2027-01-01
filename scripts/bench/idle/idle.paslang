@@ -1,0 +1,76 @@
+{ Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later }
+program idle;
+uses pasnet;
+
+const Conns = 4800; Rounds = 2; Width = 64;
+var
+  Peer: array[0..Conns - 1] of Integer;
+  Finished: WaitGroup;
+  I, R, K, A, Total: Integer;
+  Msg, Reply, Buf: string;
+
+{ Two bytes of length and the body. }
+function ReadFrame(Fd: Integer; var Buf: string; out Data: string): Boolean;
+var head: string; n: Integer;
+begin
+  Result := False;
+  Data := '';
+  if not TcpReadN(Fd, 2, Buf, head) then Exit;
+  n := Ord(head[1]) * 256 + Ord(head[2]);
+  if n > Width then Halt(2);
+  Result := TcpReadN(Fd, n, Buf, Data);
+end;
+
+procedure WriteFrame(Fd: Integer; const Data: string);
+var frame: string;
+begin
+  frame := Char(Length(Data) shr 8) + Char(Length(Data) and 255) + Data;
+  if TcpWrite(Fd, frame) <> Length(frame) then Halt(3);
+end;
+
+{ Answers each frame with its first byte inverted and, in the second,
+  how many frames of its class the connection has seen. }
+procedure Server(Fd: Integer);
+var buf, data: string; seen: array[0..23] of Integer; k: Integer;
+begin
+  buf := '';
+  for k := 0 to 23 do seen[k] := 0;
+  while ReadFrame(Fd, buf, data) do
+  begin
+    k := Ord(data[3]) div 2 mod 24;
+    Inc(seen[k]);
+    data[1] := Char(Ord(data[1]) xor 255);
+    data[2] := Char(seen[k]);
+    WriteFrame(Fd, data);
+  end;
+  TcpClose(Fd);
+  Finished.Done;
+end;
+
+begin
+  Finished.Add(Conns);
+  for I := 0 to Conns - 1 do
+  begin
+    if not UnixPair(A, Peer[I]) then Halt(1);
+    pas Server(A);
+  end;
+  SetLength(Msg, Width);
+  for R := 1 to Rounds do
+    for I := 0 to Conns - 1 do
+    begin
+      for K := 1 to Width do Msg[K] := Char((I * 7 + R + K) and 255);
+      WriteFrame(Peer[I], Msg);
+      Buf := '';
+      if not ReadFrame(Peer[I], Buf, Reply) then Halt(4);
+      Reply[1] := Char(Ord(Reply[1]) xor 255);
+      K := 1;
+      if (R = 2) and (((I * 7 + 4) and 255) div 2 mod 24 = ((I * 7 + 5) and 255) div 2 mod 24) then K := 2;
+      Msg[2] := Char(K);
+      if Reply <> Msg then Halt(5);
+      for K := 1 to Width do Total := Total + Ord(Reply[K]);
+    end;
+  for I := 0 to Conns - 1 do TcpClose(Peer[I]);
+  Finished.Wait;
+  WriteLn(Total);
+end.

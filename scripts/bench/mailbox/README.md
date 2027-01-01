@@ -194,6 +194,71 @@ send the same requests. If an interval is inconclusive, add blocks and
 keep all windows. The report resamples whole rounds 10,000 times with
 seed 909.
 
+P912 followed 1,008 more faults per window than P902 at 128 deposits per
+second, found with the private service. The public one does not show
+them. It shows why such a figure moves. The memory of the service grows
+in steps, each ended by a full collection, and is level at about 78 MiB
+after 30 seconds. Two builds take a step at different moments. With one
+pair of builds the change from P902 goes from 1,300 faults fewer to 500
+more as the end of the window moves from the fifth second to the eighth.
+Compare faults and resident memory of two builds from the start of the
+process until the memory is level. The report prints that change at
+several seconds of the processes.
+
+```bash
+python3 service/run.py measure DIRECTORY --deposits 128 --seconds 40 --blocks 2 \
+  --groups 0-3,4-7,8-11,12-15
+```
+
+With four groups of CPUs the builds of a round run at once and each build
+takes every group once in a block. That serves for faults, memory and CPU.
+Latencies vary from one group to another, so measure them with one group.
+
+Results of 1.3.255 on a Ryzen 9 5950X with nothing else running, as means
+and paired 95% intervals:
+
+| Deposits/s | Rounds | Compared with | Faults until second 40 | Change |
+|---:|---:|---|---:|---:|
+| 128 | 16 | P902 | 11,788 | −232 [−304, −165] |
+| 128 | 16 | P905 | 11,788 | +5 [−57, +64] |
+| 128 | 16 | P908 | 11,788 | +30 [−76, +151] |
+| 8 | 4 | P902 | 10,686 | −363 [−474, −237] |
+| 8 | 4 | P905 | 10,686 | +19 [−195, +182] |
+| 8 | 4 | P908 | 10,686 | +6 [−95, +158] |
+
+The final memory is the same in the four builds. The window of 40 seconds
+at 128 deposits per second leaves out the first three seconds, and there
+the change from P902 is −76 [−182, +21], which settles nothing. Windows
+of 10 seconds gave −350 [−464, −234] in 16 rounds.
+
+At eight deposits per second the pooled deposit p99 is 135 µs, against
+277 µs in P902, 221 µs in P905 and 176 µs in P908. The changes are −141
+[−156, −120], −86 [−131, −45] and −40 [−86, −6] µs over 16 rounds of 24
+seconds, one group at a time on each half of the processor.
+
+The same search found a fault of 1.3.254 and 1.3.255. The read of an idle
+connection missed its first stack by 8 bytes, so each reader kept 4 KiB
+more. With 4,800 sessions open and no traffic the service kept 9.6 KiB per
+session, against 5.3 in P908. It keeps 5.2 in 1.3.256, where the waiter
+holds 80 bytes less. `testdata/iofirststack.paslang` measures the room left
+and the [idle connections](../idle/README.md) compare it in four languages.
+
+A session that receives its first message still grows its stack once.
+1.3.255 had paid for that when the connection opened. In windows of 10
+seconds, in which most sessions speak for the first time, 1.3.256 therefore
+takes 1.1 µs more CPU per reply than 1.3.255 [+0.9, +1.3] at 128 deposits
+per second and 1.4 µs more [+1.2, +1.5] at eight. The p99.9 of reads rises by
+44 and 55 µs and the deposit p99 by 10 and 92 µs, to the level of P908. After
+30 seconds of warm-up (`--warm 30`) the CPU is no higher at 128 deposits per
+second and even at eight, and no p99.9 is resolved as higher in four rounds
+with two copies of each build. The memory of both is then the same.
+
+Against P902, 1.3.256 takes 211 fewer faults [−352, −74] in 16 windows of 10
+seconds at 128 deposits per second, and 201 fewer [−276, −116] from the start
+to second 40 in eight rounds. At eight per second it takes 1,563 fewer
+[−1,634, −1,489] and 368 fewer [−422, −316], the last in four rounds. CPU per
+reply is 10.6 and 6.5 µs lower in the short windows.
+
 The comparison with P896 used eight pairs at 8 deposits/s. The first
 12 pairs at 128 deposits/s gave a 95% interval of −4.247 to +0.052
 µs per reply. We added two complete blocks at the same rate and
@@ -331,19 +396,18 @@ every order once and the next 24 reverse the sequence of launches.
 Report process CPU, peak RSS and page faults separately.
 
 P911 repeats the test with paslangc 1.3.255. Medians of 48 rounds on
-CPU 10 of the same machine, while another program used about 13 of
-the other CPUs:
+CPU 10 of the same machine with nothing else running:
 
 | Program | Elapsed | CPU | Peak RSS | Minor faults |
 |---|---:|---:|---:|---:|
-| Paslang 1.3.255 | 103.4 ms | 103.4 ms | 524 KiB | 104 |
-| Rust | 123.0 ms | 122.7 ms | 2,240 KiB | 117 |
-| C | 275.7 ms | 275.0 ms | 1,904 KiB | 114 |
-| Go | 558.2 ms | 555.2 ms | 9,450 KiB | 526 |
+| Paslang 1.3.255 | 102.3 ms | 102.3 ms | 524 KiB | 102 |
+| Rust | 116.0 ms | 115.9 ms | 2,230 KiB | 117 |
+| C | 270.5 ms | 269.9 ms | 1,904 KiB | 113 |
+| Go | 491.4 ms | 489.4 ms | 9,448 KiB | 577 |
 
 All twelve paired 95% intervals against Paslang's rivals lie below
-zero. The closest is that of the minor faults against C, 10 fewer
-[−11, −10]. In 48 balanced pairs with 1.3.254 the process takes 1,046
+zero. The closest is that of the minor faults against C, 11 fewer
+[−12, −10]. In 48 balanced pairs with 1.3.254 the process takes 1,046
 minor faults and 4,084 KiB less and 0.75 ms [+0.03, +1.15] more: it
 collects its small heap about 1,400 times in place of reaching the 4 MiB
 minimum. See [Collector pacing](../../../docs/GC.md).

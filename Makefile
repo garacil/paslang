@@ -1842,8 +1842,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P913 adds 32 bytes for the ring of the global lock written in line in rt_lock and rt_unlock and the restore of the guard out of line in rt_execute, from 248786 to 248818. Keep the 27-byte margin and check every linked unit; \
 	: P914 takes 96 bytes out, since only a debug build writes the ring of the global lock, from 248818 to 248722. Keep the 27-byte margin and check every linked unit; \
 	: P910 adds 4826 bytes for the monitor that separates busy workers on one CPU, from 248722 to 253548. Keep the 27-byte margin and check every linked unit; \
+	: P912 adds 112 bytes for the second routine of a wait, which keeps the stack of an idle reader 80 bytes shorter, from 253564 to 253676. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 253575 ] || { echo "hello's text is $$sz bytes, expected less than 253575"; exit 1; }; \
+	[ "$$sz" -lt 253703 ] || { echo "hello's text is $$sz bytes, expected less than 253703"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -6916,6 +6917,11 @@ check-gc-policy: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	        PASLANG_MAXPROCS=$$procs timeout 60 $$runner $$p $$mode; \
 	    done; \
 	  done; \
+	  : P912, an idle reader of a socket stays on its first stack; \
+	  p=$(BUILDDIR)/iofirststack-$$target-$$cpu; \
+	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/iofirststack.paslang; \
+	  case $$target in arm64) room=320;; *) room=392;; esac; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCVERIFY -u PASLANG_GCPOISON -u PASLANG_GCAUDIT PASLANG_MAXPROCS=1 timeout 60 $$runner $$p $$room; \
 	  : P896, verify every reply and the journal without a speed threshold; \
 	  p=$(BUILDDIR)/mailbox-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p scripts/bench/mailbox/mailbox.paslang; \

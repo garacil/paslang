@@ -1,0 +1,132 @@
+{ This file is part of paslang's tests.
+  Copyright (C) 2026 Germán Luis Aracil Boned <garacilb@gmail.com>.
+  GPL version 3 or later. See COPYING. }
+
+{ P912. How much stack a routine may hold when it calls TcpReadN and
+  still wait for the socket on its first stack. An idle connection whose
+  stack grew keeps the larger one, 4 KiB more for each of thousands.
+
+    iofirststack least      fails when the room is under LEAST bytes
+
+  Run it with one processor: the writer goes on only when the reader has
+  parked. }
+program iofirststack;
+
+uses pasnet, pasroutines, paslib, SysUtils;
+
+type
+  TAnswer = record
+    Used, Grown: Integer;
+  end;
+  PJob = ^TJob;
+  TJob = record
+    Fd, Depth: Integer;
+    Answer: chan of TAnswer;
+  end;
+
+{ The bytes between the stack pointer and the top of the stack, which is
+  the second word of the routine's record. }
+function StackUsed: Integer;
+begin
+  asm amd64 (Result: out rax)
+    movq 8(%r14), %rax
+    subq %rsp, %rax
+  end;
+  asm arm64 (Result: out x0)
+    ldr x0, [x28, #8]
+    mov x9, sp
+    sub x0, x0, x9
+  end;
+end;
+
+{ A first stack starts right after the record of 288 bytes. }
+function StackGrown: Integer;
+begin
+  asm amd64 (Result: out rax)
+    leaq 288(%r14), %rcx
+    xorl %eax, %eax
+    cmpq (%r14), %rcx
+    setne %al
+  end;
+  asm arm64 (Result: out x0)
+    ldr x9, [x28]
+    add x10, x28, #288
+    cmp x9, x10
+    cset x0, ne
+  end;
+end;
+
+procedure Wait(J: PJob);
+var
+  buf, data: string;
+  a: TAnswer;
+begin
+  buf := '';
+  a.Used := StackUsed;
+  if not TcpReadN(J^.Fd, 1, buf, data) then a.Used := -1;
+  a.Grown := StackGrown;
+  Send(J^.Answer, a);
+end;
+
+{ A small frame for each step of depth. }
+procedure Reader(J: PJob);
+begin
+  if J^.Depth = 0 then
+    Wait(J)
+  else
+  begin
+    Dec(J^.Depth);
+    Reader(J);
+  end;
+end;
+
+procedure Start(Fd, Depth: Integer; Answer: chan of TAnswer);
+var
+  j: PJob;
+begin
+  New(j);
+  j^.Fd := Fd;
+  j^.Depth := Depth;
+  j^.Answer := Answer;
+  pas Reader(j);
+  Sleep(1);
+end;
+
+var
+  ends: array[0..1] of Integer;
+  answer: chan of TAnswer;
+  idle: chan of TAnswer;
+  a: TAnswer;
+  depth, i, room, over: Integer;
+begin
+  answer := MakeChan(1);
+  idle := MakeChan(8);
+  { Routines that wait on sockets make the next ones start with the slot
+    for input and output. }
+  for i := 1 to 4 do
+  begin
+    if not UnixPair(ends[0], ends[1]) then Halt(2);
+    Start(ends[0], 0, idle);
+  end;
+  room := 0;
+  over := 0;
+  for depth := 0 to 60 do
+  begin
+    if not UnixPair(ends[0], ends[1]) then Halt(2);
+    Start(ends[0], depth, answer);
+    if TcpWrite(ends[1], 'x') <> 1 then Halt(3);
+    a := Recv(answer);
+    if a.Used < 0 then Halt(4);
+    if a.Grown <> 0 then
+    begin
+      over := a.Used;
+      Break;
+    end;
+    room := a.Used;
+    TcpClose(ends[0]);
+    TcpClose(ends[1]);
+  end;
+  WriteLn('room for ', room, ' bytes, not for ', over);
+  { Four readers still wait. The end of the program would wait for them. }
+  Halt(Ord((over = 0) or (room < StrToInt(ParamStr(1)))));
+end.

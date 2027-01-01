@@ -45,15 +45,16 @@ implementation
     while AtomicLoad(PollTestResumeTurn) < AtomicLoad(PollTestTurns) do Sleep(1);
   end;
   SpinLock(@r^.Spin);""")
-    lead = "      Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);"
+    lead = "  Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);"
     source = insert(source, lead,
-                    "      if Fd = PollTestFd then AtomicStore(PollTestLeader, 1);\n" + lead)
-    queue = "    Result := PollPark(-1, 0, Deadline, nil, 0, @r^.Spin);"
+                    "  if Fd = PollTestFd then AtomicStore(PollTestLeader, 1);\n" + lead)
+    # P912. A routine whose turn has come keeps the lock from the check of
+    # the generation to its park. The number can still be closed and
+    # reused before it takes the lock.
+    queue = "    PollPark(-1, 0, Deadline, nil, 0, @R^.Spin);"
     source = insert(source, queue,
-                    "    if Fd = PollTestFd then AtomicStore(PollTestQueued, 1);\n" + queue)
-    handoff = "    PollUnlink(r^.Head[d], node);\n    SpinUnlock(@r^.Spin);"
-    source = insert(source, handoff, handoff + """
-    if turn and (Fd = PollTestFd) then
+                    "    if Fd = PollTestFd then AtomicStore(PollTestQueued, 1);\n" + queue + """
+    if (node^.Linked = 0) and (Fd = PollTestFd) then
     begin
       AtomicStore(PollTestPromoted, 1);
       while AtomicLoad(PollTestResume) = 0 do Sleep(1);

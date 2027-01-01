@@ -22,7 +22,7 @@ select date('2013-10-07', 'bogus'), date('2013-10-07', '+1 dayz'), date('2013-10
 select strftime('%d|%e|%f|%F|%G|%g|%H|%k|%I|%l|%j|%J|%m|%M|%p|%P|%R|%s|%S|%T|%u|%w|%U|%V|%W|%Y|%%', '2013-10-07 08:23:19.120');
 select strftime('%d|%e|%f|%F|%G|%g|%H|%k|%I|%l|%j|%J|%m|%M|%p|%P|%R|%s|%S|%T|%u|%w|%U|%V|%W|%Y|%%', '2021-01-03 23:59:59.999');
 select strftime('%G-W%V-%u', '2008-12-29'), strftime('%G-W%V-%u', '2010-01-03'), strftime('%U %W', '2023-01-01'), strftime('%s', '2013-10-07 08:23:19.120', 'subsec');
-select strftime('%Q', '2013-10-07'), strftime('abc%', '2013-10-07'), strftime('plain'), strftime(NULL, '2013-10-07'), strftime('%Y'), strftime('x%Yy', '2013-10-07');
+select strftime('%Q', '2013-10-07'), strftime('abc%', '2013-10-07'), strftime('plain'), strftime(NULL, '2013-10-07'), replace(strftime('%Y'), strftime('%Y', 'now'), 'year'), strftime('x%Yy', '2013-10-07');
 select timediff('2023-02-15', '2023-01-01'), timediff('2023-01-01', '2023-02-15'), timediff('2024-03-01 12:00:00.5', '2023-01-31 06:30:00');
 select timediff('2000-01-01', '2000-01-01'), timediff('2023-03-31', '2023-02-28'), timediff('1999-12-31 23:59:59', '2000-01-01 00:00:00'), timediff('bad', '2000-01-01');
 select typeof(current_date), length(current_timestamp), current_time like '__:__:__', current_date = date('now'), datetime('now') = current_timestamp;

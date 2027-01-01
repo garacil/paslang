@@ -2270,153 +2270,160 @@ begin
   end;
 end;
 
-{ One wait: Fd ready for Ev, Deadline (a Nanotime, -1 none) come, or
-  the descriptor closed. }
-function PollWait(Fd, Ev, Deadline: Integer): Integer;
+{ A wait for direction D of R that cannot begin yet, because a close of
+  Fd is under way or another routine is registered. Enter with the
+  record's lock held. The answer is 1, with the lock held again, once
+  the direction is free for this routine. Any other is that of the wait,
+  with the lock let go. }
+function PollJoin(R: PPollRec; Fd, D, Deadline: Integer): Integer;
 var
-  r: PPollRec;
-  d, expect, tok, wake, rounds, pr: Integer;
+  expect, wake, rounds, pr: Integer;
   node, q: PPollNode;
   turn, haveGeneration: Boolean;
 begin
-  Fd := PollFd(Fd);
-  if Fd < 0 then
-  begin
-    Result := -9;
-    Exit;
-  end;
-  r := PollRec(Fd);
-  if r = nil then
-  begin
-    Result := -12;
-    Exit;
-  end;
-  if Ev = 4 then
-    d := 1
-  else
-    d := 0;
   node := nil;
   rounds := 0;
   expect := 0;
   haveGeneration := False;
   while True do
   begin
-    SpinLock(@r^.Spin);
-    if haveGeneration and (r^.Gen <> expect) then
+    if haveGeneration and (R^.Gen <> expect) then
     begin
-      SpinUnlock(@r^.Spin);
-      Result := -9;
-      Exit;
+      SpinUnlock(@R^.Spin);
+      Exit(-9);
     end;
-    if r^.Closing <> 0 then
+    if R^.Closing <> 0 then
     begin
-      SpinUnlock(@r^.Spin);
+      SpinUnlock(@R^.Spin);
       PollYield(rounds);
+      SpinLock(@R^.Spin);
       Continue;
     end;
     { Keep the first generation when dropping the lock to allocate a
       node or when a queued routine is promoted. Linux can reuse the
       descriptor number before the routine gets its next turn. }
-    expect := r^.Gen;
+    expect := R^.Gen;
     haveGeneration := True;
-    tok := PollToken;
-    if r^.Lead[d] = 0 then
-    begin
-      { Nobody is registered for this direction: this routine is, and
-        the park lets the lock go once epoll has it. }
-      r^.Lead[d] := tok;
-      if d = 0 then
-        r^.Ev0 := Ev;
-      Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);
-      wake := 0;
-      SpinLock(@r^.Spin);
-      if r^.Gen <> expect then
-        Result := -9
-      else if r^.Lead[d] = tok then
-      begin
-        r^.Lead[d] := 0;
-        wake := PollNext(r, d);
-      end
-      else if Result = 0 then
-        { another routine found this one's registration gone
-          (PollProbe) and took its place: the file it waited on is no
-          more }
-        Result := -9;
-      SpinUnlock(@r^.Spin);
-      if wake <> 0 then
-        PollWake(wake);
-      Exit;
-    end;
-    { Another routine is: wait for the turn, on the token alone. The
-      node is made with no lock held, since making it may wait for the
-      collector. }
+    if R^.Lead[D] = 0 then
+      Exit(1);
+    { Another routine is registered: wait for the turn, on the token
+      alone. The node is made with no lock held, since making it may
+      wait for the collector. }
     if node = nil then
     begin
-      SpinUnlock(@r^.Spin);
+      SpinUnlock(@R^.Spin);
       New(node);
       node^.Next := nil;
       node^.Token := 0;
       node^.Cell := nil;
       node^.Linked := 0;
+      SpinLock(@R^.Spin);
       Continue;
     end;
-    pr := PollProbe(r, Fd, d);
+    pr := PollProbe(R, Fd, D);
     if pr < 0 then
     begin
-      wake := r^.Lead[d];
-      r^.Lead[d] := 0;
-      SpinUnlock(@r^.Spin);
+      wake := R^.Lead[D];
+      R^.Lead[D] := 0;
+      SpinUnlock(@R^.Spin);
       PollWake(wake);
       if pr <> -2 then
-      begin
-        Result := pr;
-        Exit;
-      end;
+        Exit(pr);
+      SpinLock(@R^.Spin);
       Continue;
     end;
-    node^.Token := tok;
+    node^.Token := PollToken;
     node^.Next := nil;
     node^.Linked := 1;
-    q := r^.Head[d];
+    q := R^.Head[D];
     if q = nil then
-      r^.Head[d] := node
+      R^.Head[D] := node
     else
     begin
       while q^.Next <> nil do
         q := q^.Next;
       q^.Next := node;
     end;
-    Result := PollPark(-1, 0, Deadline, nil, 0, @r^.Spin);
-    SpinLock(@r^.Spin);
-    if r^.Gen <> expect then
+    PollPark(-1, 0, Deadline, nil, 0, @R^.Spin);
+    SpinLock(@R^.Spin);
+    if R^.Gen <> expect then
     begin
-      SpinUnlock(@r^.Spin);
-      Result := -9;
-      Exit;
+      SpinUnlock(@R^.Spin);
+      Exit(-9);
     end;
     { Still in the queue: the deadline woke it. Out of it: the turn is
       this routine's. }
     turn := node^.Linked = 0;
-    PollUnlink(r^.Head[d], node);
-    SpinUnlock(@r^.Spin);
+    PollUnlink(R^.Head[D], node);
     if (Deadline >= 0) and (Nanotime >= Deadline) then
     begin
       { The deadline came: 0, the answer of a wait that ran out. A turn
         given to a routine that leaves goes on to the next. }
-      if turn then
-      begin
-        wake := 0;
-        SpinLock(@r^.Spin);
-        if (r^.Gen = expect) and (r^.Lead[d] = 0) then
-          wake := PollNext(r, d);
-        SpinUnlock(@r^.Spin);
-        if wake <> 0 then
-          PollWake(wake);
-      end;
-      Result := 0;
-      Exit;
+      wake := 0;
+      if turn and (R^.Lead[D] = 0) then
+        wake := PollNext(R, D);
+      SpinUnlock(@R^.Spin);
+      if wake <> 0 then
+        PollWake(wake);
+      Exit(0);
     end;
   end;
+end;
+
+{ One wait: Fd ready for Ev, Deadline (a Nanotime, -1 none) come, or
+  the descriptor closed.
+
+  P912. An idle connection stays parked under this frame, so it holds
+  only what a routine alone on its descriptor needs. The rest is in
+  PollJoin. With all of it here the read of a connection did not fit in
+  the first stack by 8 bytes, and each of its readers kept a stack of
+  4 KiB more. Go's waiter keeps two small frames there
+  (runtime/netpoll.go, poll_runtime_pollWait and netpollblock). }
+function PollWait(Fd, Ev, Deadline: Integer): Integer;
+var
+  r: PPollRec;
+  d, expect, tok: Integer;
+begin
+  Fd := PollFd(Fd);
+  if Fd < 0 then
+    Exit(-9);
+  r := PollRec(Fd);
+  if r = nil then
+    Exit(-12);
+  d := Ord(Ev = 4);
+  SpinLock(@r^.Spin);
+  if (r^.Closing <> 0) or (r^.Lead[d] <> 0) then
+  begin
+    Result := PollJoin(r, Fd, d, Deadline);
+    if Result <> 1 then
+      Exit;
+  end;
+  { Nobody is registered for this direction: this routine is, and the
+    park lets the lock go once epoll has it. }
+  expect := r^.Gen;
+  tok := PollToken;
+  r^.Lead[d] := tok;
+  if d = 0 then
+    r^.Ev0 := Ev;
+  Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);
+  SpinLock(@r^.Spin);
+  if (r^.Gen = expect) and (r^.Lead[d] = tok) then
+  begin
+    r^.Lead[d] := 0;
+    tok := PollNext(r, d);
+  end
+  else
+  begin
+    { The descriptor was closed, or another routine found this one's
+      registration gone (PollProbe) and took its place: the file it
+      waited on is no more. }
+    if (r^.Gen <> expect) or (Result = 0) then
+      Result := -9;
+    tok := 0;
+  end;
+  SpinUnlock(@r^.Spin);
+  if tok <> 0 then
+    PollWake(tok);
 end;
 
 { WaitFd and WaitIo: the runtime's rt_waitio jumps here. }
