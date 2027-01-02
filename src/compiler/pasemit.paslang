@@ -127,6 +127,31 @@ const
   SysmonBackoffScans = 50;
   SysmonProbeWindow = (SysmonBackoffScans - 1) * SysmonMinDelay;
   SysmonPreemptInterval = 10000000;
+  { P917. A look at the poller that brings one event hands its routine
+    to the same M (rt_pollhand). Other Ms are left asleep once this many
+    hand-offs in a row ended within PollShortRun ns, less than another M
+    takes to wake and steal, and none came more than PollGap after the
+    one before. Events further apart save too few wakes to pay for the
+    monitor, which guards the prediction. It must have promised to look
+    again within PollGuardReach, and when no M has looked at the poller
+    for PollGuardAge it wakes one. Its naps are PollGuardNap at most
+    meanwhile, SysmonMinDelay doubled five times, and for PollGuardNaps
+    more after the last hand-off of this kind, so that a pause of the
+    program does not begin a nap of 10 ms. PollGuardSlack covers how late
+    a nap may end. }
+  PollShortRun = 20000;
+  PollShortRuns = 8;
+  PollGap = 100000;
+  { The word of a P: the time of its last hand-off in units of 32 ns,
+    one bit while its run is not measured and how many were short. }
+  PollRunsMask = 15;
+  PollRunBit = 4;
+  PollTimeMask = -32;
+  PollGuardAge = 100000;
+  PollGuardNap = 640000;
+  PollGuardNaps = 16;
+  PollGuardSlack = 250000;
+  PollGuardReach = 1000000;
   { A bound on polls per stop, independent of the number of wakes. }
   GcReleasePolls = 256;
   { P905. Short stops can exhaust 256 scheduler yields and put the
@@ -1630,6 +1655,9 @@ type
     procedure EmitScheduler;
     procedure BranchPollReady(Ready: Boolean; const Target: string);
     procedure LoadPollToken;
+    procedure EmitReadyCas(const Done, Retry, Queue: string);
+    procedure EmitReadyCasArm(const P: string);
+    procedure EmitReadyMissArm(const P: string);
     procedure EmitPasEntry(const Entry, Start, Glob: string);
     procedure EmitPasEntryArm(const Entry, Start, Sfx: string);
     procedure EmitChan;
@@ -53553,10 +53581,81 @@ begin
   end;
 end;
 
+{ The same on arm64 for x0, with x30 saved on the stack and the labels
+  of prefix P. What is left of it, for a routine that is not parked, goes
+  after the code that queues the one that was. }
+procedure TEmitter.EmitReadyCasArm(const P: string);
+begin
+  if FStoreBarriers then Line('  bl rt_gcrootnote');
+  { P195: current Go atomic_arm64.s Cas uses LDAXRW/STLXRW in the
+    base path. Ready publishes transferred channel/sync data; the
+    parking CAS must acquire a wake that won its race and release
+    the saved stack context when it actually parks. Relaxed exclusive
+    pairs do not establish either edge on real arm64 hardware. }
+  if FStoreBarriers then Line('.' + P + '_scan_retry:');
+  Line('  add x9, x0, #152');
+  Line('  mov w1, #1');
+  Line('  mov w2, #3');
+  ArmGStatusCas('.' + P + '_a', '.' + P + '_b');
+  Line('  ldr x30, [sp], #16');
+  Line('  ret');
+  Line('.' + P + '_b:');
+  Line('  mov w1, #2');
+  ArmGStatusCas('.' + P + '_c', '.' + P + '_clr');
+end;
+
+procedure TEmitter.EmitReadyMissArm(const P: string);
+begin
+  Line('.' + P + '_clr:');
+  Line('  clrex');
+  if FStoreBarriers then
+  begin
+    { ArmGStatusCas leaves the rejected state in w3 on both paths. }
+    Line('  mov w4, #32770');
+    Line('  cmp w3, w4');
+    Line('  b.ne .' + P + '_done');
+    Line('  yield');
+    Line('  b .' + P + '_scan_retry');
+  end;
+  Line('.' + P + '_done:');
+  Line('  ldr x30, [sp], #16');
+  Line('  ret');
+end;
+
+{ The change of state of a readied routine, rdi: a wake that finds it
+  about to park (1) leaves it for its own CAS and goes to Done, and one
+  that finds it parked (2) owns it and goes on, rdi kept. }
+procedure TEmitter.EmitReadyCas(const Done, Retry, Queue: string);
+begin
+  if FStoreBarriers then Line('  call rt_gcrootnote');
+  if FStoreBarriers then Line(Retry + ':');
+  Line('  movl $1, %eax');
+  Line('  movl $3, %ecx');
+  Line('  lock cmpxchgl %ecx, 152(%rdi)');
+  Line('  je ' + Done);
+  Line('  movl $2, %eax');
+  Line('  movl $3, %ecx');
+  Line('  lock cmpxchgl %ecx, 152(%rdi)');
+  if FStoreBarriers then
+  begin
+    { Like Go's casgstatus, retry a wake that observed scan ownership.
+      CMPXCHG returned the rejected state even if the owner let go. }
+    Line('  je ' + Queue);
+    Line('  cmpl $32770, %eax');
+    Line('  jne ' + Done);
+    Line('  pause');
+    Line('  jmp ' + Retry);
+    Line(Queue + ':');
+  end
+  else
+    Line('  jne ' + Done);
+end;
+
 procedure TEmitter.EmitScheduler;
 begin
   { M: 128 bytes. 0 id, 8 p, 16 curg, 32 syssp.
     P: 2176 bytes. 0 id, 8 m, 16 head u32, 20 tail u32, 24 runnext, 40 runq[256],
+    32 the last hand-off from the poller (PollRunsMask, P917),
     2088 gfree head, 2096 gfree count, 2104 slab next, 2112 slab end (P98),
     2120 alloc next, 2128 alloc end (P94), 2136 mcache, and its timers
     (P352): 2144 their heap, 2152 how many, 2160 their lock, 2168 the
@@ -54083,6 +54182,10 @@ begin
   Line('  xorl %ecx, %ecx');
   Line('  lock cmpxchgq %rcx, 24(%r12)');
   Line('  jne .qs_chg');
+  { P917. That routine may come from the poller. Its run is not that
+    P's, which would take its quick return for a short one. Only a hint,
+    so a plain store beside the owner's own is enough. }
+  Line('  movq $0, 32(%r12)');
   Line('  leave');
   Line('  popq %r12');
   Line('  popq %rbx');
@@ -54161,7 +54264,7 @@ begin
   Line('  cmpq $0, 56(%r13)');
   Line('  jne .fr_steal0');
   Line('  cmpq $0, rt_polluntil(%rip)');
-  Line('  jne .fr_steal0');
+  Line('  jne .fr_ran');
   BranchPollReady(False, '.fr_steal0');
   Line('  call rt_netpoll0');
   Line('  movq 8(%r13), %rdi');
@@ -54224,6 +54327,15 @@ begin
   Line('  popq %rcx');
   Line('.fr_done:');
   Line('  ret');
+  { Another M polls. This one still ends the run of its hand-off (P917).
+    The clock is read only when there is one to measure. }
+  Line('.fr_ran:');
+  Line('  movq 8(%r13), %rdi');
+  Line('  testb $' + IntToStr(1 shl PollRunBit) + ', 32(%rdi)');
+  Line('  jz .fr_steal0');
+  Line('  call rt_now');
+  Line('  call rt_pollran');
+  Line('  jmp .fr_steal0');
   Line('');
   Line('.balign 16');
   Line('rt_execute:');
@@ -56500,7 +56612,7 @@ begin
   Line('  je .ip_drain');
   Line('  cmpq $2, %rdi');
   Line('  je .ip_wr');
-  Line('  call rt_pollwake');
+  Line('  call rt_pollhand');
   Line('  jmp .ip_nx');
   Line('.ip_wr:');
   Line('  call rt_pollwdrain');
@@ -56552,6 +56664,7 @@ begin
   Line('  movq %rax, %rbx');
   Line('  call rt_now');
   Line('  movq %rax, rt_lastpoll(%rip)');
+  Line('  call rt_pollran');
   Line('  xorq %r12, %r12');
   Line('.np_ev:');
   Line('  cmpq %rbx, %r12');
@@ -56568,7 +56681,7 @@ begin
   Line('  call rt_pollwdrain');
   Line('  jmp .np_nx');
   Line('.np_tok:');
-  Line('  call rt_pollwake');
+  Line('  call rt_pollhand');
   Line('.np_nx:');
   Line('  incq %r12');
   Line('  jmp .np_ev');
@@ -56576,6 +56689,99 @@ begin
   Line('  addq $192, %rsp');
   Line('  popq %r12');
   Line('  popq %rbx');
+  Line('  ret');
+  Line('');
+  { rt_pollran (P917): rax the time now. An M looks at the poller again,
+    or would if another did not: what its P was last handed from there
+    has run until now. A short run counts, up to PollRunsMask, and a long
+    one starts the count again. BTR leaves the bit in CF and clears it,
+    and ADC adds the carry of the compare. }
+  Line('rt_pollran:');
+  Line('  movq 8(%r13), %r8');
+  Line('  testq %r8, %r8');
+  Line('  jz .pr_ret');
+  Line('  movq 32(%r8), %rdx');
+  Line('  btrq $' + IntToStr(PollRunBit) + ', %rdx');
+  Line('  jnc .pr_ret');
+  Line('  movq %rdx, %rcx');
+  Line('  andq $' + IntToStr(PollTimeMask) + ', %rcx');
+  Line('  subq %rcx, %rax');
+  Line('  cmpq $' + IntToStr(PollShortRun) + ', %rax');
+  Line('  jae .pr_long');
+  Line('  movl %edx, %ecx');
+  Line('  andl $' + IntToStr(PollRunsMask) + ', %ecx');
+  Line('  cmpl $' + IntToStr(PollRunsMask) + ', %ecx');
+  Line('  adcq $0, %rdx');
+  Line('  movq %rdx, 32(%r8)');
+  Line('.pr_ret:');
+  Line('  ret');
+  Line('.pr_long:');
+  Line('  movq $0, 32(%r8)');
+  Line('  ret');
+  Line('');
+  { rt_pollhand (P917): rdi the token of an event, rbx how many the look
+    brought. Go's findRunnable runs the first routine of a look itself
+    and wakes Ps only for the rest (injectglist), so one event wakes no
+    thread, and while that routine runs nobody polls for up to 10 ms.
+    Here the M keeps the routine for itself only when its queue is empty
+    and the last hand-offs were short and close together. Then it asks
+    the monitor for short naps and checks that the next look it promised
+    is near, or that it sleeps until a worker wakes it (-1). A promise
+    that has passed is a huge unsigned distance. In any other case the
+    routine is readied as always, which wakes another M. The request is
+    written before the promise is read, and the monitor withdraws its
+    promise before it reads the request, so one of the two sees the
+    other. XCHG with memory is locked and no load passes it (SDM
+    11.2.3.9). }
+  Line('rt_pollhand:');
+  Line('  cmpq $1, %rbx');
+  Line('  jne rt_pollwake');
+  Line('  movq 8(%r13), %r8');
+  Line('  testq %r8, %r8');
+  Line('  jz rt_pollwake');
+  Line('  cmpq $0, 24(%r8)');
+  Line('  jne rt_pollwake');
+  Line('  movl 16(%r8), %eax');
+  Line('  cmpl 20(%r8), %eax');
+  Line('  jne rt_pollwake');
+  Line('  movq 32(%r8), %rdx');
+  Line('  movl %edx, %ecx');
+  Line('  andl $' + IntToStr(PollRunsMask) + ', %ecx');
+  Line('  movq rt_lastpoll(%rip), %rax');
+  Line('  andq $' + IntToStr(PollTimeMask) + ', %rax');
+  Line('  xorl %esi, %esi');
+  Line('  addq $' + IntToStr(PollGap) + ', %rdx');
+  Line('  cmpq %rax, %rdx');
+  Line('  cmovbl %esi, %ecx');
+  Line('  leaq ' + IntToStr(1 shl PollRunBit) + '(%rax,%rcx), %rdx');
+  Line('  movq %rdx, 32(%r8)');
+  Line('  cmpl $' + IntToStr(PollShortRuns) + ', %ecx');
+  Line('  jb rt_pollwake');
+  Line('  cmpq $' + IntToStr(PollGuardNaps) + ', rt_pollguard(%rip)');
+  Line('  je .ph_asked');
+  Line('  movl $' + IntToStr(PollGuardNaps) + ', %ecx');
+  Line('  xchgq %rcx, rt_pollguard(%rip)');
+  Line('.ph_asked:');
+  Line('  movq rt_sysmonnext(%rip), %rcx');
+  Line('  cmpq $-1, %rcx');
+  Line('  je .ph_keep');
+  Line('  subq %rax, %rcx');
+  Line('  cmpq $' + IntToStr(PollGuardReach) + ', %rcx');
+  Line('  ja rt_pollwake');
+  Line('.ph_keep:');
+  Line('  movq %rdi, %rax');
+  Line('  shrq $48, %rax');
+  Line('  incq %rax');
+  Line('  shlq $16, %rdi');
+  Line('  shrq $16, %rdi');
+  Line('  xorl %ecx, %ecx');
+  Line('  lock cmpxchgq %rcx, 192(%rdi)');
+  Line('  jne .ph_ret');
+  EmitReadyCas('.ph_ret', '.ph_scan', '.ph_queue');
+  Line('  movq %rdi, %rsi');
+  Line('  movq 8(%r13), %rdi');
+  Line('  jmp rt_runqput');
+  Line('.ph_ret:');
   Line('  ret');
   Line('');
   Line('rt_sysmon:');
@@ -56620,6 +56826,17 @@ begin
   Line('  jne .sm_tick');
   Line('  cmpq $1, rt_nlive(%rip)');
   Line('  jne .sm_tick');
+  { Nor while nobody polls though an M is idle, if the routine in the
+    call came straight from the poller (P917): .sm_poll_io has to send
+    another M there first. }
+  Line('  cmpq $0, rt_pollguard(%rip)');
+  Line('  je .sm_polled');
+  Line('  cmpq $0, rt_pollerm(%rip)');
+  Line('  jne .sm_polled');
+  Line('  cmpq $0, rt_nidle(%rip)');
+  Line('  je .sm_polled');
+  BranchPollReady(True, '.sm_tick');
+  Line('.sm_polled:');
   Line('  movq rt_allm+88(%rip), %r12');
   Line('  cmpq $2, rt_allm+120(%rip)');
   Line('  jne .sm_tick');
@@ -56653,7 +56870,9 @@ begin
   Line('  jne .sm_disarm');
   Line('  cmpq $1, rt_nlive(%rip)');
   Line('  jne .sm_disarm');
+  { From here a worker that leaves the poller wakes the monitor (P917). }
   Line('.sm_wait:');
+  Line('  movq $-1, rt_sysmonnext(%rip)');
   Line('  leaq rt_sysmonnote(%rip), %rdi');
   Line('  movl $128, %esi');
   Line('  movl %r15d, %edx');
@@ -56703,15 +56922,29 @@ begin
   Line('.sm_nap:');
   { The backoff must not sleep past the independent preemption scan. }
   Line('  movq %rax, 8(%rsp)');
-  Line('  cmpq $0, 32(%rsp)');
-  Line('  je .sm_nanosleep');
   Line('  call rt_now');
-  Line('  movq 32(%rsp), %rcx');
-  Line('  subq %rax, %rcx');
+  Line('  movq 8(%rsp), %rcx');
+  Line('  movq 32(%rsp), %rdx');
+  Line('  testq %rdx, %rdx');
+  Line('  jz .sm_guard');
+  Line('  subq %rax, %rdx');
   Line('  jbe .sm_poll');
-  Line('  cmpq 8(%rsp), %rcx');
-  Line('  jae .sm_nanosleep');
+  Line('  cmpq %rcx, %rdx');
+  Line('  cmovbq %rdx, %rcx');
+  { P917. An M that keeps the routine of an event asks for short naps in
+    rt_pollguard, which counts them down. Nobody else lowers it. Say when
+    the next look is due, for rt_pollhand. }
+  Line('.sm_guard:');
+  Line('  cmpq $' + IntToStr(PollGuardNap) + ', %rcx');
+  Line('  jbe .sm_promise');
+  Line('  cmpq $0, rt_pollguard(%rip)');
+  Line('  je .sm_promise');
+  Line('  lock decq rt_pollguard(%rip)');
+  Line('  movl $' + IntToStr(PollGuardNap) + ', %ecx');
+  Line('.sm_promise:');
   Line('  movq %rcx, 8(%rsp)');
+  Line('  leaq ' + IntToStr(PollGuardSlack) + '(%rax,%rcx), %rax');
+  Line('  movq %rax, rt_sysmonnext(%rip)');
   Line('.sm_nanosleep:');
   Line('  movq $0, (%rsp)');
   Line('.sm_rest:');
@@ -56730,6 +56963,9 @@ begin
     looks, on a dummy M with no P so the routines go to the global
     queue and an M is woken for them. }
   Line('.sm_poll:');
+  { no promise until the next nap is chosen (P917) }
+  Line('  xorl %eax, %eax');
+  Line('  xchgq %rax, rt_sysmonnext(%rip)');
   { The short syscall scans must not shorten a running routine's
     preemption interval. The standby poller also keeps its 10 ms age. }
   Line('  call rt_now');
@@ -56760,7 +56996,23 @@ begin
   BranchPollReady(False, '.sm_chk');
   Line('  subq rt_lastpoll(%rip), %rax');
   Line('  cmpq $10000000, %rax');
+  Line('  jae .sm_look');
+  { P917. The M that left the poller with a routine has not come back,
+    and an idle one could be polling. Wake it, as the event would have.
+    Not in a stop, where every M waits for the collector. }
+  Line('  cmpq $0, rt_pollguard(%rip)');
+  Line('  je .sm_chk');
+  Line('  cmpq $' + IntToStr(PollGuardAge) + ', %rax');
   Line('  jb .sm_chk');
+  Line('  cmpq $0, rt_pollerm(%rip)');
+  Line('  jne .sm_chk');
+  Line('  cmpq $0, rt_nidle(%rip)');
+  Line('  je .sm_chk');
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  jne .sm_chk');
+  Line('  call rt_wakep');
+  Line('  jmp .sm_chk');
+  Line('.sm_look:');
   Line('  leaq rt_sysm(%rip), %r13');
   Line('  xorq %r14, %r14');
   Line('  call rt_netpoll0');
@@ -57793,28 +58045,7 @@ begin
     Go's ready(next=true) does; an M without a P (inside a system call)
     uses the global queue (P90). }
   Line('rt_ready:');
-  if FStoreBarriers then Line('  call rt_gcrootnote');
-  if FStoreBarriers then Line('.rd_scan_retry:');
-  Line('  movl $1, %eax');
-  Line('  movl $3, %ecx');
-  Line('  lock cmpxchgl %ecx, 152(%rdi)');
-  Line('  je .rd_done');
-  Line('  movl $2, %eax');
-  Line('  movl $3, %ecx');
-  Line('  lock cmpxchgl %ecx, 152(%rdi)');
-  if FStoreBarriers then
-  begin
-    { Like Go's casgstatus, retry a wake that observed scan ownership.
-      CMPXCHG returned the rejected state even if the owner let go. }
-    Line('  je .rd_queue');
-    Line('  cmpl $32770, %eax');
-    Line('  jne .rd_done');
-    Line('  pause');
-    Line('  jmp .rd_scan_retry');
-    Line('.rd_queue:');
-  end
-  else
-    Line('  jne .rd_done');
+  EmitReadyCas('.rd_done', '.rd_scan_retry', '.rd_queue');
   Line('  pushq %rdi');
   Line('  call rt_curm');
   Line('  movq 8(%rax), %rax');
@@ -68693,6 +68924,13 @@ begin
       record sysmon polls on, no P (1.1.1). }
     Line('rt_lastpoll:');
     Line('  .quad 0');
+    { P917. rt_pollguard: how many short naps the monitor still owes.
+      rt_sysmonnext: when the monitor looks again at the latest, -1
+      while it sleeps until a worker wakes it, 0 with no promise. }
+    Line('rt_pollguard:');
+    Line('  .quad 0');
+    Line('rt_sysmonnext:');
+    Line('  .quad 0');
     Line('rt_sysm:');
     for i := 1 to 16 do
       Line('  .quad 0');
@@ -75003,6 +75241,8 @@ begin
   Line('  b.ne .qs_rnc');
   Line('  stlxr w10, xzr, [x9]');
   Line('  cbnz w10, .qs_rn');
+  { a hand-off from the poller is not that P's run, as on amd64 (P917) }
+  Line('  str xzr, [x20, #32]');
   Line('  add sp, sp, #1024');
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
@@ -75075,7 +75315,7 @@ begin
   Line('  ldr x9, [x21, #56]');
   Line('  cbnz x9, .fr_steal0');
   LdS('rt_polluntil', 'x9');
-  Line('  cbnz x9, .fr_steal0');
+  Line('  cbnz x9, .fr_ran');
   BranchPollReady(False, '.fr_steal0');
   Line('  bl rt_netpoll0');
   Line('  ldr x0, [x21, #8]');
@@ -75133,6 +75373,14 @@ begin
   Line('.fr_done:');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
+  { the end of a hand-off's run, as on amd64 (P917) }
+  Line('.fr_ran:');
+  Line('  ldr x9, [x21, #8]');
+  Line('  ldr x10, [x9, #32]');
+  Line('  tbz x10, #' + IntToStr(PollRunBit) + ', .fr_steal0');
+  Line('  bl rt_now');
+  Line('  bl rt_pollran');
+  Line('  b .fr_steal0');
   Line('rt_execute:');
   if FStoreBarriers then Line('  bl rt_gcrootnote');
   Line('  str x0, [x21, #16]');
@@ -77354,7 +77602,7 @@ begin
   Line('  b.eq .aip_drain');
   Line('  cmp x0, #2');
   Line('  b.eq .aip_wr');
-  Line('  bl rt_pollwake');
+  Line('  bl rt_pollhand');
   Line('  b .aip_nx');
   Line('.aip_wr:');
   Line('  bl rt_pollwdrain');
@@ -77432,6 +77680,7 @@ begin
   Line('  mov x19, x0');
   Line('  bl rt_now');
   StS('x0', 'rt_lastpoll');
+  Line('  bl rt_pollran');
   Line('  mov x20, xzr');
   Line('.anp_ev:');
   Line('  cmp x20, x19');
@@ -77445,7 +77694,7 @@ begin
   Line('  bl rt_pollwdrain');
   Line('  b .anp_nx');
   Line('.anp_tok:');
-  Line('  bl rt_pollwake');
+  Line('  bl rt_pollhand');
   Line('.anp_nx:');
   Line('  add x20, x20, #1');
   Line('  b .anp_ev');
@@ -77454,24 +77703,98 @@ begin
   Line('  ldp x19, x20, [sp], #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
+  { rt_pollran, as on amd64 (P917): x0 the time now. CINC adds one while
+    the count is below its limit (Arm ARM C6.2.86). }
+  Line('rt_pollran:');
+  Line('  ldr x9, [x21, #8]');
+  Line('  cbz x9, .pr_ret');
+  Line('  ldr x10, [x9, #32]');
+  Line('  tbz x10, #' + IntToStr(PollRunBit) + ', .pr_ret');
+  Line('  and x11, x10, #' + IntToStr(PollTimeMask));
+  Line('  sub x11, x0, x11');
+  Imm('x12', PollShortRun);
+  Line('  cmp x11, x12');
+  Line('  b.hs .pr_long');
+  Line('  and x10, x10, #' + IntToStr(-1 - (1 shl PollRunBit)));
+  Line('  and x11, x10, #' + IntToStr(PollRunsMask));
+  Line('  cmp x11, #' + IntToStr(PollRunsMask));
+  Line('  cinc x10, x10, lo');
+  Line('  str x10, [x9, #32]');
+  Line('.pr_ret:');
+  Line('  ret');
+  Line('.pr_long:');
+  Line('  str xzr, [x9, #32]');
+  Line('  ret');
+  { rt_pollhand, as on amd64 (P917): x0 the token of an event, x19 how
+    many the look brought. CSEL keeps the count only within PollGap of
+    the hand-off before (Arm ARM C6.2.138). The request and the promise are written
+    with STLR and read with LDAR, which keeps a load after a store of the
+    other word (Barrier-ordered-before, Arm ARM B2.3). }
+  Line('rt_pollhand:');
+  Line('  cmp x19, #1');
+  Line('  b.ne .ph_wake');
+  Line('  ldr x9, [x21, #8]');
+  Line('  cbz x9, .ph_wake');
+  Line('  ldr x10, [x9, #24]');
+  Line('  cbnz x10, .ph_wake');
+  Line('  ldr w10, [x9, #16]');
+  Line('  ldr w11, [x9, #20]');
+  Line('  cmp w10, w11');
+  Line('  b.ne .ph_wake');
+  Line('  ldr x11, [x9, #32]');
+  LdS('rt_lastpoll', 'x10');
+  Line('  and x10, x10, #' + IntToStr(PollTimeMask));
+  Imm('x12', PollGap);
+  Line('  add x12, x11, x12');
+  Line('  and x11, x11, #' + IntToStr(PollRunsMask));
+  Line('  cmp x12, x10');
+  Line('  csel x11, x11, xzr, hs');
+  Line('  add x12, x10, x11');
+  Line('  add x12, x12, #' + IntToStr(1 shl PollRunBit));
+  Line('  str x12, [x9, #32]');
+  Line('  cmp x11, #' + IntToStr(PollShortRuns));
+  Line('  b.lo .ph_wake');
+  LeaS('rt_pollguard', 'x12');
+  Line('  ldar x11, [x12]');
+  Line('  cmp x11, #' + IntToStr(PollGuardNaps));
+  Line('  b.eq .ph_asked');
+  Line('  mov x11, #' + IntToStr(PollGuardNaps));
+  Line('  stlr x11, [x12]');
+  Line('.ph_asked:');
+  LeaS('rt_sysmonnext', 'x12');
+  Line('  ldar x11, [x12]');
+  Line('  cmn x11, #1');
+  Line('  b.eq .ph_keep');
+  Line('  sub x11, x11, x10');
+  Imm('x12', PollGuardReach);
+  Line('  cmp x11, x12');
+  Line('  b.ls .ph_keep');
+  Line('.ph_wake:');
+  Line('  b rt_pollwake');
+  Line('.ph_keep:');
+  Line('  lsr x9, x0, #48');
+  Line('  add x9, x9, #1');
+  Line('  ubfx x0, x0, #0, #48');
+  Line('  add x10, x0, #192');
+  Line('.ph_cas:');
+  Line('  ldaxr x11, [x10]');
+  Line('  cmp x11, x9');
+  Line('  b.ne .ph_out');
+  Line('  stlxr w12, xzr, [x10]');
+  Line('  cbnz w12, .ph_cas');
+  Line('  str x30, [sp, #-16]!');
+  EmitReadyCasArm('ph');
+  Line('  mov x1, x0');
+  Line('  ldr x0, [x21, #8]');
+  Line('  ldr x30, [sp], #16');
+  Line('  b rt_runqput');
+  EmitReadyMissArm('ph');
+  Line('.ph_out:');
+  Line('  clrex');
+  Line('  ret');
   Line('rt_ready:');
   Line('  str x30, [sp, #-16]!');
-  if FStoreBarriers then Line('  bl rt_gcrootnote');
-  { P195: current Go atomic_arm64.s Cas uses LDAXRW/STLXRW in the
-    base path. Ready publishes transferred channel/sync data; the
-    parking CAS must acquire a wake that won its race and release
-    the saved stack context when it actually parks. Relaxed exclusive
-    pairs do not establish either edge on real arm64 hardware. }
-  if FStoreBarriers then Line('.rd_scan_retry:');
-  Line('  add x9, x0, #152');
-  Line('  mov w1, #1');
-  Line('  mov w2, #3');
-  ArmGStatusCas('.rd_a', '.rd_b');
-  Line('  ldr x30, [sp], #16');
-  Line('  ret');
-  Line('.rd_b:');
-  Line('  mov w1, #2');
-  ArmGStatusCas('.rd_c', '.rd_clr');
+  EmitReadyCasArm('rd');
   Psh('x0');
   Line('  bl rt_curm');
   Line('  ldr x1, [sp]');
@@ -77489,20 +77812,7 @@ begin
   Ppop('x0');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
-  Line('.rd_clr:');
-  Line('  clrex');
-  if FStoreBarriers then
-  begin
-    { ArmGStatusCas leaves the rejected state in w3 on both paths. }
-    Line('  mov w4, #32770');
-    Line('  cmp w3, w4');
-    Line('  b.ne .rd_done');
-    Line('  yield');
-    Line('  b .rd_scan_retry');
-  end;
-  Line('.rd_done:');
-  Line('  ldr x30, [sp], #16');
-  Line('  ret');
+  EmitReadyMissArm('rd');
   { raise: unwind to the newest try frame of this G (G+224): frame+0 is
     the previous frame, +8 the saved fp, +16 the sp to restore, +24 the
     handler. No frame: the routine ends. }
@@ -78435,6 +78745,15 @@ begin
   LdS('rt_nlive', 'x9');
   Line('  cmp x9, #1');
   Line('  b.ne .sm_tick');
+  { nor while nobody polls, as on amd64 (P917) }
+  LdS('rt_pollguard', 'x9');
+  Line('  cbz x9, .sm_polled');
+  LdS('rt_pollerm', 'x9');
+  Line('  cbnz x9, .sm_polled');
+  LdS('rt_nidle', 'x9');
+  Line('  cbz x9, .sm_polled');
+  BranchPollReady(True, '.sm_tick');
+  Line('.sm_polled:');
   LdS('rt_allm+88', 'x22');
   LeaS('rt_allm+120', 'x24');
   Line('  ldar x9, [x24]');
@@ -78473,7 +78792,10 @@ begin
   LdS('rt_nlive', 'x9');
   Line('  cmp x9, #1');
   Line('  b.ne .sm_disarm');
+  { as on amd64 (P917); x0 keeps the note }
   Line('.sm_wait:');
+  Line('  mov x9, #-1');
+  StS('x9', 'rt_sysmonnext');
   Line('  mov x1, #128');
   Line('  mov w2, w23');
   Line('  mov x3, xzr');
@@ -78514,16 +78836,34 @@ begin
   Line('  str x9, [sp, #16]');
   Line('.sm_nap:');
   Line('  stp xzr, x9, [sp]');
-  Line('  ldr x9, [sp, #32]');
-  Line('  cbz x9, .sm_nanosleep');
   Line('  bl rt_now');
+  Line('  ldr x10, [sp, #8]');
   Line('  ldr x9, [sp, #32]');
+  Line('  cbz x9, .sm_guard');
   Line('  subs x9, x9, x0');
   Line('  b.ls .sm_poll');
-  Line('  ldr x10, [sp, #8]');
   Line('  cmp x9, x10');
-  Line('  csel x9, x9, x10, lo');
-  Line('  str x9, [sp, #8]');
+  Line('  csel x10, x9, x10, lo');
+  { short naps and the promise of the next look, as on amd64 (P917) }
+  Line('.sm_guard:');
+  Imm('x11', PollGuardNap);
+  Line('  cmp x10, x11');
+  Line('  b.ls .sm_promise');
+  LeaS('rt_pollguard', 'x9');
+  Line('  ldar x11, [x9]');
+  Line('  cbz x11, .sm_promise');
+  Line('.sm_owed:');
+  Line('  ldxr x11, [x9]');
+  Line('  sub x11, x11, #1');
+  Line('  stxr w12, x11, [x9]');
+  Line('  cbnz w12, .sm_owed');
+  Imm('x10', PollGuardNap);
+  Line('.sm_promise:');
+  Line('  str x10, [sp, #8]');
+  Line('  add x9, x0, x10');
+  Imm('x11', PollGuardSlack);
+  Line('  add x9, x9, x11');
+  StS('x9', 'rt_sysmonnext');
   Line('.sm_nanosleep:');
   Line('  mov x0, #1');
   Line('  mov x1, xzr');
@@ -78538,6 +78878,9 @@ begin
   Line('  tbnz x9, #63, .sm_own');
   { the poller when no M waits in it and none has looked for 10 ms }
   Line('.sm_poll:');
+  { no promise until the next nap is chosen (P917) }
+  LeaS('rt_sysmonnext', 'x9');
+  Line('  stlr xzr, [x9]');
   Line('  bl rt_now');
   { Same monotonic probe window and independent preemption deadline. }
   Line('.sm_window:');
@@ -78570,7 +78913,23 @@ begin
   Line('  sub x0, x0, x9');
   Imm('x9', 10000000);
   Line('  cmp x0, x9');
+  Line('  b.hs .sm_look');
+  { wake an M to poll, as on amd64 (P917) }
+  LeaS('rt_pollguard', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbz x9, .sm_chk');
+  Imm('x9', PollGuardAge);
+  Line('  cmp x0, x9');
   Line('  b.lo .sm_chk');
+  LdS('rt_pollerm', 'x9');
+  Line('  cbnz x9, .sm_chk');
+  LdS('rt_nidle', 'x9');
+  Line('  cbz x9, .sm_chk');
+  LdS('rt_heapstate+200', 'x9');
+  Line('  cbnz x9, .sm_chk');
+  Line('  bl rt_wakep');
+  Line('  b .sm_chk');
+  Line('.sm_look:');
   LeaS('rt_sysm', 'x21');
   Line('  mov x28, xzr');
   Line('  bl rt_netpoll0');

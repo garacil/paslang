@@ -1913,10 +1913,14 @@ end;
   - Watch, the waits on several descriptors (PasWaitSet) this one is
     part of.
 
-  The records are system pages that never go back (mmap), found through
-  three levels by the descriptor's number, a page each, 51 records a
-  page; the first 32 descriptors have theirs in the program's own data,
-  so a small program maps nothing. They are not the collector's: a
+  A record takes 64 bytes, and in the mapped blocks a cache line of its
+  own (P917). Gen keeps its 64 bits: a wait compares it after any number
+  of closes.
+
+  The records are system memory that never goes back (mmap), found
+  through three levels by the descriptor's number, two pages of
+  addresses and a block of 256 records; the first 32 descriptors have
+  theirs in the program's own data, so a small program maps nothing. They are not the collector's: a
   record names its waiters by token, and the nodes of Head and Watch
   belong to routines parked in the calls below, whose frames keep them
   alive until each has taken its node out, under the record's lock. No
@@ -1938,24 +1942,27 @@ type
 
   PPollRec = ^TPollRec;
   TPollRec = record
-    Spin: Integer;
+    Spin: Int32;
+    Closing: Int32;
     Gen: Integer;
-    Closing: Integer;
     Lead: array[0..1] of Integer;
-    Ev0: Integer;
     Head: array[0..1] of PPollNode;
     Watch: PPollNode;
-    ReadTurns: Integer;
+    Ev0: UInt32;
+    ReadTurns: Int32;
   end;
 
 const
-  { Pack the records in one page. Even the largest Linux descriptor
-    needs fewer than 256 top entries (two 9-bit levels below it). }
-  PollPerPage = 4096 div SizeOf(TPollRec);
+  { Four pages of records at once (P917). Go takes them 4 KiB at a time
+    (runtime/netpoll.go pollBlockSize) from memory it already has. Here
+    each block is a system call. The largest Linux descriptor needs 32
+    top entries, with 9 bits for each level of addresses. }
+  PollBlockRecs = 256;
+  PollBlockBytes = PollBlockRecs * SizeOf(TPollRec);
 
 var
   PollLeaf0: array[0..31] of TPollRec;
-  PollTop: array[0..255] of Integer;
+  PollTop: array[0..31] of Integer;
   PollTabLock: Integer;
 
 { The token this routine's next wait arms (rt_polltoken). }
@@ -2026,23 +2033,24 @@ begin
   end;
 end;
 
-{ A page of zeros from the system (mmap: PROT_READ and PROT_WRITE,
-  MAP_PRIVATE and MAP_ANONYMOUS), or 0. }
-function PollPage: Integer;
+{ Zeros from the system (mmap: PROT_READ and PROT_WRITE, MAP_PRIVATE,
+  MAP_ANONYMOUS and MAP_POPULATE), or 0. The same call brings the pages
+  in, so their first use faults on none (P917). }
+function PollPages(Bytes: Integer): Integer;
 begin
   if Amd64 = 1 then
-    Result := Syscall(9, 0, 4096, 3, 34, -1, 0)
+    Result := Syscall(9, 0, Bytes, 3, 32802, -1, 0)
   else
-    Result := Syscall(222, 0, 4096, 3, 34, -1, 0);
+    Result := Syscall(222, 0, Bytes, 3, 32802, -1, 0);
   if (Result < 0) and (Result > -4096) then
     Result := 0;
 end;
 
-{ The page the word at P names, mapped when it names none yet: 0 when
-  the system gives no page. A page is published once and never taken
-  back, and it is all zeros when its address is stored, so a reader
-  needs no lock. }
-function PollSlot(P: Integer; Create: Boolean): Integer;
+{ The block of Bytes the word at P names, mapped when it names none yet:
+  0 when the system gives no memory. A block is published once and never
+  taken back, and it is all zeros when its address is stored, so a
+  reader needs no lock. }
+function PollSlot(P, Bytes: Integer; Create: Boolean): Integer;
 begin
   Result := AtomicLoad(PInt64(Pointer(P))^);
   if (Result <> 0) or not Create then
@@ -2051,7 +2059,7 @@ begin
   Result := PInt64(Pointer(P))^;
   if Result = 0 then
   begin
-    Result := PollPage;
+    Result := PollPages(Bytes);
     if Result <> 0 then
       AtomicStore(PInt64(Pointer(P))^, Result);
   end;
@@ -2071,10 +2079,10 @@ begin
 end;
 
 { The record of descriptor Fd, 0 to 2^31 - 1; nil when the system has
-  no page for it. }
+  no memory for it. }
 function FindPollRec(Fd: Integer; Create: Boolean): PPollRec;
 var
-  p, page: Integer;
+  p, block: Integer;
 begin
   if Fd < 32 then
   begin
@@ -2083,17 +2091,17 @@ begin
   end;
   Result := nil;
   Dec(Fd, 32);
-  page := Fd div PollPerPage;
-  p := PollSlot(Integer(@PollTop[page shr 18]), Create);
+  block := Fd div PollBlockRecs;
+  p := PollSlot(Integer(@PollTop[block shr 18]), 4096, Create);
   if p = 0 then
     Exit;
-  p := PollSlot(p + ((page shr 9) and 511) * 8, Create);
+  p := PollSlot(p + ((block shr 9) and 511) * 8, 4096, Create);
   if p = 0 then
     Exit;
-  p := PollSlot(p + (page and 511) * 8, Create);
+  p := PollSlot(p + (block and 511) * 8, PollBlockBytes, Create);
   if p = 0 then
     Exit;
-  Result := PPollRec(Pointer(p + (Fd - page * PollPerPage) * SizeOf(TPollRec)));
+  Result := PPollRec(Pointer(p + (Fd - block * PollBlockRecs) * SizeOf(TPollRec)));
 end;
 
 function PollRec(Fd: Integer): PPollRec;
@@ -2248,7 +2256,7 @@ begin
   if D = 1 then
     mask := 4
   else
-    mask := R^.Ev0 and $FFFFFFFF;
+    mask := R^.Ev0;
   mask := mask or $40000000;
   if Amd64 = 1 then
   begin
@@ -2404,7 +2412,7 @@ begin
   tok := PollToken;
   r^.Lead[d] := tok;
   if d = 0 then
-    r^.Ev0 := Ev;
+    r^.Ev0 := UInt32(Ev);
   Result := PollPark(Fd, Ev, Deadline, nil, 0, @r^.Spin);
   SpinLock(@r^.Spin);
   if (r^.Gen = expect) and (r^.Lead[d] = tok) then

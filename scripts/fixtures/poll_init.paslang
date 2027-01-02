@@ -11,6 +11,7 @@ var
   group: waitgroup;
   mode: string;
   payload: Byte;
+  served, ticks, ending: Integer;
 
 procedure CheckPoller(Ready, ClosedStreams: Boolean);
 var
@@ -121,6 +122,120 @@ begin
   Halt(44);
 end;
 
+{ P917. One connection in request and reply. An M that finds only this
+  event in the poller keeps its routine and wakes no other. A request
+  other than 0 makes the server compute until the routine of another
+  connection and a timer have run, and both need an M that polls. }
+procedure Other;
+var value: Byte;
+begin
+  repeat
+    if WaitIo(readers[0], 1) <> 0 then Halt(50);
+    if OsRead(readers[0], Integer(@value), 1) <> 1 then Halt(51);
+    AtomicAdd(@served, 1);
+  until value = 2;
+  group.Done;
+end;
+
+procedure Ticker;
+begin
+  while AtomicLoad(ending) = 0 do
+  begin
+    Sleep(1);
+    AtomicAdd(@ticks, 1);
+  end;
+  group.Done;
+end;
+
+{ 50 us of work, well over what counts as a short run. }
+procedure Compute;
+var began: Integer;
+begin
+  began := Nanotime;
+  while Nanotime - began < 50000 do;
+end;
+
+procedure Server;
+var value: Byte;
+    began, answers, beats: Integer;
+begin
+  repeat
+    if WaitIo(a, 1) <> 0 then Halt(52);
+    if OsRead(a, Integer(@value), 1) <> 1 then Halt(53);
+    if value = 3 then Compute
+    else if value <> 0 then
+    begin
+      { The timer first: a system call here could bring another M. }
+      began := Nanotime;
+      beats := AtomicLoad(ticks);
+      while AtomicLoad(ticks) < beats + 2 do
+        if Nanotime - began > 20000000000 then Halt(55);
+      answers := AtomicLoad(served);
+      if OsWrite(peers[0], Integer(@value), 1) <> 1 then Halt(54);
+      while AtomicLoad(served) = answers do
+        if Nanotime - began > 20000000000 then Halt(63);
+    end;
+    if OsWrite(a, Integer(@value), 1) <> 1 then Halt(56);
+  until value = 2;
+  group.Done;
+end;
+
+procedure Request(What: Byte);
+var value: Byte;
+begin
+  value := What;
+  if OsWrite(b, Integer(@value), 1) <> 1 then Halt(57);
+  if WaitIo(b, 1) <> 0 then Halt(58);
+  if OsRead(b, Integer(@value), 1) <> 1 then Halt(59);
+  if value <> What then Halt(60);
+end;
+
+procedure HandOffs;
+var i, j: Integer;
+begin
+  if not UnixPair(readers[0], peers[0]) then Halt(61);
+  group.Add(2);
+  pas Other;
+  pas Server;
+  if mode = 'guard' then
+  begin
+    group.Add(1);
+    pas Ticker;
+    for i := 1 to 20 do
+    begin
+      for j := 1 to 200 do Request(0);
+      Request(1);
+    end;
+  end
+  else
+    for i := 1 to 2000 do
+      if mode = 'long' then
+      begin
+        Request(3);
+        Compute; { the client has a P of its own }
+      end
+      else
+      begin
+        Request(0);
+        if mode = 'sparse' then
+          for j := 1 to 3 do Compute;
+      end;
+  if mode = 'guard' then
+  begin
+    Request(2);
+    AtomicStore(ending, 1);
+  end
+  else
+  begin
+    payload := 2;
+    if OsWrite(peers[0], Integer(@payload), 1) <> 1 then Halt(62);
+    while AtomicLoad(served) = 0 do Yield;
+    Halt(0);
+  end;
+  group.Wait;
+  Halt(0);
+end;
+
 { P907. Measure the first stack before this worker calls anything.
   The routine record occupies the first 288 bytes of its slab slot. }
 procedure CheckFirstStack(Expected: Integer);
@@ -178,6 +293,7 @@ begin
     Halt(0);
   end;
   if mode = 'busy' then BusyQueue;
+  if (mode = 'short-runs') or (mode = 'long') or (mode = 'sparse') or (mode = 'guard') then HandOffs;
   if (OsClose(a) <> 0) or (OsClose(b) <> 0) then Halt(32);
   if mode = 'busy' then Halt(0);
   { Let the monitor scan the runnable process repeatedly without a timer. }

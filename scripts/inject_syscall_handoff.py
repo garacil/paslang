@@ -137,31 +137,37 @@ def monitor_delays():
     clock = gdb.Breakpoint("*rt_now", internal=True)
     now = 100000000
     # Ps, foreground routines, completed short scans, deadline, requested
-    # nanoseconds (zero for immediate poll), short scans after selection.
-    for procs, live, scans, deadline, delay, after in (
-            (1, 1, 0, 0, 20000, 1), (1, 1, 1, 0, 980000, 50),
-            (1, 1, 39, 0, 220000, 50), (2, 1, 1, 0, 20000, 2),
-            (1, 2, 1, 0, 20000, 2), (2, 2, 49, 0, 20000, 50),
-            (1, 2, 50, 0, 40000, 50), (1, 1, 1, now + 375, 375, 50),
-            (1, 1, 1, now, 0, 50), (1, 1, 1, now - 1, 0, 50)):
+    # nanoseconds (zero for immediate poll), short scans after selection,
+    # delay before it, and the short naps owed to rt_pollhand before and
+    # after (P917): one is paid only when it shortens the nap.
+    for procs, live, scans, deadline, delay, after, last, owed, left in (
+            (1, 1, 0, 0, 20000, 1, 20000, 0, 0), (1, 1, 1, 0, 980000, 50, 20000, 0, 0),
+            (1, 1, 39, 0, 220000, 50, 20000, 0, 0), (2, 1, 1, 0, 20000, 2, 20000, 0, 0),
+            (1, 2, 1, 0, 20000, 2, 20000, 0, 0), (2, 2, 49, 0, 20000, 50, 20000, 0, 0),
+            (1, 2, 50, 0, 40000, 50, 20000, 0, 0), (1, 1, 1, now + 375, 375, 50, 20000, 0, 0),
+            (1, 1, 1, now, 0, 50, 20000, 0, 0), (1, 1, 1, now - 1, 0, 50, 20000, 0, 0),
+            (2, 2, 50, 0, 10000000, 50, 5000000, 0, 0), (2, 2, 50, 0, 640000, 50, 5000000, 16, 15),
+            (1, 1, 1, 0, 640000, 50, 20000, 1, 0), (2, 2, 50, 0, 640000, 50, 320000, 3, 3),
+            (1, 1, 1, now + 375, 375, 50, 20000, 3, 3)):
         setword("rt_nproc", procs)
         setword("rt_nlive", live)
-        for offset, n in ((16, 20000), (24, scans), (32, deadline)):
+        setword("rt_pollguard", owed)
+        setword("rt_sysmonnext", 0)
+        for offset, n in ((16, last), (24, scans), (32, deadline)):
             inferior.write_memory(frame + offset, n.to_bytes(8, "little"))
         setregister(sp, frame)
         setregister(pc, tick)
         gdb.execute("continue", to_string=True)
-        if deadline:
-            if value("$" + pc) != value("(unsigned long)&rt_now"):
-                raise gdb.GdbError("monitor did not consult its deadline")
-            if arm:
-                ret = value("$x30")
-            else:
-                ret = value("*(unsigned long*)$rsp")
-                setregister(sp, frame)
-            setregister("x0" if arm else "rax", now)
-            setregister(pc, ret)
-            gdb.execute("continue", to_string=True)
+        if value("$" + pc) != value("(unsigned long)&rt_now"):
+            raise gdb.GdbError("monitor did not read the clock")
+        if arm:
+            ret = value("$x30")
+        else:
+            ret = value("*(unsigned long*)$rsp")
+            setregister(sp, frame)
+        setregister("x0" if arm else "rax", now)
+        setregister(pc, ret)
+        gdb.execute("continue", to_string=True)
         stop = ".sm_nanosleep" if delay else ".sm_poll"
         if value("$" + pc) != value(f"(unsigned long)&'{stop}'"):
             raise gdb.GdbError(f"monitor failed to reach {stop}")
@@ -170,14 +176,20 @@ def monitor_delays():
         if (delay and actual != delay) or count != after:
             raise gdb.GdbError(f"monitor with {procs} P, {live} live, {scans} scans: "
                                f"nap {actual}, count {count}; expected {delay}, {after}")
+        promise = now + delay + 250000 if delay else 0
+        if word("rt_pollguard") != left or word("rt_sysmonnext") != promise:
+            raise gdb.GdbError(f"monitor owes {word('rt_pollguard')} naps and promised "
+                               f"{word('rt_sysmonnext')}; expected {left}, {promise}")
     for point in (nap, poll, clock):
         point.delete()
     inferior.write_memory(frame - 8, scratch)
     setword("rt_nproc", procs_before)
     setword("rt_nlive", snapshot["rt_nlive"])
+    setword("rt_pollguard", 0)
+    setword("rt_sysmonnext", 0)
     for name, number in registers.items():
         setregister(name, number)
-    gdb.write("monitor probe window, contention and preemption deadlines passed\n")
+    gdb.write("monitor probe window, contention, preemption deadlines and owed naps passed\n")
 
 
 monitor_delays()

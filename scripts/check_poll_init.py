@@ -72,6 +72,58 @@ def check_busy_queue(binary, target, launch, link_variant):
     check_run(launch, program, "busy", 1)
 
 
+def check_hand_off(binary, target, launch, link_variant):
+    # P917. An M that finds one event keeps its routine, wakes no other M
+    # and counts on the monitor if that routine runs for long.
+    asm = binary.with_suffix(".s").read_text()
+    native = target == "amd64"
+    prefix = "" if native else "aarch64-linux-gnu-"
+
+    def change(text, old, new):
+        if text.count(old) != 1:
+            raise RuntimeError(f"{target}: hand-off marker missing or ambiguous: {old!r}")
+        return text.replace(old, new)
+
+    def run(name, text, mode, procs, expected):
+        program = binary.with_name(f"{target}-{name}")
+        link_variant(binary, program, prefix, text)
+        got = subprocess.run([*launch, program, mode], capture_output=True, timeout=120,
+                             env=os.environ | {"PASLANG_MAXPROCS": str(procs)})
+        if (got.returncode, got.stdout, got.stderr) != (expected, b"", b""):
+            raise RuntimeError(f"{target} {name} with {procs} Ps expected {expected}, "
+                               f"got {got.returncode}, {got.stderr!r}")
+
+    # Stop with status 7 where a hand-off wakes nobody. Requests whose two
+    # ends compute 50 us never get there, nor do those that come 150 us
+    # apart even if such a run counted as short. Short ones one after the
+    # other do, with room for a busy machine or an emulator in both limits.
+    stop = ("  movl $7, %edi\n  jmp rt_exit\n" if native else "  mov x0, #7\n  b rt_exit\n")
+    stopped = change(asm, "\n.ph_keep:\n", "\n.ph_keep:\n" + stop)
+    start = asm.index("\nrt_pollran:\n")
+    finish = asm.index("\n.ph_keep:\n", start)
+    body = asm[start:finish]
+    run_limit, gap_limit = ((("  cmpq $20000, %rax\n", "  cmpq $5000000, %rax\n"),
+                             ("  addq $100000, %rdx\n", "  addq $5000000, %rdx\n")) if native else
+                            (("  mov x12, #20000\n", "  movz x12, #76, lsl #16\n"),
+                             ("  movz x12, #34464, lsl #0\n  movk x12, #1, lsl #16\n", "  movz x12, #76, lsl #16\n")))
+    any_run = change(body, *run_limit)
+    patient = change(asm, body, change(any_run, *gap_limit))
+    for procs in (2, 4):
+        run("long-runs", stopped, "long", procs, 0)
+        run("far-apart", change(stopped, body, any_run), "sparse", procs, 0)
+        run("short-runs", change(patient, "\n.ph_keep:\n", "\n.ph_keep:\n" + stop),
+            "short-runs", procs, 7)
+    # Take away the monitor's own look each 10 ms. Another connection and a
+    # timer then depend on the M the monitor wakes.
+    start = asm.index("\n.sm_look:\n") + len("\n.sm_look:\n")
+    finish = asm.index("\n.sm_chk:\n", start)
+    look = asm[start:finish]
+    if look.count("rt_netpoll0") != 1:
+        raise RuntimeError(f"{target}: missing monitor look")
+    for procs in (2, 4):
+        run("guard", change(patient, "\n.sm_look:\n" + look, "\n.sm_look:"), "guard", procs, 0)
+
+
 def check_spin_budget(binary, target, launch, link_variant):
     # Enter the scheduler's actual budget selection with fixed inputs.
     # Return its count at the first iteration, before a search can find
@@ -115,13 +167,18 @@ def main():
             subprocess.run([compiler, "-target", target, "-cpu", "base", "-Fu", units,
                             "-o", binary, SCRIPTS / "fixtures/poll_init.paslang"], check=True)
             for procs in (1, 4):
-                for mode in ("cold", "timer", "sockets", "closed", "unused", "short"):
-                    check_run(launch, binary, mode, procs)
+                for mode in ("cold", "timer", "sockets", "closed", "unused", "short",
+                             "short-runs", "long", "guard"):
+                    # the guard needs a second P while the first computes
+                    if procs > 1 or mode != "guard":
+                        check_run(launch, binary, mode, procs)
             check_busy_queue(binary, target, launch, link_variant)
             check_failures(binary, target, launch, link_variant)
             check_spin_budget(binary, target, launch, link_variant)
+            check_hand_off(binary, target, launch, link_variant)
             print(f"{target}: cold startup, first timer and concurrent socket waits, "
-                  "closed descriptors, first stack after a short read, poller setup failures, busy queue progress and spin budgets")
+                  "closed descriptors, first stack after a short read, poller setup failures, busy queue progress, "
+                  "spin budgets and hand-offs from the poller")
 
 
 if __name__ == "__main__":
