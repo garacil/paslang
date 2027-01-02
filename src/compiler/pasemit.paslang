@@ -54360,7 +54360,22 @@ begin
   if FStoreBarriers then Line('  call rt_gcrootnote');
   Line('  movq %rdi, 16(%r13)');
   Line('  movq %r13, 32(%rdi)');
-  Line('  movl $0, 152(%rdi)');
+  { P925. A woken routine (3) runs (0). One that stopped keeps what it
+    has: 0, or the mark of WaitPush and WaitFront (1), with which
+    ParkMarked waits. Its waker changes 1 to 3 and queues nothing, here
+    or in the queue, and ParkMarked then returns at once. Go keeps a
+    routine on its M between the two with mp.locks (runtime/proc.go
+    gopark, acquirem) and no program sees that state. The jump is for
+    the mark alone, so a switch takes none (AMD 56665, 2.8.1.5: prefer
+    branches biased towards not-taken). r11 is the zero of every store
+    below: MOV from a register carries no immediate of 4 bytes (SDM vol.
+    2B, MOV), of which an entry of the op cache takes few (AMD 56665,
+    2.9.1). }
+  Line('  xorl %r11d, %r11d');
+  Line('  cmpl $1, 152(%rdi)');
+  Line('  je .xe_kept');
+  Line('  movl %r11d, 152(%rdi)');
+  Line('.xe_kept:');
   Line('  movq %rdi, %r14');
   { P817. A routine that takes a thread owes no stop: Go's execute
     clears gp.preempt and puts the real guard back (runtime/proc.go).
@@ -54400,14 +54415,14 @@ begin
     g holds no such copy: its stacksplit spills the register arguments
     into the frame around the call of morestack, where the maps read
     them (cmd/internal/obj/x86/obj6.go SpillRegisterArgs). }
-  Line('  movq $0, 72(%r14)');
-  Line('  movq $0, 80(%r14)');
-  Line('  movq $0, 88(%r14)');
-  Line('  movq $0, 96(%r14)');
-  Line('  movq $0, 104(%r14)');
-  Line('  movq $0, 112(%r14)');
-  Line('  movq $0, 120(%r14)');
-  Line('  movq $0, 248(%r14)');
+  Line('  movq %r11, 72(%r14)');
+  Line('  movq %r11, 80(%r14)');
+  Line('  movq %r11, 88(%r14)');
+  Line('  movq %r11, 96(%r14)');
+  Line('  movq %r11, 104(%r14)');
+  Line('  movq %r11, 112(%r14)');
+  Line('  movq %r11, 120(%r14)');
+  Line('  movq %r11, 248(%r14)');
   Line('  movq 48(%r14), %r11');
   Line('  cmpq $4096, %r11');
   Line('  jb rt_mloop');
@@ -56118,10 +56133,7 @@ begin
     (rt_goyield): rt_findrunnable runs the timers first. Nobody else does
     that while every P is busy, and who reads the clock knows that the
     time has come. An idle M that sleeps until that timer (rt_polluntil)
-    takes care of it. A routine that holds a runtime lock goes on, and so
-    does one marked to park (WaitPush): rt_execute would clear the mark
-    and ParkMarked would return with nobody's wake (rt_sigurg refuses
-    both too).
+    takes care of it. A routine that holds a runtime lock goes on.
     The value waits in G+120, which rt_execute loads into rax and .pk_res
     keeps, so the caller's frame is the first on the parked stack and its
     map fits.
@@ -56175,14 +56187,10 @@ begin
   Line('  jne .nt_ret');
   Line('  cmpl $0, 184(%r14)');
   Line('  jne .nt_ret');
-  Line('  cmpl $0, 152(%r14)');
-  Line('  jne .nt_ret');
   Line('  movq %rax, 120(%r14)');
   Line('  jmp rt_goyield');
   Line('.nt_mark:');
   Line('  cmpl $0, 184(%r14)');
-  Line('  jne .nt_ret');
-  Line('  cmpl $0, 152(%r14)');
   Line('  jne .nt_ret');
   Line('  movq %rax, 120(%r14)');
   Line('  jmp rt_yield');
@@ -57232,8 +57240,8 @@ begin
     If somebody waits for its P that look comes SysmonOwedNap later, not
     10 ms, and so do the next ones while a signal is refused (P924). A
     look between two whole scans marks nobody and signals only for who
-    waits. G+152 is 0 for a routine that runs: M+16 still names the last
-    one while an M looks for work. }
+    waits. G+152 is 0 for a routine that runs, 1 and 3 for one marked to
+    park (P925): M+16 still names the last one while an M looks for work. }
   Line('.sm_preempt:');
   Line('  cmpq $0, 40(%rsp)');
   Line('  je .sm_next');
@@ -57248,8 +57256,12 @@ begin
   Line('  jne .sm_next');
   Line('  cmpq $0, 120(%rbx)');
   Line('  jne .sm_next');
-  Line('  cmpl $0, 152(%rax)');
-  Line('  jne .sm_next');
+  Line('  movl 152(%rax), %edx');
+  Line('  cmpl $3, %edx');
+  Line('  je .sm_runs');
+  Line('  cmpl $1, %edx');
+  Line('  ja .sm_next');
+  Line('.sm_runs:');
   Line('  cmpq $0, 80(%rbx)');
   Line('  je .sm_next');
   Line('  call .sm_waits');
@@ -65303,7 +65315,11 @@ begin
   Line('  movq %rsp, 40(%r14)');
   Line('  leaq .sy_resume(%rip), %rax');
   Line('  movq %rax, 48(%r14)');
+  { ready (3), unless it holds the mark of a wait, as in rt_execute (P925) }
+  Line('  cmpl $0, 152(%r14)');
+  Line('  jne .sy_kept');
   Line('  movl $3, 152(%r14)');
+  Line('.sy_kept:');
   Line('  movq %r14, %rbx');
   Line('  movq 32(%r13), %rsp');
   Line('  xorq %rbp, %rbp');
@@ -69896,11 +69912,10 @@ begin
     code paslangc compiled is r14 the routine (an asm kernel or the
     runtime may hold anything there; reading through it first faulted
     under jsonshare's stress): r14 a routine that runs (G+152 0, Go's
-    _Grunning: one that marked itself parking, 1, goes on to its CAS of
-    1 to 2, and stopped there it would come back as 0 and lose the wake
-    its waker gives by that CAS), whose guard says Poisoned (it was
-    asked to stop and has not), that holds no runtime lock
-    (G+184), whose stack pointer is inside its stack and AsyncRoom above
+    _Grunning, or between WaitPush and ParkMarked 1, and 3 once its
+    waker came: rt_execute keeps that mark, P925), whose guard says
+    Poisoned (it was asked to stop and has not), that holds no runtime
+    lock (G+184), whose stack pointer is inside its stack and AsyncRoom above
     its real guard (G+24) for what rt_asyncpreempt writes, 144 bytes (as
     Go's asyncPreemptStack, P342: its vector registers go to a block of
     their own, and the red zone holds the rest in every routine of the
@@ -69946,8 +69961,8 @@ begin
   Line('  movq 88(%rdx), %rax');
   Line('  testq %rax, %rax');
   Line('  jz .sgu_ret');
-  Line('  cmpl $0, 152(%rax)');
-  Line('  jne .sgu_ret');
+  Line('  cmpl $3, 152(%rax)');
+  Line('  ja .sgu_ret');
   Line('  cmpq $-1314, 16(%rax)');
   Line('  jne .sgu_ret');
   Line('  cmpl $0, 184(%rax)');
@@ -70350,7 +70365,8 @@ begin
   Line('  ldr x9, [x2, #408]');
   Line('  cbz x9, .asgu_ret');
   Line('  ldr w10, [x9, #152]');
-  Line('  cbnz w10, .asgu_ret');
+  Line('  cmp w10, #3');
+  Line('  b.hi .asgu_ret');
   Line('  ldr x10, [x9, #16]');
   Imm('x11', -1314);
   Line('  cmp x10, x11');
@@ -75571,7 +75587,12 @@ begin
   if FStoreBarriers then Line('  bl rt_gcrootnote');
   Line('  str x0, [x21, #16]');
   Line('  str x21, [x0, #32]');
+  { the mark of a wait stays, as on amd64 (P925) }
+  Line('  ldr w9, [x0, #152]');
+  Line('  cmp w9, #1');
+  Line('  b.eq .xe_kept');
   Line('  str wzr, [x0, #152]');
+  Line('.xe_kept:');
   Line('  mov x28, x0');
   { no stale stop request, as on amd64 and in Go's execute (P817);
     the sign of the word says whether it holds one (P913): TBNZ
@@ -75594,14 +75615,10 @@ begin
   Line('  ldr x9, [x28, #40]');
   Line('  mov sp, x9');
   Line('  ldr x29, [x28, #56]');
-  Line('  ldr x0, [x28, #72]');
-  Line('  ldr x1, [x28, #80]');
-  Line('  ldr x2, [x28, #88]');
-  Line('  ldr x3, [x28, #96]');
-  Line('  ldr x4, [x28, #104]');
-  Line('  ldr x5, [x28, #112]');
-  Line('  ldr x6, [x28, #160]');
-  Line('  ldr x7, [x28, #168]');
+  Line('  ldp x0, x1, [x28, #72]');
+  Line('  ldp x2, x3, [x28, #88]');
+  Line('  ldp x4, x5, [x28, #104]');
+  Line('  ldp x6, x7, [x28, #160]');
   Line('  ldr x27, [x28, #248]');
   { x8, the buffer of a routine stopped at its prologue's check, or a
     new routine's entry, which rt_gstart takes from x8 (P153) }
@@ -77391,14 +77408,10 @@ begin
   Line('  cbnz x9, .nt_ret');
   Line('  ldr w9, [x28, #184]');
   Line('  cbnz w9, .nt_ret');
-  Line('  ldr w9, [x28, #152]');
-  Line('  cbnz w9, .nt_ret');
   Line('  str x0, [x28, #72]');
   Line('  b rt_goyield');
   Line('.nt_mark:');
   Line('  ldr w9, [x28, #184]');
-  Line('  cbnz w9, .nt_ret');
-  Line('  ldr w9, [x28, #152]');
   Line('  cbnz w9, .nt_ret');
   Line('  str x0, [x28, #72]');
   Line('  b rt_yield');
@@ -79305,7 +79318,11 @@ begin
   Line('  ldar x10, [x10]');
   Line('  cbnz x10, .sm_next');
   Line('  ldr w10, [x0, #152]');
-  Line('  cbnz w10, .sm_next');
+  Line('  cmp w10, #3');
+  Line('  b.eq .sm_runs');
+  Line('  cmp w10, #1');
+  Line('  b.hi .sm_next');
+  Line('.sm_runs:');
   Line('  ldr x11, [x1, #80]');
   Line('  cbz x11, .sm_next');
   Line('  bl .sm_waits');
@@ -81868,8 +81885,12 @@ begin
   Line('  str x16, [x28, #40]');
   LeaS('.asy_resume', 'x16');
   Line('  str x16, [x28, #48]');
+  { the mark of a wait stays, as on amd64 (P925) }
+  Line('  ldr w16, [x28, #152]');
+  Line('  cbnz w16, .asy_kept');
   Line('  mov w16, #3');
   Line('  str w16, [x28, #152]');
+  Line('.asy_kept:');
   Line('  mov x19, x28');
   Line('  ldr x16, [x21, #32]');
   Line('  mov sp, x16');

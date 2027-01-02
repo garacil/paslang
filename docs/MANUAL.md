@@ -17643,10 +17643,10 @@ of those words; a routine is an `Integer`, 0 for none.
 | `WaitPush(@st, old, new, @stack)` | puts `new` in the word `st` when it holds `old`, and then pushes the current routine, marked about to park, on the one-word `stack`: `True`; `False`, and nothing done, when `st` had changed |
 | `WaitFront(@st, old, new, @q)` | the same, with the current routine put first in the two-word queue `q` |
 | `WaitTake(@stack, @q)` | the first routine of `q`; when `q` is empty it first moves the whole `stack` into it, in the order the routines came; 0 when both are empty |
-| `ParkMarked` | parks a routine that `WaitPush` or `WaitFront` marked; returns at once when it was readied meanwhile |
+| `ParkMarked` | parks a routine that `WaitPush` or `WaitFront` marked; returns at once when it was readied meanwhile. Before it the routine may compute, call, make system calls and give its turn away, and the mark stays. It must wait for nothing else there (a lock, a channel, `Sleep`, a descriptor), since that wait would use up the mark |
 | `Goyield` | puts the current routine at the end of its thread's own queue and runs the next one |
 | `CanSpin` | whether a lock's waiter should spin rather than park: other threads are running and this one has nothing else queued (Go's `canSpin`) |
-| `Nanotime` | the monotonic clock in nanoseconds, an `Integer`. A routine that reads it gives its turn to another when the monitor has marked it, or when a timer of its P is due and no idle thread waits for it. So a loop that waits for a time does not hold up the routines that sleep. A routine that holds a `SpinLock` or is marked to park keeps its turn |
+| `Nanotime` | the monotonic clock in nanoseconds, an `Integer`. A routine that reads it gives its turn to another when the monitor has marked it, or when a timer of its P is due and no idle thread waits for it. So a loop that waits for a time does not hold up the routines that sleep. A routine that holds a `SpinLock` keeps its turn |
 
 A gate that routines wait at until another opens it; `cond` is built
 this way, and `mutex` on `WaitPush`, `WaitTake`, `WaitFront` and

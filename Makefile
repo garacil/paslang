@@ -1637,6 +1637,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -B scripts/check_fma_target.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_poll_init.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_clock_yield.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
+	@python3 -I scripts/check_park_marked.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_gc_poll_resources.py $(OUTDIR)/paslangc amd64 $(BUILDDIR)
 	@python3 -I scripts/check_gc_poll_resources.py $(OUTDIR)/paslangc arm64 $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_poll_generations.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)

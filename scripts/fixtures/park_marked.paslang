@@ -1,0 +1,192 @@
+{ This file is part of paslang.
+  Copyright (C) 2027 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later; see COPYING. No warranty. }
+program park_marked;
+{ P925. A routine that WaitPush or WaitFront marked keeps its mark when it
+  gives its turn away before ParkMarked, which then waits for the wake.
+  usage: park_marked calls|loop|copy|clock|turn|stack|collect|kernel|woken ROUNDS
+  Exit codes: 7 nobody to wake, 8 ParkMarked returned with nobody's wake,
+  9 a wake ran the routine twice. }
+uses paslib, sysutils;
+
+const
+  Bytes = 32 * 1024 * 1024;
+
+var
+  state, arrived, turns, opened, ready, resumed, sum: Integer;
+  front: array[0..1] of Integer;
+  a, b: array of Byte;
+
+function Work(N: Integer): Integer;
+var
+  w: array[0..63] of Integer;
+  i: Integer;
+begin
+  for i := 0 to 63 do
+    w[i] := N + i;
+  Result := w[N and 63];
+end;
+
+{ Each level takes 4 KiB, so the stack moves while the routine is marked. }
+function Deep(N: Integer): Integer;
+var
+  w: array[0..511] of Integer;
+  i: Integer;
+begin
+  for i := 0 to 511 do
+    w[i] := N + i;
+  Result := w[N and 511];
+  if N > 0 then
+    Result := Result + Deep(N - 1);
+end;
+
+{ With one P it runs only once the marked routine has given its turn. }
+procedure Other;
+begin
+  AtomicAdd(@turns, 1);
+end;
+
+{ It keeps the only P while the marked routine is in the kernel, which comes
+  back without a P and goes through the global queue. }
+procedure Busy;
+var
+  t: Integer;
+begin
+  t := Nanotime;
+  while Nanotime - t < 20000000 do
+    ;
+  AtomicAdd(@turns, 1);
+end;
+
+{ nanosleep, without the runtime's timers }
+procedure Nap;
+var
+  ts: array[0..1] of Integer;
+begin
+  ts[0] := 0;
+  ts[1] := 2000000;
+{$ifdef CPUAARCH64}
+  Syscall(101, @ts[0], 0);
+{$else}
+  Syscall(35, @ts[0], 0);
+{$endif}
+end;
+
+procedure Collects;
+var
+  w: array of Integer;
+  i: Integer;
+begin
+  for i := 1 to 3 do
+  begin
+    SetLength(w, 20000);
+    w[i] := i;
+    GcCollect;
+  end;
+  AtomicAdd(@turns, 1);
+end;
+
+procedure Opener(Early: Boolean);
+var
+  w: Integer;
+  q: array[0..1] of Integer;
+begin
+  { marked and in the queue, or a moment after it may have parked }
+  while (AtomicLoad(state) = 0) or ((AtomicLoad(arrived) = 0) and (AtomicLoad(front[0]) = 0)) do
+    Sleep(1);
+  if not Early then
+  begin
+    while AtomicLoad(ready) = 0 do
+      Sleep(1);
+    Sleep(3);
+  end;
+  q[0] := 0;
+  q[1] := 0;
+  if AtomicLoad(front[0]) <> 0 then
+    w := QWakeFirst(@front)
+  else
+    w := WaitTake(@arrived, @q[0]);
+  if w = 0 then
+    Halt(7);
+  AtomicStore(opened, 1);
+  ReadyG(w);
+end;
+
+procedure Turn(const Mode: string; First: Boolean);
+var
+  marked: Boolean;
+  t: Integer;
+begin
+  AtomicStore(turns, 0);
+  AtomicStore(opened, 0);
+  AtomicStore(ready, 0);
+  state := 0;
+  if Mode = 'collect' then
+    pas Collects
+  else if Mode = 'kernel' then
+    pas Busy
+  else if Mode = 'woken' then
+    pas Opener(True)
+  else
+    pas Other;
+  if Mode <> 'woken' then
+    pas Opener(False);
+  if First then
+    marked := WaitFront(@state, 0, 1, @front)
+  else
+    marked := WaitPush(@state, 0, 1, @arrived);
+  if not marked then
+    Halt(7);
+  if (Mode = 'calls') or (Mode = 'collect') then
+    while AtomicLoad(turns) = 0 do
+      sum := sum + Work(sum)
+  else if Mode = 'loop' then
+    while AtomicLoad(turns) = 0 do
+      sum := sum + 1
+  else if Mode = 'copy' then
+    while AtomicLoad(turns) = 0 do
+      Move(a[0], b[0], Bytes)
+  else if Mode = 'clock' then
+    while AtomicLoad(turns) = 0 do
+    begin
+      t := Nanotime;
+      if t < 0 then
+        Halt(5);
+    end
+  else if Mode = 'turn' then
+    while AtomicLoad(turns) = 0 do
+      Gosched
+  else if Mode = 'stack' then
+    while AtomicLoad(turns) = 0 do
+      sum := sum + Deep(40)
+  else if Mode = 'kernel' then
+    while AtomicLoad(turns) = 0 do
+      Nap
+  else if Mode = 'woken' then
+    while AtomicLoad(opened) = 0 do
+      sum := sum + Work(sum)
+  else
+    Halt(2);
+  AtomicStore(ready, 1);
+  ParkMarked;
+  if AtomicLoad(opened) = 0 then
+    Halt(8);
+  { in the queue only once: a second entry would run this again }
+  if AtomicAdd(@resumed, 1) <> 1 then
+    Halt(9);
+  Gosched;
+  AtomicAdd(@resumed, -1);
+end;
+
+var
+  i: Integer;
+begin
+  if ParamStr(1) = 'copy' then
+  begin
+    SetLength(a, Bytes);
+    SetLength(b, Bytes);
+  end;
+  for i := 1 to StrToInt(ParamStr(2)) do
+    Turn(ParamStr(1), (i and 1) = 0);
+  WriteLn('ok');
+end.

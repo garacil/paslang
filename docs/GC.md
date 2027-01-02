@@ -186,8 +186,7 @@ conservatively, word by word, and does not move what it finds that way.
   park, every system call, and since P293 (1.1.147) any instruction of
   code paslangc compiled without `asm`, outside the runtime's units and
   past a prologue's stack check, where `SIGURG` stops a routine that
-  runs and holds no runtime lock (G+184) or parking mark (G+152 not
-  0): `rt_asyncpreempt` keeps every general register and the flags on
+  runs and holds no runtime lock (G+184): `rt_asyncpreempt` keeps every general register and the flags on
   the routine's stack and the vector registers in a block of their own
   (since P342, 1.1.194, as Go keeps them in `p.xRegs` and
   `gp.xRegs`, runtime/preempt_xreg.go: a stop writes 144 bytes under
@@ -207,6 +206,17 @@ conservatively, word by word, and does not move what it finds that way.
   holds a call of `rt_morestack`. `PASLANG_ASYNCPREEMPTOFF=1` turns the
   signal off, as Go's `GODEBUG=asyncpreemptoff=1` (sysmon, the stop of
   the world and `rt_sigurg` read pasheap's HAsyncOff, H0+544).
+- G+152 is 0 in a routine that runs, 1 in one that `WaitPush` or
+  `WaitFront` marked to park, 2 in one that is parked, 3 in one that is
+  ready and 4 in a dead one. A wake changes 1 or 2 to 3 and queues only
+  the routine that was parked. Since P925 (1.3.262) a routine stops at
+  any safe point with its mark: `rt_execute` changes a 3 to 0 and keeps
+  a 1, and a system call that comes back without a P keeps it too. Until
+  then `rt_execute` always stored 0, and a marked routine that had given
+  its turn away came back from `ParkMarked` with nobody's wake. The
+  signal and `Nanotime` refused such a routine for that reason, which
+  left a cycle waiting for it. `scripts/check_park_marked.py` stops one
+  in eight ways on both machines.
 - The guard word (G+16) carries two requests, a stop (`Poisoned`) and
   a stack move at the same size (`MoveAsked`, which a cycle writes
   under `PASLANG_GCVERIFY`). sysmon, the stop of the world and the

@@ -83,8 +83,8 @@ def main():
         for job in jobs:
             job.result()
     print("ok clock yield (timers and turns beside a loop on the clock, with and without the "
-          "vDSO, loops of short runtime calls, values kept, and no turn given by a routine "
-          "marked to park or with a lock, on amd64 and arm64)")
+          "vDSO, loops of short runtime calls, values kept, the mark of a wait kept, and "
+          "no turn given by a routine with a lock, on amd64 and arm64)")
 
 
 if __name__ == "__main__":
