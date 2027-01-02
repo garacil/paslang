@@ -1636,6 +1636,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	@python3 -I scripts/check_curve25519.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -B scripts/check_fma_target.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_poll_init.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
+	@python3 -I scripts/check_clock_yield.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_gc_poll_resources.py $(OUTDIR)/paslangc amd64 $(BUILDDIR)
 	@python3 -I scripts/check_gc_poll_resources.py $(OUTDIR)/paslangc arm64 $(BUILDDIR) $(QEMU_A64)
 	@python3 -I scripts/check_poll_generations.py $(OUTDIR)/paslangc $(BUILDDIR) $(QEMU_A64)
@@ -1848,8 +1849,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P893 adds 5850 bytes for a stop that looks for a worker or a collector without a CPU and brings it, from 253676 to 259526. Keep the 27-byte margin and check every linked unit; \
 	: P918 adds 6639 bytes for the watch of a collector without a CPU by a stopped worker or the monitor and for a new thread that takes its mask again, from 259526 to 266165. Keep the 27-byte margin and check every linked unit; \
 	: P917 adds 512 bytes for the hand-off of a lone event to the thread that found it and the short naps of the monitor that guard it, from 266165 to 266677. Keep the 27-byte margin and check every linked unit; \
+	: P924 adds 256 bytes for the monitor that repeats a refused stop while another routine waits, from 266677 to 266933. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 266704 ] || { echo "hello's text is $$sz bytes, expected less than 266704"; exit 1; }; \
+	[ "$$sz" -lt 266960 ] || { echo "hello's text is $$sz bytes, expected less than 266960"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \

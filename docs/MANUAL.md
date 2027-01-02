@@ -17004,7 +17004,12 @@ loop that calls nothing, gets the signal `SIGURG` on its thread, which
 stops it at the instruction it is at, keeps every register, the flags
 and the vector registers on its stack, and parks it (1.1.147, as Go's
 asynchronous preemption does), and a cycle of the collector stops its
-routines the same way. Loops in routines eligible for signal preemption
+routines the same way. The signal stops nothing inside the runtime, where
+a loop of short runtime calls, such as concatenations or channel
+operations that do not wait, spends most of its time. So while another
+routine waits for that P, the first signal comes after 50 µs and the
+monitor repeats it every 50 µs, up to 64 times each 10 ms (P924). Loops in
+routines eligible for signal preemption
 need no scheduler check on each iteration. A routine can be interrupted
 this way only in code paslangc compiled with no `asm` in
 it, outside the runtime's own units (`pasheap`, `pasroutines`,
@@ -17158,7 +17163,9 @@ that sleep. The monitor then doubles the interval up to 10 ms.
 An earlier preemption deadline shortens any sleep,
 and the standby network poll keeps its 10 ms cadence. The sleeps are of
 0.64 ms at most while threads keep the routines of lone events to
-themselves (above) and for some 10 ms after that. When all workers are
+themselves (above) and for some 10 ms after that, and of 50 µs at most
+while a marked routine has not stopped and another waits for its P. When
+all workers are
 idle, the monitor sleeps until the scheduler wakes it. A returned G
 whose P was retaken rejoins the
 same scheduler and may resume on a different M. Its stack,
@@ -17639,7 +17646,7 @@ of those words; a routine is an `Integer`, 0 for none.
 | `ParkMarked` | parks a routine that `WaitPush` or `WaitFront` marked; returns at once when it was readied meanwhile |
 | `Goyield` | puts the current routine at the end of its thread's own queue and runs the next one |
 | `CanSpin` | whether a lock's waiter should spin rather than park: other threads are running and this one has nothing else queued (Go's `canSpin`) |
-| `Nanotime` | the monotonic clock in nanoseconds, an `Integer` |
+| `Nanotime` | the monotonic clock in nanoseconds, an `Integer`. A routine that reads it gives its turn to another when the monitor has marked it, or when a timer of its P is due and no idle thread waits for it. So a loop that waits for a time does not hold up the routines that sleep. A routine that holds a `SpinLock` or is marked to park keeps its turn |
 
 A gate that routines wait at until another opens it; `cond` is built
 this way, and `mutex` on `WaitPush`, `WaitTake`, `WaitFront` and

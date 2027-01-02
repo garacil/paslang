@@ -1,0 +1,316 @@
+{ This file is part of paslang.
+  Copyright (C) 2027 Germán Luis Aracil Boned <garacilb@gmail.com>
+  GPL version 3 or later; see COPYING. No warranty. }
+program clock_yield;
+{ P924. What a routine waits for while another one loops on the only P.
+  usage: clock_yield clock|flag|concat|receive|values|marked|held
+  The first four print the milliseconds of CPU that the process used. The
+  loop takes all of it, so a busy machine does not add to the figure. }
+uses paslib, paslinux, sysutils;
+
+const
+  Wakes = 15;
+
+var
+  stop, flag, bad, left, ticks: Integer;
+
+function CpuMs: Integer;
+var
+  ts: array[0..1] of Integer;
+  number: Integer;
+begin
+  number := 113;
+  if Amd64 = 1 then
+    number := 228;
+  if Syscall(number, 2, Integer(@ts[0])) <> 0 then
+    Halt(3);
+  Result := ts[0] * 1000 + ts[1] div 1000000;
+end;
+
+procedure Sleeper(Count: Integer);
+var
+  i: Integer;
+begin
+  for i := 1 to Count do
+    Sleep(1);
+  AtomicStore(stop, 1);
+end;
+
+procedure GiveTurn;
+begin
+  AtomicStore(flag, 1);
+end;
+
+{ Nothing but the clock until Sleeper ends. Its timers are due here. }
+procedure Clock;
+var
+  n, last: Integer;
+begin
+  pas Sleeper(Wakes * 4);
+  last := Nanotime;
+  while AtomicLoad(stop) = 0 do
+  begin
+    n := Nanotime;
+    if n < last then
+      Halt(4);
+    last := n;
+  end;
+end;
+
+{ No timer: the other routine only waits for its turn. }
+procedure Turn;
+var
+  i, n, last: Integer;
+begin
+  last := Nanotime;
+  for i := 1 to Wakes do
+  begin
+    AtomicStore(flag, 0);
+    pas GiveTurn;
+    while AtomicLoad(flag) = 0 do
+    begin
+      n := Nanotime;
+      if n < last then
+        Halt(4);
+      last := n;
+    end;
+  end;
+end;
+
+{ Loops that spend nearly all their time in short calls of the runtime,
+  where the monitor's signal may not stop them. }
+procedure Joins;
+var
+  s, t: string;
+  n: Integer;
+begin
+  pas Sleeper(Wakes);
+  s := 'a string longer than a word';
+  n := 0;
+  while AtomicLoad(stop) = 0 do
+  begin
+    t := s + 'x';
+    n := n + Length(t);
+  end;
+  if n < 0 then
+    Halt(5);
+end;
+
+procedure Receives;
+var
+  c: chan of Integer;
+  v, n: Integer;
+begin
+  pas Sleeper(Wakes);
+  c := MakeChan(1);
+  n := 0;
+  while AtomicLoad(stop) = 0 do
+    select
+      Recv(c, v):
+        Halt(5);
+      else
+        n := n + 1;
+    end;
+  if n < 0 then
+    Halt(5);
+end;
+
+{ What lives across a read of the clock is the same after the routine has
+  given its turn away there, on every frame of a stack that the collector
+  reads meanwhile and that moves. }
+function Deep(N, T: Integer; const S: string): Integer;
+var
+  a: array[0..30] of Integer;
+  i, u: Integer;
+  p: string;
+begin
+  for i := 0 to 30 do
+    a[i] := T xor (N * 31 + i);
+  p := S + IntToStr(N);
+  u := Nanotime;
+  if u < T then
+    AtomicAdd(@bad, 1);
+  if N > 0 then
+    u := Deep(N - 1, u, p);
+  for i := 0 to 30 do
+    if a[i] <> (T xor (N * 31 + i)) then
+      AtomicAdd(@bad, 1);
+  if p <> S + IntToStr(N) then
+    AtomicAdd(@bad, 1);
+  Result := u;
+end;
+
+procedure Reader(Id: Integer);
+var
+  n, last, k: Integer;
+  s, t: string;
+  a: array of Integer;
+  d, e: Double;
+begin
+  s := 'routine ' + IntToStr(Id);
+  d := Id + 0.5;
+  last := Nanotime;
+  k := 0;
+  while AtomicLoad(stop) = 0 do
+  begin
+    SetLength(a, 8);
+    a[3] := k;
+    t := s + '/' + IntToStr(k);
+    e := d * 2;
+    n := Nanotime;
+    if (n < last) or (a[3] <> k) or (t <> s + '/' + IntToStr(k)) or (e <> d * 2) then
+      AtomicAdd(@bad, 1);
+    last := n;
+    k := k + 1;
+    if (k and 255) = 0 then
+      last := Deep(k and 63, last, s);
+  end;
+  AtomicAdd(@left, -1);
+end;
+
+procedure Ticker(Id: Integer);
+var
+  s: string;
+  i: Integer;
+begin
+  i := 0;
+  while AtomicLoad(stop) = 0 do
+  begin
+    s := 'ticker ' + IntToStr(Id) + ' ' + IntToStr(i);
+    Sleep(1);
+    if s <> 'ticker ' + IntToStr(Id) + ' ' + IntToStr(i) then
+      AtomicAdd(@bad, 1);
+    i := i + 1;
+    AtomicAdd(@ticks, 1);
+  end;
+  AtomicAdd(@left, -1);
+end;
+
+procedure Values;
+var
+  i: Integer;
+begin
+  left := 7;
+  for i := 1 to 3 do
+    pas Reader(i);
+  for i := 1 to 4 do
+    pas Ticker(i);
+  Sleep(700);
+  AtomicStore(stop, 1);
+  while AtomicLoad(left) > 0 do
+    Sleep(1);
+  if (bad <> 0) or (ticks < 4) then
+    Halt(6);
+end;
+
+{ Reads the clock for 4 ms, in which the timers of Sleeper are due. }
+procedure Spend;
+var
+  t: Integer;
+begin
+  t := Nanotime;
+  while Nanotime - t < 4000000 do
+    ;
+end;
+
+var
+  state, arrived, queue, opened, inside: Integer;
+
+procedure Opener;
+var
+  w: Integer;
+  q: array[0..1] of Integer;
+begin
+  Sleep(20);
+  AtomicStore(opened, 1);
+  q[0] := 0;
+  q[1] := 0;
+  w := WaitTake(@arrived, @q[0]);
+  if w = 0 then
+    Halt(7);
+  ReadyG(w);
+end;
+
+{ A routine marked to park goes on until it parks: who took it off there
+  would leave it unmarked, and ParkMarked would not wait. }
+procedure Marked;
+var
+  i, t: Integer;
+begin
+  for i := 1 to 5 do
+  begin
+    AtomicStore(opened, 0);
+    AtomicStore(stop, 0);
+    state := 0;
+    pas Opener;
+    pas Sleeper(3);
+    if not WaitPush(@state, 0, 1, @arrived) then
+      Halt(7);
+    { no call here: only the clock may look at the scheduler }
+    t := Nanotime;
+    while Nanotime - t < 4000000 do
+      ;
+    ParkMarked;
+    if AtomicLoad(opened) = 0 then
+      Halt(8);
+    while AtomicLoad(stop) = 0 do
+      Sleep(1);
+  end;
+end;
+
+procedure Watcher;
+var
+  i: Integer;
+begin
+  for i := 1 to 30 do
+  begin
+    Sleep(1);
+    if AtomicLoad(inside) <> 0 then
+      Halt(9);
+  end;
+  AtomicStore(stop, 1);
+end;
+
+{ Nor does a routine that holds a lock of the runtime give its turn. }
+procedure Held;
+begin
+  pas Watcher;
+  while AtomicLoad(stop) = 0 do
+  begin
+    SpinLock(@queue);
+    AtomicStore(inside, 1);
+    Spend;
+    AtomicStore(inside, 0);
+    SpinUnlock(@queue);
+    Gosched;
+  end;
+end;
+
+var
+  mode: string;
+  began: Integer;
+begin
+  mode := ParamStr(1);
+  began := CpuMs;
+  if mode = 'clock' then
+    Clock
+  else if mode = 'flag' then
+    Turn
+  else if mode = 'concat' then
+    Joins
+  else if mode = 'receive' then
+    Receives
+  else if (mode = 'values') or (mode = 'marked') or (mode = 'held') then
+  begin
+    if mode = 'values' then
+      Values
+    else if mode = 'marked' then
+      Marked
+    else
+      Held;
+    Exit;
+  end
+  else
+    Halt(2);
+  WriteLn(CpuMs - began);
+end.

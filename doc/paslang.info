@@ -19405,30 +19405,34 @@ later, a loop that calls nothing, gets the signal ‘SIGURG’ on its
 thread, which stops it at the instruction it is at, keeps every
 register, the flags and the vector registers on its stack, and parks it
 (1.1.147, as Go's asynchronous preemption does), and a cycle of the
-collector stops its routines the same way.  Loops in routines eligible
-for signal preemption need no scheduler check on each iteration.  A
-routine can be interrupted this way only in code paslangc compiled with
-no ‘asm’ in it, outside the runtime's own units (‘pasheap’,
-‘pasroutines’, ‘pasdebug’), past the test of the stack at a routine's
-entry, while it runs and holds no runtime lock
-(‘PASLANG_ASYNCPREEMPTOFF=1’, below, turns it off): a program that
-installs its own ‘SIGURG’ handler takes this away, and on arm64 ‘x18’ is
-the runtime's as the routine comes back, so inline assembly must not
-keep a value there.  An ‘asm’ block is never stopped and runs to its
-end, so every word of the core units gives its kernel at most 64 KiB a
-call, and a routine working on a large value is taken off between two:
-the scans of JSON and UTF-8 (‘PasJsonIndex’, ‘PasUtf8Valid’,
-‘PasUtf8Feed’; 1.1.119, P269), the searches, comparisons and case maps
-of strings, the hashes and CRCs, JSON's escape finder and the rotation
-of a whole value (1.1.120, P270).  The runtime's own long work goes 256
-KiB a piece too: copies (‘Move’, ‘MoveNT’, the growth of a string or an
-array, ‘Copy’, concatenation), clears (‘FillChar’, a zero value or a
-frame of more than 256 KiB, a large block whose pages held something
-before), the comparisons of strings (‘=’, ‘<’ and the others) and the
-hashes ‘XxHash3’, ‘XxHash64’ and ‘XxHash32’.  Between two pieces the
-routine stops when it has been asked to, keeping every register on its
-stack as Go's asynchronous preemption does; a large block is invisible
-to the collector until it is clear (1.1.121, P271).
+collector stops its routines the same way.  The signal stops nothing
+inside the runtime, where a loop of short runtime calls, such as
+concatenations or channel operations that do not wait, spends most of
+its time.  So while another routine waits for that P, the first signal
+comes after 50 µs and the monitor repeats it every 50 µs, up to 64 times
+each 10 ms (P924).  Loops in routines eligible for signal preemption
+need no scheduler check on each iteration.  A routine can be interrupted
+this way only in code paslangc compiled with no ‘asm’ in it, outside the
+runtime's own units (‘pasheap’, ‘pasroutines’, ‘pasdebug’), past the
+test of the stack at a routine's entry, while it runs and holds no
+runtime lock (‘PASLANG_ASYNCPREEMPTOFF=1’, below, turns it off): a
+program that installs its own ‘SIGURG’ handler takes this away, and on
+arm64 ‘x18’ is the runtime's as the routine comes back, so inline
+assembly must not keep a value there.  An ‘asm’ block is never stopped
+and runs to its end, so every word of the core units gives its kernel at
+most 64 KiB a call, and a routine working on a large value is taken off
+between two: the scans of JSON and UTF-8 (‘PasJsonIndex’,
+‘PasUtf8Valid’, ‘PasUtf8Feed’; 1.1.119, P269), the searches, comparisons
+and case maps of strings, the hashes and CRCs, JSON's escape finder and
+the rotation of a whole value (1.1.120, P270).  The runtime's own long
+work goes 256 KiB a piece too: copies (‘Move’, ‘MoveNT’, the growth of a
+string or an array, ‘Copy’, concatenation), clears (‘FillChar’, a zero
+value or a frame of more than 256 KiB, a large block whose pages held
+something before), the comparisons of strings (‘=’, ‘<’ and the others)
+and the hashes ‘XxHash3’, ‘XxHash64’ and ‘XxHash32’.  Between two pieces
+the routine stops when it has been asked to, keeping every register on
+its stack as Go's asynchronous preemption does; a large block is
+invisible to the collector until it is clear (1.1.121, P271).
 
 Every compiled call has a stack-map descriptor for its return address:
 the pointer words, pushed values and temporary storage the collector
@@ -19561,18 +19565,20 @@ appear during that sleep.  The monitor then doubles the interval up to
 10 ms.  An earlier preemption deadline shortens any sleep, and the
 standby network poll keeps its 10 ms cadence.  The sleeps are of 0.64 ms
 at most while threads keep the routines of lone events to themselves
-(above) and for some 10 ms after that.  When all workers are idle, the
-monitor sleeps until the scheduler wakes it.  A returned G whose P was
-retaken rejoins the same scheduler and may resume on a different M. Its
-stack, GC roots, exception and per-G state move with it.  Returned no-P
-Ms are reused, so the thread count follows simultaneous blocking demand,
-not the number of completed calls.  The runtime limits allocated Ms to
-10,000 and stops with ‘paslang: thread limit exceeded (10000 Ms)’ if
-that limit is reached; it does not create them in advance.  The P budget
-does not increase when more Ms are needed.  These transitions work with
-the collector disabled too.  A mutable object still needs its documented
-ownership or synchronization; scheduling compatibility is not permission
-for concurrent unsynchronized writes.
+(above) and for some 10 ms after that, and of 50 µs at most while a
+marked routine has not stopped and another waits for its P. When all
+workers are idle, the monitor sleeps until the scheduler wakes it.  A
+returned G whose P was retaken rejoins the same scheduler and may resume
+on a different M. Its stack, GC roots, exception and per-G state move
+with it.  Returned no-P Ms are reused, so the thread count follows
+simultaneous blocking demand, not the number of completed calls.  The
+runtime limits allocated Ms to 10,000 and stops with ‘paslang: thread
+limit exceeded (10000 Ms)’ if that limit is reached; it does not create
+them in advance.  The P budget does not increase when more Ms are
+needed.  These transitions work with the collector disabled too.  A
+mutable object still needs its documented ownership or synchronization;
+scheduling compatibility is not permission for concurrent unsynchronized
+writes.
 
 examples/blockedio.paslang (‘../examples/blockedio.paslang’) uses
 deliberately blocking pipe reads.  Even with one-CPU affinity (one P),
@@ -20136,7 +20142,12 @@ Word - ‘CanSpin’
      queued (Go's ‘canSpin’)
 
 Word - ‘Nanotime’
-     _What it does_ - the monotonic clock in nanoseconds, an ‘Integer’
+     _What it does_ - the monotonic clock in nanoseconds, an ‘Integer’.
+     A routine that reads it gives its turn to another when the monitor
+     has marked it, or when a timer of its P is due and no idle thread
+     waits for it.  So a loop that waits for a time does not hold up the
+     routines that sleep.  A routine that holds a ‘SpinLock’ or is
+     marked to park keeps its turn
 
 A gate that routines wait at until another opens it; ‘cond’ is built
 this way, and ‘mutex’ on ‘WaitPush’, ‘WaitTake’, ‘WaitFront’ and
@@ -22023,9 +22034,9 @@ Subject index
 * Boolean <1>:                           JsonEncode.          (line  87)
 * Boolean <2>:                           JsonDecode.          (line  39)
 * break:                                 Debugger console.    (line  55)
-* BreakCount:                            Runtime.             (line 445)
-* BreakPC:                               Runtime.             (line 445)
-* Breakpoint:                            Runtime.             (line 441)
+* BreakCount:                            Runtime.             (line 451)
+* BreakPC:                               Runtime.             (line 451)
+* Breakpoint:                            Runtime.             (line 447)
 * breaks:                                Debugger console.    (line  60)
 * Building and transforming:             Building and transforming.
                                                               (line   6)
@@ -22066,7 +22077,7 @@ Subject index
                                                               (line   6)
 * Constants:                             Constants.           (line   6)
 * continue:                              Debugger console.    (line  70)
-* ContinueBreak:                         Runtime.             (line 449)
+* ContinueBreak:                         Runtime.             (line 455)
 * Control flow:                          Control flow.        (line   6)
 * Cos:                                   Real numbers.        (line  92)
 * Cosh:                                  Real numbers.        (line 132)
@@ -22101,7 +22112,7 @@ Subject index
 * Double:                                Types.               (line 164)
 * Double <1>:                            JsonEncode.          (line  98)
 * Double <2>:                            JsonDecode.          (line  27)
-* DumpLocals:                            Runtime.             (line 433)
+* DumpLocals:                            Runtime.             (line 439)
 * DWord:                                 Types.               (line 130)
 * embed:                                 JsonEncode.          (line  55)
 * Embedding a file in a string:          Embedding a file in a string.
@@ -22160,8 +22171,8 @@ Subject index
 * Hashing a byte range:                  Hashing a byte range.
                                                               (line   6)
 * Hashing anything:                      Hashing anything.    (line   6)
-* HeapCheck:                             Runtime.             (line 453)
-* HeapMaskOf:                            Runtime.             (line 459)
+* HeapCheck:                             Runtime.             (line 459)
+* HeapMaskOf:                            Runtime.             (line 465)
 * Heaps:                                 Heaps.               (line   6)
 * help:                                  Debugger console.    (line 156)
 * Helpers:                               Helpers.             (line   6)
@@ -22558,7 +22569,7 @@ Subject index
 * SQLite:                                SQLite.              (line   6)
 * Sqr:                                   Real numbers.        (line  80)
 * Sqrt:                                  Real numbers.        (line  87)
-* SrcLine:                               Runtime.             (line 437)
+* SrcLine:                               Runtime.             (line 443)
 * step:                                  Debugger console.    (line  76)
 * stop:                                  Debugger console.    (line  87)
 * StoreBE16:                             Memory words.        (line  88)
@@ -22897,15 +22908,15 @@ Node: API design inventory806191
 Node: Exact decimal Currency859101
 Node: Dates and times864364
 Node: Runtime869561
-Node: Runtime words910898
-Node: Debugging915494
-Node: Debugger console926513
-Node: Differences932112
-Node: Reserved words953612
-Node: Commands965105
-Node: Reproducible builds976352
-Node: GNU Free Documentation License980773
-Node: Index1005781
+Node: Runtime words911313
+Node: Debugging916232
+Node: Debugger console927251
+Node: Differences932850
+Node: Reserved words954350
+Node: Commands965843
+Node: Reproducible builds977090
+Node: GNU Free Documentation License981511
+Node: Index1006519
 
 End Tag Table
 

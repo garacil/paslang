@@ -127,6 +127,17 @@ const
   SysmonBackoffScans = 50;
   SysmonProbeWindow = (SysmonBackoffScans - 1) * SysmonMinDelay;
   SysmonPreemptInterval = 10000000;
+  { P924. A routine asked to stop that reaches no check gets SIGURG, and
+    the signal is refused when it lands in the runtime, where a loop of
+    short runtime calls spends nearly all its time. While another routine
+    waits for that P the monitor looks again after SysmonOwedNap, up to
+    SysmonOwedTries times, and then at its usual pace. With nobody waiting
+    a stop serves nobody and the next scan is soon enough: looking anyway
+    cost the collector's workers 0.7 per cent of scripts/bench/gc/bursts.
+    Go sends one signal for each look of its monitor (runtime/proc.go
+    retake). }
+  SysmonOwedNap = 50000;
+  SysmonOwedTries = 64;
   { P917. A look at the poller that brings one event hands its routine
     to the same M (rt_pollhand). Other Ms are left asleep once this many
     hand-offs in a row ended within PollShortRun ns, less than another M
@@ -52024,6 +52035,13 @@ begin
     HalfCas;
     Exit;
   end;
+  { Nanotime lets another routine run (P924), which the runtime's own
+    units cannot allow where they read the clock. }
+  if (Name = 'rt_now') and not FRtUnit then
+  begin
+    CallEntry('rt_nanotime');
+    Exit;
+  end;
   { Keep the normal argument evaluation and register clobber contract.
     Runtime units and non-preemptible loops retain the shared stubs. }
   if FAsyncOK and not FDebug and not FCheckPtr and
@@ -56091,6 +56109,92 @@ begin
   Line('  addq $16, %rsp');
   Line('  ret');
   Line('');
+  { rt_nanotime: Nanotime outside the runtime's units (P924). A loop that
+    reads the clock spends all its time here and in the vDSO, where no
+    signal may stop it, and no other routine ran on that P for seconds.
+    So it looks at what the scheduler wants, as a prologue does. With the
+    guard Poisoned the routine yields (rt_yield, Go's gopreempt_m). With
+    a timer of this P due it goes behind the routine that the timer wakes
+    (rt_goyield): rt_findrunnable runs the timers first. Nobody else does
+    that while every P is busy, and who reads the clock knows that the
+    time has come. An idle M that sleeps until that timer (rt_polluntil)
+    takes care of it. A routine that holds a runtime lock goes on, and so
+    does one marked to park (WaitPush): rt_execute would clear the mark
+    and ParkMarked would return with nobody's wake (rt_sigurg refuses
+    both too).
+    The value waits in G+120, which rt_execute loads into rax and .pk_res
+    keeps, so the caller's frame is the first on the parked stack and its
+    map fits.
+    The vDSO's RDTSCP waits until every instruction before it has
+    executed (SDM vol. 2B, RDTSCP), so what lies between two reads counts
+    in full. The caller's stack pointer waits beside the result on the
+    M's stack and nothing is pushed on the routine's: the contract is
+    that of any runtime call, which keeps rbx, rbp and r12 to r15. On
+    another stack than a routine's own it is rt_now, which also makes the
+    system call when the kernel gave no vDSO. }
+  Line('.pushsection .text.rt_nanotime,"ax",@progbits');
+  Line('.balign 32');
+  Line('rt_nanotime:');
+  Line('  testq %r14, %r14');
+  Line('  jz .nt_now');
+  Line('  cmpl $5, 152(%r14)');
+  Line('  je .nt_now');
+  Line('  cmpq 0(%r14), %rsp');
+  Line('  jb .nt_now');
+  Line('  cmpq 8(%r14), %rsp');
+  Line('  ja .nt_now');
+  Line('  movq rt_vdsocgt(%rip), %rax');
+  Line('  testq %rax, %rax');
+  Line('  jz .nt_sys');
+  Line('  movq 32(%r14), %rdx');
+  Line('  movq %rsp, %rcx');
+  Line('  movl $1, %edi');
+  Line('  movq 32(%rdx), %rsp');
+  Line('  subq $32, %rsp');
+  Line('  movq %rsp, %rsi');
+  Line('  movq %rcx, 16(%rsp)');
+  Line('  call *%rax');
+  Line('  movq 32(%r14), %rcx');
+  Line('  movq 8(%rcx), %rcx');
+  Line('  movq (%rsp), %rax');
+  Line('  movq 8(%rsp), %rdx');
+  Line('  movq 16(%rsp), %rsp');
+  Line('  imulq $1000000000, %rax, %rax');
+  Line('  addq %rdx, %rax');
+  Line('.nt_look:');
+  Line('  cmpq $-1314, 16(%r14)');
+  Line('  je .nt_mark');
+  Line('  testq %rcx, %rcx');
+  Line('  jz .nt_ret');
+  Line('  cmpq 2168(%rcx), %rax');
+  Line('  jae .nt_due');
+  Line('.nt_ret:');
+  Line('  ret');
+  Line('.nt_due:');
+  Line('  cmpq $0, rt_polluntil(%rip)');
+  Line('  jne .nt_ret');
+  Line('  cmpl $0, 184(%r14)');
+  Line('  jne .nt_ret');
+  Line('  cmpl $0, 152(%r14)');
+  Line('  jne .nt_ret');
+  Line('  movq %rax, 120(%r14)');
+  Line('  jmp rt_goyield');
+  Line('.nt_mark:');
+  Line('  cmpl $0, 184(%r14)');
+  Line('  jne .nt_ret');
+  Line('  cmpl $0, 152(%r14)');
+  Line('  jne .nt_ret');
+  Line('  movq %rax, 120(%r14)');
+  Line('  jmp rt_yield');
+  Line('.nt_sys:');
+  Line('  call rt_now');
+  Line('  movq 32(%r14), %rcx');
+  Line('  movq 8(%rcx), %rcx');
+  Line('  jmp .nt_look');
+  Line('.nt_now:');
+  Line('  jmp rt_now');
+  Line('.popsection');
+  Line('');
   Line('rt_sleep:');
   Line('  pushq %rbx');
   Line('  movq %rdi, %rbx');
@@ -56788,8 +56892,12 @@ begin
   { no routine's record: rt_now stays on this stack (P342) }
   Line('  xorq %r14, %r14');
   { timespec, delay, consecutive scans, next preemption scan, preempt
-    flag, last syscall generation for a long sleep and probe deadline }
-  Line('  subq $64, %rsp');
+    flag (1 a whole scan, 2 only who was asked before, P924), last
+    syscall generation for a long sleep, probe deadline, short naps left
+    for a stop that somebody waits for and whether this scan found one.
+    A scan keeps the time it began in the word of the delay. }
+  Line('  subq $80, %rsp');
+  Line('  movq $0, 64(%rsp)');
   { P918: with another CPU to bring a thread to, say which thread the
     timer of a stop has to wake (pasheap's SetWatch). }
   Line('  cmpq $1, rt_bootcpus(%rip)');
@@ -56931,6 +57039,12 @@ begin
   Line('  jbe .sm_poll');
   Line('  cmpq %rcx, %rdx');
   Line('  cmovbq %rdx, %rcx');
+  { P924. Somebody waits for a routine that has not stopped yet. }
+  Line('  cmpq $0, 64(%rsp)');
+  Line('  je .sm_guard');
+  Line('  cmpq $' + IntToStr(SysmonOwedNap) + ', %rcx');
+  Line('  jbe .sm_guard');
+  Line('  movl $' + IntToStr(SysmonOwedNap) + ', %ecx');
   { P917. An M that keeps the routine of an event asks for short naps in
     rt_pollguard, which counts them down. Nobody else lowers it. Say when
     the next look is due, for rt_pollhand. }
@@ -56984,12 +57098,18 @@ begin
   Line('  jb .sm_clock');
   Line('  movb $' + IntToStr(SysmonBackoffScans) + ', 24(%rsp)');
   Line('.sm_clock:');
+  Line('  movq %rax, 8(%rsp)');
   Line('  movq $0, 40(%rsp)');
   Line('  cmpq 32(%rsp), %rax');
-  Line('  jb .sm_poll_io');
+  Line('  jb .sm_again');
   Line('  leaq ' + IntToStr(SysmonPreemptInterval) + '(%rax), %rcx');
   Line('  movq %rcx, 32(%rsp)');
   Line('  movq $1, 40(%rsp)');
+  Line('  jmp .sm_poll_io');
+  Line('.sm_again:');
+  Line('  cmpq $0, 64(%rsp)');
+  Line('  je .sm_poll_io');
+  Line('  movq $2, 40(%rsp)');
   Line('.sm_poll_io:');
   Line('  cmpq $0, rt_polluntil(%rip)');
   Line('  jne .sm_chk');
@@ -57046,6 +57166,8 @@ begin
   Line('  je .sm_normal');
   Line('  cmpq $0, rt_nidle(%rip)');
   Line('  jne .sm_idle');
+  Line('  cmpq $1, 40(%rsp)');
+  Line('  jne .sm_normal');
   { P910. Every worker is busy: move those that share a CPU while
     another of their CPUs is free. The Pascal routine needs a G with a
     zero stack guard, as PasCpuLimit at boot. rt_sysmon loads every
@@ -57078,12 +57200,14 @@ begin
   Line('  decq %rcx');
   Line('  jnz .sm_probe');
   Line('  movq $0, 40(%rsp)');
+  Line('  movq $0, 64(%rsp)');
   Line('.sm_normal:');
+  Line('  movq $0, 72(%rsp)');
   Line('  movq rt_mstarted(%rip), %r12');
   Line('  xorq %r15, %r15');
   Line('.sm_scan:');
   Line('  cmpq %r12, %r15');
-  Line('  jae .sm_sleep');
+  Line('  jae .sm_scanned');
   Line('  movq %r15, %rax');
   Line('  shlq $7, %rax');
   Line('  leaq rt_allm(%rip), %rbx');
@@ -57102,10 +57226,14 @@ begin
   Line('  jz .sm_preempt');
   Line('  movq $' + IntToStr(SysmonMinDelay) + ', 16(%rsp)');
   Line('  movq $0, 24(%rsp)');
-  { A routine that still says Poisoned a tick after it was poisoned has
-    reached no check in 10 ms: its M, while it runs, gets SIGURG, and
-    rt_sigurg stops the routine where it is (P293, Go's preemptone and
-    sysmon). }
+  { A routine that still says Poisoned a look after it was poisoned has
+    reached no check: its M, while it runs, gets SIGURG, and rt_sigurg
+    stops the routine where it is (P293, Go's preemptone and sysmon).
+    If somebody waits for its P that look comes SysmonOwedNap later, not
+    10 ms, and so do the next ones while a signal is refused (P924). A
+    look between two whole scans marks nobody and signals only for who
+    waits. G+152 is 0 for a routine that runs: M+16 still names the last
+    one while an M looks for work. }
   Line('.sm_preempt:');
   Line('  cmpq $0, 40(%rsp)');
   Line('  je .sm_next');
@@ -57120,8 +57248,18 @@ begin
   Line('  jne .sm_next');
   Line('  cmpq $0, 120(%rbx)');
   Line('  jne .sm_next');
+  Line('  cmpl $0, 152(%rax)');
+  Line('  jne .sm_next');
   Line('  cmpq $0, 80(%rbx)');
   Line('  je .sm_next');
+  Line('  call .sm_waits');
+  Line('  jne .sm_owes');
+  Line('  cmpq $1, 40(%rsp)');
+  Line('  jne .sm_next');
+  Line('  jmp .sm_kill');
+  Line('.sm_owes:');
+  Line('  movq $1, 72(%rsp)');
+  Line('.sm_kill:');
   Line('  movq $39, %rax');
   Line('  syscall');
   Line('  movq %rax, %rdi');
@@ -57131,10 +57269,34 @@ begin
   Line('  syscall');
   Line('  jmp .sm_next');
   Line('.sm_poison:');
+  Line('  cmpq $1, 40(%rsp)');
+  Line('  jne .sm_next');
   Line('  movq %rcx, 16(%rax)');
+  Line('  cmpq $0, rt_heapstate+544(%rip)');
+  Line('  jne .sm_next');
+  Line('  cmpq $0, 120(%rbx)');
+  Line('  jne .sm_next');
+  Line('  call .sm_waits');
+  Line('  je .sm_next');
+  Line('  movq $1, 72(%rsp)');
   Line('.sm_next:');
   Line('  incq %r15');
   Line('  jmp .sm_scan');
+  { The short naps left: all after a whole scan, one fewer after another
+    look, none once nobody owes a stop. }
+  Line('.sm_scanned:');
+  Line('  cmpq $0, 40(%rsp)');
+  Line('  je .sm_sleep');
+  Line('  movq 64(%rsp), %rax');
+  Line('  decq %rax');
+  Line('  cmpq $1, 40(%rsp)');
+  Line('  jne .sm_left');
+  Line('  movl $' + IntToStr(SysmonOwedTries) + ', %eax');
+  Line('.sm_left:');
+  Line('  cmpq $0, 72(%rsp)');
+  Line('  cmoveq 72(%rsp), %rax');
+  Line('  movq %rax, 64(%rsp)');
+  Line('  jmp .sm_sleep');
   Line('.sm_signal:');
   Line('  cmpq $0, rt_heapstate+200(%rip)');
   Line('  je .sm_rest');
@@ -57145,6 +57307,29 @@ begin
   Line('  je .sm_poll');
   Line('  call .sm_watch');
   Line('  jmp .sm_poll');
+  { P924. ZF clear when somebody waits for the P of the M in rbx: a
+    routine on the global queue, in its runnext or its local queue, or a
+    timer that was due when this scan began. A P changes hands at any
+    moment: a wrong answer moves one look, and the next scan asks again.
+    SBB copies the borrow of CMP over the register and INC sets ZF (SDM
+    vol. 2, SBB, INC). rdx and rsi are lost. }
+  Line('.sm_waits:');
+  Line('  movq 8(%rbx), %rdx');
+  Line('  testq %rdx, %rdx');
+  Line('  jz .sm_told');
+  Line('  cmpq $0, rt_ghead(%rip)');
+  Line('  jne .sm_told');
+  Line('  cmpq $0, 24(%rdx)');
+  Line('  jne .sm_told');
+  Line('  movl 16(%rdx), %esi');
+  Line('  cmpl 20(%rdx), %esi');
+  Line('  jne .sm_told');
+  Line('  movq 16(%rsp), %rsi');
+  Line('  cmpq 2168(%rdx), %rsi');
+  Line('  sbbl %esi, %esi');
+  Line('  incl %esi');
+  Line('.sm_told:');
+  Line('  ret');
   Line('.sm_watch:');
   Line('  subq $8, %rsp');
   Line('  leaq rt_heapstate(%rip), %rdi');
@@ -58607,7 +58792,8 @@ begin
     else to run, neither runnext nor its local queue. rt_qwaitback and
     rt_qwaitfront queue the current routine at the end or the front of
     a two-word queue (first, last; the link is G+232); rt_qwakefirst
-    takes the first one, or 0. Nanotime is rt_now. }
+    takes the first one, or 0. Nanotime is rt_nanotime, and rt_now in
+    the runtime's units (P924). }
   Line('rt_canspin:');
   Line('  movq rt_nidle(%rip), %rax');
   Line('  addq rt_nspinning(%rip), %rax');
@@ -77157,6 +77343,73 @@ begin
   Line('  add sp, sp, #16');
   Line('  ldr x30, [sp], #16');
   Line('  ret');
+  { rt_nanotime, as on amd64 (P924): x0 waits in G+72, which rt_execute
+    loads. The link register and the caller's stack pointer are beside
+    the result on the M's stack. x19 to x28, which the vDSO keeps (AAPCS64
+    6.1.1), are not touched. }
+  Line('.pushsection .text.rt_nanotime,"ax",%progbits');
+  Line('.balign 32');
+  Line('rt_nanotime:');
+  Line('  cbz x28, .nt_now');
+  Line('  ldr w10, [x28, #152]');
+  Line('  cmp w10, #5');
+  Line('  b.eq .nt_now');
+  Line('  mov x10, sp');
+  Line('  ldp x11, x12, [x28]');
+  Line('  cmp x10, x11');
+  Line('  b.lo .nt_now');
+  Line('  cmp x10, x12');
+  Line('  b.hi .nt_now');
+  LdS('rt_vdsocgt', 'x9');
+  Line('  cbz x9, .nt_sys');
+  Line('  ldr x11, [x28, #32]');
+  Line('  ldr x11, [x11, #32]');
+  Line('  sub sp, x11, #32');
+  Line('  stp x10, x30, [sp, #16]');
+  Line('  mov x0, #1');
+  Line('  mov x1, sp');
+  Line('  blr x9');
+  Line('  ldp x0, x1, [sp]');
+  Line('  ldp x10, x30, [sp, #16]');
+  Line('  mov sp, x10');
+  Imm('x9', 1000000000);
+  Line('  madd x0, x0, x9, x1');
+  Line('.nt_look:');
+  Line('  ldr x10, [x28, #16]');
+  Line('  cmn x10, #1314');
+  Line('  b.eq .nt_mark');
+  Line('  ldr x11, [x28, #32]');
+  Line('  ldr x11, [x11, #8]');
+  Line('  cbz x11, .nt_ret');
+  Line('  ldr x11, [x11, #2168]');
+  Line('  cmp x0, x11');
+  Line('  b.hs .nt_due');
+  Line('.nt_ret:');
+  Line('  ret');
+  Line('.nt_due:');
+  LdS('rt_polluntil', 'x9');
+  Line('  cbnz x9, .nt_ret');
+  Line('  ldr w9, [x28, #184]');
+  Line('  cbnz w9, .nt_ret');
+  Line('  ldr w9, [x28, #152]');
+  Line('  cbnz w9, .nt_ret');
+  Line('  str x0, [x28, #72]');
+  Line('  b rt_goyield');
+  Line('.nt_mark:');
+  Line('  ldr w9, [x28, #184]');
+  Line('  cbnz w9, .nt_ret');
+  Line('  ldr w9, [x28, #152]');
+  Line('  cbnz w9, .nt_ret');
+  Line('  str x0, [x28, #72]');
+  Line('  b rt_yield');
+  Line('.nt_sys:');
+  Line('  str x30, [sp, #-16]!');
+  Line('  bl rt_now');
+  Line('  ldr x30, [sp], #16');
+  Line('  b .nt_look');
+  Line('.nt_now:');
+  Line('  b rt_now');
+  Line('.popsection');
   Line('rt_sleep:');
   Line('  str x30, [sp, #-16]!');
   Line('  stp x19, x20, [sp, #-16]!');
@@ -78715,7 +78968,8 @@ begin
   { no routine's record: rt_now stays on this stack (P342) }
   Line('  mov x28, xzr');
   { Same local layout as the amd64 monitor. }
-  Line('  sub sp, sp, #64');
+  Line('  sub sp, sp, #80');
+  Line('  str xzr, [sp, #64]');
   { the monitor's thread for the timer of a stop, as on amd64 (P918) }
   LdS('rt_bootcpus', 'x9');
   Line('  cmp x9, #1');
@@ -78844,6 +79098,12 @@ begin
   Line('  b.ls .sm_poll');
   Line('  cmp x9, x10');
   Line('  csel x10, x9, x10, lo');
+  { somebody waits for a stop, as on amd64 (P924) }
+  Line('  ldr x9, [sp, #64]');
+  Line('  cbz x9, .sm_guard');
+  Imm('x9', SysmonOwedNap);
+  Line('  cmp x10, x9');
+  Line('  csel x10, x9, x10, hi');
   { short naps and the promise of the next look, as on amd64 (P917) }
   Line('.sm_guard:');
   Imm('x11', PollGuardNap);
@@ -78897,14 +79157,21 @@ begin
   Imm('x9', SysmonBackoffScans);
   Line('  str x9, [sp, #24]');
   Line('.sm_clock:');
+  Line('  str x0, [sp, #8]');
   Line('  ldr x9, [sp, #32]');
   Line('  str xzr, [sp, #40]');
   Line('  cmp x0, x9');
-  Line('  b.lo .sm_poll_io');
+  Line('  b.lo .sm_again');
   Imm('x9', SysmonPreemptInterval);
   Line('  add x9, x0, x9');
   Line('  mov x10, #1');
   Line('  stp x9, x10, [sp, #32]');
+  Line('  b .sm_poll_io');
+  Line('.sm_again:');
+  Line('  ldr x9, [sp, #64]');
+  Line('  cbz x9, .sm_poll_io');
+  Line('  mov x10, #2');
+  Line('  str x10, [sp, #40]');
   Line('.sm_poll_io:');
   LdS('rt_polluntil', 'x9');
   Line('  cbnz x9, .sm_chk');
@@ -78955,6 +79222,9 @@ begin
   Line('  cbz x9, .sm_normal');
   LdS('rt_nidle', 'x9');
   Line('  cbnz x9, .sm_idle');
+  Line('  ldr x9, [sp, #40]');
+  Line('  cmp x9, #1');
+  Line('  b.ne .sm_normal');
   { As on amd64 (P910). }
   LdS('rt_nproc', 'x2');
   LdS('rt_bootcpus', 'x9');
@@ -78986,12 +79256,14 @@ begin
   Line('  sub x11, x11, #1');
   Line('  cbnz x11, .sm_probe');
   Line('  str xzr, [sp, #40]');
+  Line('  str xzr, [sp, #64]');
   Line('.sm_normal:');
+  Line('  str xzr, [sp, #72]');
   LdS('rt_mstarted', 'x20');
   Line('  mov x22, xzr');
   Line('.sm_scan:');
   Line('  cmp x22, x20');
-  Line('  b.hs .sm_sleep');
+  Line('  b.hs .sm_scanned');
   Line('  lsl x0, x22, #7');
   LeaS('rt_allm', 'x1');
   Line('  add x1, x1, x0');
@@ -79015,8 +79287,8 @@ begin
   Line('.sm_m:');
   LeaS('rt_allm', 'x1');
   Line('  add x1, x1, x22, lsl #7');
-  { a routine still poisoned since the last tick: SIGURG to its M,
-    while it runs (P293) }
+  { a routine still poisoned since the last look: SIGURG to its M,
+    while it runs (P293), again and again as on amd64 (P924) }
   Line('.sm_preempt:');
   Line('  ldr x9, [sp, #40]');
   Line('  cbz x9, .sm_next');
@@ -79032,8 +79304,19 @@ begin
   Line('  add x10, x1, #120');
   Line('  ldar x10, [x10]');
   Line('  cbnz x10, .sm_next');
+  Line('  ldr w10, [x0, #152]');
+  Line('  cbnz w10, .sm_next');
   Line('  ldr x11, [x1, #80]');
   Line('  cbz x11, .sm_next');
+  Line('  bl .sm_waits');
+  Line('  cbnz x10, .sm_owes');
+  Line('  ldr x10, [sp, #40]');
+  Line('  cmp x10, #1');
+  Line('  b.ne .sm_next');
+  Line('  b .sm_kill');
+  Line('.sm_owes:');
+  Line('  str x10, [sp, #72]');
+  Line('.sm_kill:');
   Line('  mov x8, #172');
   Line('  svc #0');
   Line('  mov x1, x11');
@@ -79042,10 +79325,35 @@ begin
   Line('  svc #0');
   Line('  b .sm_next');
   Line('.sm_poison:');
+  Line('  ldr x10, [sp, #40]');
+  Line('  cmp x10, #1');
+  Line('  b.ne .sm_next');
   Line('  str x9, [x0, #16]');
+  LdS('rt_heapstate+544', 'x10');
+  Line('  cbnz x10, .sm_next');
+  Line('  add x10, x1, #120');
+  Line('  ldar x10, [x10]');
+  Line('  cbnz x10, .sm_next');
+  Line('  bl .sm_waits');
+  Line('  cbz x10, .sm_next');
+  Line('  str x10, [sp, #72]');
   Line('.sm_next:');
   Line('  add x22, x22, #1');
   Line('  b .sm_scan');
+  { the short naps left, as on amd64 }
+  Line('.sm_scanned:');
+  Line('  ldr x10, [sp, #40]');
+  Line('  cbz x10, .sm_sleep');
+  Line('  ldr x9, [sp, #64]');
+  Line('  sub x9, x9, #1');
+  Line('  mov x11, #' + IntToStr(SysmonOwedTries));
+  Line('  cmp x10, #1');
+  Line('  csel x9, x11, x9, eq');
+  Line('  ldr x10, [sp, #72]');
+  Line('  cmp x10, #0');
+  Line('  csel x9, x9, xzr, ne');
+  Line('  str x9, [sp, #64]');
+  Line('  b .sm_sleep');
   Line('.sm_signal:');
   LeaS('rt_heapstate+200', 'x9');
   Line('  ldar x9, [x9]');
@@ -79058,6 +79366,26 @@ begin
   Line('  cbz x9, .sm_poll');
   Line('  bl .sm_watch');
   Line('  b .sm_poll');
+  { x10 1 when somebody waits for the P of the M in x1, else 0, as on
+    amd64 (P924). x9, x12 and x13 are lost. }
+  Line('.sm_waits:');
+  Line('  mov x10, xzr');
+  Line('  ldr x9, [x1, #8]');
+  Line('  cbz x9, .sm_told');
+  Line('  mov x10, #1');
+  LdS('rt_ghead', 'x12');
+  Line('  cbnz x12, .sm_told');
+  Line('  ldr x12, [x9, #24]');
+  Line('  cbnz x12, .sm_told');
+  Line('  ldp w12, w13, [x9, #16]');
+  Line('  cmp w12, w13');
+  Line('  b.ne .sm_told');
+  Line('  ldr x12, [sp, #8]');
+  Line('  ldr x9, [x9, #2168]');
+  Line('  cmp x12, x9');
+  Line('  cset x10, hs');
+  Line('.sm_told:');
+  Line('  ret');
   Line('.sm_watch:');
   Line('  str x30, [sp, #-16]!');
   LeaS('rt_heapstate', 'x0');

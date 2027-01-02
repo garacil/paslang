@@ -127,9 +127,9 @@ first_syscall()
 # sysmon starts. Give it its own frame and a fixed monotonic clock.
 # Stop at the sleep or the poll, before either can change runtime state.
 def monitor_delays():
-    frame = (registers[sp] - 64) & ~15
+    frame = (registers[sp] - 80) & ~15
     inferior = gdb.selected_inferior()
-    scratch = inferior.read_memory(frame - 8, 56).tobytes()
+    scratch = inferior.read_memory(frame - 8, 88).tobytes()
     procs_before = word("rt_nproc")
     tick = value("(unsigned long)&'.sm_tick'")
     nap = gdb.Breakpoint("*'.sm_nanosleep'", internal=True)
@@ -138,22 +138,26 @@ def monitor_delays():
     now = 100000000
     # Ps, foreground routines, completed short scans, deadline, requested
     # nanoseconds (zero for immediate poll), short scans after selection,
-    # delay before it, and the short naps owed to rt_pollhand before and
-    # after (P917): one is paid only when it shortens the nap.
-    for procs, live, scans, deadline, delay, after, last, owed, left in (
-            (1, 1, 0, 0, 20000, 1, 20000, 0, 0), (1, 1, 1, 0, 980000, 50, 20000, 0, 0),
-            (1, 1, 39, 0, 220000, 50, 20000, 0, 0), (2, 1, 1, 0, 20000, 2, 20000, 0, 0),
-            (1, 2, 1, 0, 20000, 2, 20000, 0, 0), (2, 2, 49, 0, 20000, 50, 20000, 0, 0),
-            (1, 2, 50, 0, 40000, 50, 20000, 0, 0), (1, 1, 1, now + 375, 375, 50, 20000, 0, 0),
-            (1, 1, 1, now, 0, 50, 20000, 0, 0), (1, 1, 1, now - 1, 0, 50, 20000, 0, 0),
-            (2, 2, 50, 0, 10000000, 50, 5000000, 0, 0), (2, 2, 50, 0, 640000, 50, 5000000, 16, 15),
-            (1, 1, 1, 0, 640000, 50, 20000, 1, 0), (2, 2, 50, 0, 640000, 50, 320000, 3, 3),
-            (1, 1, 1, now + 375, 375, 50, 20000, 3, 3)):
+    # delay before it, the short naps owed to rt_pollhand before and after
+    # (P917): one is paid only when it shortens the nap. Last, the looks
+    # left for a routine that has not stopped yet (P924).
+    later = now + 9000000
+    for procs, live, scans, deadline, delay, after, last, owed, left, looks in (
+            (1, 1, 0, 0, 20000, 1, 20000, 0, 0, 0), (1, 1, 1, 0, 980000, 50, 20000, 0, 0, 0),
+            (1, 1, 39, 0, 220000, 50, 20000, 0, 0, 0), (2, 1, 1, 0, 20000, 2, 20000, 0, 0, 0),
+            (1, 2, 1, 0, 20000, 2, 20000, 0, 0, 0), (2, 2, 49, 0, 20000, 50, 20000, 0, 0, 0),
+            (1, 2, 50, 0, 40000, 50, 20000, 0, 0, 0), (1, 1, 1, now + 375, 375, 50, 20000, 0, 0, 0),
+            (1, 1, 1, now, 0, 50, 20000, 0, 0, 0), (1, 1, 1, now - 1, 0, 50, 20000, 0, 0, 0),
+            (2, 2, 50, 0, 10000000, 50, 5000000, 0, 0, 0), (2, 2, 50, 0, 640000, 50, 5000000, 16, 15, 0),
+            (1, 1, 1, 0, 640000, 50, 20000, 1, 0, 0), (2, 2, 50, 0, 640000, 50, 320000, 3, 3, 0),
+            (1, 1, 1, now + 375, 375, 50, 20000, 3, 3, 0), (2, 2, 50, later, 50000, 50, 5000000, 0, 0, 64),
+            (1, 2, 50, later, 50000, 50, 5000000, 16, 16, 1), (1, 2, 1, later, 20000, 2, 20000, 0, 0, 9),
+            (1, 2, 50, now + 375, 375, 50, 5000000, 0, 0, 9), (1, 2, 50, later, 9000000, 50, 5000000, 0, 0, 0)):
         setword("rt_nproc", procs)
         setword("rt_nlive", live)
         setword("rt_pollguard", owed)
         setword("rt_sysmonnext", 0)
-        for offset, n in ((16, last), (24, scans), (32, deadline)):
+        for offset, n in ((16, last), (24, scans), (32, deadline), (64, looks)):
             inferior.write_memory(frame + offset, n.to_bytes(8, "little"))
         setregister(sp, frame)
         setregister(pc, tick)
@@ -180,8 +184,70 @@ def monitor_delays():
         if word("rt_pollguard") != left or word("rt_sysmonnext") != promise:
             raise gdb.GdbError(f"monitor owes {word('rt_pollguard')} naps and promised "
                                f"{word('rt_sysmonnext')}; expected {left}, {promise}")
+        if int.from_bytes(inferior.read_memory(frame + 64, 8), "little") != looks:
+            raise gdb.GdbError("a nap changed the looks left")
     for point in (nap, poll, clock):
         point.delete()
+    # After a scan: a whole one that found a routine that had to stop while
+    # somebody waited gives 64 looks, another look takes one away, and none
+    # is left when it found none. Without a scan nothing changes.
+    done = gdb.Breakpoint("*'.sm_sleep'", internal=True)
+    for scan, looks, found, left in ((0, 5, 0, 5), (1, 0, 1, 64), (1, 3, 1, 64), (1, 3, 0, 0),
+                                     (2, 5, 1, 4), (2, 1, 1, 0), (2, 5, 0, 0)):
+        for offset, n in ((40, scan), (64, looks), (72, found)):
+            inferior.write_memory(frame + offset, n.to_bytes(8, "little"))
+        setregister(sp, frame)
+        setregister(pc, value("(unsigned long)&'.sm_scanned'"))
+        gdb.execute("continue", to_string=True)
+        if value("$" + pc) != value("(unsigned long)&'.sm_sleep'"):
+            raise gdb.GdbError("monitor did not end its scan")
+        actual = int.from_bytes(inferior.read_memory(frame + 64, 8), "little")
+        if actual != left:
+            raise gdb.GdbError(f"scan {scan} with {looks} looks left, found {found}: "
+                               f"{actual}, expected {left}")
+    done.delete()
+    # Who waits for the P of an M (P924): a routine on the global queue, in
+    # the runnext or the local queue of that P, or a timer due at the time
+    # of the scan. Nobody does when the M has no P.
+    m = value("(unsigned long)&rt_allm")
+    p = int.from_bytes(inferior.read_memory(m + 8, 8), "little")
+    if not p:
+        raise gdb.GdbError("the boot thread has no P")
+    kept = [(a, inferior.read_memory(a, n).tobytes()) for a, n in
+            ((m + 8, 8), (p + 16, 16), (p + 2168, 8))]
+    head = word("rt_ghead")
+    back = gdb.Breakpoint(f"*{resume}", internal=True)
+    for owner, queued, ring, following, due, waits in (
+            (p, 0, (7, 7), 0, 2**64 - 1, 0), (p, 0, (7, 7), 0, now + 1, 0),
+            (p, 0, (7, 7), 0, now, 1), (p, 0, (7, 7), 0, now - 5, 1),
+            (p, 64, (7, 7), 0, 2**64 - 1, 1), (p, 0, (7, 7), 64, 2**64 - 1, 1),
+            (p, 0, (2**32 - 1, 0), 0, 2**64 - 1, 1), (0, 64, (7, 8), 64, now, 0)):
+        for address, data in ((m + 8, owner.to_bytes(8, "little")),
+                              (p + 16, ring[0].to_bytes(4, "little") + ring[1].to_bytes(4, "little")),
+                              (p + 24, following.to_bytes(8, "little")),
+                              (p + 2168, due.to_bytes(8, "little")),
+                              (frame + 8, now.to_bytes(8, "little"))):
+            inferior.write_memory(address, data)
+        setword("rt_ghead", queued)
+        setregister("x1" if arm else "rbx", m)
+        if arm:
+            setregister("x30", resume)
+            setregister(sp, frame)
+        else:
+            inferior.write_memory(frame - 8, resume.to_bytes(8, "little"))
+            setregister(sp, frame - 8)
+        setregister(pc, value("(unsigned long)&'.sm_waits'"))
+        gdb.execute("continue", to_string=True)
+        if value("$" + pc) != resume:
+            raise gdb.GdbError("the monitor's question did not return")
+        answer = value("$x10") if arm else 1 - (value("$eflags") >> 6 & 1)
+        if answer != waits:
+            raise gdb.GdbError(f"queued {queued}, ring {ring}, next {following}, due {due - now}: "
+                               f"{answer} waits, expected {waits}")
+    back.delete()
+    setword("rt_ghead", head)
+    for address, data in kept:
+        inferior.write_memory(address, data)
     inferior.write_memory(frame - 8, scratch)
     setword("rt_nproc", procs_before)
     setword("rt_nlive", snapshot["rt_nlive"])
@@ -189,7 +255,7 @@ def monitor_delays():
     setword("rt_sysmonnext", 0)
     for name, number in registers.items():
         setregister(name, number)
-    gdb.write("monitor probe window, contention, preemption deadlines and owed naps passed\n")
+    gdb.write("monitor probe window, contention, preemption deadlines, owed naps, looks and waits passed\n")
 
 
 monitor_delays()

@@ -18982,30 +18982,34 @@ later, a loop that calls nothing, gets the signal ‘SIGURG’ on its
 thread, which stops it at the instruction it is at, keeps every
 register, the flags and the vector registers on its stack, and parks it
 (1.1.147, as Go's asynchronous preemption does), and a cycle of the
-collector stops its routines the same way.  Loops in routines eligible
-for signal preemption need no scheduler check on each iteration.  A
-routine can be interrupted this way only in code paslangc compiled with
-no ‘asm’ in it, outside the runtime's own units (‘pasheap’,
-‘pasroutines’, ‘pasdebug’), past the test of the stack at a routine's
-entry, while it runs and holds no runtime lock
-(‘PASLANG_ASYNCPREEMPTOFF=1’, below, turns it off): a program that
-installs its own ‘SIGURG’ handler takes this away, and on arm64 ‘x18’ is
-the runtime's as the routine comes back, so inline assembly must not
-keep a value there.  An ‘asm’ block is never stopped and runs to its
-end, so every word of the core units gives its kernel at most 64 KiB a
-call, and a routine working on a large value is taken off between two:
-the scans of JSON and UTF-8 (‘PasJsonIndex’, ‘PasUtf8Valid’,
-‘PasUtf8Feed’; 1.1.119, P269), the searches, comparisons and case maps
-of strings, the hashes and CRCs, JSON's escape finder and the rotation
-of a whole value (1.1.120, P270).  The runtime's own long work goes 256
-KiB a piece too: copies (‘Move’, ‘MoveNT’, the growth of a string or an
-array, ‘Copy’, concatenation), clears (‘FillChar’, a zero value or a
-frame of more than 256 KiB, a large block whose pages held something
-before), the comparisons of strings (‘=’, ‘<’ and the others) and the
-hashes ‘XxHash3’, ‘XxHash64’ and ‘XxHash32’.  Between two pieces the
-routine stops when it has been asked to, keeping every register on its
-stack as Go's asynchronous preemption does; a large block is invisible
-to the collector until it is clear (1.1.121, P271).
+collector stops its routines the same way.  The signal stops nothing
+inside the runtime, where a loop of short runtime calls, such as
+concatenations or channel operations that do not wait, spends most of
+its time.  So while another routine waits for that P, the first signal
+comes after 50 µs and the monitor repeats it every 50 µs, up to 64 times
+each 10 ms (P924).  Loops in routines eligible for signal preemption
+need no scheduler check on each iteration.  A routine can be interrupted
+this way only in code paslangc compiled with no ‘asm’ in it, outside the
+runtime's own units (‘pasheap’, ‘pasroutines’, ‘pasdebug’), past the
+test of the stack at a routine's entry, while it runs and holds no
+runtime lock (‘PASLANG_ASYNCPREEMPTOFF=1’, below, turns it off): a
+program that installs its own ‘SIGURG’ handler takes this away, and on
+arm64 ‘x18’ is the runtime's as the routine comes back, so inline
+assembly must not keep a value there.  An ‘asm’ block is never stopped
+and runs to its end, so every word of the core units gives its kernel at
+most 64 KiB a call, and a routine working on a large value is taken off
+between two: the scans of JSON and UTF-8 (‘PasJsonIndex’,
+‘PasUtf8Valid’, ‘PasUtf8Feed’; 1.1.119, P269), the searches, comparisons
+and case maps of strings, the hashes and CRCs, JSON's escape finder and
+the rotation of a whole value (1.1.120, P270).  The runtime's own long
+work goes 256 KiB a piece too: copies (‘Move’, ‘MoveNT’, the growth of a
+string or an array, ‘Copy’, concatenation), clears (‘FillChar’, a zero
+value or a frame of more than 256 KiB, a large block whose pages held
+something before), the comparisons of strings (‘=’, ‘<’ and the others)
+and the hashes ‘XxHash3’, ‘XxHash64’ and ‘XxHash32’.  Between two pieces
+the routine stops when it has been asked to, keeping every register on
+its stack as Go's asynchronous preemption does; a large block is
+invisible to the collector until it is clear (1.1.121, P271).
 
 Every compiled call has a stack-map descriptor for its return address:
 the pointer words, pushed values and temporary storage the collector
@@ -19138,18 +19142,20 @@ appear during that sleep.  The monitor then doubles the interval up to
 10 ms.  An earlier preemption deadline shortens any sleep, and the
 standby network poll keeps its 10 ms cadence.  The sleeps are of 0.64 ms
 at most while threads keep the routines of lone events to themselves
-(above) and for some 10 ms after that.  When all workers are idle, the
-monitor sleeps until the scheduler wakes it.  A returned G whose P was
-retaken rejoins the same scheduler and may resume on a different M. Its
-stack, GC roots, exception and per-G state move with it.  Returned no-P
-Ms are reused, so the thread count follows simultaneous blocking demand,
-not the number of completed calls.  The runtime limits allocated Ms to
-10,000 and stops with ‘paslang: thread limit exceeded (10000 Ms)’ if
-that limit is reached; it does not create them in advance.  The P budget
-does not increase when more Ms are needed.  These transitions work with
-the collector disabled too.  A mutable object still needs its documented
-ownership or synchronization; scheduling compatibility is not permission
-for concurrent unsynchronized writes.
+(above) and for some 10 ms after that, and of 50 µs at most while a
+marked routine has not stopped and another waits for its P. When all
+workers are idle, the monitor sleeps until the scheduler wakes it.  A
+returned G whose P was retaken rejoins the same scheduler and may resume
+on a different M. Its stack, GC roots, exception and per-G state move
+with it.  Returned no-P Ms are reused, so the thread count follows
+simultaneous blocking demand, not the number of completed calls.  The
+runtime limits allocated Ms to 10,000 and stops with ‘paslang: thread
+limit exceeded (10000 Ms)’ if that limit is reached; it does not create
+them in advance.  The P budget does not increase when more Ms are
+needed.  These transitions work with the collector disabled too.  A
+mutable object still needs its documented ownership or synchronization;
+scheduling compatibility is not permission for concurrent unsynchronized
+writes.
 
 examples/blockedio.paslang (‘../examples/blockedio.paslang’) uses
 deliberately blocking pipe reads.  Even with one-CPU affinity (one P),
@@ -19707,7 +19713,12 @@ Word - ‘CanSpin’
      queued (Go's ‘canSpin’)
 
 Word - ‘Nanotime’
-     _What it does_ - the monotonic clock in nanoseconds, an ‘Integer’
+     _What it does_ - the monotonic clock in nanoseconds, an ‘Integer’.
+     A routine that reads it gives its turn to another when the monitor
+     has marked it, or when a timer of its P is due and no idle thread
+     waits for it.  So a loop that waits for a time does not hold up the
+     routines that sleep.  A routine that holds a ‘SpinLock’ or is
+     marked to park keeps its turn
 
 A gate that routines wait at until another opens it; ‘cond’ is built
 this way, and ‘mutex’ on ‘WaitPush’, ‘WaitTake’, ‘WaitFront’ and
@@ -21496,30 +21507,30 @@ Subject index
 
 * Menu:
 
-* --debug-attach:                        Debugger console.  (line 20107)
-* --debug-listen:                        Debugger console.  (line 20103)
-* --debug-mode:                          Debugger console.  (line 20099)
-* --help:                                Commands.          (line 20905)
-* --lex:                                 Commands.          (line 20897)
-* --version:                             Commands.          (line 20911)
-* -build-inputs:                         Commands.          (line 20787)
-* -c:                                    Commands.          (line 20780)
-* -checkptr:                             Commands.          (line 20802)
-* -cpu:                                  Commands.          (line 20845)
-* -debug:                                Commands.          (line 20817)
-* -Fl:                                   Commands.          (line 20824)
-* -Fu:                                   Commands.          (line 20828)
-* -h:                                    Commands.          (line 20901)
-* -inline:                               Commands.          (line 20806)
-* -inline-trace:                         Commands.          (line 20813)
-* -install:                              Commands.          (line 20837)
-* -o:                                    Commands.          (line 20776)
-* -target:                               Commands.          (line 20840)
-* -trimpath:                             Commands.          (line 20783)
-* -tune:                                 Commands.          (line 20881)
-* -v:                                    Commands.          (line 20911)
-* -warn-case-shadow:                     Commands.          (line 20798)
-* -warn-import-shadow:                   Commands.          (line 20791)
+* --debug-attach:                        Debugger console.  (line 20118)
+* --debug-listen:                        Debugger console.  (line 20114)
+* --debug-mode:                          Debugger console.  (line 20110)
+* --help:                                Commands.          (line 20916)
+* --lex:                                 Commands.          (line 20908)
+* --version:                             Commands.          (line 20922)
+* -build-inputs:                         Commands.          (line 20798)
+* -c:                                    Commands.          (line 20791)
+* -checkptr:                             Commands.          (line 20813)
+* -cpu:                                  Commands.          (line 20856)
+* -debug:                                Commands.          (line 20828)
+* -Fl:                                   Commands.          (line 20835)
+* -Fu:                                   Commands.          (line 20839)
+* -h:                                    Commands.          (line 20912)
+* -inline:                               Commands.          (line 20817)
+* -inline-trace:                         Commands.          (line 20824)
+* -install:                              Commands.          (line 20848)
+* -o:                                    Commands.          (line 20787)
+* -target:                               Commands.          (line 20851)
+* -trimpath:                             Commands.          (line 20794)
+* -tune:                                 Commands.          (line 20892)
+* -v:                                    Commands.          (line 20922)
+* -warn-case-shadow:                     Commands.          (line 20809)
+* -warn-import-shadow:                   Commands.          (line 20802)
 * A JSON-RPC service:                    A JSON-RPC service.
                                                             (line  8812)
 * A map and routines together:           A map and routines together.
@@ -21548,9 +21559,9 @@ Subject index
 * array <1>:                             JsonEncode.        (line  8152)
 * array <2>:                             JsonDecode.        (line  8330)
 * array of const:                        array of const.    (line  4295)
-* AtomicAdd:                             Runtime words.     (line 19633)
+* AtomicAdd:                             Runtime words.     (line 19639)
 * AtomicAnd:                             Memory words.      (line  2496)
-* AtomicCas:                             Runtime words.     (line 19637)
+* AtomicCas:                             Runtime words.     (line 19643)
 * AtomicExchange:                        Memory words.      (line  2489)
 * AtomicLoad:                            Memory words.      (line  2482)
 * AtomicOr:                              Memory words.      (line  2496)
@@ -21560,11 +21571,11 @@ Subject index
 * Boolean:                               Types.             (line   940)
 * Boolean <1>:                           JsonEncode.        (line  8122)
 * Boolean <2>:                           JsonDecode.        (line  8305)
-* break:                                 Debugger console.  (line 20143)
-* BreakCount:                            Runtime.           (line 19369)
-* BreakPC:                               Runtime.           (line 19369)
-* Breakpoint:                            Runtime.           (line 19365)
-* breaks:                                Debugger console.  (line 20148)
+* break:                                 Debugger console.  (line 20154)
+* BreakCount:                            Runtime.           (line 19375)
+* BreakPC:                               Runtime.           (line 19375)
+* Breakpoint:                            Runtime.           (line 19371)
+* breaks:                                Debugger console.  (line 20159)
 * Building and transforming:             Building and transforming.
                                                             (line  8476)
 * Byte:                                  Types.             (line   930)
@@ -21576,7 +21587,7 @@ Subject index
                                                             (line  3196)
 * CallProp:                              Published properties.
                                                             (line  5836)
-* CanSpin:                               Runtime words.     (line 19703)
+* CanSpin:                               Runtime words.     (line 19709)
 * Cardinal:                              Types.             (line   925)
 * Carry:                                 Rotations.         (line  1774)
 * Carry, rotations and shifts:           Rotations.         (line  1769)
@@ -21598,15 +21609,15 @@ Subject index
                                                             (line  6339)
 * Classes and interfaces:                Classes.           (line  5204)
 * Closures:                              Closures.          (line  4439)
-* Command reference:                     Commands.          (line 20764)
+* Command reference:                     Commands.          (line 20775)
 * Compression and archives:              Compression and archives.
                                                             (line 16498)
 * cond:                                  Synchronization.   (line  9477)
 * Conditional compilation:               Conditional compilation.
                                                             (line   738)
 * Constants:                             Constants.         (line  9202)
-* continue:                              Debugger console.  (line 20158)
-* ContinueBreak:                         Runtime.           (line 19373)
+* continue:                              Debugger console.  (line 20169)
+* ContinueBreak:                         Runtime.           (line 19379)
 * Control flow:                          Control flow.      (line  3649)
 * Cos:                                   Real numbers.      (line 10599)
 * Cosh:                                  Real numbers.      (line 10639)
@@ -21628,7 +21639,7 @@ Subject index
 * CycleCount:                            Machine words.     (line  3030)
 * CycleFreq:                             Machine words.     (line  3038)
 * Dates and times:                       Dates and times.   (line 18854)
-* delete:                                Debugger console.  (line 20153)
+* delete:                                Debugger console.  (line 20164)
 * Distributing a compiled program:       Distributing a compiled program.
                                                             (line   451)
 * DivMod128:                             Wide arithmetic.   (line  2292)
@@ -21647,7 +21658,7 @@ Subject index
 * Double:                                Types.             (line   964)
 * Double <1>:                            JsonEncode.        (line  8133)
 * Double <2>:                            JsonDecode.        (line  8293)
-* DumpLocals:                            Runtime.           (line 19357)
+* DumpLocals:                            Runtime.           (line 19363)
 * DWord:                                 Types.             (line   930)
 * embed:                                 JsonEncode.        (line  8090)
 * Embedding a file in a string:          Embedding a file in a string.
@@ -21684,14 +21695,14 @@ Subject index
 * FormatFloat:                           Exact decimal Currency.
                                                             (line 18815)
 * Frac:                                  Real numbers.      (line 10716)
-* frame:                                 Debugger console.  (line 20191)
+* frame:                                 Debugger console.  (line 20202)
 * FromScaled:                            Exact decimal Currency.
                                                             (line 18824)
 * FTP server example:                    FTP server example.
                                                             (line 12789)
 * FullFence:                             Memory words.      (line  2430)
 * function:                              Types.             (line  1013)
-* functions:                             Debugger console.  (line 20227)
+* functions:                             Debugger console.  (line 20238)
 * FunnelLeft:                            Rotations.         (line  1844)
 * FunnelRight:                           Rotations.         (line  1851)
 * Generating a binding with pasbind:     Generating a binding with pasbind.
@@ -21703,15 +21714,15 @@ Subject index
 * GetPropStr:                            Published properties.
                                                             (line  5826)
 * Getting started:                       Installation.      (line   151)
-* globals:                               Debugger console.  (line 20201)
-* Goyield:                               Runtime words.     (line 19699)
+* globals:                               Debugger console.  (line 20212)
+* Goyield:                               Runtime words.     (line 19705)
 * Hashing a byte range:                  Hashing a byte range.
                                                             (line 10094)
 * Hashing anything:                      Hashing anything.  (line 10374)
-* HeapCheck:                             Runtime.           (line 19377)
-* HeapMaskOf:                            Runtime.           (line 19383)
+* HeapCheck:                             Runtime.           (line 19383)
+* HeapMaskOf:                            Runtime.           (line 19389)
 * Heaps:                                 Heaps.             (line  7474)
-* help:                                  Debugger console.  (line 20244)
+* help:                                  Debugger console.  (line 20255)
 * Helpers:                               Helpers.           (line  5639)
 * Hex:                                   The algorithms.    (line 10318)
 * HmacMd5:                               The algorithms.    (line 10199)
@@ -21729,7 +21740,7 @@ Subject index
 * ignore:                                JsonEncode.        (line  8085)
 * Import migration and call ownership:   Import migration and call ownership.
                                                             (line   611)
-* info:                                  Debugger console.  (line 20148)
+* info:                                  Debugger console.  (line 20159)
 * Inline assembly:                       Inline assembly.   (line  3446)
 * Int:                                   Real numbers.      (line 10716)
 * Int16:                                 Types.             (line   930)
@@ -21772,8 +21783,8 @@ Subject index
 * Ldexp:                                 Real numbers.      (line 10705)
 * LeadingZeros:                          Bit words.         (line  1637)
 * Length:                                Reading.           (line  7742)
-* Limits and differences from other Pascals: Differences.   (line 20275)
-* list:                                  Debugger console.  (line 20211)
+* Limits and differences from other Pascals: Differences.   (line 20286)
+* list:                                  Debugger console.  (line 20222)
 * Ln:                                    Real numbers.      (line 10659)
 * LnXP1:                                 Real numbers.      (line 10670)
 * LoadBE16:                              Memory words.      (line  2504)
@@ -21783,7 +21794,7 @@ Subject index
 * LoadLE16:                              Memory words.      (line  2504)
 * Local scratch arrays:                  Local scratch arrays.
                                                             (line  4999)
-* locals:                                Debugger console.  (line 20196)
+* locals:                                Debugger console.  (line 20207)
 * Log10:                                 Real numbers.      (line 10659)
 * Log2:                                  Real numbers.      (line 10659)
 * Logic on whole blocks:                 Logic on whole blocks.
@@ -21807,7 +21818,7 @@ Subject index
 * MulOverflow:                           Wide arithmetic.   (line  2313)
 * Murmur3:                               The algorithms.    (line 10272)
 * mutex:                                 Synchronization.   (line  9456)
-* Nanotime:                              Runtime words.     (line 19708)
+* Nanotime:                              Runtime words.     (line 19714)
 * NativeInt:                             Types.             (line   925)
 * NetAccept:                             Network waits.     (line 15087)
 * NetClose:                              Network waits.     (line 15109)
@@ -21816,7 +21827,7 @@ Subject index
 * NetPort:                               Network waits.     (line 15084)
 * NetRead:                               Network waits.     (line 15100)
 * NetWrite:                              Network waits.     (line 15105)
-* next:                                  Debugger console.  (line 20169)
+* next:                                  Debugger console.  (line 20180)
 * NTP server example:                    NTP server example.
                                                             (line 13617)
 * Odd:                                   Real numbers.      (line 10735)
@@ -21828,8 +21839,8 @@ Subject index
                                                             (line  3289)
 * Packages:                              Packages.          (line   672)
 * Parallel loops:                        Parallel loops.    (line  6801)
-* ParkMarked:                            Runtime words.     (line 19695)
-* ParkUnlock:                            Runtime words.     (line 19655)
+* ParkMarked:                            Runtime words.     (line 19701)
+* ParkUnlock:                            Runtime words.     (line 19661)
 * PasAdler32:                            Core library.      (line 11147)
 * PasCompareByteBase:                    Core library.      (line 11067)
 * PasCompareByteCpu:                     Core library.      (line 11067)
@@ -21952,7 +21963,7 @@ Subject index
 * PasWaitGroupAdd:                       Core library.      (line 10946)
 * PasWaitGroupDone:                      Core library.      (line 10946)
 * PasWaitGroupWait:                      Core library.      (line 10946)
-* Pause:                                 Runtime words.     (line 19642)
+* Pause:                                 Runtime words.     (line 19648)
 * Pbkdf2HmacSha1:                        The algorithms.    (line 10210)
 * Pbkdf2HmacSha256:                      The algorithms.    (line 10210)
 * PDF documents and forms:               PDF documents and forms.
@@ -21968,7 +21979,7 @@ Subject index
 * Prefetch:                              Memory words.      (line  2438)
 * PrefetchNTA:                           Memory words.      (line  2446)
 * PrefetchWrite:                         Memory words.      (line  2438)
-* print:                                 Debugger console.  (line 20206)
+* print:                                 Debugger console.  (line 20217)
 * procedure:                             Types.             (line  1013)
 * Programs and units:                    Programs and units.
                                                             (line   474)
@@ -21977,18 +21988,18 @@ Subject index
 * PtrInt:                                Types.             (line   925)
 * Published properties:                  Published properties.
                                                             (line  5808)
-* QSplice:                               Runtime words.     (line 19676)
+* QSplice:                               Runtime words.     (line 19682)
 * Quad:                                  Types.             (line   975)
 * Quad <1>:                              JsonEncode.        (line  8133)
 * Quad <2>:                              JsonDecode.        (line  8298)
-* quit:                                  Debugger console.  (line 20238)
+* quit:                                  Debugger console.  (line 20249)
 * quoted:                                JsonEncode.        (line  8074)
 * quoted <1>:                            JsonDecode.        (line  8289)
-* QWait:                                 Runtime words.     (line 19651)
-* QWaitBack:                             Runtime words.     (line 19668)
-* QWaitFront:                            Runtime words.     (line 19668)
-* QWake1:                                Runtime words.     (line 19660)
-* QWakeFirst:                            Runtime words.     (line 19672)
+* QWait:                                 Runtime words.     (line 19657)
+* QWaitBack:                             Runtime words.     (line 19674)
+* QWaitFront:                            Runtime words.     (line 19674)
+* QWake1:                                Runtime words.     (line 19666)
+* QWakeFirst:                            Runtime words.     (line 19678)
 * QWord:                                 Types.             (line   925)
 * r.AsNumber:                            Streams.           (line  8597)
 * r.AsString:                            Streams.           (line  8597)
@@ -22015,7 +22026,7 @@ Subject index
 * Reading HTML:                          Reading HTML.      (line 17195)
 * Reading records, classes and any value, JsonDecode: JsonDecode.
                                                             (line  8272)
-* ReadyG:                                Runtime words.     (line 19664)
+* ReadyG:                                Runtime words.     (line 19670)
 * Real:                                  Types.             (line   964)
 * Reals and the calculation set:         Real numbers.      (line 10513)
 * Records, classes and any value, JsonEncode: JsonEncode.   (line  8041)
@@ -22024,9 +22035,9 @@ Subject index
 * Regular expressions:                   Regular expressions.
                                                             (line  9860)
 * Reproducible builds:                   Reproducible builds.
-                                                            (line 20970)
+                                                            (line 20981)
 * required:                              JsonEncode.        (line  8079)
-* Reserved words:                        Reserved words.    (line 20591)
+* Reserved words:                        Reserved words.    (line 20602)
 * ReverseBits:                           Bit words.         (line  1641)
 * rfc3339:                               JsonEncode.        (line  8102)
 * rfc3339 <1>:                           JsonDecode.        (line  8349)
@@ -22039,16 +22050,16 @@ Subject index
 * RotateRightThroughCarry:               Rotations.         (line  1809)
 * RotateRightToCarry:                    Rotations.         (line  1802)
 * Round:                                 Real numbers.      (line 10722)
-* routine:                               Debugger console.  (line 20222)
+* routine:                               Debugger console.  (line 20233)
 * Routines:                              Routines.          (line  3962)
-* routines:                              Debugger console.  (line 20217)
+* routines:                              Debugger console.  (line 20228)
 * Routines that run concurrently, pas, channels, select: Channels.
                                                             (line  6548)
 * Routing HTTP requests:                 Routing HTTP requests.
                                                             (line 15343)
-* run:                                   Debugger console.  (line 20232)
+* run:                                   Debugger console.  (line 20243)
 * Rune:                                  Types.             (line   925)
-* Runtime words:                         Runtime words.     (line 19626)
+* Runtime words:                         Runtime words.     (line 19632)
 * rwmutex:                               Synchronization.   (line  9463)
 * ScaledValue:                           Exact decimal Currency.
                                                             (line 18824)
@@ -22111,15 +22122,15 @@ Subject index
 * Sockets with pasnet:                   Sockets with pasnet.
                                                             (line 11220)
 * Speed:                                 Speed.             (line  9234)
-* SpinLock:                              Runtime words.     (line 19645)
-* SpinUnlock:                            Runtime words.     (line 19645)
+* SpinLock:                              Runtime words.     (line 19651)
+* SpinUnlock:                            Runtime words.     (line 19651)
 * Spreadsheets:                          Spreadsheets.      (line 16633)
 * SQLite:                                SQLite.            (line 17498)
 * Sqr:                                   Real numbers.      (line 10587)
 * Sqrt:                                  Real numbers.      (line 10594)
-* SrcLine:                               Runtime.           (line 19361)
-* step:                                  Debugger console.  (line 20164)
-* stop:                                  Debugger console.  (line 20175)
+* SrcLine:                               Runtime.           (line 19367)
+* step:                                  Debugger console.  (line 20175)
+* stop:                                  Debugger console.  (line 20186)
 * StoreBE16:                             Memory words.      (line  2512)
 * StoreFence:                            Memory words.      (line  2430)
 * StoreLE64:                             Memory words.      (line  2512)
@@ -22184,9 +22195,9 @@ Subject index
                                                             (line 16257)
 * The algorithms:                        The algorithms.    (line 10130)
 * The clock, chance and order:           Time and ordering. (line 17625)
-* The console:                           Debugger console.  (line 20094)
+* The console:                           Debugger console.  (line 20105)
 * The core library and pasnet:           Core library.      (line 10873)
-* The debugger inside the executable:    Debugging.         (line 19752)
+* The debugger inside the executable:    Debugging.         (line 19763)
 * The machine's words:                   Machine words.     (line  3030)
 * The runtime model:                     Runtime.           (line 18938)
 * The store:                             The store.         (line  7499)
@@ -22264,7 +22275,7 @@ Subject index
 * Values and types:                      Types.             (line   823)
 * VAnd:                                  Vectors.           (line  2722)
 * VAndNot:                               Vectors.           (line  2722)
-* vars:                                  Debugger console.  (line 20196)
+* vars:                                  Debugger console.  (line 20207)
 * VAvgU16:                               Vectors.           (line  2706)
 * VAvgU8:                                Vectors.           (line  2706)
 * VCmpEq64:                              Vectors.           (line  2716)
@@ -22341,11 +22352,11 @@ Subject index
 * w.Options:                             Streams.           (line  8642)
 * w.TakeText:                            Streams.           (line  8638)
 * w.Token:                               Streams.           (line  8621)
-* wait:                                  Debugger console.  (line 20181)
+* wait:                                  Debugger console.  (line 20192)
 * WaitAny:                               Sockets with pasnet.
                                                             (line 11414)
 * WaitFd:                                Network waits.     (line 15113)
-* WaitFront:                             Runtime words.     (line 19686)
+* WaitFront:                             Runtime words.     (line 19692)
 * waitgroup:                             Synchronization.   (line  9470)
 * Waiting for another process:           Waiting for another process.
                                                             (line 11586)
@@ -22354,13 +22365,13 @@ Subject index
                                                             (line  6725)
 * WaitIo:                                Network waits.     (line 15118)
 * WaitMs:                                Network waits.     (line 15123)
-* WaitPush:                              Runtime words.     (line 19680)
-* WaitTake:                              Runtime words.     (line 19690)
+* WaitPush:                              Runtime words.     (line 19686)
+* WaitTake:                              Runtime words.     (line 19696)
 * WebSocket server example:              WebSocket server example.
                                                             (line 13875)
 * What a parse takes:                    What a parse takes.
                                                             (line  7805)
-* where:                                 Debugger console.  (line 20186)
+* where:                                 Debugger console.  (line 20197)
 * Wide arithmetic:                       Wide arithmetic.   (line  2274)
 * With the rest of the language:         With the rest of the language.
                                                             (line  7946)
