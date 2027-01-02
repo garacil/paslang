@@ -54550,8 +54550,15 @@ begin
     turns between its looks (P698, pasheap's HelperWanted): it joins
     here when it was picked or left with work to come back to. With
     the world stopped rt_gcidle takes it there after the look; with
-    no marking open this is two loads and a compare. }
+    no marking open this is two loads and a compare. While the world
+    is stopped and no other worker is awake it keeps watch instead
+    (P918, pasheap's PasGcPoll). }
+  Line('.ml_poll:');
+  Line('  movl rt_heapstate+216(%rip), %ebx');
   Line('  call rt_gcwork');
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  jne .ml_phold');
+  Line('.ml_plook:');
   Line('  call rt_idlepoll');
   Line('  pushq %rax');
   Line('  call rt_gcidle');
@@ -54589,12 +54596,20 @@ begin
     An unrelated broadcast is harmless. Check the word on every return.
     If vector waits are unavailable, withdraw under the dispatch lock
     before falling back to the original wait. The private word still
-    carries any delivery won by the publisher. }
+    carries any delivery won by the publisher.
+    The M that keeps watch in a stop sleeps until rbx on the monotonic
+    clock, for futex_waitv(2) takes an absolute time (P918). }
   Line('  cmpl $0, rt_teamnote+4(%rip)');
   Line('  je .ml_fw');
   Line('  movl $1, 52(%r13)');
   Line('.ml_vwait:');
-  Line('  call rt_gcwork');
+  Line('  call rt_gcsleep');
+  Line('  movq %rax, %rbx');
+  Line('  testq %rax, %rax');
+  Line('  je .ml_vlook');
+  Line('  call rt_now');
+  Line('  addq %rax, %rbx');
+  Line('.ml_vlook:');
   { A publisher can be pairing the list when this M wakes. An odd
     generation cannot be used for a wait. Look for an assignment
     briefly, then synchronize with the end of the critical section
@@ -54618,7 +54633,7 @@ begin
   Line('  call rt_unlock');
   Line('  jmp .ml_vwait');
   Line('.ml_vcheck:');
-  Line('  subq $48, %rsp');
+  Line('  subq $64, %rsp');
   Line('  movq %rcx, (%rsp)');
   Line('  movq %rax, 8(%rsp)');
   Line('  movq $130, 16(%rsp)');
@@ -54626,14 +54641,24 @@ begin
   Line('  leaq 48(%r13), %rax');
   Line('  movq %rax, 32(%rsp)');
   Line('  movq $130, 40(%rsp)');
+  Line('  xorl %r10d, %r10d');
+  Line('  testq %rbx, %rbx');
+  Line('  je .ml_vsleep');
+  Line('  movq %rbx, %rax');
+  Line('  xorl %edx, %edx');
+  Line('  movl $1000000000, %esi');
+  Line('  divq %rsi');
+  Line('  movq %rax, 48(%rsp)');
+  Line('  movq %rdx, 56(%rsp)');
+  Line('  leaq 48(%rsp), %r10');
+  Line('.ml_vsleep:');
   Line('  movq %rsp, %rdi');
   Line('  movl $2, %esi');
   Line('  xorl %edx, %edx');
-  Line('  xorl %r10d, %r10d');
   Line('  movl $1, %r8d');
   Line('  movl $449, %eax');
   Line('  syscall');
-  Line('  addq $48, %rsp');
+  Line('  addq $64, %rsp');
   Line('  cmpl $0, 48(%r13)');
   Line('  jne .ml_vgo');
   Line('  cmpq $0, %rax');
@@ -54642,19 +54667,18 @@ begin
   Line('  je .ml_vwait');
   Line('  cmpq $-11, %rax');
   Line('  je .ml_vwait');
+  Line('  cmpq $-110, %rax');
+  Line('  je .ml_vwait');
   Line('  leaq rt_glock(%rip), %rdi');
   Line('  call rt_lock');
   Line('  movl $0, 52(%r13)');
   Line('  leaq rt_glock(%rip), %rdi');
   Line('  call rt_unlock');
   Line('.ml_fw:');
-  Line('  call rt_gcwork');
+  Line('  call rt_gcsleep');
   Line('  leaq 48(%r13), %rdi');
-  Line('  movq $128, %rsi');
-  Line('  xorq %rdx, %rdx');
-  Line('  xorq %r10, %r10');
-  Line('  movq $202, %rax');
-  Line('  syscall');
+  Line('  xorl %edx, %edx');
+  Line('  call rt_napwait');
   Line('  cmpl $0, 48(%r13)');
   Line('  je .ml_fw');
   Line('.ml_vgo:');
@@ -54676,6 +54700,14 @@ begin
   Line('  popq %rax');
   Line('  lock decq rt_nidle(%rip)');
   Line('  jmp .ml_run');
+  Line('.ml_phold:');
+  Line('  call rt_gcpoll');
+  Line('  testq %rax, %rax');
+  Line('  je .ml_plook');
+  Line('  leaq rt_heapstate+216(%rip), %rdi');
+  Line('  movl %ebx, %edx');
+  Line('  call rt_napwait');
+  Line('  jmp .ml_poll');
   { An M that finds the mark spins again (P727). It counts itself
     spinning first, so that a producer sees it from then on, then
     clears the mark, and only then leaves the idle count: the order of
@@ -55290,11 +55322,20 @@ begin
     2, ... 19 ms between, Go's retryOnEAGAIN (runtime/retry.go); a clone
     that still fails says its errno, as Go's newosproc does. r12 kept
     too. }
+  { P918: the thread inherits the CPU mask of its maker, and a stop can
+    narrow that one meanwhile. Leave the number of the moves so far at
+    M+64 and the maker at M+88, where nobody looks before the M runs. The
+    new thread compares the number (.nm_child). }
   Line('rt_newm:');
   Line('  pushq %rbx');
   Line('  pushq %r12');
   Line('  movq %rdi, %rbx');
   Line('  call rt_execrl');
+  Line('  movq $186, %rax');
+  Line('  syscall');
+  Line('  movq %rax, 88(%rbx)');
+  Line('  movq rt_heapstate+624(%rip), %rax');
+  Line('  movq %rax, 64(%rbx)');
   Line('  xorl %r12d, %r12d');
   Line('.nm_try:');
   if FDynamic then
@@ -55393,9 +55434,34 @@ begin
   Line('  movq $24, %rax');
   Line('  syscall');
   Line('  jmp rt_execrl');
+  { P918: the exec lock for a fork and for the program's own calls that
+    read or set a mask, counted from bit 40 on. They wait for an execve
+    and for a thread that narrows a mask (bit 33), which does not wait
+    for them (pasheap's HoldExec). Given back with rt_execru. rax, rcx
+    and r11 changed, by rt_execru rcx alone. }
+  Line('rt_execrf:');
+  Line('  movq rt_execlk(%rip), %rax');
+  Line('.xf_cas:');
+  Line('  movabsq $0x300000000, %rcx');
+  Line('  testq %rcx, %rax');
+  Line('  jnz .xf_wait');
+  Line('  movabsq $0x10000000000, %rcx');
+  Line('  addq %rax, %rcx');
+  Line('  lock cmpxchgq %rcx, rt_execlk(%rip)');
+  Line('  jne .xf_cas');
+  Line('  ret');
+  Line('.xf_wait:');
+  Line('  movq $24, %rax');
+  Line('  syscall');
+  Line('  jmp rt_execrf');
+  Line('rt_execru:');
+  Line('  movabsq $-0x10000000000, %rcx');
+  Line('  lock addq %rcx, rt_execlk(%rip)');
+  Line('  ret');
   { P333: the exec lock for writing, Go's syscall_runtime_BeforeExec: the
     bit taken (another execve waits for it), then the threads being made
-    let finish; every register kept }
+    let finish, and the forks and the threads that narrow a mask (P918);
+    every register kept }
   Line('rt_execwl:');
   Line('  pushq %rax');
   Line('  pushq %rcx');
@@ -55407,7 +55473,8 @@ begin
   Line('  syscall');
   Line('  jmp .xw_bit');
   Line('.xw_drain:');
-  Line('  cmpl $0, rt_execlk(%rip)');
+  Line('  movabsq $0x100000000, %rax');
+  Line('  cmpq %rax, rt_execlk(%rip)');
   Line('  je .xw_done');
   Line('  movq $24, %rax');
   Line('  syscall');
@@ -55435,6 +55502,13 @@ begin
     Line('  movq 32(%r13), %rsp');
   end;
   Line('  xorq %rbp, %rbp');
+  { P918: a mask was narrowed since the maker looked, or just then }
+  Line('  movq 64(%r13), %rax');
+  Line('  testb $1, %al');
+  Line('  jne .nm_mask');
+  Line('  cmpq rt_heapstate+624(%rip), %rax');
+  Line('  jne .nm_mask');
+  Line('.nm_masked:');
   Line('  leaq rt_sysm(%rip), %rax');
   Line('  cmpq %rax, %r13');
   Line('  je rt_sysmon');
@@ -55446,6 +55520,16 @@ begin
   Line('  movq %rax, 80(%r13)');
   Line('  call rt_gcidle');
   Line('  jmp rt_mloop');
+  { on a record with a zero stack guard, as PasSpread in rt_sysmon }
+  Line('.nm_mask:');
+  Line('  pushq %r13');
+  Line('  pushq %r13');
+  Line('  movq 88(%r13), %rdi');
+  Line('  leaq rt_sysg(%rip), %r14');
+  Line('  call p_f.7_pasheap10_pasnewmask');
+  Line('  popq %r13');
+  Line('  popq %r13');
+  Line('  jmp .nm_masked');
   Line('');
   { P178: current Go proc.go retake/handoffp/exitsyscall0. A syscall
     keeps its P on the fast path; sysmon atomically prevents return
@@ -55574,15 +55658,12 @@ begin
   Line('  call rt_unlock');
   Line('  call rt_msleepin');
   Line('.mn_wait:');
-  Line('  call rt_gcwork');
+  Line('  call rt_gcsleep');
   Line('  cmpl $0, 48(%r13)');
   Line('  jne .mn_awake');
   Line('  leaq 48(%r13), %rdi');
-  Line('  movq $128, %rsi');
-  Line('  xorq %rdx, %rdx');
-  Line('  xorq %r10, %r10');
-  Line('  movq $202, %rax');
-  Line('  syscall');
+  Line('  xorl %edx, %edx');
+  Line('  call rt_napwait');
   Line('  jmp .mn_wait');
   Line('.mn_awake:');
   Line('  call rt_msleepout');
@@ -56503,6 +56584,14 @@ begin
   { timespec, delay, consecutive scans, next preemption scan, preempt
     flag, last syscall generation for a long sleep and probe deadline }
   Line('  subq $64, %rsp');
+  { P918: with another CPU to bring a thread to, say which thread the
+    timer of a stop has to wake (pasheap's SetWatch). }
+  Line('  cmpq $1, rt_bootcpus(%rip)');
+  Line('  jbe .sm_known');
+  Line('  movq $186, %rax');
+  Line('  syscall');
+  Line('  movq %rax, rt_heapstate+616(%rip)');
+  Line('.sm_known:');
   Line('  movq $0, 48(%rsp)');
   Line('  movq $' + IntToStr(SysmonMinDelay) + ', 16(%rsp)');
   Line('  movq $0, 24(%rsp)');
@@ -56625,10 +56714,18 @@ begin
   Line('  movq %rcx, 8(%rsp)');
   Line('.sm_nanosleep:');
   Line('  movq $0, (%rsp)');
+  Line('.sm_rest:');
   Line('  movq %rsp, %rdi');
-  Line('  xorq %rsi, %rsi');
+  Line('  movq %rsp, %rsi');
   Line('  movq $35, %rax');
   Line('  syscall');
+  { P918. The timer of a stop ends the sleep (EINTR). Look for the
+    collector and then sleep for the time left, so that the scans keep
+    their pace. Without that timer (-1 at +616) look after whole sleeps. }
+  Line('  cmpq $-4, %rax');
+  Line('  je .sm_signal');
+  Line('  cmpq $0, rt_heapstate+616(%rip)');
+  Line('  js .sm_own');
   { The poller when no M has looked at it for 10 ms (1.1.1): sysmon
     looks, on a dummy M with no P so the routines go to the global
     queue and an M is woken for them. }
@@ -56786,6 +56883,24 @@ begin
   Line('.sm_next:');
   Line('  incq %r15');
   Line('  jmp .sm_scan');
+  Line('.sm_signal:');
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  je .sm_rest');
+  Line('  call .sm_watch');
+  Line('  jmp .sm_rest');
+  Line('.sm_own:');
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  je .sm_poll');
+  Line('  call .sm_watch');
+  Line('  jmp .sm_poll');
+  Line('.sm_watch:');
+  Line('  subq $8, %rsp');
+  Line('  leaq rt_heapstate(%rip), %rdi');
+  Line('  leaq rt_sysg(%rip), %r14');
+  Line('  call p_f.7_pasheap10_pasgcwatch');
+  Line('  xorq %r14, %r14');
+  Line('  addq $8, %rsp');
+  Line('  ret');
   Line('');
   { ReadLn is Pascal (PasReadLn in pasroutines, 1.0.57): one buffer for
     the whole program, so what follows a line waits for the next ReadLn,
@@ -64322,17 +64437,23 @@ begin
   Line('  syscall');
   Line('  decl %esi');
   Line('  jz .gr_return');
-  { P893. Each 16 turns look whether the collector has a CPU, from
-    rt_gcstopm only (state 4), which runs on the M's own stack. When
-    PasGcLook brings it here this M sleeps and leaves it the CPU. }
+  { P893. Each 16 turns look whether the collector has a CPU. When
+    PasGcLook brings it here this M sleeps and leaves it the CPU. An M
+    that stopped itself (state 4) is on its own stack. One that comes
+    back from a system call (state 6) is on its routine's (P918). In any
+    other state it was released just now. }
   Line('  testl $15, %esi');
   Line('  jne .gr_yield');
-  Line('  cmpq $4, 120(%r13)');
+  Line('  movq 120(%r13), %rax');
+  Line('  cmpq $6, %rax');
+  Line('  je .gr_other');
+  Line('  cmpq $4, %rax');
   Line('  jne .gr_yield');
   Line('  pushq %rsi');
   Line('  pushq %rdx');
   Line('  pushq %r10');
   Line('  call rt_gclook');
+  Line('.gr_looked:');
   Line('  popq %r10');
   Line('  popq %rdx');
   Line('  popq %rsi');
@@ -64342,18 +64463,74 @@ begin
   Line('  cmpl rt_heapstate+216(%rip), %edx');
   Line('.gr_ret:');
   Line('  ret');
+  Line('.gr_other:');
+  Line('  pushq %rsi');
+  Line('  pushq %rdx');
+  Line('  pushq %r10');
+  Line('  leaq rt_gclook(%rip), %rax');
+  Line('  call .gr_onm');
+  Line('  jmp .gr_looked');
+  { Call rax on the stack of this M, which is free above M+32 while the
+    M has a routine (rt_execute). Its answer in rax (P918). }
+  Line('.gr_onm:');
+  Line('  movq %rsp, %rcx');
+  Line('  movq 32(%r13), %rsp');
+  Line('  andq $-16, %rsp');
+  Line('  pushq %rcx');
+  Line('  pushq %rcx');
+  Line('  call *%rax');
+  Line('  popq %rcx');
+  Line('  movq %rcx, %rsp');
+  Line('  ret');
   { Both stopped and idle Ms can help before sleeping on the
-    generation in ebx. Keep the call aligned and pop the expected
-    futex value into its argument register. }
+    generation in ebx. }
   Line('.gs_park:');
-  Line('  pushq %rbx');
-  Line('  call rt_gcwork');
-  Line('  popq %rdx');
+  Line('  subq $8, %rsp');
+  Line('  call rt_gcsleep');
   Line('  leaq rt_heapstate+216(%rip), %rdi');
+  Line('  movl %ebx, %edx');
+  Line('  call rt_napwait');
+  Line('  addq $8, %rsp');
+  Line('  ret');
+  { P918. Every M that goes to sleep comes here first. It marks with the
+    cycle, and then rax is the time in ns that it may sleep, 0 for no
+    end: one M keeps watch while the world is stopped (pasheap's NapFor),
+    and it can be one that runs out of work in the middle of the stop.
+    The collector saw that one awake and counts on it. Its MState became
+    idle before this looks for a stop, and the collector asks for one
+    before it looks at MState, so one of the two sees the other. Asking
+    takes a while, and a marking that opens wakes the sleepers only once,
+    so look again whether one did. The same registers as in rt_gcwork. }
+  Line('rt_gcsleep:');
+  Line('  subq $24, %rsp');
+  Line('.gl_again:');
+  Line('  movq rt_heapstate+520(%rip), %rax');
+  Line('  movq %rax, (%rsp)');
+  Line('  call rt_gcwork');
+  Line('  xorl %eax, %eax');
+  Line('  cmpq $0, rt_heapstate+200(%rip)');
+  Line('  je .gl_done');
+  Line('  call rt_gcnap');
+  Line('  movq (%rsp), %rcx');
+  Line('  cmpq rt_heapstate+520(%rip), %rcx');
+  Line('  jne .gl_again');
+  Line('.gl_done:');
+  Line('  addq $24, %rsp');
+  Line('  ret');
+  { FUTEX_WAIT_PRIVATE on the word at rdi while it holds edx, for rax ns
+    or without an end when that is 0. rax, rcx, rsi, r10 and r11 changed. }
+  Line('rt_napwait:');
+  Line('  pushq %rax');
+  Line('  pushq $0');
+  Line('  xorl %r10d, %r10d');
+  Line('  testq %rax, %rax');
+  Line('  je .nw_wait');
+  Line('  movq %rsp, %r10');
+  Line('.nw_wait:');
   Line('  movq $128, %rsi');
-  Line('  xorq %r10, %r10');
   Line('  movq $202, %rax');
   Line('  syscall');
+  Line('  addq $16, %rsp');
   Line('  ret');
   Line('');
   { rt_gcwork: this M (r13), which waits for a cycle to end or sleeps
@@ -64369,6 +64546,22 @@ begin
   Line('  testq %rax, %rax');
   Line('  je .gw_ret');
   Line('  leaq p_f.7_pasheap9_pasgclook(%rip), %rax');
+  Line('  jmp .gw_run');
+  { rt_gcnap: pasheap's PasGcNap, the time in ns that this M may sleep
+    while the world is stopped, 0 for no end (P918) }
+  Line('rt_gcnap:');
+  Line('  movq rt_heapstate+528(%rip), %rax');
+  Line('  testq %rax, %rax');
+  Line('  je .gw_ret');
+  Line('  leaq p_f.7_pasheap8_pasgcnap(%rip), %rax');
+  Line('  jmp .gw_run');
+  { rt_gcpoll: the same for the M that is about to look at the poller,
+    and 0 too when another worker is awake (PasGcPoll) }
+  Line('rt_gcpoll:');
+  Line('  movq rt_heapstate+528(%rip), %rax');
+  Line('  testq %rax, %rax');
+  Line('  je .gw_ret');
+  Line('  leaq p_f.7_pasheap9_pasgcpoll(%rip), %rax');
   Line('  jmp .gw_run');
   Line('rt_gcwork:');
   { never on a routine's own stack (P342): a fatal error rather than a
@@ -64593,10 +64786,10 @@ begin
   Line('  jne .sy_invoke');
   Line('.sy_forkmask:');
   { P893. A child inherits the CPU mask of the thread that forks, and
-    BringHere and SpreadMove narrow one for some microseconds. They
-    take the exec lock for writing, so a fork takes it for reading, as
-    a new thread does. The child's copy of the lock is not used. }
-  Line('  call rt_execrl');
+    BringHere and SpreadMove narrow one for some microseconds, so a fork
+    and they keep each other out. The child's copy of the lock is not
+    used. }
+  Line('  call rt_execrf');
   Line('  movq $-1, 40(%r13)');
   Line('  movq $2, %rdi');
   Line('  leaq 40(%r13), %rsi');
@@ -64606,7 +64799,7 @@ begin
   Line('  syscall');
   Line('  testq %rax, %rax');
   Line('  jns .sy_masked');
-  Line('  lock decq rt_execlk(%rip)');
+  Line('  call rt_execru');
   Line('  movq $0, 40(%r13)');
   Line('  movq %rax, %rbx');
   Line('  jmp .sy_x');
@@ -64643,7 +64836,7 @@ begin
   Line('.sy_parent:');
   Line('  cmpq $0, 40(%r13)');
   Line('  je .sy_x');
-  Line('  lock decq rt_execlk(%rip)');
+  Line('  call rt_execru');
   Line('  movq $2, %rdi');
   Line('  leaq 24(%r13), %rsi');
   Line('  movq $0, %rdx');
@@ -64673,12 +64866,12 @@ begin
   Line('  call .gr_poll');
   Line('  jne .sy_x');
   Line('.sy_gcpark:');
+  { as .gs_park, this M can be the one that keeps watch (P918) }
+  Line('  leaq rt_gcnap(%rip), %rax');
+  Line('  call .gr_onm');
   Line('  leaq rt_heapstate+216(%rip), %rdi');
-  Line('  movq $128, %rsi');
   Line('  movl %r12d, %edx');
-  Line('  xorq %r10, %r10');
-  Line('  movq $202, %rax');
-  Line('  syscall');
+  Line('  call rt_napwait');
   Line('  cmpl rt_heapstate+216(%rip), %r12d');
   Line('  je .sy_gcpark');
   Line('  jmp .sy_x');
@@ -64737,10 +64930,10 @@ begin
   Line('  popq %rax');
   Line('  ret');
   Line('.sy_affinity:');
-  Line('  call rt_execrl');
+  Line('  call rt_execrf');
   Line('  movq (%rsp), %rax');
   Line('  syscall');
-  Line('  lock decq rt_execlk(%rip)');
+  Line('  call rt_execru');
   Line('  movq %rax, %rbx');
   Line('  jmp .sy_x');
   { P333: the execve of a routine's own process, out of the way of the
@@ -64929,9 +65122,12 @@ begin
   { Bit 7 permits a larger mcache with packed slots after the flags. }
   { Bit 8 permits a released M to be reclaimed before it runs. }
   { Bit 9 says that the word at 608 names the exec lock (P893). }
+  { Bit 10: that lock lets a thread be made while a mask is narrowed, and
+    616 and 624 are the monitor's thread and the number of the moves
+    (P918). }
   Line('  leaq rt_execlk(%rip), %rax');
   Line('  movq %rax, 608(%rdi)');
-  Line('  movq $1023, 504(%rdi)');
+  Line('  movq $2047, 504(%rdi)');
   { The word at +512 said whether XXH3's long path took AVX2 (1.0.63)
     and rt_haspopcnt whether PopCount had popcnt (1.0.126); since P111
     -cpu decides both when the program is compiled, and rt_cpufeat
@@ -68400,9 +68596,9 @@ begin
     Line('  .quad 0');
     { From +192 the collector's fields (pasheap: HGcOn to HEvFdAt at
       +592, P337), then HStops at +600: the stops routines served at
-      their own stack checks (.ms_preempt, P817), and HExecLockAt at
-      +608 (P893). }
-    Line('  .space 584');
+      their own stack checks (.ms_preempt, P817), HExecLockAt at +608
+      (P893), and HMonitorTid and HMoveSeq at +616 and +624 (P918). }
+    Line('  .space 600');
     Line('rt_zerobase:');
     Line('  .quad 0');
     Line('rt_syssp:');
@@ -68445,7 +68641,9 @@ begin
     Line('rt_gflock:');
     Line('  .quad 0');
     { P333: the exec lock, Go's execLock: bit 32 an execve of the process
-      in progress, the low word the threads being made }
+      in progress, the low word the threads being made; bit 33 a thread
+      that narrows a mask and from bit 40 on the forks and the program's
+      own calls about masks (P918) }
     Line('rt_execlk:');
     Line('  .quad 0');
     Line('rt_heaplock:');
@@ -75261,9 +75459,16 @@ begin
   LeaS('rt_needspin', 'x9');
   Line('  ldar x9, [x9]');
   Line('  cbnz x9, .ml_pneed');
-  { the M that polls joins a marking beside the program in turns, as
-    on amd64 (P698) }
+  { the M that polls joins a marking beside the program in turns, and
+    keeps watch in a stop when nobody else can, as on amd64 (P698, P918) }
+  Line('.ml_poll:');
+  LeaS('rt_heapstate+216', 'x9');
+  Line('  ldar w19, [x9]');
   Line('  bl rt_gcwork');
+  LeaS('rt_heapstate+200', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbnz x9, .ml_phold');
+  Line('.ml_plook:');
   Line('  bl rt_idlepoll');
   Line('  mov x19, x0');
   Line('  bl rt_gcidle');
@@ -75299,7 +75504,12 @@ begin
   Line('  mov w10, #1');
   Line('  stlr w10, [x9]');
   Line('.ml_vwait:');
-  Line('  bl rt_gcwork');
+  Line('  bl rt_gcsleep');
+  Line('  mov x19, x0');
+  Line('  cbz x0, .ml_vlook');
+  Line('  bl rt_now');
+  Line('  add x19, x19, x0');
+  Line('.ml_vlook:');
   LeaS('rt_teamnote', 'x11');
   Line('  ldar w12, [x11]');
   Line('  add x9, x21, #48');
@@ -75322,19 +75532,26 @@ begin
   Line('  mov w9, w13');
   Line('  b .ml_vgo');
   Line('.ml_vcheck:');
-  Line('  sub sp, sp, #48');
+  Line('  sub sp, sp, #64');
   Line('  mov x10, #130');
   Line('  stp x12, x11, [sp]');
   Line('  stp x10, xzr, [sp, #16]');
   Line('  stp x9, x10, [sp, #32]');
+  Line('  mov x3, xzr');
+  Line('  cbz x19, .ml_vsleep');
+  Imm('x10', 1000000000);
+  Line('  udiv x9, x19, x10');
+  Line('  msub x10, x9, x10, x19');
+  Line('  stp x9, x10, [sp, #48]');
+  Line('  add x3, sp, #48');
+  Line('.ml_vsleep:');
   Line('  mov x0, sp');
   Line('  mov x1, #2');
   Line('  mov x2, xzr');
-  Line('  mov x3, xzr');
   Line('  mov x4, #1');
   Line('  mov x8, #449');
   Line('  svc #0');
-  Line('  add sp, sp, #48');
+  Line('  add sp, sp, #64');
   Line('  add x9, x21, #48');
   Line('  ldar w9, [x9]');
   Line('  cbnz w9, .ml_vgo');
@@ -75344,19 +75561,19 @@ begin
   Line('  b.eq .ml_vwait');
   Line('  cmn x0, #11');
   Line('  b.eq .ml_vwait');
+  Line('  cmn x0, #110');
+  Line('  b.eq .ml_vwait');
   LeaS('rt_glock', 'x0');
   Line('  bl rt_lock');
   Line('  str wzr, [x21, #52]');
   LeaS('rt_glock', 'x0');
   Line('  bl rt_unlock');
   Line('.ml_fw:');
-  Line('  bl rt_gcwork');
+  Line('  bl rt_gcsleep');
+  Line('  mov x3, x0');
   Line('  add x0, x21, #48');
-  Line('  mov x1, #128');
-  Line('  mov x2, xzr');
-  Line('  mov x3, xzr');
-  Line('  mov x8, #98');
-  Line('  svc #0');
+  Line('  mov w2, wzr');
+  Line('  bl rt_napwait');
   { An acquire: the waker's spinning mark (M+56) was stored before its
     release of this word, and rt_mloop reads it next (P98). }
   Line('  add x9, x21, #48');
@@ -75381,6 +75598,14 @@ begin
   Line('  bl rt_idledec');
   Line('  mov x0, x19');
   Line('  b .ml_run');
+  Line('.ml_phold:');
+  Line('  bl rt_gcpoll');
+  Line('  cbz x0, .ml_plook');
+  Line('  mov x3, x0');
+  LeaS('rt_heapstate+216', 'x0');
+  Line('  mov w2, w19');
+  Line('  bl rt_napwait');
+  Line('  b .ml_poll');
   { An M that finds the mark spins again, as on amd64 (P727): counted
     spinning and the mark cleared (rt_spinup) before it leaves the idle
     count. }
@@ -76021,6 +76246,13 @@ begin
   Line('  stp x21, x22, [sp, #-16]!');
   Line('  mov x21, x0');
   Line('  bl rt_execrl');
+  { the maker and the number of the moves so far, as on amd64 (P918) }
+  Line('  mov x8, #178');
+  Line('  svc #0');
+  Line('  str x0, [x21, #88]');
+  LeaS('rt_heapstate+624', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  str x9, [x21, #64]');
   Line('  mov x22, xzr');
   Line('.anm_try:');
   if FDynamic then
@@ -76114,13 +76346,31 @@ begin
   Line('  mov x8, #124');
   Line('  svc #0');
   Line('  b .axr_try');
-  { P893: the exec lock given back by a reader, a fork; x9, x16, x17
-    changed }
+  { P918: the exec lock for a fork and for the program's own calls about
+    masks, as on amd64, and given back; x0, x8, x9, x16, x17 changed, by
+    rt_execru x9, x16 and x17 }
+  Line('rt_execrf:');
+  LeaS('rt_execlk', 'x16');
+  Line('.axf_try:');
+  Line('  ldaxr x17, [x16]');
+  Line('  tst x17, #0x300000000');
+  Line('  b.ne .axf_wait');
+  Line('  mov x9, #0x10000000000');
+  Line('  add x17, x17, x9');
+  Line('  stxr w9, x17, [x16]');
+  Line('  cbnz w9, .axf_try');
+  Line('  ret');
+  Line('.axf_wait:');
+  Line('  clrex');
+  Line('  mov x8, #124');
+  Line('  svc #0');
+  Line('  b .axf_try');
   Line('rt_execru:');
   LeaS('rt_execlk', 'x16');
   Line('.axr_out:');
   Line('  ldaxr x17, [x16]');
-  Line('  sub x17, x17, #1');
+  Line('  mov x9, #0x10000000000');
+  Line('  sub x17, x17, x9');
   Line('  stlxr w9, x17, [x16]');
   Line('  cbnz w9, .axr_out');
   Line('  ret');
@@ -76138,8 +76388,9 @@ begin
   Line('  stxr w9, x17, [x16]');
   Line('  cbnz w9, .axw_bit');
   Line('.axw_drain:');
-  Line('  ldar w17, [x16]');
-  Line('  cbz w17, .axw_done');
+  Line('  ldar x17, [x16]');
+  Line('  eor x17, x17, #0x100000000');
+  Line('  cbz x17, .axw_done');
   Line('  mov x8, #124');
   Line('  svc #0');
   Line('  b .axw_drain');
@@ -76159,7 +76410,7 @@ begin
   LeaS('rt_execlk', 'x16');
   Line('.axu_bit:');
   Line('  ldaxr x17, [x16]');
-  Line('  and x17, x17, #0xffffffff');
+  Line('  and x17, x17, #0xfffffffeffffffff');
   Line('  stlxr w9, x17, [x16]');
   Line('  cbnz w9, .axu_bit');
   Line('  ldr x9, [sp], #16');
@@ -76179,6 +76430,14 @@ begin
     Line('  mov sp, x9');
   end;
   Line('  mov x29, xzr');
+  { as on amd64 (P918) }
+  Line('  ldr x10, [x21, #64]');
+  Line('  tbnz x10, #0, .anm_mask');
+  LeaS('rt_heapstate+624', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cmp x9, x10');
+  Line('  b.ne .anm_mask');
+  Line('.anm_masked:');
   LeaS('rt_sysm', 'x9');
   Line('  cmp x21, x9');
   Line('  b.eq rt_sysmon');
@@ -76189,6 +76448,13 @@ begin
   Line('  str x0, [x21, #80]');
   Line('  bl rt_gcidle');
   Line('  b rt_mloop');
+  Line('.anm_mask:');
+  Line('  str x21, [sp, #-16]!');
+  Line('  ldr x0, [x21, #88]');
+  LeaS('rt_sysg', 'x28');
+  Line('  bl p_f.7_pasheap10_pasnewmask');
+  Line('  ldr x21, [sp], #16');
+  Line('  b .anm_masked');
   { P178: same M/P ownership protocol as amd64, current Go proc.go
     retake/handoffp/exitsyscall0. Atomics use current Go's arm64
     LDAXR/STLXR CAS and STLR publication, never a relaxed handoff. }
@@ -76325,16 +76591,14 @@ begin
   Line('  bl rt_unlock');
   Line('  bl rt_msleepin');
   Line('.mn_wait:');
-  Line('  bl rt_gcwork');
+  Line('  bl rt_gcsleep');
   Line('  add x9, x21, #48');
   Line('  ldar w10, [x9]');
   Line('  cbnz w10, .mn_awake');
-  Line('  add x0, x21, #48');
-  Line('  mov x1, #128');
-  Line('  mov x2, xzr');
-  Line('  mov x3, xzr');
-  Line('  mov x8, #98');
-  Line('  svc #0');
+  Line('  mov x3, x0');
+  Line('  mov x0, x9');
+  Line('  mov w2, wzr');
+  Line('  bl rt_napwait');
   Line('  b .mn_wait');
   Line('.mn_awake:');
   Line('  bl rt_msleepout');
@@ -78142,6 +78406,15 @@ begin
   Line('  mov x28, xzr');
   { Same local layout as the amd64 monitor. }
   Line('  sub sp, sp, #64');
+  { the monitor's thread for the timer of a stop, as on amd64 (P918) }
+  LdS('rt_bootcpus', 'x9');
+  Line('  cmp x9, #1');
+  Line('  b.ls .sm_known');
+  Line('  mov x8, #178');
+  Line('  svc #0');
+  LeaS('rt_heapstate+616', 'x9');
+  Line('  stlr x0, [x9]');
+  Line('.sm_known:');
   Line('  str xzr, [sp, #48]');
   Imm('x9', SysmonMinDelay);
   Line('  str x9, [sp, #16]');
@@ -78255,9 +78528,14 @@ begin
   Line('  mov x0, #1');
   Line('  mov x1, xzr');
   Line('  mov x2, sp');
-  Line('  mov x3, xzr');
+  Line('  mov x3, sp');
   Line('  mov x8, #115');
   Line('  svc #0');
+  { as on amd64 (P918) }
+  Line('  cmn x0, #4');
+  Line('  b.eq .sm_signal');
+  LdS('rt_heapstate+616', 'x9');
+  Line('  tbnz x9, #63, .sm_own');
   { the poller when no M waits in it and none has looked for 10 ms }
   Line('.sm_poll:');
   Line('  bl rt_now');
@@ -78409,6 +78687,26 @@ begin
   Line('.sm_next:');
   Line('  add x22, x22, #1');
   Line('  b .sm_scan');
+  Line('.sm_signal:');
+  LeaS('rt_heapstate+200', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbz x9, .sm_nanosleep');
+  Line('  bl .sm_watch');
+  Line('  b .sm_nanosleep');
+  Line('.sm_own:');
+  LeaS('rt_heapstate+200', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbz x9, .sm_poll');
+  Line('  bl .sm_watch');
+  Line('  b .sm_poll');
+  Line('.sm_watch:');
+  Line('  str x30, [sp, #-16]!');
+  LeaS('rt_heapstate', 'x0');
+  LeaS('rt_sysg', 'x28');
+  Line('  bl p_f.7_pasheap10_pasgcwatch');
+  Line('  mov x28, xzr');
+  Line('  ldr x30, [sp], #16');
+  Line('  ret');
   { rt_vdsoinit as on amd64; the arm64 name is __kernel_clock_gettime. }
   Line('rt_vdsoinit:');
   LdS('rt_argc', 'x9');
@@ -80424,13 +80722,11 @@ begin
   Line('  subs w12, w12, #1');
   Line('  b.ne .ags_spin');
   Line('.ags_wait:');
-  Line('  bl rt_gcwork');
+  Line('  bl rt_gcsleep');
+  Line('  mov x3, x0');
   Line('  add x0, x20, #216');
-  Line('  mov x1, #128');
   Line('  mov w2, w19');
-  Line('  mov x3, xzr');
-  Line('  mov x8, #98');
-  Line('  svc #0');
+  Line('  bl rt_napwait');
   Line('  add x9, x20, #216');
   Line('  ldar w9, [x9]');
   Line('  cmp w9, w19');
@@ -80480,12 +80776,15 @@ begin
   Line('  b.ne .agr_yield');
   Line('  add x9, x21, #120');
   Line('  ldar x9, [x9]');
+  Line('  cmp x9, #6');
+  Line('  b.eq .agr_other');
   Line('  cmp x9, #4');
   Line('  b.ne .agr_yield');
   Line('  stp x2, x30, [sp, #-16]!');
   Line('  stp x10, x12, [sp, #-16]!');
   Line('  stp x14, x15, [sp, #-16]!');
   Line('  bl rt_gclook');
+  Line('.agr_looked:');
   Line('  ldp x14, x15, [sp], #16');
   Line('  ldp x10, x12, [sp], #16');
   Line('  ldp x2, x30, [sp], #16');
@@ -80494,6 +80793,56 @@ begin
   Line('  ldar w9, [x10]');
   Line('  cmp w9, w2');
   Line('.agr_ret:');
+  Line('  ret');
+  Line('.agr_other:');
+  Line('  stp x2, x30, [sp, #-16]!');
+  Line('  stp x10, x12, [sp, #-16]!');
+  Line('  stp x14, x15, [sp, #-16]!');
+  LeaS('rt_gclook', 'x17');
+  Line('  bl .agr_onm');
+  Line('  b .agr_looked');
+  { .gr_onm: x17 called on the stack of this M (P918) }
+  Line('.agr_onm:');
+  Line('  mov x16, sp');
+  Line('  ldr x9, [x21, #32]');
+  Line('  and x9, x9, #-16');
+  Line('  mov sp, x9');
+  Line('  stp x16, x30, [sp, #-16]!');
+  Line('  blr x17');
+  Line('  ldp x16, x30, [sp], #16');
+  Line('  mov sp, x16');
+  Line('  ret');
+  { rt_gcsleep and rt_napwait as on amd64 (P918): the time in x0, then
+    the word at x0, its value in w2 and the time in x3 }
+  Line('rt_gcsleep:');
+  Line('  str x30, [sp, #-16]!');
+  Line('.agl_again:');
+  LeaS('rt_heapstate+520', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  str x9, [sp, #8]');
+  Line('  bl rt_gcwork');
+  Line('  mov x0, xzr');
+  LeaS('rt_heapstate+200', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  cbz x9, .agl_done');
+  Line('  bl rt_gcnap');
+  LeaS('rt_heapstate+520', 'x9');
+  Line('  ldar x9, [x9]');
+  Line('  ldr x10, [sp, #8]');
+  Line('  cmp x9, x10');
+  Line('  b.ne .agl_again');
+  Line('.agl_done:');
+  Line('  ldr x30, [sp], #16');
+  Line('  ret');
+  Line('rt_napwait:');
+  Line('  stp xzr, x3, [sp, #-16]!');
+  Line('  cbz x3, .anw_wait');
+  Line('  mov x3, sp');
+  Line('.anw_wait:');
+  Line('  mov x1, #128');
+  Line('  mov x8, #98');
+  Line('  svc #0');
+  Line('  add sp, sp, #16');
   Line('  ret');
   { rt_gcidle as on amd64: x21 the M; x19, x20 kept. }
   Line('rt_gcidle:');
@@ -80504,13 +80853,11 @@ begin
   Line('  add x9, x20, #216');
   Line('  ldar w19, [x9]');
   ClaimMState(1, '.agi_cas', '.agi_ret');
-  Line('  bl rt_gcwork');
+  Line('  bl rt_gcsleep');
+  Line('  mov x3, x0');
   Line('  add x0, x20, #216');
-  Line('  mov x1, #128');
   Line('  mov w2, w19');
-  Line('  mov x3, xzr');
-  Line('  mov x8, #98');
-  Line('  svc #0');
+  Line('  bl rt_napwait');
   Line('  b .agi_top');
   Line('.agi_ret:');
   Line('  ldp x19, x20, [sp], #16');
@@ -80531,6 +80878,26 @@ begin
   Line('  ldr x12, [x9, #528]');
   Line('  cbz x12, .agw_ret');
   LeaS('p_f.7_pasheap9_pasgclook', 'x17');
+  Line('  b .agw_run');
+  { rt_gcnap as on amd64 (P918) }
+  Line('rt_gcnap:');
+  Line('  stp x29, x30, [sp, #-16]!');
+  Line('  mov x29, sp');
+  LeaS('rt_heapstate', 'x9');
+  Line('  mov x0, #0');
+  Line('  ldr x12, [x9, #528]');
+  Line('  cbz x12, .agw_ret');
+  LeaS('p_f.7_pasheap8_pasgcnap', 'x17');
+  Line('  b .agw_run');
+  { rt_gcpoll as on amd64 (P918) }
+  Line('rt_gcpoll:');
+  Line('  stp x29, x30, [sp, #-16]!');
+  Line('  mov x29, sp');
+  LeaS('rt_heapstate', 'x9');
+  Line('  mov x0, #0');
+  Line('  ldr x12, [x9, #528]');
+  Line('  cbz x12, .agw_ret');
+  LeaS('p_f.7_pasheap9_pasgcpoll', 'x17');
   Line('  b .agw_run');
   Line('rt_gcwork:');
   { never on a routine's own stack, as on amd64 (P342) }
@@ -80714,8 +81081,8 @@ begin
   Line('  cmp x8, #220');
   Line('  b.ne .asy_invoke');
   Line('  tbnz x0, #8, .asy_invoke');
-  { the exec lock for reading, as on amd64 (P893) }
-  Line('  bl rt_execrl');
+  { the exec lock for a fork, as on amd64 (P893, P918) }
+  Line('  bl rt_execrf');
   Line('  movn x16, #0');
   Line('  str x16, [x21, #40]');
   Line('  mov x0, #2');
@@ -80791,12 +81158,12 @@ begin
   Line('  bl .agr_poll');
   Line('  b.ne .asy_x');
   Line('.asy_gcpark:');
+  LeaS('rt_gcnap', 'x17');
+  Line('  bl .agr_onm');
+  Line('  mov x3, x0');
   Line('  add x0, x20, #216');
-  Line('  mov x1, #128');
   Line('  mov w2, w22');
-  Line('  mov x3, xzr');
-  Line('  mov x8, #98');
-  Line('  svc #0');
+  Line('  bl rt_napwait');
   Line('  add x9, x20, #216');
   Line('  ldar w9, [x9]');
   Line('  cmp w9, w22');
@@ -80865,7 +81232,7 @@ begin
   Line('  ret');
   { as on amd64 (P893); x0 and x8 come back from the frame }
   Line('.asy_affinity:');
-  Line('  bl rt_execrl');
+  Line('  bl rt_execrf');
   Line('  ldr x0, [sp, #128]');
   Line('  ldr x8, [sp, #8]');
   Line('  svc #0');
@@ -81024,7 +81391,7 @@ begin
   Line('  str x9, [x0, #592]');
   LeaS('rt_execlk', 'x9');
   Line('  str x9, [x0, #608]');
-  Line('  mov x9, #1023');
+  Line('  mov x9, #2047');
   Line('  str x9, [x0, #504]');
   LeaS('rt_allm', 'x9');
   Line('  str x9, [x0, #184]');

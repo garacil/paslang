@@ -1846,8 +1846,9 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	: P910 adds 4826 bytes for the monitor that separates busy workers on one CPU, from 248722 to 253548. Keep the 27-byte margin and check every linked unit; \
 	: P912 adds 112 bytes for the second routine of a wait, which keeps the stack of an idle reader 80 bytes shorter, from 253564 to 253676. Keep the 27-byte margin and check every linked unit; \
 	: P893 adds 5850 bytes for a stop that looks for a worker or a collector without a CPU and brings it, from 253676 to 259526. Keep the 27-byte margin and check every linked unit; \
+	: P918 adds 6639 bytes for the watch of a collector without a CPU by a stopped worker or the monitor and for a new thread that takes its mask again, from 259526 to 266165. Keep the 27-byte margin and check every linked unit; \
 	sz=$$(size $(BUILDDIR)/hello | awk 'NR==2 {print $$1}'); \
-	[ "$$sz" -lt 259553 ] || { echo "hello's text is $$sz bytes, expected less than 259553"; exit 1; }; \
+	[ "$$sz" -lt 266192 ] || { echo "hello's text is $$sz bytes, expected less than 266192"; exit 1; }; \
 	nm $(BUILDDIR)/hello > $(BUILDDIR)/hello.nm; \
 	if grep -E 'p_[a-z][.]' $(BUILDDIR)/hello.nm | grep -Ev ' p_f[.](7_pasheap|7_pasmath|9_pasobject|11_pasroutines)[0-9]+_'; then echo "hello links unused core routines"; exit 1; fi; \
 	grep -q '^\.section \.text\.p_f[.]7_pastree10_pastreeget,' $(BUILDDIR)/pastree.s || { echo "pastree.s has no section per routine"; exit 1; }; \
@@ -5651,7 +5652,7 @@ check: check-po $(OUTDIR)/paslangc core core-arm64 libs libs-arm64 check-sha-sdk
 	python3 -I scripts/check_runnext.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: two busy workers do not stay on one CPU while another allowed one is free, P910; \
 	python3 -IB scripts/check_workerspread.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
-	: a stop brings the thread it waits for, and a stopped thread the collector, off a CPU that others use, and four busy workers end the early cycles soon, P893; \
+	: a stop brings the thread it waits for, and another thread the collector, off a CPU that others use, also with every other worker asleep, in a larger pool and while that thread makes another one, and four busy workers end the early cycles soon, P893 and P918; \
 	python3 -IB scripts/check_stuckstop.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
 	: a program that holds little does not grow to the minimum heap, P911; \
 	python3 -IB scripts/check_smallheap.py "$(OUTDIR)/paslangc" "$(BUILDDIR)" $(QEMU_A64); \
@@ -7137,6 +7138,9 @@ check-gc-stores: $(OUTDIR)/paslangc libs libs-arm64 $(QEMU_A64)
 	      done; \
 	    done; \
 	  done; \
+	  : a thread that ran the collection before and helps with this one does not take itself for its own P918; \
+	  env -u PASLANG_GC -u PASLANG_GCSTRESS -u PASLANG_GCPOISON -u PASLANG_GCAUDIT -u PASLANG_GCWORKERS PASLANG_GCVERIFY=1 PASLANG_MAXPROCS=4 timeout 600 $$runner $$p turns > $$p.got || { cat $$p.got; echo "gcsnapshot turns $$profile"; exit 1; }; \
+	  diff -u testdata/gcsnapshot.out $$p.got; \
 	  : what a routine is made with while a full collection marks beside the program is marked whichever word carries it P745; \
 	  p=$(BUILDDIR)/gcnewroutine-$$target-$$cpu; \
 	  $(OUTDIR)/paslangc -target $$target -cpu $$cpu -Fu $$units -o $$p testdata/gcnewroutine.paslang; \

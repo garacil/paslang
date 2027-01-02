@@ -1836,25 +1836,70 @@ on. `HeapStat(79)` counts the moves. In a pool of up to four Ps the
 collector looks in the same way at the workers it waits for at the end of
 a marking.
 
+Since P918 (1.3.259) the collector goes on looking without a sleep for
+the first 250 us of a stop, because a sleep of 50 us takes 100 with the
+timer slack of Linux, and it helps each of the workers that have no CPU
+in one look. It reads those clocks once more right after each reading.
+Linux counts a running thread up to the reading, so a clock that stands
+still belongs to a thread without a CPU or asleep, and then the collector
+comes back after 8 us in place of 20.
+
 The collector can be the one without a CPU. In a pool of two to four Ps
 with a CPU each, the stopped workers offer their turn for a while before
 they sleep. Every 16 turns one of them reads the collector's clock in the
-same way, and brings the collector to its CPU once a stop at most.
+same way, and brings the collector to its CPU, four times a stop at most.
 The collector writes down the word and the value it sleeps on, so one
-that waits for another worker stays. Nobody looks when all the other
-workers are idle and asleep.
-`HeapStat(80)` counts those moves. A worker that has marked with the
-cycle waits like this again.
+that waits for another worker stays. `HeapStat(80)` counts those requests. A
+worker that has marked with the cycle waits like this again. Since P918
+a worker that comes back from a system call into a stop looks as well.
+
+The worker that looks can be on the very CPU that the collector waits for.
+Then the move changes nothing, and a yield can come back at once
+(`yield_task_fair`), so it sleeps after the request and leaves its CPU.
+`/proc` would tell where the collector waits, but reading it took 36 us in
+a traced stop, longer than the rest of the rescue. When other programs want that
+CPU too, a later look from another CPU brings the collector away.
+
+Somebody has to look when those workers sleep, and in larger pools, where
+they do not offer their turn. Since P918 the first worker that goes to
+sleep in a stop keeps watch, whether it was stopped, ran out of work or
+waited without a P. The worker that reads the poller does so only when no
+other one is awake (`PasGcPoll`). The watcher looks and then sleeps for 1
+us, to which Linux adds its timer slack of 50 us. After five times, when
+the stop has lasted some 250 us, each sleep is longer than the one before,
+up to 320 us (`PasGcNap`). When no other worker is awake, the collector
+sets a POSIX timer just before it asks for the stop, while the program
+still runs (`GuardStop`). A worker that falls asleep between the two has
+it set after the request. A stop that still waits after 10 us sets it when
+none of the workers it waits for is running, and after that in any case,
+for those that seem awake can sleep on a lock whose owner has no CPU. The
+timer signals the monitor after 40 us and then every 100 us
+until the stop ends. The signal interrupts the monitor's sleep, and the
+monitor looks (`PasGcWatch`). Setting the timer and stopping it takes 1.4
+us. If the kernel refuses the timer, or `PASLANG_ASYNCPREEMPTOFF=1` asks for
+a program without signals, the monitor looks at its own pace.
+The first stop of a program is watched like any other.
+
+The cycle waits for its helpers in the same way (`CycleWait`), and only its
+own worker may, for the clocks belong to that wait. The cycle names this
+worker before the helpers can come in. Before 1.3.259 it did so after
+waking them, and the thread that had run the cycle before could take itself
+for the cycle's own. `PASLANG_GCVERIFY=1` checks it, and the turns case of
+`testdata/gcsnapshot.paslang` changes threads between collections.
 
 A thread that may use one CPU only, or not the one it is wanted on,
 stays. A new thread or process inherits the mask of the thread that
-makes it, so a mask is narrowed only under the exec lock taken for
-writing, without waiting for it. `rt_newm`, a fork and the program's own
-calls that set or read a mask hold that lock for reading. A C library
-that makes a thread by itself does not. A worker that loses its CPU while
-it makes a thread holds the lock itself and cannot be brought.
-`scripts/check_stuckstop.py` crowds the CPU of a worker and of the
-collector on both machines.
+makes it, so a mask is narrowed only under a bit of the exec lock, taken
+without waiting. It excludes an execve, a fork and the program's own
+calls that set or read a mask. A C library that makes a thread by itself
+takes no part in this. `rt_newm` counts in the same word but excludes no
+move, since P918, because the worker that makes a thread can be the one
+without a CPU. A number in the heap state changes when a mask is narrowed
+and again when it has been given back. `rt_newm` leaves that number in
+the record of the new thread. If the thread finds another one, or an odd
+one, it takes the mask of its maker before it does anything else
+(`PasNewMask`). `scripts/check_stuckstop.py` crowds the CPU of a worker,
+of the collector and of a worker that makes a thread on both machines.
 
 The last 256 durations form a ring. `HeapStat(75)`, `HeapStat(76)` and
 `HeapStat(77)` copy that ring under the heap lock and select the p50,

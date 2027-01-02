@@ -5,17 +5,31 @@
 program stuckstop;
 { P893. One routine makes full collections and another never stops by
   itself, until a line arrives. Each line asked for gives the collections
-  so far, the workers and the collectors that a stop brought to another CPU.
-  scripts/check_stuckstop.py crowds the CPU of one of the threads. }
-uses pasroutines, pasheap;
+  so far, the workers and the collectors that a stop brought to another CPU,
+  and the thread that collects.
+  scripts/check_stuckstop.py crowds the CPU of one of the threads.
+  P918. With 'alone' as its argument there is no second routine, so that
+  all the other workers are idle and asleep in each stop. With 'begin'
+  and the number of a CPU the program goes there when a line arrives and
+  makes the first collection of its life, with a long list to mark. }
+uses pasroutines, pasheap, sysutils;
 
 const
   MaskWords = 1024;
+  ListLength = 1000000;
+
+type
+  PNode = ^TNode;
+  TNode = record
+    Next: PNode;
+    V: Integer;
+  end;
 
 var
+  list, node: PNode;
   mask, seen: array[0..MaskWords - 1] of Integer;
-  nr, bytes, k: Integer;
-  ready, stop: Integer;
+  nr, threadNr, bytes, k: Integer;
+  ready, stop, team, collector: Integer;
   turns: Integer;
   group: WaitGroup;
   line: string;
@@ -44,25 +58,74 @@ procedure Collect;
 begin
   AtomicAdd(@ready, 1);
   while AtomicLoad(stop) = 0 do
+  begin
+    AtomicStore(collector, Syscall(threadNr, 0, 0, 0));
     GcProbeFullCollect;
+  end;
   group.Done;
 end;
 
 begin
-  group.Add(2);
-  pas Spin;
-  pas Collect;
-  while AtomicLoad(ready) < 2 do
-    Yield;
-  WriteLn('ready');
-  { 'own' sets and reads the mask of this thread many times. A move
-    beside it must neither show its narrowed mask nor undo the change. }
+  { sched_setaffinity(2); the call that reads a mask is the next one }
   asm amd64 (nr: out rax)
     movl $203, %eax
   end;
   asm arm64 (nr: out x0)
     mov x0, #122
   end;
+  { gettid(2) }
+  asm amd64 (threadNr: out rax)
+    movl $186, %eax
+  end;
+  asm arm64 (threadNr: out x0)
+    mov x0, #178
+  end;
+  if ParamStr(1) = 'begin' then
+  begin
+    { Mark the whole list in the stop. The monitor starts with the first
+      routine. }
+    GcProbeAutomatic(0);
+    AtomicStore(stop, 1);
+    group.Add(1);
+    pas Spin;
+    group.Wait;
+    for k := 1 to ListLength do
+    begin
+      New(node);
+      node^.Next := list;
+      node^.V := 1;
+      list := node;
+    end;
+    WriteLn('ready ', HeapStat(0));
+    ReadLn(line);
+    bytes := Syscall(nr + 1, 0, SizeOf(mask), Integer(@mask[0]));
+    if bytes <= 0 then Halt(2);
+    k := StrToInt(ParamStr(2));
+    seen[k div 64] := 1 shl (k and 63);
+    if Syscall(nr, 0, bytes, Integer(@seen[0])) <> 0 then Halt(3);
+    if Syscall(nr, 0, bytes, Integer(@mask[0])) <> 0 then Halt(4);
+    GcProbeFullCollect;
+    Write(HeapStat(0), ' ', HeapStat(80));
+    k := 0;
+    while list <> nil do
+    begin
+      k := k + list^.V;
+      list := list^.Next;
+    end;
+    if k <> ListLength then Halt(6);
+    WriteLn(' ok');
+    Halt(0);
+  end;
+  team := 1 + Ord(ParamStr(1) <> 'alone');
+  group.Add(team);
+  if team = 2 then
+    pas Spin;
+  pas Collect;
+  while AtomicLoad(ready) < team do
+    Yield;
+  WriteLn('ready');
+  { 'own' sets and reads the mask of this thread many times. A move
+    beside it must neither show its narrowed mask nor undo the change. }
   repeat
     ReadLn(line);
     if line = 'own' then
@@ -76,10 +139,10 @@ begin
         if seen[0] <> mask[0] then Halt(5);
       end;
     end;
-    WriteLn(HeapStat(0), ' ', HeapStat(79), ' ', HeapStat(80));
+    WriteLn(HeapStat(0), ' ', HeapStat(79), ' ', HeapStat(80), ' ', AtomicLoad(collector));
   until line = 'stop';
   AtomicStore(stop, 1);
   group.Wait;
-  if turns = 0 then Halt(1);
+  if (team = 2) and (turns = 0) then Halt(1);
   WriteLn('ok');
 end.

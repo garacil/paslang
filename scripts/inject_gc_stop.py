@@ -355,11 +355,11 @@ setreg(budget, 1)
 resume(park)
 check(reg(budget) == 0 and reg(saved) == 7341, "lost result during yield")
 # A wake with the same generation stays on the slow path. Resume
-# immediately after FUTEX_WAIT as if it returned EINTR.
-op = "svc" if arm else "syscall"
-kernel = next(i for i in inferior.architecture().disassemble(park, count=10)
-              if i["asm"].startswith(op))
-setreg("pc", kernel["addr"] + kernel["length"])
+# immediately after the sleep as if its FUTEX_WAIT had returned EINTR.
+call = "bl" if arm else "call"
+nap = next(i for i in inferior.architecture().disassemble(park, count=10)
+           if i["asm"].startswith(call) and "<rt_napwait>" in i["asm"])
+setreg("pc", nap["addr"] + nap["length"])
 resume(park)
 put(states[1], 2)
 put(generation, 94)
